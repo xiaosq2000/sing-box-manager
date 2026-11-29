@@ -1,17 +1,4 @@
-"""Reclaim space from releases and store entries nothing points at any more.
-
-The content-addressed store is what makes a rebuild cheap, and it is append-only
-during a build precisely so a crash can never corrupt it. The cost of that is
-that nothing ever deletes: without this, every upstream bump leaves its ~190 MB
-of prefix blobs behind forever, on the build host and on the VPS.
-
-This is deliberately a separate verb rather than an rsync ``--delete``. The store
-is shared across releases, so "not in the newest release" and "unreferenced" are
-different questions, and only the second one is safe to act on. Answering it
-means reading the manifest of *every* release being kept -- which is also why a
-manifest that cannot be parsed aborts the whole run: a parse failure would make
-its payloads look unreferenced and delete bytes that are still in use.
-"""
+"""Reclaim space from releases and store entries nothing points at anymore."""
 
 from __future__ import annotations
 
@@ -26,7 +13,7 @@ from sing_box_manager.release.manifest import (
     Manifest,
     ManifestError,
 )
-from sing_box_manager.release.store import STORE_DIR_NAME, Store, prefix_id_of
+from sing_box_manager.release.store import STORE_DIR_NAME, Store
 from sing_box_manager.settings import Settings
 
 
@@ -64,26 +51,27 @@ def collect_garbage(
     )
 
     manifests = _read_manifests(retained)
-    referenced_prefixes = {
-        prefix.prefix_id for manifest in manifests for prefix in manifest.prefixes
-    }
     referenced_payloads = {
         digest for manifest in manifests for digest in manifest.payload_digests
     }
     referenced_versions = {manifest.upstream_version for manifest in manifests}
 
-    reclaimed = sum(_tree_size(path) for path in removable)
     store = Store(releases_root / STORE_DIR_NAME)
+    store_candidates = store.unreferenced_payloads(referenced_payloads)
+    upstream_candidates = store.unreferenced_upstream(referenced_versions)
+
+    reclaimed = sum(
+        _tree_size(path)
+        for path in (*removable, *store_candidates, *upstream_candidates)
+    )
 
     if dry_run:
-        removed_entries = _unreferenced_store_entries(store, referenced_prefixes)
-    else:
-        removed_entries = [
-            path.name for path in store.gc(referenced_prefixes, referenced_payloads)
+        removed_entries = [path.name for path in store_candidates]
+        removed_upstream = [
+            f"{path.parent.name}/{path.name}" for path in upstream_candidates
         ]
-
-    removed_upstream: list[str] = []
-    if not dry_run:
+    else:
+        removed_entries = [path.name for path in store.gc(referenced_payloads)]
         removed_upstream = [
             f"{path.parent.name}/{path.name}"
             for path in store.prune_upstream(referenced_versions)
@@ -151,25 +139,11 @@ def _read_manifests(release_dirs: list[Path]) -> list[Manifest]:
                 Manifest.from_json(manifest_path.read_text(encoding="utf-8"))
             )
         except (OSError, ManifestError, ValueError) as exc:
-            # Refusing here is the point: a manifest we cannot read is a set of
-            # references we cannot see, and deleting on that basis is how a
-            # content-addressed store loses bytes it still needs.
             raise GarbageCollectionError(
                 f"Cannot read {manifest_path}; refusing to collect. "
                 "Remove that release directory by hand if it is truly dead."
             ) from exc
     return manifests
-
-
-def _unreferenced_store_entries(store: Store, referenced: set[str]) -> list[str]:
-    """What `Store.gc` would delete, without deleting it."""
-    if not store.prefix_dir.is_dir():
-        return []
-    return [
-        path.name
-        for path in sorted(store.prefix_dir.iterdir())
-        if path.is_file() and prefix_id_of(path.name) not in referenced
-    ]
 
 
 def _tree_size(path: Path) -> int:

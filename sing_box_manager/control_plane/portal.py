@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from functools import lru_cache
 
 from django.contrib import admin
@@ -14,7 +13,6 @@ from django.utils import timezone
 from django.views.decorators.http import require_safe
 
 from sing_box_manager.control_plane.models import Account
-from sing_box_manager.release import artifacts
 from sing_box_manager.settings import Settings
 from sing_box_manager.traffic_stats import create_traffic_stats_provider
 from sing_box_manager.web import charts
@@ -40,36 +38,6 @@ def plan_total_bytes() -> int | None:
         return None
     info = provider.get_info()
     return info.bandwidth_total_bytes if info.error is None else None
-
-
-def release_context(runtime) -> dict:
-    """Keep the legacy update protocol without loading an authentication snapshot."""
-    from sing_box_manager.control_plane.views import _client_downloads
-
-    try:
-        info = artifacts.read_release_info(artifacts.resolve_release_info_path(runtime))
-    except (OSError, ValueError):
-        return {}
-    deployed_at = ""
-    try:
-        deployment = artifacts.read_deployment_info(runtime.deployment_info_path)
-        if info.release_id and info.release_id == deployment.release_id:
-            deployed_at = deployment.deployed_at
-    except (OSError, ValueError):
-        pass
-    downloads = _client_downloads(runtime)
-    build_id = downloads.build_id if downloads else info.client_build_id or ""
-    upgrade = runtime.client_upgrade
-    notice = f"{build_id}\0{upgrade.policy}\0{upgrade.message}".encode()
-    return {
-        "commit_sha": info.commit_sha,
-        "dirty": info.dirty,
-        "deployed_at": deployed_at,
-        "client_build_id": build_id,
-        "upgrade_policy": upgrade.policy,
-        "upgrade_message": upgrade.message,
-        "notice_id": hashlib.sha256(notice).hexdigest(),
-    }
 
 
 def user_usage(

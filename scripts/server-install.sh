@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install one node config and migrate the three managed legacy units.
+# Install sing-box.service with one node config.
 set -eo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
@@ -75,7 +75,6 @@ state="${root}/var/lib/sing-box"
 config_dir="${prefix}/etc/sing-box"
 binary="${prefix}/bin/sing-box"
 unit='sing-box.service'
-legacy=('sing-box-trojan.service' 'sing-box-hysteria2.service' 'sing-box-naive.service')
 for file in sing-box sing-box.service; do
 	[[ -f "${package_dir}/${file}" ]] || {
 		error "Installation file missing: ${file}"
@@ -84,7 +83,7 @@ for file in sing-box sing-box.service; do
 done
 mkdir -p "${config_dir}" "${prefix}/bin" "${units}" "${state}"
 chmod 700 "${config_dir}"
-# Serialize binary installation with control-plane sync, before reading config.
+# Serialize binary installation with control-plane sync before reading config.
 exec 9>"${config_dir}/.sync.lock"
 chmod 600 "${config_dir}/.sync.lock"
 flock -x 9
@@ -95,8 +94,8 @@ if [[ "$preserve_config" == true ]]; then config_source="${config_dir}/config.js
 	exit 1
 }
 work=$(mktemp -d "${config_dir}/.install.XXXXXXXX")
-active=()
-enabled=()
+was_active=false
+was_enabled=false
 changed=false
 success=false
 rollback() {
@@ -119,14 +118,9 @@ rollback() {
 				rm -f "$target" || rollback_failed=true
 			fi
 		done
-		for old in "${legacy[@]}"; do
-			if [[ -f "${work}/${old}" ]]; then
-				cp -p "${work}/${old}" "${units}/${old}" || rollback_failed=true
-			fi
-		done
 		systemctl daemon-reload || rollback_failed=true
-		for old in "${enabled[@]}"; do systemctl enable "$old" || rollback_failed=true; done
-		for old in "${active[@]}"; do systemctl restart "$old" || rollback_failed=true; done
+		if [[ "$was_enabled" == true ]]; then systemctl enable "$unit" || rollback_failed=true; fi
+		if [[ "$was_active" == true ]]; then systemctl restart "$unit" || rollback_failed=true; fi
 		if [[ "$rollback_failed" == true ]]; then
 			error "$(_t 'Rollback failed; recovery files retained at'): ${work}"
 			return "$status"
@@ -155,7 +149,7 @@ fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, 'w', encoding='utf-8') as output:
     json.dump(config, output)
 PY
-# Check the real node TLS paths before stopping any service. Do not print
+# Check the real node TLS paths before stopping the service. Do not print
 # checker output, which can contain credentials from a rejected config.
 if ! "${work}/sing-box" check -D "$state" -c "${work}/config.json" >"${work}/check.log" 2>&1; then
 	error "$(_t 'sing-box check failed; no services were changed.')"
@@ -164,23 +158,13 @@ fi
 [[ ! -f "$binary" ]] || cp -p "$binary" "${work}/binary.old"
 [[ ! -f "${config_dir}/config.json" ]] || cp -p "${config_dir}/config.json" "${work}/config.old"
 [[ ! -f "${units}/${unit}" ]] || cp -p "${units}/${unit}" "${work}/unit.old"
-for old in "$unit" "${legacy[@]}"; do
-	if systemctl is-active --quiet "$old"; then active+=("$old"); fi
-	if systemctl is-enabled --quiet "$old"; then enabled+=("$old"); fi
-	if [[ "$old" != "$unit" && -f "${units}/${old}" ]]; then cp -p "${units}/${old}" "${work}/${old}"; fi
-done
+if systemctl is-active --quiet "$unit"; then was_active=true; fi
+if systemctl is-enabled --quiet "$unit"; then was_enabled=true; fi
 changed=true
-for old in "${active[@]}"; do systemctl stop "$old"; done
-for old in "${legacy[@]}"; do
-	if [[ -f "${units}/${old}" ]]; then
-		systemctl disable "$old"
-		rm -f "${units}/${old}"
-	fi
-done
+if [[ "$was_active" == true ]]; then systemctl stop "$unit"; fi
 mv -f "${work}/sing-box" "$binary"
 mv -f "${work}/config.json" "${config_dir}/config.json"
 install -m 644 "${package_dir}/sing-box.service" "${units}/${unit}"
-# Hysteria2 keeps the same QUIC buffer tuning in the consolidated process.
 if [[ ${#protocols[@]} -eq 0 || " ${protocols[*]} " == *' hysteria2 '* ]]; then
 	mkdir -p "${root}/etc/sysctl.d"
 	printf '%s\n' '# Managed by sing-box-manager.' 'net.core.rmem_max=16777216' 'net.core.wmem_max=16777216' >"${root}/etc/sysctl.d/99-sing-box-hysteria2.conf"
@@ -192,6 +176,4 @@ systemctl restart "$unit"
 sleep 1
 systemctl is-active --quiet "$unit"
 success=true
-# Legacy configs are removed only after the new service passes its health check.
-for protocol in trojan hysteria2 naive; do rm -rf "${config_dir:?}/${protocol}"; done
 info "$(_t 'Installed sing-box.service with one node config.')"

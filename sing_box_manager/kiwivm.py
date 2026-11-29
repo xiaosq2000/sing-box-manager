@@ -78,24 +78,10 @@ def _redacted_failure(exc: Exception) -> KiwiVmError:
 
 
 def fetch_service_info(veid: str, api_key: str) -> dict:
-    """Synchronous ``getServiceInfo``, for the stats collector."""
+    """Synchronous ``getServiceInfo``, for the portal and stats collector."""
     try:
         with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
             response = client.get(
-                SERVICE_INFO_URL, params={"veid": veid, "api_key": api_key}
-            )
-            response.raise_for_status()
-            payload = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise _redacted_failure(exc) from None
-    return _validate(payload)
-
-
-async def fetch_service_info_async(veid: str, api_key: str) -> dict:
-    """Asynchronous ``getServiceInfo``, for the portal."""
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.get(
                 SERVICE_INFO_URL, params={"veid": veid, "api_key": api_key}
             )
             response.raise_for_status()

@@ -52,7 +52,7 @@ from sing_box_manager.release.manifest import (
     SERVER_DIR_NAME,
 )
 from sing_box_manager.release.store import (
-    PREFIX_DIR_NAME,
+    PAYLOAD_DIR_NAME,
     STORE_DIR_NAME,
     UPSTREAM_DIR_NAME,
 )
@@ -89,13 +89,6 @@ CODE_FILE_PATHS = (
 # deleting these matters -- but deleting them under `--delete` would be churn.
 CODE_SYNC_EXCLUDES = ("__pycache__/",)
 PIXI_LOCK_RELATIVE_PATH = "pixi.lock"
-
-# Large files kept in Git LFS. A clone without `git lfs pull` holds pointer
-# stubs, and rsyncing those would silently replace the portal's fonts with
-# 130-byte text files.
-LFS_TRACKED_PATTERNS = ("sing_box_manager/web/static/fonts/*.ttf",)
-LFS_POINTER_HEADER = b"version https://git-lfs"
-LFS_MIN_OBJECT_SIZE = 1024 * 1024
 
 VERSION_FILENAME = "VERSION"
 STORE_PARTIAL_DIR = ".rsync-partial"
@@ -202,11 +195,6 @@ def deploy_release(
         if release_info.dirty:
             print("Warning: release was built from a dirty worktree.")
 
-        if not options.skip_code:
-            # Before any remote contact: a pointer-file font is a local mistake and
-            # there is no reason to open an ssh connection to discover it.
-            _check_lfs_objects(artifacts.PROJECT_ROOT)
-
         _provision_if_bootstrapping(
             normalized_hostname,
             normalized_remote_root,
@@ -286,9 +274,6 @@ def deploy_release(
             remote,
             normalized_protocols,
             options,
-            authoritative=None
-            if options.skip_code
-            else settings.control_plane.authoritative,
         )
 
         print("Publishing generated portal metadata...")
@@ -323,7 +308,7 @@ def _build_remote(
     release_dir_name: str,
     manage_control_plane: bool = True,
 ) -> _Remote:
-    if manage_control_plane and settings.control_plane.enabled:
+    if manage_control_plane:
         from sing_box_manager.control_plane.deployment import validate_deployment
 
         validate_deployment(remote_root, settings)
@@ -367,7 +352,7 @@ def _require_local_artifacts(
         f"Server package not found in {release_dir}. Run `sbm release` first.",
     )
     _require_directory(
-        store_dir / PREFIX_DIR_NAME,
+        store_dir / PAYLOAD_DIR_NAME,
         f"Payload store not found: {store_dir}. Run `sbm release` first.",
     )
 
@@ -494,33 +479,6 @@ def _sync_code(remote: _Remote, project_root: Path, options: DeployOptions) -> _
     )
     _ensure_rsync_versions_match(remote.hostname, remote.pixi_rsync_path)
     return replace(remote, rsync_path=remote.pixi_rsync_path)
-
-
-def _check_lfs_objects(project_root: Path) -> None:
-    """Fail before the wire if LFS-managed files are still pointer stubs.
-
-    A fresh clone without `git lfs pull` holds 130-byte text stubs. Syncing
-    those would replace the portal's fonts with pointer files and the breakage
-    would only show up in a browser.
-    """
-    for pattern in LFS_TRACKED_PATTERNS:
-        matches = sorted(project_root.glob(pattern))
-        if not matches:
-            raise DeploymentError(
-                f"No files match the LFS-tracked pattern `{pattern}`. "
-                "Run `git lfs pull` before deploying."
-            )
-        for path in matches:
-            with path.open("rb") as file_obj:
-                header = file_obj.read(len(LFS_POINTER_HEADER))
-            if (
-                header == LFS_POINTER_HEADER
-                or path.stat().st_size < LFS_MIN_OBJECT_SIZE
-            ):
-                raise DeploymentError(
-                    f"{path} is a Git LFS pointer, not the real object. "
-                    "Run `git lfs pull` before deploying."
-                )
 
 
 def _remote_lock_differs(remote: _Remote, project_root: Path) -> bool:
@@ -703,39 +661,24 @@ def node_install_command(
     remote_root: str,
     server_dir: str,
     protocols: Sequence[str],
-    *,
-    authoritative: bool | None,
 ) -> str:
-    """Use incoming authority, or read deployed authority for a code-skipping deploy."""
-    python = str(Path(remote_root) / REMOTE_PIXI_PYTHON_RELATIVE_PATH)
-    runtime = str(Path(remote_root) / REMOTE_CONFIG_RELATIVE_PATH)
-    detect = """from pathlib import Path
-import sys
-from sing_box_manager.settings import load_settings
-try:
-    path = Path(sys.argv[1])
-    preserve = load_settings(path).control_plane.authoritative
-except Exception:
-    raise SystemExit('Cannot read deployed settings. Node installation stopped.')
-print('preserve' if preserve else 'release')
-"""
+    """Install the sing-box binary, preserving an existing DB-synced config."""
     flags = "".join(f" -p {shlex.quote(protocol)}" for protocol in protocols)
-    if authoritative is None:
-        probe = shlex.join([python, "-c", detect, runtime])
-        select_mode = f"mode=$(PYTHONDONTWRITEBYTECODE=1 {probe}) || exit 1; "
-    else:
-        select_mode = f"mode={'preserve' if authoritative else 'release'}; "
     current_installer = shlex.quote(
         str(Path(remote_root) / "scripts/server-install.sh")
     )
+    preserve_cmd = (
+        f"bash {current_installer} --package-dir {shlex.quote(server_dir)} "
+        f"--preserve-config{flags}"
+    )
+    initial_cmd = f"cd {shlex.quote(server_dir)} && ./server-install.sh{flags}"
     return (
         f"cd {shlex.quote(remote_root)} || exit 1; "
-        f"{select_mode}"
-        'if [ "$mode" = preserve ]; then '
-        f"bash {current_installer} --package-dir {shlex.quote(server_dir)} --preserve-config{flags}; "
-        'elif [ "$mode" = release ]; then '
-        f"cd {shlex.quote(server_dir)} && ./server-install.sh{flags}; "
-        "else exit 1; fi"
+        "if [ -f /usr/local/etc/sing-box/config.json ]; then "
+        f"{preserve_cmd}; "
+        "else "
+        f"{initial_cmd}; "
+        "fi"
     )
 
 
@@ -743,8 +686,6 @@ def _install_services(
     remote: _Remote,
     protocols: Sequence[str],
     options: DeployOptions,
-    *,
-    authoritative: bool | None = False,
 ) -> None:
     if not options.skip_code:
         from sing_box_manager.control_plane.deployment import pause_node_sync
@@ -754,9 +695,7 @@ def _install_services(
     print("Installing single sing-box node service...")
     _run_remote_command(
         remote.hostname,
-        node_install_command(
-            remote.root, remote.server_dir, protocols, authoritative=authoritative
-        ),
+        node_install_command(remote.root, remote.server_dir, protocols),
         f"Failed to install sing-box on {remote.hostname}.",
         dry_run=options.dry_run,
     )

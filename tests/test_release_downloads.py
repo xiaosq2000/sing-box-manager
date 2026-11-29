@@ -1,6 +1,5 @@
 """Upstream download integrity and safe extraction. All network operations are fixtures."""
 
-
 from __future__ import annotations
 
 import hashlib
@@ -22,33 +21,9 @@ from sing_box_manager.release.builder import (
 )
 from sing_box_manager.release.digest_cache import sha256_for_path, write_cached_digest
 from sing_box_manager.release.errors import ReleaseStageError
-from sing_box_manager.release.platforms import (
-    MIXED_PROFILE,
-    Platform,
-)
+from sing_box_manager.release.platforms import Platform
 from sing_box_manager.release.ui import PlainReleaseReporter
 from sing_box_manager.settings import Settings
-
-VALID_PASSWORD_HASH = (
-    "$argon2id$v=19$m=65536,t=3,p=4$"
-    "c29tZXNhbHQxMjM0NTY$"
-    "c29tZWhhc2h2YWx1ZXNvbWVoaXN0b3J5"
-)
-
-
-CERTIFICATE_LINES = [
-    "-----BEGIN CERTIFICATE-----",
-    "MIIBbuildercertificate==",
-    "-----END CERTIFICATE-----",
-]
-
-
-KEY_LINES = [
-    "-----BEGIN RSA " + "PRIVATE KEY-----",
-    "MIIEbuilderkey==",
-    "-----END RSA " + "PRIVATE KEY-----",
-]
-
 
 PREPARE_RULE_SETS = ReleaseBuilder._prepare_rule_sets
 
@@ -84,20 +59,13 @@ def _fixed_release_info(version: str) -> ReleaseInfo:
     )
 
 
-def _write_pem(path: Path, lines: list[str]) -> None:
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
 def _write_inventory(
     path: Path,
     *,
-    self_signed_cert: bool = False,
     key_path: str = "/etc/letsencrypt/live/vpn.example.com/privkey.pem",
     certificate_path: str = "/etc/letsencrypt/live/vpn.example.com/fullchain.pem",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    self_signed_cert_line = "    self_signed_cert: true\n" if self_signed_cert else ""
-    server_name_line = "    server_name: vpn.example.com\n" if self_signed_cert else ""
     path.write_text(
         "deployment:\n"
         "  host: vpn.example.com\n"
@@ -107,55 +75,10 @@ def _write_inventory(
         "  naive_port: 9443\n"
         "  tls:\n"
         "    enabled: true\n"
-        f"{server_name_line}"
         f"    key_path: {key_path}\n"
         f"    certificate_path: {certificate_path}\n"
-        f"{self_signed_cert_line}"
-        "web_portal:\n"
-        "  users:\n"
-        "    - username: alice\n"
-        f"      password_hash: {VALID_PASSWORD_HASH}\n"
-        "      enabled: true\n"
-        "    - username: carol\n"
-        f"      password_hash: {VALID_PASSWORD_HASH}\n"
-        "      enabled: true\n"
-        "    - username: disabled-portal\n"
-        f"      password_hash: {VALID_PASSWORD_HASH}\n"
-        "      enabled: false\n"
-        "trojan:\n"
-        "  users:\n"
-        "    - username: alice\n"
-        "      password: alice-trojan-runtime-password\n"
-        "      enabled: true\n"
-        "    - username: trojan-only\n"
-        "      password: trojan-only-runtime-password\n"
-        "      enabled: true\n"
-        "    - username: bob\n"
-        "      password: bob-trojan-runtime-password\n"
-        "      enabled: true\n"
-        "    - username: disabled-trojan\n"
-        "      password: disabled-trojan-password\n"
-        "      enabled: false\n"
         "hysteria2:\n"
-        "  obfs_password: hy2-obfs-runtime-secret\n"
-        "  users:\n"
-        "    - username: alice\n"
-        "      password: alice-hy2-runtime-password\n"
-        "      enabled: true\n"
-        "    - username: bob\n"
-        "      password: bob-hy2-runtime-password\n"
-        "      enabled: true\n"
-        "    - username: disabled-hy2\n"
-        "      password: disabled-hy2-password\n"
-        "      enabled: false\n"
-        "naive:\n"
-        "  users:\n"
-        "    - username: alice\n"
-        "      password: alice-naive-runtime-password\n"
-        "      enabled: true\n"
-        "    - username: disabled-naive\n"
-        "      password: disabled-naive-password\n"
-        "      enabled: false\n",
+        "  obfs_password: hy2-obfs-runtime-secret\n",
         encoding="utf-8",
     )
 
@@ -209,7 +132,7 @@ def _seed_upstream(
 ) -> tuple[int, int]:
     """Stand in for the download and extract stages.
 
-    Extraction now lands in the content-addressed store rather than the release
+    Extraction lands in the content-addressed store rather than the release
     directory, and the store path is derived from the verified digest, so a fake
     download has to leave that digest behind for the path to resolve.
     """
@@ -228,15 +151,10 @@ def _seed_upstream(
     return (1, 0)
 
 
-def _linux_platform(extras: list[str] | None = None) -> Platform:
+def _linux_platform() -> Platform:
     return Platform(
         name="linux-amd64",
         url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        # A synthetic mixed archive exercises the generic packing backend.
-        # Current desktop platforms have no per-user archive or shell extras.
-        extras=extras if extras is not None else [],
-        protocol_extras={},
     )
 
 
@@ -326,14 +244,7 @@ def test_download_binaries_warns_when_github_token_is_missing(
     builder = ReleaseBuilder(settings, reporter=reporter)
     builder._release_dir = tmp_path / "releases"
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
 
@@ -379,14 +290,7 @@ def test_download_binaries_skips_github_when_archives_are_already_cached(
     builder._release_dir = tmp_path / "releases"
     builder._release_dir.mkdir(parents=True, exist_ok=True)
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
     cached_path = builder._cache_path_for_platform(platform, settings.sing_box_version)
@@ -417,14 +321,7 @@ def test_download_binaries_redownloads_cached_archive_when_digest_verification_f
     builder = ReleaseBuilder(settings)
     builder._release_dir = tmp_path / "releases"
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
     cached_path = builder._cache_path_for_platform(platform, settings.sing_box_version)
@@ -459,14 +356,7 @@ def test_download_binaries_uses_github_token_when_available(
     builder = ReleaseBuilder(settings, reporter=reporter)
     builder._release_dir = tmp_path / "releases"
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
     monkeypatch.setenv("GITHUB_TOKEN", "token-value")
 
@@ -501,14 +391,7 @@ def test_download_binaries_rejects_assets_without_sha256_digest(
     builder = ReleaseBuilder(settings)
     builder._release_dir = tmp_path / "releases"
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
     asset = _FakeGitReleaseAsset(
@@ -561,14 +444,7 @@ def test_extract_archives_uses_the_store_for_extracted_files_when_cached(
     builder._release_dir = tmp_path / "releases"
     builder._release_dir.mkdir(parents=True, exist_ok=True)
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
     cached_path = builder._cache_path_for_platform(platform, settings.sing_box_version)
@@ -594,19 +470,10 @@ def test_fetch_upstream_payload_fetches_only_the_requested_platform(
 ) -> None:
     settings = _build_settings(tmp_path)
     builder = ReleaseBuilder(settings)
-    linux = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    linux = _linux_platform()
     darwin = Platform(
         name="darwin-arm64",
         url_filename="sing-box-{version}-darwin-arm64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
     )
     monkeypatch.setattr(builder_module, "PLATFORMS", [linux, darwin])
     # The release has no darwin asset, so fetching every platform would fail.
@@ -642,14 +509,7 @@ def test_extract_archives_rejects_tar_members_outside_release_dir(
     builder._release_dir = tmp_path / "releases"
     builder._release_dir.mkdir(parents=True, exist_ok=True)
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
     cached_path = builder._cache_path_for_platform(platform, settings.sing_box_version)
@@ -686,13 +546,9 @@ def test_extract_archives_rejects_zip_members_outside_release_dir(
     builder._release_dir = tmp_path / "releases"
     builder._release_dir.mkdir(parents=True, exist_ok=True)
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
     platform = Platform(
         name="windows-amd64",
         url_filename="sing-box-{version}-windows-amd64.zip",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
     )
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
@@ -752,14 +608,7 @@ def test_extract_archives_redownloads_corrupt_cached_archive(
     builder._release_dir = tmp_path / "releases"
     builder._release_dir.mkdir(parents=True, exist_ok=True)
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
 
     cached_path = builder._cache_path_for_platform(platform, settings.sing_box_version)
@@ -809,14 +658,7 @@ def test_download_binaries_reports_missing_release_tag(
     builder = ReleaseBuilder(settings)
     builder._release_dir = tmp_path / "releases"
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
 
@@ -839,14 +681,7 @@ def test_download_binaries_reports_missing_release_asset(
     builder = ReleaseBuilder(settings)
     builder._release_dir = tmp_path / "releases"
 
-    builder_module = __import__("sing_box_manager.release.builder", fromlist=["_"])
-    platform = Platform(
-        name="linux-amd64",
-        url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
-    )
+    platform = _linux_platform()
     monkeypatch.setattr(builder_module, "PLATFORMS", [platform])
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
 

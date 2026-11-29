@@ -6,14 +6,14 @@ cover transactions, replay, failures, and completion scheduling together.
 
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
-from uuid import uuid4
 from pathlib import Path
+from uuid import uuid4
 
 from sing_box_manager import traffic_stats
 from sing_box_manager.traffic_models import (
     ConnectionCheckpoint,
-    StreamBatch,
     DatedDomainDelta,
+    StreamBatch,
 )
 from sing_box_manager.traffic_store import SCHEMA_VERSION
 

@@ -19,7 +19,6 @@ SOURCE = Path(__file__).resolve().parents[2]
 
 
 def command(value: str) -> None:
-    # Match the root shell used by the real SSH transport, including redirection.
     subprocess.run(["sudo", "bash", "-eu", "-c", value], check=True)
 
 
@@ -57,7 +56,7 @@ def write_runtime(config, settings):
     command(f"chown root:sbm {config}")
 
 
-def check_authoritative_node(settings, config, env):
+def check_node_sync(settings, env):
     """Exercise peer-authenticated root sync, the real installer, and path activation."""
     from sing_box_manager.control_plane import deployment
     from sing_box_manager.deploy import node_install_command
@@ -71,21 +70,20 @@ def check_authoritative_node(settings, config, env):
         f"-keyout {ROOT}/config/generated/node.key -out {ROOT}/config/generated/node.crt "
         ">/dev/null 2>&1"
     )
-    command(deployment.management_command(str(ROOT), "import-inventory"))
     subprocess.run(
         env,
         input=b"""
 import django
 django.setup()
 from sing_box_manager.control_plane.models import Account, Credential
-account = Account.objects.create(username='native_only', portal_password_hash=Account.objects.get(username='alice').portal_password_hash)
+account = Account.objects.create(username='native_only')
 for protocol in ('trojan', 'hysteria2', 'naive'):
     Credential.objects.create(account=account, protocol=protocol, secret='synthetic-native-secret')
 """,
         check=True,
         cwd=ROOT,
     )
-    root_env = [env[0], *env[3:]]  # Keep the same Django environment, without -u sbm.
+    root_env = [env[0], *env[3:]]
     subprocess.run(
         root_env,
         input=f"""
@@ -102,10 +100,8 @@ node_sync.sync_node_config(runtime, restart_service=False)
         check=True,
         cwd=ROOT,
     )
-    install = node_install_command(str(ROOT), str(package), [], authoritative=True)
+    install = node_install_command(str(ROOT), str(package), [])
     command(install)
-    settings.control_plane.authoritative = True
-    write_runtime(config, settings)
     pid_command = [
         "sudo",
         "systemctl",
@@ -126,9 +122,7 @@ node_sync.sync_node_config(runtime, restart_service=False)
         pid = subprocess.check_output(pid_command, text=True).strip()
         deployment.deploy("fixture-local", str(ROOT), settings)
         if pid == "0" or subprocess.check_output(pid_command, text=True).strip() != pid:
-            raise RuntimeError(
-                "An unchanged authoritative deploy restarted the node again"
-            )
+            raise RuntimeError("An unchanged deploy restarted the node again")
         command(f"grep -q native_only {node}")
     command(
         'test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:48080/install.sh)" = 200'
@@ -160,27 +154,6 @@ else:
     raise RuntimeError('The systemd watcher did not apply the account change')
 """
         command(f"{ROOT}/.pixi/envs/default/bin/python -c {shlex.quote(wait)}")
-    deployment.pause_node_sync("fixture-local")
-    settings.control_plane.authoritative = False
-    write_runtime(config, settings)
-    command(node_install_command(str(ROOT), str(package), [], authoritative=False))
-    deployment.deploy("fixture-local", str(ROOT), settings)
-    command(f"! grep -q native_only {node}")
-    command(f"! systemctl is-active --quiet {deployment.SYNC_PATH_NAME}")
-    command(
-        'test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:48080/install.sh)" = 200'
-    )
-    subprocess.run(
-        env,
-        input=b"""
-import django
-django.setup()
-from sing_box_manager.control_plane.models import Account
-assert Account.objects.filter(username='native_only').exists()
-""",
-        check=True,
-        cwd=ROOT,
-    )
 
 
 def fixture_settings(config):
@@ -189,11 +162,10 @@ def fixture_settings(config):
     settings = load_settings(SOURCE / "config/inventory/example.yaml")
     settings.config_path = config
     settings.control_plane = ControlPlaneSettings(
-        enabled=True,
         secret_key=secrets.token_hex(32),
         database_name="sbm_native_smoke",
     )
-    settings.traffic_stats.enabled = False  # This job uses the official server binary.
+    settings.traffic_stats.enabled = False
     settings.web.subscription_secret = secrets.token_hex(32)
     settings.deployment.host = "localhost"
     settings.deployment.tls.server_name = "localhost"
@@ -228,7 +200,6 @@ def prepare_runtime():
         command(
             f"sudo mkdir -p {shlex.quote(str(destination.parent))} && sudo cp -a {shlex.quote(str(SOURCE / name))} {shlex.quote(str(destination))}"
         )
-    # No hard links: root ownership must not change the runner's package cache.
     proxy_names = [
         "http_proxy",
         "https_proxy",
@@ -269,16 +240,9 @@ def prepare_runtime():
         "server {\n    listen 127.0.0.1:48080;\n    server_name localhost;\n"
         "    access_log off;\n    location / {\n        return 418;\n    }\n}\n",
     )
-    local_write(
-        "fixture-local",
-        "/etc/systemd/system/sing-box-manager-web.service",
-        "[Unit]\nDescription=Retired portal fixture\n[Service]\nExecStart=/bin/sleep infinity\n"
-        "[Install]\nWantedBy=multi-user.target\n",
-    )
     command(
         f"ln -s {deployment.NGINX_SITE_PATH} /etc/nginx/sites-enabled/sbm-smoke && "
-        "nginx -t && systemctl restart nginx && systemctl daemon-reload && "
-        "systemctl enable --now sing-box-manager-web.service"
+        "nginx -t && systemctl restart nginx && systemctl daemon-reload"
     )
     return config, settings
 
@@ -310,9 +274,6 @@ def main() -> None:
             ),
         ):
             deployment.deploy("fixture-local", str(ROOT), settings)
-            command(
-                "! systemctl is-active --quiet sing-box-manager-web.service && ! systemctl is-enabled --quiet sing-box-manager-web.service"
-            )
             command(
                 'test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:48080/admin/)" = 404'
             )
@@ -353,21 +314,7 @@ def main() -> None:
             ]
             if subprocess.check_output(query, text=True).strip() != "1":
                 raise RuntimeError("Repeat deployment changed operator records")
-            check_authoritative_node(settings, config, env)
-            settings.control_plane.enabled = False
-            write_runtime(config, settings)
-            deployment.deploy("fixture-local", str(ROOT), settings)
-            if subprocess.check_output(query, text=True).strip() != "1":
-                raise RuntimeError("Disablement changed operator records")
-            state = subprocess.run(
-                ["sudo", "systemctl", "is-active", "--quiet", deployment.SERVICE_NAME],
-                check=False,
-            )
-            if state.returncode == 0:
-                raise RuntimeError("Disablement left the control-plane service active")
-            command(
-                'test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:48080/install.sh)" = 503'
-            )
+            check_node_sync(settings, env)
     finally:
         for unit in (
             deployment.SYNC_PATH_NAME,
@@ -378,7 +325,7 @@ def main() -> None:
             command(f"sudo systemctl stop {unit} || true")
             command(f"sudo systemctl disable {unit} || true")
     print(
-        "Native deployment, authoritative sync, account switches, repeat installation, and authority exit passed."
+        "Native deployment, PostgreSQL node sync, account switches, and repeat installation passed."
     )
 
 

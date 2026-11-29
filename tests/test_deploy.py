@@ -78,7 +78,6 @@ class _Recorder:
         *,
         remote_lock_digest: str = LOCAL_LOCK_DIGEST,
         remote_manifest_version: str | None = None,
-        web_unit_exists: bool = True,
     ) -> None:
         self.commands: list[list[str]] = []
         # Unit files travel as stdin to `sudo tee`, so the command alone says
@@ -88,7 +87,6 @@ class _Recorder:
         self._remote_manifest_version = remote_manifest_version or str(
             MANIFEST_VERSION
         )
-        self._web_unit_exists = web_unit_exists
 
     def __call__(
         self,
@@ -122,8 +120,10 @@ class _Recorder:
             return f"{self._remote_lock_digest}\n"
         if "MANIFEST_VERSION" in remote_command:
             return f"{self._remote_manifest_version}\n"
+        if "grep ^ID=" in remote_command:
+            return "ubuntu\n"
         if "systemctl cat" in remote_command:
-            return "1" if self._web_unit_exists else "0"
+            return "1"
         return ""
 
     @property
@@ -146,13 +146,6 @@ class _Recorder:
         raise AssertionError(f"no recorded command contains {needle!r}")
 
 
-def _write_lfs_fonts(project_root: Path) -> None:
-    fonts_dir = project_root / "sing_box_manager" / "web" / "static" / "fonts"
-    fonts_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("body.ttf", "mono.ttf"):
-        (fonts_dir / name).write_bytes(b"\x00\x01\x00\x00" + b"glyph" * 220_000)
-
-
 def _prepare_code_tree(project_root: Path) -> None:
     for tree in CODE_TREE_PATHS:
         (project_root / tree).mkdir(parents=True, exist_ok=True)
@@ -161,7 +154,6 @@ def _prepare_code_tree(project_root: Path) -> None:
         path = project_root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x", encoding="utf-8")
-    _write_lfs_fonts(project_root)
 
 
 def _prepare_release_artifacts(
@@ -194,7 +186,7 @@ def _prepare_release_artifacts(
         if with_server_dir:
             (release_dir / "server").mkdir()
     if with_store:
-        (releases_root / "store" / "prefix").mkdir(parents=True)
+        (releases_root / "store" / "payload").mkdir(parents=True)
 
     return release_info, release_dir
 
@@ -212,7 +204,6 @@ def _runtime_inventory():
                 "naive_port": 9443,
                 "tls": {
                     "enabled": True,
-                    "self_signed_cert": False,
                     "key_path": (
                         "/etc/letsencrypt/live/vpn.example.com/privkey.pem"
                     ),
@@ -221,33 +212,8 @@ def _runtime_inventory():
                     ),
                 },
             },
-            "web_portal": {
-                "users": [
-                    {
-                        "username": "alice",
-                        "password_hash": (
-                            "$argon2id$v=19$m=65536,t=3,p=4$"
-                            "c29tZXNhbHQxMjM0NTY$"
-                            "c29tZWhhc2h2YWx1ZXNvbWVoaXN0b3J5"
-                        ),
-                    }
-                ]
-            },
-            "trojan": {
-                "users": [
-                    {"username": "alice", "password": "x", "enabled": True}
-                ]
-            },
             "hysteria2": {
                 "obfs_password": "x",
-                "users": [
-                    {"username": "alice", "password": "x", "enabled": True}
-                ],
-            },
-            "naive": {
-                "users": [
-                    {"username": "alice", "password": "x", "enabled": True}
-                ]
             },
             "vps_info": {
                 "kiwi_veid": "test-veid",
@@ -265,16 +231,12 @@ def _deploy(
     options: DeployOptions = DeployOptions(),
     protocols: list[str] | None = None,
     traffic_stats_enabled: bool = False,
-    control_plane_enabled: bool = False,
-    authoritative: bool = False,
     **artifact_kwargs: bool,
 ) -> _Recorder:
     config_path = tmp_path / "config" / "inventory" / "runtime.yaml"
     settings = _settings(
         config_path=config_path, traffic_stats_enabled=traffic_stats_enabled
     )
-    settings.control_plane.enabled = control_plane_enabled
-    settings.control_plane.authoritative = authoritative
     _prepare_release_artifacts(tmp_path, settings, **artifact_kwargs)
     _prepare_code_tree(tmp_path)
     recorder = recorder or _Recorder()
@@ -529,31 +491,6 @@ def test_the_preflight_no_longer_demands_a_git_checkout(
     )
 
 
-def test_lfs_pointer_fonts_fail_before_any_remote_contact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    settings = _settings()
-    _prepare_release_artifacts(tmp_path, settings)
-    _prepare_code_tree(tmp_path)
-    fonts_dir = tmp_path / "sing_box_manager" / "web" / "static" / "fonts"
-    (fonts_dir / "body.ttf").write_bytes(
-        b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 21000000\n"
-    )
-    recorder = _Recorder()
-    monkeypatch.setattr(artifacts, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr("sing_box_manager.deploy.subprocess.run", recorder)
-
-    with pytest.raises(DeploymentError, match="Git LFS pointer"):
-        deploy_release(
-            hostname=HOST,
-            protocols=None,
-            remote_root=REMOTE_ROOT,
-            settings=settings,
-        )
-
-    assert recorder.commands == []
-
-
 def test_a_remote_manifest_version_mismatch_stops_the_deploy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -737,8 +674,9 @@ def test_the_server_package_is_installed_from_a_directory_not_a_tarball(
         command for command in recorder.remote_commands if "server-install.sh" in command
     )
     assert install == node_install_command(
-        REMOTE_ROOT, f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server",
-        ["trojan"], authoritative=False,
+        REMOTE_ROOT,
+        f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server",
+        ["trojan"],
     )
 
 
@@ -755,8 +693,9 @@ def test_default_deploy_leaves_available_inbound_selection_to_the_installer(
         if "server-install.sh" in command
     )
     assert install == node_install_command(
-        REMOTE_ROOT, f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server",
-        [], authoritative=False,
+        REMOTE_ROOT,
+        f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server",
+        [],
     )
 
 
@@ -804,16 +743,6 @@ def test_the_collector_is_left_alone_when_traffic_stats_are_disabled(
 
     assert not any(
         "traffic-stats" in command for command in recorder.remote_commands
-    )
-
-
-def test_a_missing_web_unit_is_not_an_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    recorder = _deploy(tmp_path, monkeypatch, recorder=_Recorder(web_unit_exists=False))
-
-    assert not any(
-        "systemctl restart" in command for command in recorder.remote_commands
     )
 
 
@@ -1177,37 +1106,42 @@ def test_deploy_ships_the_files_the_portal_reads_at_runtime() -> None:
 
 
 def test_control_plane_checks_precede_success_metadata(tmp_path, monkeypatch):
-    from sing_box_manager.control_plane import deployment
-    monkeypatch.setattr(deployment, "_require_ubuntu_debian", lambda _: None)
-    recorder = _deploy(tmp_path, monkeypatch, control_plane_enabled=True)
+    recorder = _deploy(tmp_path, monkeypatch)
     assert recorder.index_of("--action migrate") < recorder.index_of("--action health")
-    assert recorder.index_of("--action health") < recorder.index_of("deployment-info.json")
-    assert recorder.index_of("--action health") < recorder.index_of("update_nginx_site_text")
-    assert recorder.index_of("update_nginx_site_text") < recorder.index_of("disable --now sing-box-manager-web.service")
-
-
-def test_authoritative_deploy_preserves_node_config_before_sync(tmp_path, monkeypatch):
-    from sing_box_manager.control_plane import deployment
-
-    monkeypatch.setattr(deployment, "_require_ubuntu_debian", lambda _: None)
-    recorder = _deploy(
-        tmp_path, monkeypatch, control_plane_enabled=True, authoritative=True,
-        traffic_stats_enabled=True,
+    assert recorder.index_of("--action health") < recorder.index_of(
+        "deployment-info.json"
     )
+    assert recorder.index_of("--action health") < recorder.index_of(
+        "update_nginx_site_text"
+    )
+    assert recorder.index_of("update_nginx_site_text") < recorder.index_of(
+        "deployment-info.json"
+    )
+
+
+def test_deploy_preserves_node_config_before_sync(tmp_path, monkeypatch):
+    recorder = _deploy(tmp_path, monkeypatch, traffic_stats_enabled=True)
     command = node_install_command(
-        REMOTE_ROOT, f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server",
-        [], authoritative=True,
+        REMOTE_ROOT,
+        f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server",
+        [],
     )
     assert command in recorder.remote_commands
-    assert recorder.index_of("disable --now sing-box-manager-sync.path") < recorder.index_of("--preserve-config")
-    assert recorder.index_of("--preserve-config") < recorder.index_of("--action sync-node")
-    assert recorder.index_of("--action sync-node") < recorder.index_of("systemctl start sing-box-manager-traffic-stats.service")
-    assert recorder.index_of("systemctl start sing-box-manager-traffic-stats.service") < recorder.index_of("deployment-info.json")
+    assert recorder.index_of(
+        "disable --now sing-box-manager-sync.path"
+    ) < recorder.index_of("--preserve-config")
+    assert recorder.index_of("--preserve-config") < recorder.index_of(
+        "--action sync-node"
+    )
+    assert recorder.index_of("--action sync-node") < recorder.index_of(
+        "systemctl start sing-box-manager-traffic-stats.service"
+    )
+    assert recorder.index_of(
+        "systemctl start sing-box-manager-traffic-stats.service"
+    ) < recorder.index_of("deployment-info.json")
 
 
 def test_failed_node_sync_cannot_publish_success_metadata(tmp_path, monkeypatch):
-    from sing_box_manager.control_plane import deployment
-
     class FailingSync(_Recorder):
         def __call__(self, command, **kwargs):
             if "--action sync-node" in command[-1]:
@@ -1215,30 +1149,66 @@ def test_failed_node_sync_cannot_publish_success_metadata(tmp_path, monkeypatch)
             return super().__call__(command, **kwargs)
 
     recorder = FailingSync()
-    monkeypatch.setattr(deployment, "_require_ubuntu_debian", lambda _: None)
     with pytest.raises(DeploymentError, match="sync sing-box"):
-        _deploy(tmp_path, monkeypatch, recorder=recorder, control_plane_enabled=True, authoritative=True)
-    assert not any("deployment-info.json" in part for command in recorder.commands for part in command)
+        _deploy(tmp_path, monkeypatch, recorder=recorder)
+    assert not any(
+        "deployment-info.json" in part
+        for command in recorder.commands
+        for part in command
+    )
 
 
 def test_control_plane_failure_cannot_publish_success_metadata(tmp_path, monkeypatch):
     from sing_box_manager.control_plane import deployment
+
     recorder = _Recorder()
+
     def fail(*args, **kwargs):
         raise DeploymentError("control-plane health failed")
+
     monkeypatch.setattr(deployment, "deploy", fail)
     with pytest.raises(DeploymentError, match="control-plane health failed"):
-        _deploy(tmp_path, monkeypatch, recorder=recorder, control_plane_enabled=True)
-    assert not any("deployment-info.json" in part for command in recorder.commands for part in command)
+        _deploy(tmp_path, monkeypatch, recorder=recorder)
+    assert not any(
+        "deployment-info.json" in part
+        for command in recorder.commands
+        for part in command
+    )
 
 
 def test_skip_code_leaves_control_plane_unchanged(tmp_path, monkeypatch):
     from sing_box_manager.control_plane import deployment
+
     def unexpected(*args, **kwargs):
         raise AssertionError("skip-code must not change the control plane")
+
     monkeypatch.setattr(deployment, "deploy", unexpected)
     monkeypatch.setattr(deployment, "pause_node_sync", unexpected)
-    recorder = _deploy(tmp_path, monkeypatch, options=DeployOptions(skip_code=True), control_plane_enabled=True, authoritative=True)
-    assert node_install_command(
-        REMOTE_ROOT, f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server", [], authoritative=None
-    ) in recorder.remote_commands
+    recorder = _deploy(tmp_path, monkeypatch, options=DeployOptions(skip_code=True))
+    assert (
+        node_install_command(
+            REMOTE_ROOT, f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server", []
+        )
+        in recorder.remote_commands
+    )
+
+
+def test_deploy_validates_control_plane_remote_root_before_contact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings()
+    _prepare_release_artifacts(tmp_path, settings)
+    _prepare_code_tree(tmp_path)
+    recorder = _Recorder()
+    monkeypatch.setattr(artifacts, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("sing_box_manager.deploy.subprocess.run", recorder)
+
+    with pytest.raises(DeploymentError, match="protected home directories"):
+        deploy_release(
+            hostname=HOST,
+            protocols=None,
+            remote_root="/home/operator/sbm",
+            settings=settings,
+        )
+
+    assert recorder.commands == []

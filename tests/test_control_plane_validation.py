@@ -21,14 +21,14 @@ def test_protected_home_roots_are_rejected(root):
         validate_deployment(root, Settings())
 
 
-@pytest.mark.parametrize("config_root", [Path("/tmp/config"), Path("../config")])
+@pytest.mark.parametrize("config_root", [Path("/opt/other/config"), Path("../config")])
 def test_generated_files_cannot_escape_deploy_root(config_root):
     with pytest.raises(DeploymentError, match="parent traversal"):
         validate_deployment("/opt/sing-box-manager", Settings(config_root=config_root))
 
 
 def test_skip_code_does_not_validate_control_plane_home_layout():
-    settings = Settings(control_plane=ControlPlaneSettings(enabled=True))
+    settings = Settings()
     remote = _build_remote(
         "fixture-host",
         "/home/operator/project",
@@ -43,6 +43,6 @@ def test_skip_code_does_not_validate_control_plane_home_layout():
 def test_private_http_port_cannot_collide_with_database_or_stats(port):
     with pytest.raises(ValueError, match="must differ"):
         Settings(
-            control_plane=ControlPlaneSettings(enabled=True, port=port),
+            control_plane=ControlPlaneSettings(port=port),
             traffic_stats=TrafficStatsSettings(enabled=True),
         )

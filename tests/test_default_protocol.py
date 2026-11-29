@@ -29,7 +29,6 @@ def test_default_protocol_precedence_and_round_trip(configured, explicit, tmp_pa
     settings = Settings.from_dict(data)
     assert settings.default_protocol == expected
     assert Settings.model_validate(settings.model_dump()).default_protocol == expected
-    assert settings.without_accounts().default_protocol == expected
     path = tmp_path / "fixture.yaml"
     path.write_text(yaml.safe_dump(data))
     assert load_settings(path).default_protocol == expected

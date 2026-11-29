@@ -6,60 +6,33 @@ import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-import sing_box_manager.traffic_stats as traffic_stats
-from sing_box_manager.settings import Settings, TrafficStatsSettings
-
-VALID_PASSWORD_HASH = (
-    "$argon2id$v=19$m=65536,t=3,p=4$"
-    "c29tZXNhbHQxMjM0NTY$"
-    "c29tZWhhc2h2YWx1ZXNvbWVoaXN0b3J5"
+from sing_box_manager import traffic_stats
+from sing_box_manager.release.profiles import ServerRoster
+from sing_box_manager.settings import (
+    Hysteria2User,
+    NaiveUser,
+    Settings,
+    SnellUser,
+    TrafficStatsSettings,
+    TrojanUser,
 )
 
 
-def _write_inventory(path: Path) -> None:
-    path.write_text(
-        "deployment:\n"
-        "  host: vpn.example.com\n"
-        "  ip: 203.0.113.10\n"
-        "  trojan_port: 8443\n"
-        "  hysteria2_port: 4443\n"
-        "  naive_port: 9443\n"
-        "  tls:\n"
-        "    enabled: true\n"
-        "    key_path: /etc/letsencrypt/live/vpn.example.com/privkey.pem\n"
-        "    certificate_path: /etc/letsencrypt/live/vpn.example.com/fullchain.pem\n"
-        "web_portal:\n"
-        "  users:\n"
-        "    - username: alice\n"
-        f"      password_hash: {VALID_PASSWORD_HASH}\n"
-        "      enabled: true\n"
-        "trojan:\n"
-        "  users:\n"
-        "    - username: alice\n"
-        "      password: trojan-secret\n"
-        "      enabled: true\n"
-        "hysteria2:\n"
-        "  obfs_password: hy2-obfs-secret\n"
-        "  users:\n"
-        "    - username: alice\n"
-        "      password: hysteria2-secret\n"
-        "      enabled: true\n"
-        "naive:\n"
-        "  users:\n"
-        "    - username: alice\n"
-        "      password: naive-secret\n"
-        "      enabled: true\n",
-        encoding="utf-8",
+def _alice_roster() -> ServerRoster:
+    return ServerRoster(
+        trojan=(TrojanUser(username="alice", password="trojan-secret", enabled=True),),
+        hysteria2=(
+            Hysteria2User(username="alice", password="hysteria2-secret", enabled=True),
+        ),
+        naive=(NaiveUser(username="alice", password="naive-secret", enabled=True),),
     )
 
 
-def _build_settings(
-    tmp_path: Path, inventory_path: Path, database_path: Path
-) -> Settings:
+def _build_settings(tmp_path: Path, database_path: Path) -> Settings:
     return Settings(
         sing_box_version="1.12.24",
         config_root=tmp_path / "config",
-        config_path=inventory_path,
+        config_path=tmp_path / "runtime.yaml",
         traffic_stats=TrafficStatsSettings(
             enabled=True,
             database_path=database_path,
@@ -67,13 +40,35 @@ def _build_settings(
     )
 
 
+def test_build_service_targets_filters_disabled_users_and_empty_protocols(
+    tmp_path: Path,
+) -> None:
+    settings = _build_settings(tmp_path, tmp_path / "traffic.sqlite3")
+    roster = ServerRoster(
+        trojan=(
+            TrojanUser(username="alice", password="secret", enabled=True),
+            TrojanUser(username="disabled_user", password="secret", enabled=False),
+        ),
+        hysteria2=(
+            Hysteria2User(username="disabled_only", password="secret", enabled=False),
+        ),
+        snell=(SnellUser(username="bob", password="userkey", enabled=True),),
+    )
+
+    targets = traffic_stats._build_service_targets(settings, roster)
+
+    assert targets == (
+        traffic_stats._ServiceTarget("trojan", settings.traffic_stats.api_listen, ("alice",)),
+        traffic_stats._ServiceTarget("snell", settings.traffic_stats.api_listen, ("bob",)),
+    )
+
+
 def test_collect_traffic_stats_accumulates_monthly_totals(
     tmp_path: Path, monkeypatch
 ) -> None:
-    inventory_path = tmp_path / "runtime.yaml"
     database_path = tmp_path / "traffic.sqlite3"
-    _write_inventory(inventory_path)
-    settings = _build_settings(tmp_path, inventory_path, database_path)
+    settings = _build_settings(tmp_path, database_path)
+    monkeypatch.setattr(traffic_stats, "_load_roster", lambda _settings: _alice_roster())
 
     snapshots = {
         "trojan": [
@@ -245,10 +240,9 @@ def test_daily_and_monthly_keys_agree_across_a_month_boundary(
     tmp_path: Path, monkeypatch
 ) -> None:
     """The bucket key is the *local* day, and both tables must roll together."""
-    inventory_path = tmp_path / "runtime.yaml"
     database_path = tmp_path / "traffic.sqlite3"
-    _write_inventory(inventory_path)
-    settings = _build_settings(tmp_path, inventory_path, database_path)
+    settings = _build_settings(tmp_path, database_path)
+    monkeypatch.setattr(traffic_stats, "_load_roster", lambda _settings: _alice_roster())
 
     counters = iter(
         [
@@ -303,10 +297,9 @@ def test_daily_and_monthly_keys_agree_across_a_month_boundary(
 def test_collect_traffic_stats_returns_partial_result(
     tmp_path: Path, monkeypatch
 ) -> None:
-    inventory_path = tmp_path / "runtime.yaml"
     database_path = tmp_path / "traffic.sqlite3"
-    _write_inventory(inventory_path)
-    settings = _build_settings(tmp_path, inventory_path, database_path)
+    settings = _build_settings(tmp_path, database_path)
+    monkeypatch.setattr(traffic_stats, "_load_roster", lambda _settings: _alice_roster())
 
     def fake_query_service_snapshot(
         target: traffic_stats._ServiceTarget,

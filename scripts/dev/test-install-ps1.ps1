@@ -28,8 +28,6 @@ function Write-Fixture {
     [IO.File]::WriteAllText($Path, $Content)
 }
 
-# Exercise the actual child-process wrapper, including pipe closure, exit status,
-# stderr and redaction. The credential is never passed in a process argument.
 $engine = (Get-Process -Id $PID).Path
 $source = '$value = [Console]::In.ReadToEnd(); [Console]::Out.Write($value); [Console]::Error.Write("child stderr"); exit 7'
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
@@ -47,7 +45,6 @@ foreach ($value in @('', 'http://vpn.example.com/sub/abcdefghijklmnopqrstuv', ($
         'https://vpn.example.com/sub/short', 'https://vpn.example.com/sub/abcdefghijklmnopqrstuv/extra')) {
     Assert-Throws { Get-SbcUri $value -Subscription } 'not a subscription link'
 }
-# Help must work as a downloaded script block without changing execution policy.
 $policies = Get-ExecutionPolicy -List | Out-String
 & ([scriptblock]::Create([IO.File]::ReadAllText($installer))) -Help
 Assert-Test ((Get-ExecutionPolicy -List | Out-String) -eq $policies) 'Help changed execution policy'
@@ -73,23 +70,13 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     }
 }
 $env:SBC_ALLOW_ADMIN = '1'
-function Start-Sleep { param([int] $Seconds) }
 function Read-SbcLink { $script:events.Add('prompt'); return $script:fixtureLink }
 function Invoke-SbcRequest {
-    param([Uri] $Uri, [string] $Token = '', [string] $Destination = '')
-    if ($Destination) {
-        Assert-Test ($Uri.AbsoluteUri -eq ($script:fixtureLink + '/files/sbc/windows-amd64/sbc')) 'Wrong binary URL'
-        Assert-Test (-not $Token) 'Token forwarded to download'
-        $script:downloads.Add($Destination)
-        if ($script:downloadFailure) { throw 'fixture download failure' }
-        Write-Fixture $Destination 'fixture executable'
-        return
-    }
-    Assert-Test ($Uri.AbsoluteUri -eq 'https://vpn.example.com/api/sub') 'Wrong token exchange URL'
-    Assert-Test ($Token -eq 'fixture-machine-token') 'Wrong saved token'
-    $script:events.Add('exchange')
-    if ($script:exchangeFailure) { throw 'fixture exchange failure' }
-    return ('{"url":"' + $script:exchangeLink + '"}')
+    param([Uri] $Uri, [string] $Destination = '')
+    Assert-Test ($Uri.AbsoluteUri -eq ($script:fixtureLink + '/files/sbc/windows-amd64/sbc')) 'Wrong binary URL'
+    $script:downloads.Add($Destination)
+    if ($script:downloadFailure) { throw 'fixture download failure' }
+    Write-Fixture $Destination 'fixture executable'
 }
 function Invoke-SbcProgram {
     param([string] $Binary, [string[]] $Arguments, [string] $InputText = '')
@@ -100,7 +87,6 @@ function Invoke-SbcProgram {
     $script:events.Add($command)
     $code = 0
     if ($Arguments[0] -eq $script:failedCommand) { $code = 1 }
-    if ($Arguments[0] -eq 'port' -and $script:portFailures -gt 0) { $script:portFailures--; $code = 1 }
     return @{ Code = $code; Output = '' }
 }
 function Reset-Fixture {
@@ -110,43 +96,12 @@ function Reset-Fixture {
     $script:events.Clear()
     $script:downloads.Clear()
     $script:downloadFailure = $false
-    $script:exchangeFailure = $false
-    $script:exchangeLink = $script:fixtureLink
     $script:failedCommand = ''
-    $script:cleanupFailure = $false
-    $script:desktop = 'ours'
-    $script:portFailures = 0
-}
-function New-LegacyFixture {
-    $root = Join-Path $env:LOCALAPPDATA 'sing-box'
-    Write-Fixture (Join-Path $root 'config\selected-protocol') 'hysteria2'
-    Write-Fixture (Join-Path $root 'config\selected-route') 'gfw'
-    Write-Fixture (Join-Path $root 'config\selected-port') '1085'
-    Write-Fixture (Join-Path $root 'config\portal-token') 'fixture-machine-token'
-    Write-Fixture (Join-Path $root 'config\hysteria2\config.json') '{"inbounds":[{"type":"mixed","listen_port":1085}]}'
-    Write-Fixture (Join-Path $root 'data\portal-base-url') 'https://vpn.example.com'
-    Write-Fixture (Join-Path $root 'data\lib\ui.ps1') '# fixture'
-    Write-Fixture (Join-Path $root 'data\lib\platform.ps1') '# fixture'
-    Write-Fixture (Join-Path $root 'data\lib\system-proxy.ps1') 'function Get-SbmSystemProxyState { return $script:desktop }'
-    Write-Fixture (Join-Path $root 'data\client-uninstall.ps1') @'
-param([switch] $Yes, [switch] $Quiet, [string] $ScriptRoot, [ref] $Result)
-Assert-Test ($Yes -and $Quiet) 'Legacy cleanup was interactive'
-Assert-Test ($ScriptRoot -eq (Join-Path $env:LOCALAPPDATA 'sing-box\data')) 'Wrong legacy cleanup root'
-$script:events.Add('legacy uninstall')
-if ($script:cleanupFailure) { throw 'fixture cleanup failure' }
-Remove-Item -LiteralPath (Split-Path $ScriptRoot -Parent) -Recurse -Force
-$Result.Value = $true
-'@
 }
 function Assert-CleanDownload {
     foreach ($path in $script:downloads) {
         Assert-Test (-not (Test-Path -LiteralPath (Split-Path $path -Parent))) 'Temporary download directory remains'
     }
-}
-function Assert-LegacyKept {
-    Assert-Test (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'sing-box\config\selected-protocol')) 'Old client removed after failure'
-    Assert-Test (-not $script:events.Contains('legacy uninstall')) 'Old uninstaller ran after failure'
-    Assert-CleanDownload
 }
 
 try {
@@ -159,94 +114,23 @@ try {
     Reset-Fixture
     Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\subscription') $script:fixtureLink
     Install-Sbc -Protocol trojan
-    Assert-Test (($script:events -join ',') -eq 'install --protocol trojan,protocol trojan,check https://www.gstatic.com/generate_204') 'Reinstall did not reuse its link'
+    Assert-Test (($script:events -join ',') -eq 'install --protocol trojan,protocol trojan') 'Reinstall did not reuse its link'
+    Assert-CleanDownload
 
     Reset-Fixture
     Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\subscription') $script:fixtureLink
     Install-Sbc -Protocol snell
-    Assert-Test (($script:events -join ',') -eq 'install --protocol snell,protocol snell,check https://www.gstatic.com/generate_204') 'Snell selection was lost'
-
-    Reset-Fixture
-    New-LegacyFixture
-    $script:portFailures = 1
-    Install-Sbc
-    Assert-Test (($script:events -join ',') -eq 'exchange,install --route gfw --auth off --protocol hysteria2,protocol hysteria2,route gfw,check https://www.gstatic.com/generate_204,legacy uninstall,port 1085,port 1085,desktop on') 'Migration order or settings were lost'
-    Assert-Test (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'sing-box'))) 'Legacy files remain'
+    Assert-Test (($script:events -join ',') -eq 'install --protocol snell,protocol snell') 'Snell selection was lost'
     Assert-CleanDownload
 
-    foreach ($state in @('other', 'off')) {
-        Reset-Fixture
-        New-LegacyFixture
-        $script:desktop = $state
-        Install-Sbc -Protocol trojan
-        Assert-Test ($script:events.Contains('protocol trojan')) 'Explicit protocol ignored'
-        Assert-Test (-not $script:events.Contains('desktop on')) 'Changed unowned desktop settings'
-    }
-
-    foreach ($failure in @('exchange', 'foreign-link')) {
-        Reset-Fixture
-        New-LegacyFixture
-        if ($failure -eq 'exchange') { $script:exchangeFailure = $true }
-        else { $script:exchangeLink = 'https://other.example.com/sub/abcdefghijklmnopqrstuv' }
-        Install-Sbc
-        Assert-Test ($script:events.Contains('prompt')) 'Invalid saved token response did not fall back to prompt'
-    }
-
-    foreach ($command in @('install', 'protocol', 'route', 'check')) {
-        Reset-Fixture
-        New-LegacyFixture
-        $script:failedCommand = $command
-        Assert-Throws { Install-Sbc } 'old client has not been removed'
-        Assert-LegacyKept
-        Assert-Test ($script:events.Contains('uninstall --yes')) 'Partial new install was not cleaned up'
-    }
-
     Reset-Fixture
-    New-LegacyFixture
-    Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\subscription') $script:fixtureLink
     $script:failedCommand = 'install'
-    Assert-Throws { Install-Sbc } 'old client has not been removed'
-    Assert-LegacyKept
-    Assert-Test (-not $script:events.Contains('uninstall --yes')) 'Removed a preexisting sbc installation'
+    Assert-Throws { Install-Sbc } 'installation failed'
+    Assert-CleanDownload
 
     Reset-Fixture
-    New-LegacyFixture
     $script:downloadFailure = $true
     Assert-Throws { Install-Sbc } 'fixture download failure'
-    Assert-LegacyKept
-    Assert-Test (($script:events -join ',') -eq 'exchange') 'Client ran after download failure'
-
-    Reset-Fixture
-    New-LegacyFixture
-    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'sing-box\data\client-uninstall.ps1')
-    Assert-Throws { Install-Sbc } 'missing its uninstaller'
-    Assert-Test ($script:events.Count -eq 0) 'Incomplete legacy install was not rejected before download'
-
-    Reset-Fixture
-    New-LegacyFixture
-    Write-Fixture (Join-Path $env:LOCALAPPDATA 'sing-box\config\selected-port') '0'
-    Assert-Throws { Install-Sbc } 'unreadable port'
-    Assert-LegacyKept
-
-    Reset-Fixture
-    New-LegacyFixture
-    $script:cleanupFailure = $true
-    Assert-Throws { Install-Sbc } 'Legacy cleanup stopped'
-    Assert-Test (-not $script:events.Contains('port 1085')) 'Port handed off after incomplete legacy cleanup'
-    Assert-Test (-not $script:events.Contains('uninstall --yes')) 'New client removed after legacy cleanup started'
-    Assert-CleanDownload
-
-    Reset-Fixture
-    New-LegacyFixture
-    $script:portFailures = 10
-    Assert-Throws { Install-Sbc } 'sbc port 1085'
-    Assert-Test (-not $script:events.Contains('desktop on')) 'Desktop changed before port handoff'
-    Assert-CleanDownload
-
-    Reset-Fixture
-    New-LegacyFixture
-    $script:failedCommand = 'desktop'
-    Assert-Throws { Install-Sbc } 'sbc desktop on'
     Assert-CleanDownload
 
     Write-Host "Passed $script:cases bootstrapper fixture scenarios, URI validation, help and native stdin handling."

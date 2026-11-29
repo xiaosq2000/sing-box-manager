@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,9 +11,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY = [
-    f"sing-box-{protocol}.service" for protocol in ("trojan", "hysteria2", "naive")
-]
 
 
 @pytest.fixture
@@ -45,20 +43,26 @@ def server_fixture(tmp_path: Path):
     binary.chmod(0o755)
     units = root / "etc/systemd/system"
     units.mkdir(parents=True)
-    for unit in LEGACY:
-        (units / unit).write_text(unit)
-    (units / "sing-box-manager-web.service").write_text("portal must survive")
+    (units / "sing-box.service").write_text("old-unit")
+    (units / "sing-box-manager-control-plane.service").write_text(
+        "portal must survive"
+    )
     old_binary = root / "usr/local/bin/sing-box"
     old_binary.parent.mkdir(parents=True)
     old_binary.write_text("old-binary")
     old_config = root / "usr/local/etc/sing-box/config.json"
     old_config.parent.mkdir(parents=True)
     old_config.write_text("old-config")
-    for protocol in ("trojan", "hysteria2", "naive"):
-        (old_config.parent / protocol).mkdir()
-        (old_config.parent / protocol / "config.json").write_text("old-protocol-config")
     state = tmp_path / "systemd.json"
-    state.write_text(json.dumps({"active": LEGACY, "enabled": LEGACY, "calls": []}))
+    state.write_text(
+        json.dumps(
+            {
+                "active": ["sing-box.service"],
+                "enabled": ["sing-box.service"],
+                "calls": [],
+            }
+        )
+    )
     tools = tmp_path / "tools"
     tools.mkdir()
     fake = tools / "systemctl"
@@ -80,8 +84,12 @@ elif verb == 'disable':
 elif verb == 'enable':
     state['enabled'] = sorted(set(state['enabled'] + [unit]))
 elif verb == 'restart':
+    count = state.get('restart_count', 0) + 1
+    state['restart_count'] = count
     state.setdefault('configs', []).append((Path(os.environ['SBM_SERVER_ROOT']) / 'usr/local/etc/sing-box/config.json').read_text())
-    if (unit == 'sing-box.service' and os.environ.get('START_FAIL') == '1') or (unit != 'sing-box.service' and os.environ.get('ROLLBACK_FAIL') == '1'):
+    if count == 1 and os.environ.get('START_FAIL') == '1':
+        status = 1
+    elif count > 1 and os.environ.get('ROLLBACK_FAIL') == '1':
         status = 1
     else:
         state['active'] = sorted(set(state['active'] + [unit]))
@@ -99,7 +107,7 @@ sys.exit(status)
 
 
 def run_installer(fixture, *args, **overrides):
-    root, package, state, env = fixture
+    _root, package, _state, env = fixture
     return subprocess.run(
         ["bash", str(package / "server-install.sh"), *args],
         env={**env, **overrides},
@@ -109,23 +117,25 @@ def run_installer(fixture, *args, **overrides):
     )
 
 
-def test_installer_migrates_all_protocols_once_and_keeps_the_portal(
+def test_installer_installs_single_unit_and_keeps_the_portal(
     server_fixture,
 ) -> None:
-    root, package, state, env = server_fixture
+    root, package, state, _env = server_fixture
     result = run_installer(server_fixture)
     assert result.returncode == 0, result.stderr
     installed = json.loads(state.read_text())
     assert installed["active"] == ["sing-box.service"]
     assert installed["enabled"] == ["sing-box.service"]
     units = root / "etc/systemd/system"
-    assert (units / "sing-box.service").is_file()
-    assert (units / "sing-box-manager-web.service").read_text() == "portal must survive"
-    assert not any((units / name).exists() for name in LEGACY)
+    assert (units / "sing-box.service").read_text() == (
+        package / "sing-box.service"
+    ).read_text()
+    assert (
+        units / "sing-box-manager-control-plane.service"
+    ).read_text() == "portal must survive"
     config = root / "usr/local/etc/sing-box/config.json"
     assert len(json.loads(config.read_text())["inbounds"]) == 3
     assert config.stat().st_mode & 0o777 == 0o600
-    assert not (config.parent / "trojan").exists()
     assert (root / "etc/sysctl.d/99-sing-box-hysteria2.conf").exists()
     # Reinstall must restart the single unit, not leave it running old code.
     assert run_installer(server_fixture).returncode == 0
@@ -133,27 +143,46 @@ def test_installer_migrates_all_protocols_once_and_keeps_the_portal(
 
 
 @pytest.mark.parametrize("failure", ["CHECK_FAIL", "START_FAIL"])
-def test_installer_failure_preserves_previous_files_and_legacy_state(
+def test_installer_failure_preserves_previous_files_and_service_state(
     server_fixture, failure: str
 ) -> None:
-    root, package, state, env = server_fixture
+    root, _package, state, _env = server_fixture
     result = run_installer(server_fixture, **{failure: "1"})
     assert result.returncode != 0
     installed = json.loads(state.read_text())
-    assert set(installed["active"]) == set(LEGACY)
-    assert set(installed["enabled"]) == set(LEGACY)
+    assert installed["active"] == ["sing-box.service"]
+    assert installed["enabled"] == ["sing-box.service"]
     assert (root / "usr/local/bin/sing-box").read_text() == "old-binary"
     assert (root / "usr/local/etc/sing-box/config.json").read_text() == "old-config"
-    assert all((root / "etc/systemd/system" / name).is_file() for name in LEGACY)
-    assert not (root / "etc/systemd/system/sing-box.service").exists()
+    assert (root / "etc/systemd/system/sing-box.service").read_text() == "old-unit"
     if failure == "CHECK_FAIL":
         assert not any(
             call[0] in {"stop", "disable", "restart"} for call in installed["calls"]
         )
 
 
+def test_fresh_install_failure_removes_partially_installed_files(
+    server_fixture,
+) -> None:
+    root, _package, state, _env = server_fixture
+    (root / "usr/local/bin/sing-box").unlink()
+    (root / "usr/local/etc/sing-box/config.json").unlink()
+    (root / "etc/systemd/system/sing-box.service").unlink()
+    state.write_text(json.dumps({"active": [], "enabled": [], "calls": []}))
+
+    result = run_installer(server_fixture, START_FAIL="1")
+
+    assert result.returncode != 0
+    installed = json.loads(state.read_text())
+    assert installed["active"] == []
+    assert installed["enabled"] == []
+    assert not (root / "usr/local/bin/sing-box").exists()
+    assert not (root / "usr/local/etc/sing-box/config.json").exists()
+    assert not (root / "etc/systemd/system/sing-box.service").exists()
+
+
 def test_failed_rollback_retains_private_recovery_files(server_fixture) -> None:
-    root, package, state, env = server_fixture
+    root, _package, _state, _env = server_fixture
     result = run_installer(
         server_fixture, START_FAIL="1", ROLLBACK_FAIL="1", LC_ALL="C"
     )
@@ -163,6 +192,7 @@ def test_failed_rollback_retains_private_recovery_files(server_fixture) -> None:
     assert recovery[0].stat().st_mode & 0o777 == 0o700
     assert (recovery[0] / "binary.old").read_text() == "old-binary"
     assert (recovery[0] / "config.old").read_text() == "old-config"
+    assert (recovery[0] / "unit.old").read_text() == "old-unit"
     assert "recovery files retained" in result.stdout + result.stderr
 
 
@@ -170,7 +200,7 @@ def test_failed_rollback_retains_private_recovery_files(server_fixture) -> None:
 def test_installer_accepts_packages_without_an_unused_naive_inbound(
     server_fixture, args
 ) -> None:
-    root, package, state, env = server_fixture
+    root, package, state, _env = server_fixture
     source = package / "config.json"
     config = json.loads(source.read_text())
     config["inbounds"] = [
@@ -190,7 +220,7 @@ def test_installer_accepts_packages_without_an_unused_naive_inbound(
 def test_explicit_missing_naive_selection_fails_before_changing_services(
     server_fixture, args
 ) -> None:
-    root, package, state, env = server_fixture
+    root, package, state, _env = server_fixture
     source = package / "config.json"
     config = json.loads(source.read_text())
     config["inbounds"] = [
@@ -203,29 +233,20 @@ def test_explicit_missing_naive_selection_fails_before_changing_services(
     assert json.loads(state.read_text())["calls"] == []
     assert (root / "usr/local/bin/sing-box").read_text() == "old-binary"
     assert (root / "usr/local/etc/sing-box/config.json").read_text() == "old-config"
-    assert all((root / "etc/systemd/system" / unit).is_file() for unit in LEGACY)
+    assert (root / "etc/systemd/system/sing-box.service").read_text() == "old-unit"
 
 
-@pytest.mark.parametrize("incoming,live", [(True, False), (True, True), (None, True)])
-def test_deploy_preserves_database_config_even_with_an_old_release(
-    server_fixture, incoming, live, tmp_path
-):
+def test_node_install_command_preserves_existing_database_config(
+    server_fixture, tmp_path
+) -> None:
     from sing_box_manager.deploy import node_install_command
 
     root, package, state, env = server_fixture
     deploy_root = tmp_path / "deployed root"
-    interpreter = deploy_root / ".pixi/envs/default/bin/python"
-    interpreter.parent.mkdir(parents=True)
-    interpreter.symlink_to(sys.executable)
     scripts = deploy_root / "scripts"
     shutil.copytree(package, scripts)
     # An old release's installer does not support config preservation.
     (package / "server-install.sh").write_text("#!/bin/sh\nexit 99\n")
-    runtime = deploy_root / "config/inventory/runtime.yaml"
-    runtime.parent.mkdir(parents=True)
-    runtime.write_text(
-        f"sing_box_version: 1.14.2\ncontrol_plane:\n  enabled: true\n  authoritative: {str(live).lower()}\n"
-    )
     config = root / "usr/local/etc/sing-box/config.json"
     expected = {
         "inbounds": [
@@ -236,15 +257,20 @@ def test_deploy_preserves_database_config_even_with_an_old_release(
         ]
     }
     config.write_text(json.dumps(expected))
-    command = node_install_command(
-        str(deploy_root), str(package), [], authoritative=incoming
+    command = node_install_command(str(deploy_root), str(package), [])
+    assert "/usr/local/etc/sing-box/config.json" in command
+    assert "--preserve-config" in command
+    sandboxed = command.replace(
+        "/usr/local/etc/sing-box/config.json",
+        shlex.quote(str(config)),
     )
     for _ in range(2):
         result = subprocess.run(
-            ["bash", "-c", command],
-            env={**env, "PYTHONPATH": str(ROOT)},
+            ["bash", "-c", sandboxed],
+            env=env,
             text=True,
             capture_output=True,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
         assert json.loads(config.read_text()) == expected
@@ -252,49 +278,37 @@ def test_deploy_preserves_database_config_even_with_an_old_release(
     assert all(json.loads(value) == expected for value in restarted_configs)
 
 
-@pytest.mark.parametrize("incoming,live", [(False, True), (False, False), (None, False)])
-def test_inventory_mode_installs_release_roster(server_fixture, incoming, live, tmp_path):
+def test_node_install_command_runs_initial_installer_when_config_is_absent(
+    server_fixture, tmp_path
+) -> None:
     from sing_box_manager.deploy import node_install_command
 
-    root, package, state, env = server_fixture
-    deployed = tmp_path / "deployed"
-    interpreter = deployed / ".pixi/envs/default/bin/python"
-    interpreter.parent.mkdir(parents=True)
-    interpreter.symlink_to(sys.executable)
-    runtime = deployed / "config/inventory/runtime.yaml"
-    runtime.parent.mkdir(parents=True)
-    runtime.write_text(
-        f"sing_box_version: 1.14.2\ncontrol_plane:\n  enabled: true\n  authoritative: {str(live).lower()}\n"
+    root, package, _state, env = server_fixture
+    deploy_root = tmp_path / "deployed"
+    deploy_root.mkdir()
+    config = root / "usr/local/etc/sing-box/config.json"
+    config.unlink()
+    command = node_install_command(str(deploy_root), str(package), [])
+    sandboxed = command.replace(
+        "/usr/local/etc/sing-box/config.json",
+        shlex.quote(str(config)),
     )
-    command = node_install_command(str(deployed), str(package), [], authoritative=incoming)
     result = subprocess.run(
-        ["bash", "-c", command], env={**env, "PYTHONPATH": str(ROOT)}, text=True, capture_output=True
+        ["bash", "-c", sandboxed],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads((root / "usr/local/etc/sing-box/config.json").read_text()) == json.loads((package / "config.json").read_text())
-
-
-def test_skip_code_refuses_unreadable_deployed_mode(server_fixture, tmp_path):
-    from sing_box_manager.deploy import node_install_command
-
-    root, package, state, env = server_fixture
-    deployed = tmp_path / "deployed"
-    interpreter = deployed / ".pixi/envs/default/bin/python"
-    interpreter.parent.mkdir(parents=True)
-    interpreter.symlink_to(sys.executable)
-    command = node_install_command(str(deployed), str(package), [], authoritative=None)
-    result = subprocess.run(
-        ["bash", "-c", command], env={**env, "PYTHONPATH": str(ROOT)}, text=True, capture_output=True
+    assert json.loads(config.read_text()) == json.loads(
+        (package / "config.json").read_text()
     )
-    assert result.returncode != 0
-    assert "Cannot read deployed settings" in result.stderr
-    assert json.loads(state.read_text())["calls"] == []
-    assert (root / "usr/local/etc/sing-box/config.json").read_text() == "old-config"
 
 
 @pytest.mark.parametrize("args", [[], ["-p", "trojan"]])
 def test_preservation_never_falls_back_to_packaged_users(server_fixture, args):
-    root, package, state, env = server_fixture
+    root, _package, state, _env = server_fixture
     config = root / "usr/local/etc/sing-box/config.json"
     config.unlink()
     result = run_installer(server_fixture, "--preserve-config", *args)
@@ -306,7 +320,7 @@ def test_preservation_never_falls_back_to_packaged_users(server_fixture, args):
 def test_preservation_check_failure_leaves_live_config_and_service_unchanged(
     server_fixture,
 ):
-    root, package, state, env = server_fixture
+    root, _package, state, _env = server_fixture
     config = root / "usr/local/etc/sing-box/config.json"
     expected = {"inbounds": [{"type": "trojan", "users": []}]}
     config.write_text(json.dumps(expected))
@@ -361,7 +375,7 @@ def test_installer_waits_for_node_sync_lock(server_fixture):
 
 
 def test_installer_selects_exactly_the_requested_protocol_set(server_fixture) -> None:
-    root, package, state, env = server_fixture
+    root, _package, _state, _env = server_fixture
     result = run_installer(server_fixture, "-p", "naive", "-p", "trojan")
     assert result.returncode == 0, result.stderr
     config = json.loads((root / "usr/local/etc/sing-box/config.json").read_text())

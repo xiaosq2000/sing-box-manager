@@ -104,6 +104,7 @@ def psql(pg, database, content):
         text=True,
         capture_output=True,
         env=pg["env"],
+        check=False,
     )
 
 
@@ -118,7 +119,6 @@ def config(pg, tmp_path, database):
                 "sing_box_version": "1.14.2",
                 "config_root": str(tmp_path / "config"),
                 "control_plane": {
-                    "enabled": True,
                     "port": port,
                     "secret_key": "synthetic-fixture-key-not-for-production-"
                     + "0" * 32,
@@ -154,6 +154,7 @@ def cli(path, env, action, *, legacy=False):
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
 
@@ -166,6 +167,7 @@ def python(env, content):
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
@@ -213,7 +215,7 @@ ordinary = User.objects.create_user('fixture_nonstaff')
 client.force_login(ordinary)
 assert client.get('/admin/').status_code == 302
 from sing_box_manager.control_plane.models import Account, Credential
-proxy = Account.objects.create(username='fixture_proxy', enabled=False, portal_enabled=True, subscription_counter=4)
+proxy = Account.objects.create(username='fixture_proxy', enabled=False, subscription_counter=4)
 Credential.objects.create(account=proxy, protocol='trojan', secret='fixture-backup-secret')
 print('ok')
 """,
@@ -227,6 +229,7 @@ print('ok')
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert migration_check.returncode == 0, migration_check.stderr
     with psycopg.connect(
@@ -292,14 +295,14 @@ print('ok')
             == 2
         )
         assert connection.execute(
-            "SELECT enabled, portal_enabled, subscription_counter FROM control_plane_account"
-        ).fetchone() == (False, True, 4)
+            "SELECT enabled, subscription_counter FROM control_plane_account"
+        ).fetchone() == (False, 4)
         assert connection.execute(
             "SELECT protocol, secret, enabled FROM control_plane_credential"
         ).fetchone() == ("trojan", "fixture-backup-secret", True)
-    disabled = yaml.safe_load(path.read_text())
-    disabled["control_plane"]["enabled"] = False
-    path.write_text(yaml.safe_dump(disabled))
+    unconfigured = yaml.safe_load(path.read_text())
+    unconfigured["control_plane"].pop("secret_key")
+    path.write_text(yaml.safe_dump(unconfigured))
     assert cli(path, env, "migrate").returncode == 1
     with psycopg.connect(
         host=str(pg["sockets"]), user="sbm", dbname="sbm_fixture"
@@ -308,6 +311,59 @@ print('ok')
             connection.execute("SELECT count(*) FROM control_plane_user").fetchone()[0]
             == 2
         )
+
+
+def _exercise_admin_csrf_and_login(opener, cookies, port):
+    csrf = next(
+        cookie.value for cookie in cookies if cookie.name == "sbm_control_csrf"
+    )
+    form_fields = {
+        "username": "http_operator",
+        "password": "synthetic-fixture-pass-123",
+        "csrfmiddlewaretoken": csrf,
+        "next": "/admin/",
+    }
+    form = urllib.parse.urlencode(form_fields).encode()
+    origin = f"http://127.0.0.1:{port}"
+    for rejected_origin in (
+        "null",
+        "http://attacker.example.com",
+        f"http://127.0.0.1:{port + 1}",
+        f"http://localhost:{port}",
+    ):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/admin/login/",
+            data=form,
+            headers={"Origin": rejected_origin},
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            opener.open(request)
+        assert error.value.code == 403
+    invalid_token = csrf[:-1] + ("a" if csrf[-1] != "a" else "b")
+    for invalid_fields in (
+        {
+            key: value
+            for key, value in form_fields.items()
+            if key != "csrfmiddlewaretoken"
+        },
+        {**form_fields, "csrfmiddlewaretoken": invalid_token},
+    ):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/admin/login/",
+            data=urllib.parse.urlencode(invalid_fields).encode(),
+            headers={"Origin": origin},
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            opener.open(request)
+        assert error.value.code == 403
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/admin/login/",
+        data=form,
+        headers={"Origin": origin},
+    )
+    with opener.open(request) as response:
+        assert response.geturl().endswith("/admin/")
+        assert "Site administration" in response.read().decode()
 
 
 def test_real_http_service_and_collected_admin_assets(postgres, tmp_path):
@@ -362,53 +418,7 @@ def test_real_http_service_and_collected_admin_assets(postgres, tmp_path):
                 assert response.status == 200
                 assert "text/css" in response.headers["Content-Type"]
                 assert response.read()
-            csrf = next(
-                cookie.value for cookie in cookies if cookie.name == "sbm_control_csrf"
-            )
-            form_fields = {
-                "username": "http_operator",
-                "password": "synthetic-fixture-pass-123",
-                "csrfmiddlewaretoken": csrf,
-                "next": "/admin/",
-            }
-            form = urllib.parse.urlencode(form_fields).encode()
-            origin = f"http://127.0.0.1:{port}"
-            login_url = origin + "/admin/login/"
-            for rejected_origin in (
-                "null",
-                "http://attacker.example.com",
-                f"http://127.0.0.1:{port + 1}",
-                f"http://localhost:{port}",
-            ):
-                request = urllib.request.Request(
-                    login_url, data=form, headers={"Origin": rejected_origin}
-                )
-                with pytest.raises(urllib.error.HTTPError) as error:
-                    opener.open(request)
-                assert error.value.code == 403
-            invalid_token = csrf[:-1] + ("a" if csrf[-1] != "a" else "b")
-            for invalid_fields in (
-                {
-                    key: value
-                    for key, value in form_fields.items()
-                    if key != "csrfmiddlewaretoken"
-                },
-                {**form_fields, "csrfmiddlewaretoken": invalid_token},
-            ):
-                request = urllib.request.Request(
-                    login_url,
-                    data=urllib.parse.urlencode(invalid_fields).encode(),
-                    headers={"Origin": origin},
-                )
-                with pytest.raises(urllib.error.HTTPError) as error:
-                    opener.open(request)
-                assert error.value.code == 403
-            request = urllib.request.Request(
-                login_url, data=form, headers={"Origin": origin}
-            )
-            with opener.open(request) as response:
-                assert response.geturl().endswith("/admin/")
-                assert "Site administration" in response.read().decode()
+            _exercise_admin_csrf_and_login(opener, cookies, port)
             request = urllib.request.Request(
                 f"http://127.0.0.1:{port}/health/",
                 headers={"Host": "attacker.example.com"},
@@ -463,6 +473,7 @@ def test_deployed_wrapper_runs_real_cli_and_migrations(postgres, tmp_path):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
 
     for args in (
@@ -471,9 +482,9 @@ def test_deployed_wrapper_runs_real_cli_and_migrations(postgres, tmp_path):
     ):
         result = invoke(args)
         assert result.returncode == 0, result.stderr
-    disabled = yaml.safe_load(path.read_text())
-    disabled["control_plane"]["enabled"] = False
-    path.write_text(yaml.safe_dump(disabled))
+    unconfigured = yaml.safe_load(path.read_text())
+    unconfigured["control_plane"].pop("secret_key")
+    path.write_text(yaml.safe_dump(unconfigured))
     override_env = {**pg["env"], "SBM_CONFIG": str(path)}
     assert invoke(["control-plane", "migrate"], override_env).returncode == 1
     result = invoke(["--config", str(runtime), "control-plane", "check"], override_env)
@@ -514,15 +525,13 @@ def test_provisioning_refuses_other_owners_and_privileged_roles(postgres):
         connection.execute("ALTER ROLE sbm NOCREATEDB")
 
 
-def test_inventory_import_subscriptions_admin_and_node_sync(postgres, tmp_path):
+def test_accounts_subscriptions_admin_and_node_sync(postgres, tmp_path):
     pg = postgres
     assert psql(pg, "postgres", provision_sql("sbm_accounts_fixture")).returncode == 0
     path, _, env = config(pg, tmp_path, "sbm_accounts_fixture")
     example = yaml.safe_load((ROOT / "config/inventory/example.yaml").read_text())
-    # Keep this import fixture on its original three-protocol infrastructure.
+    # Keep this fixture on three-protocol infrastructure without Snell.
     example["deployment"].pop("snell_port", None)
-    pw_hash = example["web_portal"]["users"][0]["password_hash"]
-    sub_db = tmp_path / "subscriptions.sqlite3"
     from sing_box_manager.release.client_downloads import client_manifest
     from sing_box_manager.release.manifest import MANIFEST_FILENAME, Manifest, Member
 
@@ -540,8 +549,6 @@ def test_inventory_import_subscriptions_admin_and_node_sync(postgres, tmp_path):
     (client_dir / "manifest.json.sig").write_text("fixture-sig\n")
     manifest = Manifest(
         upstream_version="1.14.2",
-        prefixes=(),
-        archives=(),
         client_members=(
             Member(
                 arcname="manifest.json",
@@ -573,128 +580,57 @@ def test_inventory_import_subscriptions_admin_and_node_sync(postgres, tmp_path):
         {
             "releases_root": str(releases_dir),
             "web": {
-                "session_secret": "synthetic-session-secret-" + "1" * 24,
                 "subscription_secret": "synthetic-subscription-secret-" + "2" * 24,
-                "subscription_database_path": str(sub_db),
             },
             "deployment": example["deployment"],
-            "web_portal": {
-                "users": [
-                    {
-                        "username": "alice",
-                        "password_hash": pw_hash,
-                        "enabled": True,
-                        "admin": True,
-                    },
-                    {
-                        "username": "bob",
-                        "password_hash": pw_hash,
-                        "enabled": False,
-                        "admin": False,
-                    },
-                    {
-                        "username": "carol",
-                        "password_hash": pw_hash,
-                        "enabled": True,
-                        "admin": False,
-                    },
-                ]
-            },
-            "trojan": {
-                "users": [
-                    {
-                        "username": "alice",
-                        "password": "alice-trojan-secret",
-                        "enabled": True,
-                    },
-                    {
-                        "username": "bob",
-                        "password": "bob-trojan-secret",
-                        "enabled": True,
-                    },
-                    {
-                        "username": "dave",
-                        "password": "dave-trojan-secret",
-                        "enabled": True,
-                    },
-                ]
-            },
             "hysteria2": {
                 "obfs_password": "fixture-obfs-password",
-                "users": [
-                    {
-                        "username": "alice",
-                        "password": "alice-hy2-secret",
-                        "enabled": True,
-                    },
-                ],
-            },
-            "naive": {
-                "users": [
-                    {
-                        "username": "alice",
-                        "password": "alice-naive-secret",
-                        "enabled": True,
-                    },
-                ]
             },
         }
     )
     path.write_text(yaml.safe_dump(full_cfg))
 
-    import sqlite3
-
-    with sqlite3.connect(sub_db) as counters:
-        counters.execute("CREATE TABLE reset_counters (username TEXT PRIMARY KEY, counter INTEGER)")
-        counters.execute("INSERT INTO reset_counters VALUES ('alice', 2)")
-
     assert cli(path, env, "migrate").returncode == 0
     assert cli(path, env, "collect-static").returncode == 0
-    imported = cli(path, env, "import-inventory")
-    assert imported.returncode == 0, imported.stderr
-    assert '"accounts": 4' in imported.stdout
-    assert '"credentials": 5' in imported.stdout
-
-    # Repeat import is idempotent and never lowers subscription_counter.
-    sub_db.unlink()
-    imported_again = cli(path, env, "import")
-    assert imported_again.returncode == 0, imported_again.stderr
 
     output = python(
         env,
         """
-import json
 import os
 import django
 django.setup()
 from django.test import Client
-from sing_box_manager.control_plane.admin import AccountAdmin, AccountAdminForm
-from sing_box_manager.control_plane.models import Account, Credential
-from sing_box_manager.control_plane.node_sync import sync_node_config
-from sing_box_manager.control_plane.projections import (
-    build_inventory_from_db,
-    verify_inventory_parity,
+from sing_box_manager.control_plane.account_services import (
+    ensure_default_credentials,
 )
-from sing_box_manager.settings import load_settings
+from sing_box_manager.control_plane.admin import CredentialInline
+from sing_box_manager.control_plane.models import Account, Credential
+from sing_box_manager.control_plane.node_sync import request_node_sync
+from sing_box_manager.control_plane.projections import build_server_roster_from_db
+from sing_box_manager.settings import SUPPORTED_PROTOCOLS, load_settings
 from sing_box_manager.subscription import subscription_token
 
 runtime = load_settings(os.environ["SBM_CONFIG"])
-alice = Account.objects.get(username="alice")
-assert alice.subscription_counter == 2
-assert alice.is_portal_admin is True
+assert CredentialInline.max_num == len(SUPPORTED_PROTOCOLS) == 4
+
+alice = Account.objects.create(username="alice", enabled=True, subscription_counter=2)
+Credential.objects.create(account=alice, protocol="trojan", secret="alice-trojan-secret")
+Credential.objects.create(account=alice, protocol="hysteria2", secret="alice-hy2-secret")
+Credential.objects.create(account=alice, protocol="naive", secret="alice-naive-secret")
+bob = Account.objects.create(username="bob", enabled=False)
+Credential.objects.create(account=bob, protocol="trojan", secret="bob-trojan-secret")
+carol = Account.objects.create(username="carol", enabled=True)
 
 secret = runtime.web.subscription_secret
 alice_token = subscription_token(secret, "alice", 2)
 old_alice_token = subscription_token(secret, "alice", 1)
 bob_token = subscription_token(secret, "bob", 0)
 carol_token = subscription_token(secret, "carol", 0)
-dave_token = subscription_token(secret, "dave", 0)
 
 client = Client(HTTP_HOST="127.0.0.1")
 assert client.get(f"/sub/{old_alice_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
 assert client.get(f"/sub/{bob_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
 assert client.get(f"/sub/{carol_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
-assert client.get(f"/sub/{dave_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
 
 resp = client.get(f"/sub/{alice_token}?format=sbc&os=linux&sing-box=1.14.2")
 assert resp.status_code == 200
@@ -741,7 +677,7 @@ assert f"https://{runtime.deployment.host}/sub/{alice_token}" in page_resp.conte
 assert f"https://{runtime.deployment.host}/install.sh" in page_resp.content.decode()
 assert public_client.get(f"/sub/{carol_token}/").status_code == 404
 
-# Portal-only user carol can still fetch signed manifest files, while bob/dave cannot.
+# Enabled account carol without proxy credentials can fetch signed manifest files, while disabled bob cannot.
 assert client.get(f"/sub/{carol_token}/files/manifest.json").status_code == 200
 sbc_resp = client.get(f"/sub/{alice_token}/files/sbc/linux-amd64/sbc")
 assert b"".join(sbc_resp.streaming_content) == b"test"
@@ -750,43 +686,7 @@ assert client.get(f"/sub/{bob_token}/files/manifest.json").status_code == 404
 assert client.get("/install.sh").status_code == 200
 assert client.get("/install.ps1").status_code == 200
 
-# Admin hashes optional legacy passwords, generates protocol credentials, and resets links.
-old_hash = alice.portal_password_hash
-form = AccountAdminForm(
-    data={
-        "username": "alice",
-        "enabled": True,
-        "portal_enabled": True,
-        "is_portal_admin": True,
-        "new_portal_password": "new-operator-set-password",
-        "portal_password_hash": old_hash,
-        "subscription_counter": alice.subscription_counter,
-    },
-    instance=alice,
-)
-assert form.is_valid(), form.errors
-saved = form.save()
-assert saved.portal_password_hash != old_hash
-
-from sing_box_manager.control_plane.account_services import (
-    ensure_default_credentials,
-)
-from sing_box_manager.control_plane.node_sync import request_node_sync
-
-new_form = AccountAdminForm(
-    data={
-        "username": "frank",
-        "enabled": True,
-        "portal_enabled": True,
-        "is_portal_admin": False,
-        "new_portal_password": "",
-        "portal_password_hash": "",
-        "subscription_counter": 0,
-    },
-)
-assert new_form.is_valid(), new_form.errors
-frank = new_form.save()
-assert frank.portal_password_hash == ""
+frank = Account.objects.create(username="frank")
 created_protos = ensure_default_credentials(frank)
 assert set(created_protos) == {"trojan", "hysteria2", "naive", "snell"}
 frank_token = subscription_token(secret, "frank", 0)
@@ -800,14 +700,11 @@ assert client.get(f"/sub/{alice_token}?format=sbc&os=linux&sing-box=1.14.2").sta
 new_token = subscription_token(secret, "alice", 3)
 assert client.get(f"/sub/{new_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 200
 
-# Corrupting a credential in DB causes parity check to fail.
-Credential.objects.filter(account=alice, protocol="trojan").update(secret="tampered")
-try:
-    verify_inventory_parity(runtime, build_inventory_from_db(runtime), runtime.traffic_stats)
-except ValueError:
-    pass
-else:
-    raise AssertionError("parity check did not detect tampered credential")
+roster = build_server_roster_from_db(runtime)
+assert [(u.username, u.enabled) for u in roster.trojan] == [("alice", True), ("bob", False)]
+assert [(u.username, u.enabled) for u in roster.hysteria2] == [("alice", True)]
+assert [(u.username, u.enabled) for u in roster.naive] == [("alice", True)]
+assert roster.snell == ()
 print("ok")
 """,
     )
@@ -824,7 +721,6 @@ print("ok")
         """
 import json
 import os
-from pathlib import Path
 import django
 django.setup()
 from sing_box_manager.control_plane.node_sync import sync_node_config

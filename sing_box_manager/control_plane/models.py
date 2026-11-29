@@ -10,7 +10,6 @@ from sing_box_manager.settings import (
     SUPPORTED_PROTOCOLS,
     USERNAME_PATTERN,
     SnellUser,
-    _validate_password_hash,
 )
 
 
@@ -27,9 +26,6 @@ class Account(models.Model):
 
     username = models.CharField(max_length=32, unique=True)
     enabled = models.BooleanField(default=True)
-    portal_enabled = models.BooleanField(default=True)
-    is_portal_admin = models.BooleanField(default=False)
-    portal_password_hash = models.CharField(max_length=255, blank=True)
     subscription_counter = models.PositiveBigIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -50,11 +46,6 @@ class Account(models.Model):
             raise ValidationError(
                 {"username": "Username must match ^[a-zA-Z0-9_-]{3,32}$."}
             )
-        if self.portal_password_hash:
-            try:
-                _validate_password_hash(str(self.portal_password_hash))
-            except ValueError as exc:
-                raise ValidationError({"portal_password_hash": str(exc)}) from exc
 
 
 class Credential(models.Model):

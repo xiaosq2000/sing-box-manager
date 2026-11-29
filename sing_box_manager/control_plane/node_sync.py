@@ -9,11 +9,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from sing_box_manager.control_plane.projections import build_inventory_from_db
+from sing_box_manager.control_plane.projections import build_server_roster_from_db
 from sing_box_manager.control_plane.runner import ControlPlaneError
 from sing_box_manager.deploy import SERVICE_USER
-from sing_box_manager.release.profiles import build_server_config
-from sing_box_manager.settings import RuntimeInventory, Settings
+from sing_box_manager.release.profiles import ServerRoster, build_server_config
+from sing_box_manager.settings import Settings
 
 DEFAULT_SERVER_CONFIG_PATH = Path("/usr/local/etc/sing-box/config.json")
 DEFAULT_SING_BOX_BINARY_PATH = Path("/usr/local/bin/sing-box")
@@ -28,10 +28,10 @@ def request_node_sync(runtime: Settings, *, trigger_path: Path | None = None) ->
     return path
 
 
-def _build_inventory_as_db_user(runtime: Settings) -> RuntimeInventory:
+def _build_roster_as_db_user(runtime: Settings) -> ServerRoster:
     """Drop effective privileges to the DB peer role when invoked as root."""
     if os.geteuid() != 0:
-        return build_inventory_from_db(runtime)
+        return build_server_roster_from_db(runtime)
     import pwd
 
     from django.db import connections
@@ -42,7 +42,7 @@ def _build_inventory_as_db_user(runtime: Settings) -> RuntimeInventory:
     try:
         os.setegid(pw.pw_gid)
         os.seteuid(pw.pw_uid)
-        return build_inventory_from_db(runtime)
+        return build_server_roster_from_db(runtime)
     finally:
         try:
             connections.close_all()
@@ -69,8 +69,6 @@ def sync_node_config(
         os.environ.get("SBM_SING_BOX_BINARY", str(DEFAULT_SING_BOX_BINARY_PATH))
     )
     resolved_config.parent.mkdir(parents=True, exist_ok=True)
-    # The server installer uses the same lock. Acquire it before reading the DB
-    # so a waiting sync cannot apply an obsolete snapshot after a newer update.
     with (resolved_config.parent / ".sync.lock").open("a") as lock:
         os.fchmod(lock.fileno(), 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -104,8 +102,8 @@ def _sync_node_config_locked(
     service_name: str,
     restart_service: bool,
 ) -> dict[str, object]:
-    inventory = _build_inventory_as_db_user(runtime)
-    server_config = build_server_config(inventory, runtime.traffic_stats)
+    roster = _build_roster_as_db_user(runtime)
+    server_config = build_server_config(runtime, roster, runtime.traffic_stats)
     rendered = json.dumps(server_config, indent=2, sort_keys=True) + "\n"
     result: dict[str, object] = {
         "config_path": str(resolved_config),
@@ -128,7 +126,6 @@ def _sync_node_config_locked(
                 check=False,
             )
             if check.returncode != 0:
-                # Checker output can contain credentials from the candidate.
                 raise ControlPlaneError(
                     "sing-box check failed. The active config is unchanged."
                 )
@@ -162,7 +159,6 @@ def _sync_node_config_locked(
                 raise ControlPlaneError(
                     "Node start failed. No previous config is available."
                 )
-            # Restore atomically before attempting to recover the service.
             with temp_path.open("xb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
                 handle.write(previous_bytes)

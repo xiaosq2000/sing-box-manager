@@ -20,11 +20,10 @@ CanonicalAction = Literal[
     "create-admin",
     "collect-static",
     "health",
-    "import-inventory",
     "sync-node",
     "backfill-snell",
 ]
-Action = Literal[CanonicalAction, "createsuperuser", "import", "sync"]
+Action = Literal[CanonicalAction, "createsuperuser", "sync"]
 MIGRATION_LOCK = 1396854083
 
 
@@ -35,8 +34,6 @@ class ControlPlaneError(RuntimeError):
 def normalize_action(action: Action) -> CanonicalAction:
     if action == "createsuperuser":
         return "create-admin"
-    if action == "import":
-        return "import-inventory"
     if action == "sync":
         return "sync-node"
     return action
@@ -47,8 +44,6 @@ def run(action: Action, runtime: Settings, *, dry_run: bool = False) -> None:
     if dry_run and action != "backfill-snell":
         raise ValueError("--dry-run is supported only for backfill-snell")
     control = runtime.control_plane
-    if not control.enabled:
-        raise ValueError("The control plane is disabled")
     if not control.secret_key:
         raise ValueError("control_plane.secret_key is required for this operation")
     os.environ["SBM_CONFIG"] = str(runtime.require_config_path())
@@ -96,8 +91,6 @@ def _run_django_action(
     from django.db import connection
 
     if action == "migrate":
-        # Session lock serializes concurrent deployments, including migrations
-        # whose individual SQL transactions finish before the whole plan does.
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_lock(%s)", [MIGRATION_LOCK])
             try:
@@ -110,11 +103,6 @@ def _run_django_action(
         if not sys.stdin.isatty():
             raise ValueError("create-admin requires an interactive terminal")
         call_command("createsuperuser", interactive=True)
-    elif action == "import-inventory":
-        from sing_box_manager.control_plane.account_services import import_inventory
-
-        counts = import_inventory(runtime)
-        print(f"Imported inventory: {json.dumps(counts, sort_keys=True)}")
     elif action == "backfill-snell":
         from sing_box_manager.control_plane.account_services import (
             backfill_snell_credentials,

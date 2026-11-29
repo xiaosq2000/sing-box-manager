@@ -20,13 +20,15 @@ import pytest
 
 from sing_box_manager.desktop_config import _protocol_outbounds
 from sing_box_manager.release.profiles import build_server_config
-from sing_box_manager.subscription import user_protocols
 from tests.snell_fixtures import with_snell
-from tests.test_m3_profiles import profile_inventory
+from tests.test_m3_profiles import (
+    profile_inventory,
+    profile_roster,
+    roster_user_protocols,
+)
+from tests.test_sing_box_114 import _port, _read_exact, _running, _server
 from tests.test_sing_box_114 import binary as binary
 from tests.test_sing_box_114 import deployment as deployment
-from tests.test_sing_box_114 import _port, _read_exact, _running, _server
-
 
 PRIVATE_DESTINATIONS = (
     "127.0.0.1",
@@ -56,8 +58,9 @@ MARKER = b"synthetic-egress-ok"
 
 def test_server_policy_resolves_before_rejecting_private_answers():
     inventory = profile_inventory()
+    roster = profile_roster()
     before = inventory.model_dump()
-    config = build_server_config(inventory)
+    config = build_server_config(inventory, roster)
     assert config["dns"] == {"servers": [{"type": "local", "tag": "server-local"}]}
     assert config["route"]["rules"] == [
         {"action": "resolve", "server": "server-local"},
@@ -215,7 +218,7 @@ def routed_node(tmp_path, deployment, binary):
             "snell_port": _port(),
         }
     )
-    server = build_server_config(inventory)
+    server = build_server_config(inventory, profile_roster(include_snell=True))
     for inbound in server["inbounds"]:
         inbound["listen"] = "127.0.0.1"
     with relay() as outbound, _server(_DNS, udp=True) as dns:
@@ -264,10 +267,11 @@ def routed_node(tmp_path, deployment, binary):
 
 @contextlib.contextmanager
 def client(binary, deployment, inventory, protocol, root, *, transport_port=None):
+    roster = profile_roster(include_snell=inventory.snell.psk is not None)
     outbound = next(
         value
         for value in _protocol_outbounds(
-            inventory.deployment, user_protocols(inventory, "alice")
+            inventory.deployment, roster_user_protocols(inventory, roster, "alice")
         )
         if value["type"] == protocol.removesuffix("-mux")
     )
@@ -487,7 +491,7 @@ def test_real_direct_udp_cannot_retarget_checked_peer(
             "naive_port": _port(),
         }
     )
-    server = build_server_config(inventory)
+    server = build_server_config(inventory, profile_roster())
     for inbound in server["inbounds"]:
         inbound["listen"] = "127.0.0.1"
     with _server(_EchoUDP, udp=True) as allowed, _server(_EchoUDP, udp=True) as blocked:
@@ -688,7 +692,7 @@ def test_real_direct_hostname_uses_checked_answers_and_fallbacks(
             "naive_port": _port(),
         }
     )
-    server = build_server_config(inventory)
+    server = build_server_config(inventory, profile_roster())
     for inbound in server["inbounds"]:
         inbound["listen"] = "127.0.0.1"
     with (

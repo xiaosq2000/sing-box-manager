@@ -23,9 +23,6 @@ def _build_settings() -> Settings:
     return Settings(
         sing_box_version="1.0.0",
         web=WebSettings(
-            port=8080,
-            host="0.0.0.0",
-            session_secret="test-secret",
             allowed_hosts=["localhost"],
         ),
         config_root=Path("./config"),
@@ -245,5 +242,5 @@ def test_control_plane_help_documents_both_action_forms(monkeypatch, capsys):
     assert "positional arguments" in output
     assert "--action" in output
     assert "createsuperuser" in output
-    assert "import" in output
     assert "sync" in output
+    assert "import" not in output

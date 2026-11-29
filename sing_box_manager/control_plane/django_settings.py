@@ -11,8 +11,6 @@ if not config_path:
 
 runtime = load_settings(config_path)
 control = runtime.control_plane
-if not control.enabled:
-    raise RuntimeError("The control plane is disabled")
 if not control.secret_key:
     raise RuntimeError("control_plane.secret_key is required to start Django")
 

@@ -1,4 +1,4 @@
-"""Unified, strict Pydantic configuration and initial-import inventory."""
+"""Unified, strict Pydantic configuration for infrastructure and services."""
 
 from __future__ import annotations
 
@@ -6,15 +6,11 @@ import ipaddress
 import math
 import re
 import subprocess
-from base64 import b64decode, b64encode
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol, Self
+from typing import Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
-from argon2 import PasswordHasher
-from argon2.low_level import Type
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -34,23 +30,7 @@ SUPPORTED_PROTOCOLS = ("trojan", "hysteria2", "naive", "snell")
 CLIENT_UPGRADE_POLICIES = ("off", "suggested", "required")
 STATE_ROOT = Path("/var/lib/sing-box-manager")
 DEFAULT_TRAFFIC_STATS_DATABASE_PATH = STATE_ROOT / "traffic-stats.sqlite3"
-DEFAULT_SUBSCRIPTION_DATABASE_PATH = STATE_ROOT / "subscriptions.sqlite3"
 USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{3,32}$")
-ARGON2ID_VERIFIER = PasswordHasher(type=Type.ID)
-ARGON2ID_ENCODING = re.compile(
-    r"\$argon2id(?:\$v=(?:16|19))?\$m=([1-9][0-9]{0,9}),"
-    r"t=([1-9][0-9]{0,9}),p=([1-9][0-9]{0,9})"
-    r"\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)"
-)
-INVENTORY_KEYS = {
-    "deployment",
-    "web_portal",
-    "trojan",
-    "hysteria2",
-    "naive",
-    "snell",
-    "vps_info",
-}
 
 
 class StrictModel(BaseModel):
@@ -84,49 +64,6 @@ def _validate_username(value: str) -> str:
     return value
 
 
-def _valid_argon2id_encoding(value: str) -> bool:
-    """Check the PHC encoding without running its input-selected password work."""
-    match = ARGON2ID_ENCODING.fullmatch(value)
-    if match is None:
-        return False
-    memory, iterations, parallelism = map(int, match.groups()[:3])
-    if not (
-        1 <= parallelism <= 2**24 - 1
-        and 8 * parallelism <= memory <= 2**32 - 1
-        and 1 <= iterations <= 2**32 - 1
-    ):
-        return False
-    for encoded, minimum in zip(match.groups()[3:], (8, 4), strict=True):
-        try:
-            decoded = b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
-        except ValueError:
-            return False
-        if (
-            len(decoded) < minimum
-            or b64encode(decoded).decode("ascii").rstrip("=") != encoded
-        ):
-            return False
-    return True
-
-
-def _validate_password_hash(value: str) -> str:
-    if not _valid_argon2id_encoding(value):
-        raise ValueError("password_hash must be a valid Argon2id hash")
-    return value
-
-
-class HasUsername(Protocol):
-    username: str
-
-
-def _validate_unique_usernames(users: Sequence[HasUsername]) -> None:
-    seen: set[str] = set()
-    for user in users:
-        if user.username in seen:
-            raise ValueError(f"Duplicate username: {user.username}")
-        seen.add(user.username)
-
-
 def normalize_domain(value: str) -> str:
     value = value.strip().lower().removeprefix(".").removesuffix(".")
     if len(value) > 253 or not all(
@@ -146,7 +83,6 @@ class TlsConfig(StrictModel):
     server_name: str | None = None
     key_path: str | None = None
     certificate_path: str | None = None
-    self_signed_cert: bool = False
 
     @field_validator("server_name", "key_path", "certificate_path")
     @classmethod
@@ -162,10 +98,6 @@ class TlsConfig(StrictModel):
     @model_validator(mode="after")
     def validate_tls_shape(self) -> Self:
         if self.enabled:
-            if self.self_signed_cert and self.server_name is None:
-                raise ValueError(
-                    "server_name is required when deployment.tls.self_signed_cert is true"
-                )
             for name in ("key_path", "certificate_path"):
                 if getattr(self, name) is None:
                     raise ValueError(
@@ -174,57 +106,10 @@ class TlsConfig(StrictModel):
         return self
 
 
-CLIENT_TIMEZONE_PATTERN = re.compile(r"^[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*$")
-CLIENT_LANGUAGE_PATTERN = re.compile(r"^[A-Za-z]{2,3}-(?:[A-Za-z]{2}|[0-9]{3})$")
-
-
-class ClientRegionConfig(StrictModel):
-    """The time zone and language clients should present for one node."""
-
-    timezone: str
-    language: str
-
-    @field_validator("timezone")
-    @classmethod
-    def validate_timezone(cls, value: str) -> str:
-        value = value.strip()
-        if (
-            not value
-            or value in {"Local", "localtime"}
-            or value.startswith(("/", ".", "posix/", "right/"))
-            or "\\" in value
-            or any(part in {"", ".", ".."} for part in value.split("/"))
-            or CLIENT_TIMEZONE_PATTERN.fullmatch(value) is None
-        ):
-            raise ValueError(
-                "deployment.client_region.timezone must be a valid IANA timezone"
-            )
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError(
-                "deployment.client_region.timezone must be a valid IANA timezone"
-            ) from exc
-        return value
-
-    @field_validator("language")
-    @classmethod
-    def validate_language(cls, value: str) -> str:
-        value = value.strip()
-        if CLIENT_LANGUAGE_PATTERN.fullmatch(value) is None:
-            raise ValueError(
-                "deployment.client_region.language must look like zh-CN, with a region"
-            )
-        language, region = value.split("-", 1)
-        return f"{language.lower()}-{region.upper()}"
-
-
 class DeploymentConfig(StrictModel):
     host: str
     direct_domain_suffixes: list[str] = Field(default_factory=list)
     ip: str
-    # Optional. Clients that opt in present this region while using the node.
-    client_region: ClientRegionConfig | None = None
     trojan_port: int = Field(ge=1, le=65535)
     hysteria2_port: int = Field(ge=1, le=65535)
     hysteria2_port_range: str | None = None
@@ -271,29 +156,21 @@ class DeploymentConfig(StrictModel):
 
     @model_validator(mode="after")
     def validate_tls_hostname(self) -> Self:
-        if self.tls.enabled and not self.tls.self_signed_cert:
+        if self.tls.enabled:
             if (
                 self.tls.server_name is not None
                 and self.validate_host(self.tls.server_name) != self.host
             ):
                 raise ValueError(
-                    "deployment.tls.server_name must match deployment.host when deployment.tls.self_signed_cert is false"
+                    "deployment.tls.server_name must match deployment.host"
                 )
             self.tls.server_name = self.host
         return self
 
 
-class WebPortalUser(StrictModel):
-    username: str
-    password_hash: str = Field(repr=False)
-    enabled: bool = True
-    admin: bool = False
-
-    _username = field_validator("username")(_validate_username)
-    _password_hash = field_validator("password_hash")(_validate_password_hash)
-
-
 class ProtocolUser(StrictModel):
+    """In-memory credential record projected from PostgreSQL."""
+
     username: str
     password: str = Field(repr=False)
     enabled: bool = True
@@ -314,7 +191,7 @@ class NaiveUser(ProtocolUser):
 
 
 class SnellUser(ProtocolUser):
-    """The inventory password is the per-account Snell userkey, not the PSK."""
+    """In-memory Snell credential where `password` carries the wire userkey."""
 
     @field_validator("password")
     @classmethod
@@ -330,9 +207,8 @@ class SnellUser(ProtocolUser):
         return value
 
 
-class SnellInventory(StrictModel):
+class SnellConfig(StrictModel):
     psk: str | None = Field(default=None, repr=False)
-    users: list[SnellUser] = Field(default_factory=list)
 
     @field_validator("psk")
     @classmethod
@@ -347,35 +223,9 @@ class SnellInventory(StrictModel):
             )
         return value
 
-    @model_validator(mode="after")
-    def validate_users(self) -> Self:
-        _validate_unique_usernames(self.users)
-        if len({user.password for user in self.users}) != len(self.users):
-            raise ValueError("Snell userkeys must be unique")
-        return self
 
-
-class WebPortalInventory(StrictModel):
-    users: list[WebPortalUser]
-
-    @model_validator(mode="after")
-    def validate_unique_usernames(self) -> Self:
-        _validate_unique_usernames(self.users)
-        return self
-
-
-class TrojanInventory(StrictModel):
-    users: list[TrojanUser]
-
-    @model_validator(mode="after")
-    def validate_unique_usernames(self) -> Self:
-        _validate_unique_usernames(self.users)
-        return self
-
-
-class Hysteria2Inventory(StrictModel):
-    obfs_password: str
-    users: list[Hysteria2User]
+class Hysteria2Config(StrictModel):
+    obfs_password: str = Field(repr=False)
     up_mbps: int | None = None
     down_mbps: int | None = None
 
@@ -397,19 +247,9 @@ class Hysteria2Inventory(StrictModel):
             )
         return value
 
-    @model_validator(mode="after")
-    def validate_unique_usernames(self) -> Self:
-        _validate_unique_usernames(self.users)
-        return self
 
-
-class NaiveInventory(StrictModel):
-    users: list[NaiveUser]
-
-    @model_validator(mode="after")
-    def validate_unique_usernames(self) -> Self:
-        _validate_unique_usernames(self.users)
-        return self
+Hysteria2Inventory = Hysteria2Config
+SnellInventory = SnellConfig
 
 
 def _text(value: str, context: str) -> str:
@@ -419,22 +259,10 @@ def _text(value: str, context: str) -> str:
 
 
 class WebSettings(StrictModel):
-    # Accept legacy input, but use control_plane.port and loopback for serving.
-    port: int = Field(default=47070, ge=1, le=65535, exclude=True)
-    host: str = Field(default="127.0.0.1", exclude=True)
     allowed_hosts: list[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
-    session_secret: str | None = Field(default=None, repr=False)
     subscription_secret: str | None = Field(default=None, repr=False)
-    subscription_database_path: Path = DEFAULT_SUBSCRIPTION_DATABASE_PATH
 
-    @field_validator("port", mode="before")
-    @classmethod
-    def validate_port(cls, value: object) -> object:
-        if isinstance(value, bool) or not isinstance(value, (str, int)):
-            raise ValueError("web.port must be an integer")
-        return value
-
-    @field_validator("host", "session_secret", "subscription_secret")
+    @field_validator("subscription_secret")
     @classmethod
     def validate_text(cls, value: str | None, info: ValidationInfo) -> str | None:
         return None if value is None else _text(value, f"web.{info.field_name}")
@@ -446,23 +274,13 @@ class WebSettings(StrictModel):
 
 
 class ControlPlaneSettings(StrictModel):
-    """Django portal and control plane with a local PostgreSQL database."""
+    """Django portal and control plane backed by PostgreSQL."""
 
-    enabled: bool = Field(default=False, strict=True)
-    authoritative: bool = Field(default=False, strict=True)
     port: int = Field(default=47071, ge=1024, le=65535, strict=True)
     secret_key: str | None = Field(default=None, min_length=50, repr=False)
     database_name: str = "sbm_control_plane"
     database_socket_dir: Path = Path("/var/run/postgresql")
     database_port: int = Field(default=5432, ge=1, le=65535, strict=True)
-
-    @model_validator(mode="after")
-    def validate_authoritative_requires_enabled(self) -> Self:
-        if self.authoritative and not self.enabled:
-            raise ValueError(
-                "control_plane.authoritative requires control_plane.enabled"
-            )
-        return self
 
     @field_validator("database_name")
     @classmethod
@@ -596,23 +414,6 @@ class TrafficStatsSettings(StrictModel):
             )
         return self
 
-    @model_validator(mode="before")
-    @classmethod
-    def migrate_listeners(cls, value: object) -> object:
-        """Read one release's legacy inventory keys; only emit the two new keys."""
-        if isinstance(value, dict):
-            value = dict(value)
-            for suffix, target in (
-                ("api_listen", "api_listen"),
-                ("connection_api_listen", "connection_api_listen"),
-            ):
-                old = value.pop(f"trojan_{suffix}", None)
-                if old is not None:
-                    value.setdefault(target, old)
-                for protocol in ("hysteria2", "naive"):
-                    value.pop(f"{protocol}_{suffix}", None)
-        return value
-
 
 class VpsInfoSettings(StrictModel):
     kiwi_veid: str = ""
@@ -623,10 +424,9 @@ VpsInfoConfig = VpsInfoSettings
 
 
 class Settings(StrictModel):
-    """One root model for application settings and runtime inventory.
+    """One root model for application and infrastructure settings.
 
-    Settings-only fixtures can omit inventory. Inventory properties fail closed
-    when missing; file loaders require the complete inventory whenever present.
+    PostgreSQL owns all proxy accounts and credentials.
     """
 
     sing_box_version: str = "1.14.3"
@@ -643,17 +443,10 @@ class Settings(StrictModel):
     deployment_data: DeploymentConfig | None = Field(
         default=None, alias="deployment", repr=False
     )
-    web_portal_data: WebPortalInventory | None = Field(
-        default=None, alias="web_portal", repr=False
-    )
-    trojan_data: TrojanInventory | None = Field(
-        default=None, alias="trojan", repr=False
-    )
-    hysteria2_data: Hysteria2Inventory | None = Field(
+    hysteria2_data: Hysteria2Config | None = Field(
         default=None, alias="hysteria2", repr=False
     )
-    naive_data: NaiveInventory | None = Field(default=None, alias="naive", repr=False)
-    snell: SnellInventory = Field(default_factory=SnellInventory, repr=False)
+    snell: SnellConfig = Field(default_factory=SnellConfig, repr=False)
     # The factory reads the validated Snell field above. Keep explicit choices.
     default_protocol: str = Field(
         default_factory=lambda data: "snell" if data["snell"].psk else "trojan"
@@ -675,8 +468,6 @@ class Settings(StrictModel):
 
     @model_validator(mode="after")
     def validate_control_plane_port(self) -> Self:
-        if not self.control_plane.enabled:
-            return self
         ports = {self.control_plane.database_port}
         if self.traffic_stats.enabled:
             ports.update(
@@ -700,8 +491,6 @@ class Settings(StrictModel):
         configured = self.snell.psk is not None
         if configured != (port is not None):
             raise ValueError("Snell requires both snell.psk and deployment.snell_port")
-        if self.snell.users and not configured:
-            raise ValueError("Snell users require configured Snell infrastructure")
         if self.default_protocol == "snell" and not configured:
             raise ValueError(
                 "The Snell default protocol requires configured Snell infrastructure"
@@ -711,11 +500,14 @@ class Settings(StrictModel):
             if version is None or tuple(map(int, version.groups())) < (1, 14, 0):
                 raise ValueError("Snell v6 requires sing-box 1.14.0 or later")
             deployment = self.deployment
-            ports = {80, 443, deployment.trojan_port, deployment.naive_port}
-            if self.control_plane.enabled:
-                ports.update(
-                    (self.control_plane.port, self.control_plane.database_port)
-                )
+            ports = {
+                80,
+                443,
+                deployment.trojan_port,
+                deployment.naive_port,
+                self.control_plane.port,
+                self.control_plane.database_port,
+            }
             if self.traffic_stats.enabled:
                 ports.update(
                     split_listen_address(address)[1]
@@ -731,20 +523,9 @@ class Settings(StrictModel):
         return self
 
     @model_validator(mode="after")
-    def validate_inventory(self) -> Self:
-        values = [
-            self.deployment_data,
-            self.web_portal_data,
-            self.trojan_data,
-            self.hysteria2_data,
-            self.naive_data,
-        ]
-        if any(value is not None for value in values) and any(
-            value is None for value in values
-        ):
-            raise ValueError(
-                "Runtime inventory requires deployment, web_portal, trojan, hysteria2 and naive"
-            )
+    def validate_infrastructure(self) -> Self:
+        if (self.deployment_data is None) != (self.hysteria2_data is None):
+            raise ValueError("Runtime config requires both deployment and hysteria2")
         return self
 
     @classmethod
@@ -756,32 +537,14 @@ class Settings(StrictModel):
     @property
     def deployment(self) -> DeploymentConfig:
         if self.deployment_data is None:
-            raise ValueError("Runtime inventory requires deployment")
+            raise ValueError("Runtime config requires deployment")
         return self.deployment_data
 
     @property
-    def web_portal(self) -> WebPortalInventory:
-        if self.web_portal_data is None:
-            raise ValueError("Runtime inventory requires web_portal")
-        return self.web_portal_data
-
-    @property
-    def trojan(self) -> TrojanInventory:
-        if self.trojan_data is None:
-            raise ValueError("Runtime inventory requires trojan")
-        return self.trojan_data
-
-    @property
-    def hysteria2(self) -> Hysteria2Inventory:
+    def hysteria2(self) -> Hysteria2Config:
         if self.hysteria2_data is None:
-            raise ValueError("Runtime inventory requires hysteria2")
+            raise ValueError("Runtime config requires hysteria2")
         return self.hysteria2_data
-
-    @property
-    def naive(self) -> NaiveInventory:
-        if self.naive_data is None:
-            raise ValueError("Runtime inventory requires naive")
-        return self.naive_data
 
     @property
     def generated_root(self) -> Path:
@@ -791,18 +554,6 @@ class Settings(StrictModel):
         if self.config_path is None:
             raise ValueError("A config path is required for this operation")
         return self.config_path
-
-    def without_accounts(self) -> Self:
-        """Keep infrastructure settings without copying inventory account records."""
-        return self.model_copy(
-            update={
-                "web_portal_data": WebPortalInventory(users=[]),
-                "trojan_data": TrojanInventory(users=[]),
-                "hysteria2_data": self.hysteria2.model_copy(update={"users": []}),
-                "naive_data": NaiveInventory(users=[]),
-                "snell": self.snell.model_copy(update={"users": []}),
-            }
-        )
 
     @property
     def release_info_path(self) -> Path:
@@ -817,10 +568,6 @@ class Settings(StrictModel):
         return self.web.allowed_hosts
 
     @property
-    def session_secret(self) -> str | None:
-        return self.web.session_secret
-
-    @property
     def release_name(self) -> str:
         return f"sing-box-v{self.sing_box_version}"
 
@@ -829,7 +576,6 @@ class Settings(StrictModel):
         return self.releases_root / self.release_name
 
 
-# Existing type names refer to the same root model, not a second validation path.
 RuntimeInventory = Settings
 
 
@@ -854,8 +600,7 @@ def load_settings(path: Path | str) -> Settings:
     )
 
 
-def load_runtime_inventory(path: Path) -> RuntimeInventory:
-    inventory = Settings.model_validate(yaml.safe_load(load_config_text(path)) or {})
-    # Accessing this property rejects settings-only files before an operation.
-    _ = inventory.deployment
-    return inventory
+def load_runtime_inventory(path: Path) -> Settings:
+    config = Settings.model_validate(yaml.safe_load(load_config_text(path)) or {})
+    _ = config.deployment
+    return config

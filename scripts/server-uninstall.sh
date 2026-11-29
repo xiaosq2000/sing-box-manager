@@ -43,11 +43,8 @@ if [[ "$confirm" == true ]]; then
 	[[ "$answer" == y || "$answer" == Y ]] || exit 0
 fi
 root="${SBM_SERVER_ROOT:-}"
-# Never glob sing-box-*: that also matches the portal and traffic services.
-for unit in sing-box.service sing-box-trojan.service sing-box-hysteria2.service sing-box-naive.service; do
-	systemctl disable --now "$unit" >/dev/null 2>&1 || true
-	rm -f "${root}/etc/systemd/system/${unit}"
-done
+systemctl disable --now sing-box.service >/dev/null 2>&1 || true
+rm -f "${root}/etc/systemd/system/sing-box.service"
 systemctl daemon-reload
 rm -f "${root}/usr/local/bin/sing-box" "${root}/etc/sysctl.d/99-sing-box-hysteria2.conf"
 rm -rf "${root}/usr/local/etc/sing-box" "${root}/var/lib/sing-box"

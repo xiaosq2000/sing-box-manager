@@ -16,7 +16,7 @@ def _write_yaml(path: Path, data: object, mode: int = 0o600) -> None:
     path.chmod(mode)
 
 
-def test_publish_updates_config_but_preserves_server_session_secret(
+def test_publish_updates_config_but_preserves_server_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "runtime.yaml"
@@ -24,7 +24,8 @@ def test_publish_updates_config_but_preserves_server_session_secret(
     _write_yaml(
         target,
         {
-            "web": {"session_secret": "server-secret"},
+            "web": {"subscription_secret": "server-sub-secret"},
+            "control_plane": {"secret_key": "server-cp-secret"},
             "vps_info": {"kiwi_veid": "old", "kiwi_api_key": "old"},
         },
         mode=0o640,
@@ -32,7 +33,8 @@ def test_publish_updates_config_but_preserves_server_session_secret(
     _write_yaml(
         staged,
         {
-            "web": {"session_secret": "new-local-secret"},
+            "web": {"subscription_secret": "new-local-sub-secret"},
+            "control_plane": {"secret_key": "new-local-cp-secret"},
             "vps_info": {"kiwi_veid": "new", "kiwi_api_key": "new"},
         },
     )
@@ -45,7 +47,8 @@ def test_publish_updates_config_but_preserves_server_session_secret(
     publish_runtime_config(staged, target, tmp_path)
 
     published = yaml.safe_load(target.read_text(encoding="utf-8"))
-    assert published["web"]["session_secret"] == "server-secret"
+    assert published["web"]["subscription_secret"] == "server-sub-secret"
+    assert published["control_plane"]["secret_key"] == "server-cp-secret"
     assert published["vps_info"] == {
         "kiwi_veid": "new",
         "kiwi_api_key": "new",
@@ -61,25 +64,32 @@ def test_publish_keeps_the_server_subscription_secret_or_adopts_a_new_one(
     monkeypatch.setattr("sing_box_manager.remote_config.os.chown", lambda *_: None)
     target = tmp_path / "runtime.yaml"
     staged = tmp_path / "runtime.staged.yaml"
-    # A server bootstrapped before subscription links has only a session secret.
-    _write_yaml(target, {"web": {"session_secret": "server-session"}}, mode=0o640)
+    _write_yaml(
+        target,
+        {"control_plane": {"secret_key": "server-cp-secret"}},
+        mode=0o640,
+    )
     _write_yaml(
         staged,
-        {"web": {"session_secret": "local", "subscription_secret": "generated"}},
+        {
+            "web": {"subscription_secret": "generated"},
+            "control_plane": {"secret_key": "local-cp-secret"},
+        },
     )
 
     publish_runtime_config(staged, target, tmp_path)
     _write_yaml(
         staged,
-        {"web": {"session_secret": "local", "subscription_secret": "regenerated"}},
+        {
+            "web": {"subscription_secret": "regenerated"},
+            "control_plane": {"secret_key": "local-cp-secret-2"},
+        },
     )
     publish_runtime_config(staged, target, tmp_path)
 
     published = yaml.safe_load(target.read_text(encoding="utf-8"))
-    assert published["web"] == {
-        "session_secret": "server-session",
-        "subscription_secret": "generated",
-    }
+    assert published["web"] == {"subscription_secret": "generated"}
+    assert published["control_plane"] == {"secret_key": "server-cp-secret"}
 
 
 def test_publish_rejects_invalid_staged_config_without_touching_target(
@@ -87,7 +97,7 @@ def test_publish_rejects_invalid_staged_config_without_touching_target(
 ) -> None:
     target = tmp_path / "runtime.yaml"
     staged = tmp_path / "runtime.staged.yaml"
-    original = "web:\n  session_secret: server-secret\n"
+    original = "web:\n  subscription_secret: server-secret\n"
     target.write_text(original, encoding="utf-8")
     staged.write_text("- not\n- a\n- mapping\n", encoding="utf-8")
 
@@ -103,7 +113,7 @@ def test_a_new_config_is_readable_by_the_service_group(
     """Root owns it and the service account reads it through its group."""
     target = tmp_path / "runtime.yaml"
     staged = tmp_path / "runtime.staged.yaml"
-    _write_yaml(staged, {"web": {"session_secret": "local-secret"}})
+    _write_yaml(staged, {"web": {"subscription_secret": "local-secret"}})
     monkeypatch.setattr(
         "sing_box_manager.remote_config.os.chown", lambda *_args: None
     )

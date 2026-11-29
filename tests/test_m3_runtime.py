@@ -12,12 +12,15 @@ from sing_box_manager import connection_stats, traffic_stats
 from sing_box_manager.desktop_config import _protocol_outbounds
 from sing_box_manager.release.profiles import build_server_config
 from sing_box_manager.settings import TrafficStatsSettings
-from sing_box_manager.subscription import user_protocols
 from tests.snell_fixtures import with_snell
-from tests.test_m3_profiles import profile_inventory
+from tests.test_m3_profiles import (
+    profile_inventory,
+    profile_roster,
+    roster_user_protocols,
+)
+from tests.test_sing_box_114 import _connect, _port, _running, _server, _SocksHandler
 from tests.test_sing_box_114 import binary as binary
 from tests.test_sing_box_114 import deployment as deployment
-from tests.test_sing_box_114 import _SocksHandler, _connect, _port, _running, _server
 from tests.traffic_fixtures import usage_rows
 
 
@@ -59,7 +62,8 @@ def test_one_node_authenticates_all_protocols_and_reports_separate_usage(
         connection_api_listen=f"127.0.0.1:{_port()}",
     )
     inventory.traffic_stats = stats
-    server = build_server_config(inventory, stats)
+    roster = profile_roster(include_snell=True)
+    server = build_server_config(inventory, roster, stats)
     for inbound in server["inbounds"]:
         inbound["listen"] = "127.0.0.1"
     server_root = tmp_path / "server"
@@ -90,7 +94,8 @@ def test_one_node_authenticates_all_protocols_and_reports_separate_usage(
                 (username, outbound)
                 for username in ("alice", "bob")
                 for outbound in _protocol_outbounds(
-                    inventory.deployment, user_protocols(inventory, username)
+                    inventory.deployment,
+                    roster_user_protocols(inventory, roster, username),
                 )
             ]
             for username, outbound in outbounds:

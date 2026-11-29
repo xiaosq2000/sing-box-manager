@@ -13,14 +13,14 @@ from tests.test_desktop_config import (
     _fixture_config,
     _proxy_through,
 )
-from tests.test_sing_box_114 import binary as binary
-from tests.test_sing_box_114 import deployment as deployment
 from tests.test_sing_box_114 import (
     _running,
     assert_desktop_routing,
     routing_fixtures,
     use_routing_fixtures,
 )
+from tests.test_sing_box_114 import binary as binary
+from tests.test_sing_box_114 import deployment as deployment
 
 
 @pytest.mark.parametrize("legacy", ["ai", "gfw", "china"])

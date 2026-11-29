@@ -1,14 +1,12 @@
-"""Stable link format, log redaction, and read-only legacy counter import."""
+"""Stable link format, version parsing, and log redaction."""
 
 import logging
-import sqlite3
 
 from sing_box_manager.subscription import (
     TOKEN_PATTERN,
     TokenRedactingFilter,
     minimum_sing_box_version,
     parse_version,
-    read_legacy_reset_counters,
     subscription_token,
 )
 
@@ -38,16 +36,3 @@ def test_log_filter_redacts_request_path_and_arguments():
     )
     assert TokenRedactingFilter().filter(record)
     assert record.getMessage() == "Not Found: /sub/[token]?format=sbc"
-
-
-def test_legacy_counters_are_only_read(tmp_path):
-    path = tmp_path / "counters.sqlite3"
-    assert read_legacy_reset_counters(path) == {}
-    assert not path.exists()
-    with sqlite3.connect(path) as connection:
-        connection.execute("CREATE TABLE reset_counters (username TEXT, counter INTEGER)")
-        connection.execute("INSERT INTO reset_counters VALUES ('alice', 7)")
-    before = path.read_bytes()
-    path.chmod(0o400)
-    assert read_legacy_reset_counters(path) == {"alice": 7}
-    assert path.read_bytes() == before
