@@ -26,12 +26,11 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/xiaosq2000/sing-box-manager/internal/diagnostic"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
-	"github.com/xiaosq2000/sing-box-manager/internal/probe"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tui"
-	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
 
 type terminalResult struct {
@@ -106,11 +105,9 @@ func TestTerminalHelper(t *testing.T) {
 		defer unlock()
 	}
 	if kind == "dirty" {
-		h.env.TunCapture = func() tun.CaptureState {
-			if _, err := os.Stat(resultFile + ".gate"); err == nil {
-				return tun.CaptureState{Status: "dirty", Phase: "dirty"}
-			}
-			return tun.CaptureState{Status: "off", Phase: "off"}
+		h.env.TunActive = func() bool {
+			_, err := os.Stat(resultFile + ".gate")
+			return err == nil
 		}
 	}
 	if kind == "missing" || kind == "empty" {
@@ -142,7 +139,7 @@ func TestTerminalHelper(t *testing.T) {
 		u, _ := url.Parse(proxy.URL)
 		port, _ := strconv.Atoi(u.Port())
 		h.writeLocal(t, func(local *singbox.Local) { local.ListenPort = port })
-		h.env.Sites = probe.Sites{IPify4: "http://first.test/", IdentMe4: "http://second.test/", IPDetails: "http://details.test/"}
+		h.env.Sites = diagnostic.Sites{IPify4: "http://first.test/", IdentMe4: "http://second.test/", IPDetails: "http://details.test/"}
 		args = []string{"ip"}
 		if kind == "ip-json" {
 			args = append(args, "--json")

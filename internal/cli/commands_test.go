@@ -139,8 +139,6 @@ type fakeService struct {
 	calls       []string
 	plan        maintenance.Settings
 	scheduleErr error
-	layout      paths.Layout
-	engine      *maintenance.Lease
 }
 
 func (f *fakeService) Schedule(plan maintenance.Settings) error {
@@ -148,18 +146,13 @@ func (f *fakeService) Schedule(plan maintenance.Settings) error {
 	f.calls = append(f.calls, "schedule")
 	return f.scheduleErr
 }
-func (f *fakeService) RetireRefresh() error { f.calls = append(f.calls, "retire-refresh"); return nil }
-func (f *fakeService) Install() error       { f.calls = append(f.calls, "install"); return nil }
+func (f *fakeService) Install() error { f.calls = append(f.calls, "install"); return nil }
 func (f *fakeService) Start() error {
 	f.calls = append(f.calls, "start")
-	var err error
-	f.engine, err = maintenance.LockEngine(f.layout)
-	if err == nil {
-		f.active = true
-	}
-	return err
+	f.active = true
+	return nil
 }
-func (f *fakeService) Stop() error    { f.engine.Close(); f.active = false; return nil }
+func (f *fakeService) Stop() error    { f.active = false; return nil }
 func (f *fakeService) Restart() error { f.calls = append(f.calls, "restart"); return nil }
 func (f *fakeService) Active() bool   { return f.active }
 func (f *fakeService) Remove() error  { f.calls = append(f.calls, "remove"); return f.Stop() }
@@ -183,8 +176,6 @@ func newHarness(t *testing.T) *harness {
 		svc:    &fakeService{active: true},
 		layout: paths.Layout{Config: filepath.Join(root, "config"), Data: filepath.Join(root, "data")},
 	}
-	h.svc.layout = h.layout
-	t.Cleanup(func() { h.svc.engine.Close() })
 	server := httptest.NewServer(h.api)
 	t.Cleanup(server.Close)
 	address, _ := url.Parse(server.URL)
@@ -205,7 +196,7 @@ func newHarness(t *testing.T) *harness {
 	os.MkdirAll(home, 0o755)
 	h.env.Home = func() (string, error) { return home, nil }
 	// Fixtures must not read operator state or request real sudo.
-	h.env.TunCapture = func() tun.CaptureState { return tun.CaptureState{Status: "off", Phase: "off"} }
+	h.env.TunActive = func() bool { return false }
 	h.env.Getenv = func(string) string { return "" }
 	p := tun.DefaultPaths()
 	p.ConfigDir = filepath.Join(root, "etc", "sbc", "tun")
@@ -359,7 +350,7 @@ func TestInstallServiceCopiesSbcAndStartsIt(t *testing.T) {
 	if err != nil || string(copied) != "sbc binary" {
 		t.Fatalf("copy: %q, %v", copied, err)
 	}
-	if strings.Join(h.svc.calls, ",") != "install,schedule,retire-refresh,start" {
+	if strings.Join(h.svc.calls, ",") != "install,schedule,restart" {
 		t.Errorf("a reinstall over a running service: calls %v", h.svc.calls)
 	}
 
@@ -368,7 +359,7 @@ func TestInstallServiceCopiesSbcAndStartsIt(t *testing.T) {
 	if err := installService(h.env, h.layout); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(h.svc.calls, ",") != "install,schedule,retire-refresh,start" {
+	if strings.Join(h.svc.calls, ",") != "install,schedule,start" {
 		t.Errorf("a first install: calls %v", h.svc.calls)
 	}
 }
@@ -436,7 +427,7 @@ func TestStartStopAndRestartControlTheService(t *testing.T) {
 			t.Fatalf("%s: %s", action, h.errOut)
 		}
 	}
-	if strings.Join(h.svc.calls, ",") != "schedule,retire-refresh,start,start" || !h.svc.active {
+	if strings.Join(h.svc.calls, ",") != "schedule,start,restart" || !h.svc.active {
 		t.Errorf("calls %v, active %v", h.svc.calls, h.svc.active)
 	}
 }

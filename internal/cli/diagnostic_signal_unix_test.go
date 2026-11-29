@@ -18,10 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiaosq2000/sing-box-manager/internal/diagnostic"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/probe"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
-	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
 
 func TestIPDiagnosticSignalHelper(t *testing.T) {
@@ -32,7 +31,7 @@ func TestIPDiagnosticSignalHelper(t *testing.T) {
 	env.Layout = func() (paths.Layout, error) {
 		return paths.Layout{Config: os.Getenv("SBC_DIAG_CONFIG"), Data: os.Getenv("SBC_DIAG_DATA")}, nil
 	}
-	env.TunCapture = func() tun.CaptureState { return tun.CaptureState{Status: "off", Phase: "off"} }
+	env.TunActive = func() bool { return false }
 	if err := json.Unmarshal([]byte(os.Getenv("SBC_DIAG_SITES")), &env.Sites); err != nil {
 		os.Exit(99)
 	}
@@ -67,7 +66,7 @@ func TestRealSignalsRetainCompletedIPObservations(t *testing.T) {
 			u, _ := url.Parse(proxy.URL)
 			port, _ := strconv.Atoi(u.Port())
 			h.writeLocal(t, func(local *singbox.Local) { local.ListenPort = port })
-			sites, _ := json.Marshal(probe.Sites{IPify4: "http://first.test/", IdentMe4: "http://second.test/", IPDetails: "http://details.test/"})
+			sites, _ := json.Marshal(diagnostic.Sites{IPify4: "http://first.test/", IdentMe4: "http://second.test/", IPDetails: "http://details.test/"})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestIPDiagnosticSignalHelper$")

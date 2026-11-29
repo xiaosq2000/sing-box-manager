@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -112,22 +111,9 @@ func TestCommandHelpAndParserErrorsAreChinese(t *testing.T) {
 	}
 }
 
-func TestCommandLegacyFlagSyntaxAndSpeedSizes(t *testing.T) {
+func TestCommandSpeedSizes(t *testing.T) {
 	h := newHarness(t)
 	exit := 0
-	root := newCommand(h.env, &exit)
-	cmd, _, _ := root.Find([]string{"install"})
-	args := normalizeArgs(root, []string{"install", "-shell=zsh", "-no-rc", "-auth", "on"})
-	if err := cmd.ParseFlags(args[1:]); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.ValidateArgs(cmd.Flags().Args()); err != nil {
-		t.Fatal(err)
-	}
-	valueArgs := normalizeArgs(root, []string{"install", "--protocol", "-shell"})
-	if !slices.Equal(valueArgs, []string{"install", "--protocol", "-shell"}) {
-		t.Fatalf("rewrote a dash-prefixed flag value: %v", valueArgs)
-	}
 	for _, size := range []string{"5", "99MB", "20mb"} {
 		root := newCommand(h.env, &exit)
 		cmd, _, err := root.Find([]string{"speed", "download"})

@@ -596,32 +596,6 @@ func TestParseUsageNeedsBothCounts(t *testing.T) {
 	}
 }
 
-func TestRefreshRemovesRetiredDiagnosticOverridesThroughCandidatePublication(t *testing.T) {
-	p := newPortal(t)
-	p.config = `{"inbounds":[{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":1080}],"outbounds":[{"type":"selector","tag":"proxy","outbounds":["direct"]},{"type":"direct","tag":"direct"}],"experimental":{"clash_api":{"default_mode":"china"}}}`
-	i, layout := installer(t, p)
-	if _, err := i.Install(link(t, p)); err != nil {
-		t.Fatal(err)
-	}
-	installed := readLocal(t, layout)
-	current, _ := os.ReadFile(layout.ConfigFile())
-	var config map[string]any
-	json.Unmarshal(current, &config)
-	config["inbounds"] = append(config["inbounds"].([]any), map[string]any{"type": "mixed", "tag": "speed-test", "listen_port": 3080})
-	config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"type": "selector", "tag": "speed-test", "outbounds": []string{"direct"}})
-	config["route"] = map[string]any{"rules": []any{map[string]any{"inbound": []string{"speed-test"}, "outbound": "speed-test"}}}
-	older, _ := json.Marshal(config)
-	paths.WriteFile(layout.ConfigFile(), older, 0o600)
-	result, err := i.Refresh(link(t, p), func() error { return nil }, func() error { return nil })
-	if err != nil || !result.ConfigChanged || p.notModified != 0 {
-		t.Fatalf("changed %v, %d unchanged answers, err %v", result.ConfigChanged, p.notModified, err)
-	}
-	after, _ := os.ReadFile(layout.ConfigFile())
-	if singbox.HasDiagnosticOverride(after) || readLocal(t, layout) != installed {
-		t.Fatal("refresh retained override or changed local settings")
-	}
-}
-
 func zipArchive(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buffer bytes.Buffer

@@ -32,16 +32,6 @@ func TestSystemdIndependentMaintenanceSchedules(t *testing.T) {
 	if strings.Contains(calls, "restart sbc.service") {
 		t.Fatal("policy change restarted the proxy")
 	}
-	os.WriteFile(filepath.Join(s.Dir, refreshTimer), []byte("old timer"), 0o644)
-	os.WriteFile(filepath.Join(s.Dir, refreshUnit), []byte("old update task"), 0o644)
-	if err := s.RetireRefresh(); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{refreshTimer, refreshUnit} {
-		if _, err := os.Stat(filepath.Join(s.Dir, name)); !os.IsNotExist(err) {
-			t.Fatalf("legacy file remains: %s", name)
-		}
-	}
 	if err := s.Remove(); err != nil {
 		t.Fatal(err)
 	}
@@ -73,10 +63,6 @@ func TestLaunchdIndependentMaintenanceSchedules(t *testing.T) {
 	if strings.Contains(strings.Join(r.calls, "\n"), "io.sbc.proxy") {
 		t.Fatal("policy touched proxy")
 	}
-	os.WriteFile(filepath.Join(l.Dir, refreshLabel+".plist"), []byte("old task"), 0o644)
-	if err := l.RetireRefresh(); err != nil {
-		t.Fatal(err)
-	}
 	if err := l.Remove(); err != nil {
 		t.Fatal(err)
 	}
@@ -107,12 +93,6 @@ func TestWindowsIndependentMaintenanceSchedules(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(r.calls, "\n"), "sbc-proxy") {
 		t.Fatal("policy touched proxy")
-	}
-	if err := tasks.RetireRefresh(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(strings.Join(r.calls, "\n"), "/Delete /TN sbc-refresh /F") {
-		t.Fatal("old task was not removed")
 	}
 }
 func TestWindowsMaintenanceFallsBackToInteractiveLogon(t *testing.T) {

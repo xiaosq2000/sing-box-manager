@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/xiaosq2000/sing-box-manager/internal/desktop"
@@ -74,7 +72,7 @@ func runEnv(env Env, args []string) int {
 		}
 		return 0
 	}
-	if !captureOff(tunCapture(env)) {
+	if tunActive(env) {
 		return fail(env, i18n.New("TUN capture is active or unconfirmed. Mixed proxy exports are unavailable. 'sbc env off' still prints explicit cleanup code."))
 	}
 	layout, err := env.Layout()
@@ -98,13 +96,7 @@ func runInit(env Env, args []string, root *cobra.Command) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	discardStaleUpgradeHint(layout, env.Version)
 	state := shellProxyState(env, layout)
-	if state.ControlDir != "" && !captureOff(tunCapture(env)) {
-		if record, readErr := os.ReadFile(filepath.Join(state.ControlDir, "transaction.json")); readErr == nil {
-			state.BlockedRecord = strings.TrimSuffix(string(record), "\n")
-		}
-	}
 	code, err := shell.Init(args[0], layout.CLIDir(), layout.EnvFile(), layout.UpgradeHint(), state)
 	if err != nil {
 		return fail(env, err)
@@ -218,7 +210,7 @@ func runService(env Env, action string) int {
 	case "start":
 		err = startManaged(env, layout, manager, false)
 	case "stop":
-		err = env.startup.stop(manager)
+		err = stopManaged(manager)
 	default:
 		err = startManaged(env, layout, manager, true)
 	}
@@ -337,36 +329,17 @@ func applyLocal(env Env, layout paths.Layout, manager service.Manager, local sin
 	if err != nil {
 		return err
 	}
-	staged := layout.ConfigFile() + ".new"
-	if err := paths.WriteFile(staged, patched, 0o600); err != nil {
+	var restart func() error
+	if manager.Active() {
+		restart = func() error { return startManaged(env, layout, manager, true) }
+	}
+	if err := install.ApplyConfig(layout, current, patched, restart, nil); err != nil {
+		if errors.Is(err, install.ErrConfigRollback) {
+			return i18n.New("sing-box did not start with the change, so the previous config is back")
+		}
 		return err
 	}
-	if err := singbox.Check(layout.SingBox(), layout.Data, staged); err != nil {
-		os.Remove(staged)
-		return err
-	}
-	if err := paths.WriteFile(layout.ConfigFile()+".prev", current, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(staged, layout.ConfigFile()); err != nil {
-		return err
-	}
-	if !manager.Active() {
-		return nil
-	}
-	if err := startManaged(env, layout, manager, true); err == nil {
-		return nil
-	}
-	if err := env.startup.beforeRestore(); err != nil {
-		return err
-	}
-	if err := paths.WriteFile(layout.ConfigFile(), current, 0o600); err != nil {
-		return err
-	}
-	if err := startManaged(env, layout, manager, true); err != nil {
-		return err
-	}
-	return i18n.New("sing-box did not start with the change, so the previous config is back")
+	return nil
 }
 
 func runLink(env Env, args []string) int {

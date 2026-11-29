@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -24,11 +25,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiaosq2000/sing-box-manager/internal/api"
 	"github.com/xiaosq2000/sing-box-manager/internal/diagnostic"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/probe"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tui"
 	"github.com/xiaosq2000/sing-box-manager/internal/tun"
@@ -60,7 +59,7 @@ func (h *harness) useSites(t *testing.T, pages map[string]string) *[]string {
 	address, _ := url.Parse(proxy.URL)
 	port, _ := strconv.Atoi(address.Port())
 	h.writeLocal(t, func(local *singbox.Local) { local.ListenPort = port })
-	h.env.Sites = probe.Sites{IPify4: "http://ipify4.test/", IPify6: "http://ipify6.test/", IdentMe4: "http://ident4.test/", IdentMe6: "http://ident6.test/", IPDetails: "http://details.test/"}
+	h.env.Sites = diagnostic.Sites{IPify4: "http://ipify4.test/", IPify6: "http://ipify6.test/", IdentMe4: "http://ident4.test/", IdentMe6: "http://ident6.test/", IPDetails: "http://details.test/"}
 	return &seen
 }
 
@@ -152,6 +151,7 @@ func diagnosticSite(t *testing.T, handler http.Handler) (*httptest.Server, *x509
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
 	site := httptest.NewUnstartedServer(handler)
+	site.Config.ErrorLog = log.New(io.Discard, "", 0)
 	site.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 	site.StartTLS()
 	t.Cleanup(site.Close)
@@ -162,7 +162,9 @@ func tunnelProxy(t *testing.T, h *harness, site *httptest.Server) {
 	t.Helper()
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "CONNECT" {
-			t.Error("expected CONNECT")
+			if strings.Contains(r.Host, "fixture.test") {
+				t.Error("expected CONNECT")
+			}
 			w.WriteHeader(502)
 			return
 		}
@@ -232,7 +234,7 @@ func TestWebsiteChecksDistinguishHTTPAndTransportGoals(t *testing.T) {
 	}
 }
 
-func TestWebsiteTLSFailureAndEmptyListAreNotSilentSuccess(t *testing.T) {
+func TestWebsiteTLSFailureAndInvalidURLAreNotSilentSuccess(t *testing.T) {
 	h := newHarness(t)
 	site, _ := diagnosticSite(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "body") }))
 	tunnelProxy(t, h, site)
@@ -245,8 +247,7 @@ func TestWebsiteTLSFailureAndEmptyListAreNotSilentSuccess(t *testing.T) {
 	}
 	h.out.Reset()
 	h.errOut.Reset()
-	paths.WriteFile(targetPath(h.layout), []byte(`{"schema_version":1,"targets":[]}`), 0o600)
-	if code := Run(h.env, []string{"check"}); code != 2 || h.out.Len() != 0 {
+	if code := Run(h.env, []string{"check", "file:///secret"}); code != 2 || h.out.Len() != 0 {
 		t.Fatal(code, h.out)
 	}
 }
@@ -281,7 +282,7 @@ func TestDownloadIsExplicitBoundedAndReportsActualBytes(t *testing.T) {
 	}
 }
 
-func TestNativeTUNReportsMissingEvidenceWithoutFallingBack(t *testing.T) {
+func TestNativeTUNSkipsDisabledIPv6WithoutFallingBackToMixed(t *testing.T) {
 	f := newRuntimeFixture(t)
 	var calls atomic.Int32
 	site, roots := diagnosticSite(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -292,148 +293,37 @@ func TestNativeTUNReportsMissingEvidenceWithoutFallingBack(t *testing.T) {
 		}
 		fmt.Fprint(w, "203.0.113.7")
 	}))
-	f.state.Transaction, f.state.InboundTag, f.state.IPv6Policy = f.capture.Transaction, "fixture-tun", "public-ipv6-disabled-v1"
+	f.state.InboundTag, f.state.IPv6Policy = "fixture-tun", "public-ipv6-disabled-v1"
 	tun.WriteState(f.h.layout, f.state)
 	f.h.env.DiagnosticRoots = roots
-	f.h.env.Sites = probe.Sites{IPify4: site.URL, IdentMe4: site.URL, IPify6: "https://must-not-probe.test/", IdentMe6: "https://must-not-probe.test/", IPDetails: site.URL + "/details"}
+	f.h.env.Sites = diagnostic.Sites{IPify4: site.URL, IdentMe4: site.URL, IPify6: "https://must-not-probe.test/", IdentMe6: "https://must-not-probe.test/", IPDetails: site.URL + "/details"}
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-	if code := Run(f.h.env, []string{"ip", "--dual-stack", "--json"}); code != 1 {
-		t.Fatal(code)
-	}
-	report := reportFrom(t, f.h)
-	if report.Observations[0].IP != "203.0.113.7" || report.Observations[0].Samples[0].Capture.Verified || report.Observations[2].Policy != "policy-skipped-not-verified" || calls.Load() != 3 {
-		t.Fatal(f.h.out, calls.Load())
-	}
-	f.untouched(t)
-}
-
-func TestNativeTUNMatchesOnlyItsOwnSourceSockets(t *testing.T) {
-	f := newRuntimeFixture(t)
-	var mu sync.Mutex
-	active := map[net.Conn]int{}
-	nextID := 0
-	site, roots := diagnosticSite(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(40 * time.Millisecond)
-		if strings.HasPrefix(r.URL.Path, "/details/") {
-			fmt.Fprintf(w, `{"success":true,"ip":%q}`, strings.TrimPrefix(r.URL.Path, "/details/"))
-		} else {
-			fmt.Fprint(w, "203.0.113.7")
-		}
-	}))
-	site.Config.ConnState = func(conn net.Conn, state http.ConnState) {
-		mu.Lock()
-		defer mu.Unlock()
-		if state == http.StateNew || state == http.StateActive {
-			if _, ok := active[conn]; !ok {
-				nextID++
-				active[conn] = nextID
-			}
-		}
-		if state == http.StateClosed {
-			delete(active, conn)
-		}
-	}
-	port := site.Listener.Addr().(*net.TCPAddr).Port
-	original := f.server.Config.Handler
-	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/connections" {
-			original.ServeHTTP(w, r)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer "+f.state.APISecret {
-			w.WriteHeader(401)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		var connections []api.Connection
-		for conn, id := range active {
-			host, sourcePort, _ := net.SplitHostPort(conn.RemoteAddr().String())
-			connections = append(connections, api.Connection{ID: fmt.Sprint(id), Metadata: api.ConnectionMetadata{Type: "tun/fixture-tun", Network: "tcp", SourceIP: host, SourcePort: sourcePort, DestinationIP: "127.0.0.1", DestinationPort: strconv.Itoa(port)}, Chains: []string{"direct"}})
-		}
-		json.NewEncoder(w).Encode(map[string]any{"connections": connections})
-	})
-	f.state.Transaction, f.state.InboundTag = f.capture.Transaction, "fixture-tun"
-	tun.WriteState(f.h.layout, f.state)
-	f.h.env.DiagnosticRoots = roots
-	f.h.env.Sites = probe.Sites{IPify4: site.URL, IdentMe4: site.URL, IPDetails: site.URL + "/details"}
-	if code := Run(f.h.env, []string{"ip", "--json"}); code != 0 {
+	if code := Run(f.h.env, []string{"ip", "--dual-stack", "--json"}); code != 0 {
 		t.Fatalf("%d: %s%s", code, f.h.out, f.h.errOut)
 	}
-	for _, row := range reportFrom(t, f.h).Observations {
-		if !row.Samples[0].Capture.Verified || row.Samples[0].Capture.Path != "direct" {
-			t.Fatal(f.h.out)
-		}
+	report := reportFrom(t, f.h)
+	if *report.Mode != "tun" || report.Observations[0].IP != "203.0.113.7" || report.Observations[2].Policy != "policy-skipped-not-verified" || calls.Load() != 3 {
+		t.Fatalf("%s (calls=%d)", f.h.out, calls.Load())
 	}
 	f.untouched(t)
 }
 
-func TestDiagnosticCancellationAndObservedRouteChanges(t *testing.T) {
-	for _, changeRoute := range []bool{false, true} {
-		h := newHarness(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		h.env.Context = ctx
-		site, roots := diagnosticSite(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if changeRoute {
-				h.api.lock.Lock()
-				h.api.mode = "direct"
-				h.api.lock.Unlock()
-			} else {
-				cancel()
-			}
-			<-r.Context().Done()
-		}))
-		h.env.DiagnosticRoots = roots
-		tunnelProxy(t, h, site)
-		u, _ := url.Parse(site.URL)
-		code := Run(h.env, []string{"check", "https://fixture.test:" + u.Port(), "--json"})
-		report := reportFrom(t, h)
-		if changeRoute && (code != 1 || report.ContextValid || report.Issue != "runtime-changed") {
-			t.Fatalf("%d: %+v", code, report)
-		}
-		if !changeRoute && (code != 130 || !report.Interrupted) {
-			t.Fatalf("%d: %+v", code, report)
-		}
-	}
-}
-
-func TestTargetOperationsAreOfflinePrivateAndRoundTrip(t *testing.T) {
+func TestDiagnosticCancellation(t *testing.T) {
 	h := newHarness(t)
-	h.env.TunCapture = func() tun.CaptureState { t.Fatal("list operation inspected capture"); return tun.CaptureState{} }
-	if code := Run(h.env, []string{"check", "targets", "list"}); code != 0 {
-		t.Fatal(code)
-	}
-	if _, err := os.Stat(targetPath(h.layout)); !os.IsNotExist(err) {
-		t.Fatal("read-only default wrote a file")
-	}
-	h.out.Reset()
-	if code := Run(h.env, []string{"check", "targets", "add", "https://fixture.test/private?secret=fixture"}); code != 0 {
-		t.Fatal(code)
-	}
-	info, _ := os.Stat(targetPath(h.layout))
-	if info.Mode().Perm() != 0o600 {
-		t.Fatal(info.Mode())
-	}
-	h.out.Reset()
-	Run(h.env, []string{"check", "targets", "export"})
-	list, err := diagnostic.DecodeList(strings.NewReader(h.out.String()))
-	defaults, _ := diagnostic.Preset("default")
-	if err != nil || len(list.Targets) != len(defaults.Targets)+1 {
-		t.Fatal(err, h.out)
-	}
-	if list.Targets[len(defaults.Targets)].URL != "https://fixture.test/private?secret=fixture" {
-		t.Fatal("export lost URL semantics")
-	}
-	before, _ := os.ReadFile(targetPath(h.layout))
-	bad := targetPath(h.layout) + ".bad"
-	os.WriteFile(bad, []byte(`{"schema_version":1,"targets":[{"id":"bad","url":"file:///secret"}]}`), 0o600)
-	if code := Run(h.env, []string{"check", "targets", "import", bad}); code != 2 {
-		t.Fatal(code)
-	}
-	after, _ := os.ReadFile(targetPath(h.layout))
-	if string(before) != string(after) {
-		t.Fatal("failed import changed the list")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.env.Context = ctx
+	site, roots := diagnosticSite(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	}))
+	h.env.DiagnosticRoots = roots
+	tunnelProxy(t, h, site)
+	u, _ := url.Parse(site.URL)
+	code := Run(h.env, []string{"check", "https://fixture.test:" + u.Port(), "--json"})
+	report := reportFrom(t, h)
+	if code != 130 || !report.Interrupted {
+		t.Fatalf("%d: %+v", code, report)
 	}
 }
 
@@ -445,7 +335,7 @@ func TestDiagnosticChineseOutput(t *testing.T) {
 	if code := Run(h.env, []string{"ip"}); code != 0 {
 		t.Fatal(code, h.errOut)
 	}
-	if !strings.Contains(h.out.String(), "首响应") || !strings.Contains(h.out.String(), "未验证") || !strings.Contains(h.out.String(), "╭") {
+	if !strings.Contains(h.out.String(), "首响应") || !strings.Contains(h.out.String(), "203.0.113.7") || !strings.Contains(h.out.String(), "╭") {
 		t.Fatal(h.out)
 	}
 	var tableLines []string

@@ -3,20 +3,13 @@ package shell
 import (
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"strings"
 )
 
-// ProxyState supplies existing configuration, not an exported ownership marker.
-// Capture paths are empty on platforms without Linux TUN.
+// ProxyState supplies known proxy values and the optional Linux TUN active marker path.
 type ProxyState struct {
-	Known      map[string]string
-	ControlDir string
-	Active     string
-	ConfigDir  string
-	// BlockedRecord retains a native startup refusal until root metadata changes.
-	// This covers inconsistent service state that a process-free hook cannot query.
-	BlockedRecord string
+	Known  map[string]string
+	Active string
 }
 
 // Values returns the exact name/value pairs sbc issues for Mixed mode.
@@ -76,7 +69,7 @@ func proxyNames() []string {
 
 func proxyHelpers(shellName string, state ProxyState) string {
 	var code strings.Builder
-	names := []string{"_sbc_matched", "_sbc_record", "_sbc_extra", "_sbc_id", "_sbc_tail", "_sbc_date", "_sbc_committed", "_sbc_main", "_sbc_fraction", "_sbc_year", "_sbc_month", "_sbc_day", "_sbc_hour", "_sbc_minute", "_sbc_second", "_sbc_days", "_sbc_zone", "_sbc_zone_hour", "_sbc_zone_minute"}
+	names := []string{"_sbc_matched"}
 	for _, name := range proxyNames() {
 		names = append(names, "_sbc_seen_"+name, "_sbc_before_"+name)
 	}
@@ -87,93 +80,13 @@ func proxyHelpers(shellName string, state ProxyState) string {
 		code.WriteString("typeset -g +x ")
 	}
 	code.WriteString(strings.Join(names, " ") + "\n}\n_sbc_capture_off() {\n")
-	if state.ControlDir == "" {
+	if state.Active == "" {
 		code.WriteString("    return 0\n")
 	} else {
-		// Accept only the canonical journal written by the root helper. Unknown
-		// formats fail closed. read, case and parameter expansion are builtins.
-		for _, dir := range []string{filepath.Dir(state.ControlDir), state.ControlDir, filepath.Dir(state.Active)} {
-			q := Quote(dir)
-			fmt.Fprintf(&code, "    if [ -e %s ] || [ -L %s ]; then\n        [ -d %s ] && [ -r %s ] && [ -x %s ] || return 1\n    fi\n", q, q, q, q, q)
-		}
-		for _, path := range []string{filepath.Join(state.ControlDir, "blocked"), state.Active} {
-			q := Quote(path)
-			fmt.Fprintf(&code, "    if [ -e %s ] || [ -L %s ]; then return 1; fi\n", q, q)
-		}
-		journal := Quote(filepath.Join(state.ControlDir, "transaction.json"))
-		fmt.Fprintf(&code, "    if [ -e %s ] || [ -L %s ]; then\n        [ -f %s ] && [ -r %s ] || return 1\n", journal, journal, journal, journal)
-		code.WriteString(`        { IFS= read -r _sbc_record && ! IFS= read -r _sbc_extra && [ -z "$_sbc_extra" ]; } < ` + journal + ` || return 1
-`)
-		if state.BlockedRecord != "" {
-			fmt.Fprintf(&code, "        [ \"$_sbc_record\" != %s ] || return 1\n", Quote(state.BlockedRecord))
-		}
-		code.WriteString(`        _sbc_id=${_sbc_record#'{"id":"'}
-        [ "$_sbc_id" != "$_sbc_record" ] || return 1
-        _sbc_tail=${_sbc_id#*'","phase":"off","deadline":"'}
-        [ "$_sbc_tail" != "$_sbc_id" ] || return 1
-        _sbc_id=${_sbc_id%%'","phase":'*}
-        case "$_sbc_id" in *[!0123456789abcdef]*) return 1 ;; esac
-        [ -z "$_sbc_id" ] || [ "${#_sbc_id}" = 32 ] || return 1
-        _sbc_committed=
-        case "$_sbc_tail" in
-        *'","committed":true}')
-            _sbc_date=${_sbc_tail%'","committed":true}'}
-            _sbc_committed=',"committed":true' ;;
-        *'"}') _sbc_date=${_sbc_tail%'"}'} ;;
-        *) return 1 ;;
-        esac
-        [ "$_sbc_record" = '{"id":"'"$_sbc_id"'","phase":"off","deadline":"'"$_sbc_date"'"'"$_sbc_committed"'}' ] || return 1
-        _sbc_valid_deadline
-        return $?
-    fi
-`)
-		q := Quote(state.ConfigDir)
+		q := Quote(state.Active)
 		fmt.Fprintf(&code, "    [ ! -e %s ] && [ ! -L %s ]\n", q, q)
 	}
-	code.WriteString(`}
-_sbc_valid_deadline() {
-    # Root writes RFC3339Nano in its process time zone. Validate offsets too.
-    case "$_sbc_date" in
-    *Z) _sbc_main=${_sbc_date%Z} ;;
-    *[+-][0-9][0-9]:[0-9][0-9])
-        _sbc_main=${_sbc_date%??????}
-        _sbc_zone=${_sbc_date#"$_sbc_main"}
-        _sbc_zone_hour=${_sbc_zone#?}
-        _sbc_zone_minute=${_sbc_zone_hour#??:}
-        _sbc_zone_hour=${_sbc_zone_hour%:??}
-        [ "$((10#$_sbc_zone_hour))" -le 23 ] && [ "$((10#$_sbc_zone_minute))" -le 59 ] || return 1 ;;
-    *) return 1 ;;
-    esac
-    case "$_sbc_main" in
-    *.*)
-        _sbc_fraction=${_sbc_main#*.}
-        _sbc_main=${_sbc_main%%.*}
-        case "$_sbc_fraction" in ''|*[!0123456789]*|*0) return 1 ;; esac
-        [ "${#_sbc_fraction}" -le 9 ] || return 1 ;;
-    esac
-    case "$_sbc_main" in
-    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
-    *) return 1 ;;
-    esac
-    IFS='-T:' read -r _sbc_year _sbc_month _sbc_day _sbc_hour _sbc_minute _sbc_second <<_SBC_DATE
-$_sbc_main
-_SBC_DATE
-    case "$_sbc_month" in
-    01|03|05|07|08|10|12) _sbc_days=31 ;;
-    04|06|09|11) _sbc_days=30 ;;
-    02)
-        _sbc_days=28
-        if [ "$((10#$_sbc_year % 400))" -eq 0 ] ||
-           { [ "$((10#$_sbc_year % 4))" -eq 0 ] && [ "$((10#$_sbc_year % 100))" -ne 0 ]; }; then
-            _sbc_days=29
-        fi ;;
-    *) return 1 ;;
-    esac
-    [ "$((10#$_sbc_day))" -ge 1 ] && [ "$((10#$_sbc_day))" -le "$_sbc_days" ] &&
-    [ "$((10#$_sbc_hour))" -le 23 ] && [ "$((10#$_sbc_minute))" -le 59 ] && [ "$((10#$_sbc_second))" -le 59 ]
-}
-_sbc_before_proxy() {
-`)
+	code.WriteString("}\n_sbc_before_proxy() {\n")
 	for _, name := range proxyNames() {
 		fmt.Fprintf(&code, "    _sbc_before_%s=${%s-}\n", name, name)
 	}
@@ -183,8 +96,6 @@ _sbc_before_proxy() {
 	}
 	code.WriteString("\n}\n_sbc_remember_proxy() {\n")
 	for _, name := range proxyNames() {
-		// A successful but empty/partial file does not prove ownership of
-		// unchanged foreign values. Retain earlier successful evidence.
 		fmt.Fprintf(&code, "    if [ \"${%s-}\" != \"${_sbc_before_%s-}\" ] || { [ \"${_sbc_seen_%s+x}\" = x ] && [ \"${%s-}\" = \"$_sbc_seen_%s\" ]; }; then _sbc_seen_%s=${%s-}; fi\n", name, name, name, name, name, name, name)
 	}
 	code.WriteString("}\n_sbc_clear_proxy() {\n    _sbc_matched=\n")

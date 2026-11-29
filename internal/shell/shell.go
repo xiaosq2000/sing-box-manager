@@ -65,7 +65,7 @@ esac
 	notice := Quote(i18n.T("sbc: a newer version is available; run 'sbc upgrade'"))
 	unexportFunctions := ""
 	if shellName == "bash" {
-		unexportFunctions = "export -n -f _sbc_apply _sbc_apply_local _sbc_private _sbc_capture_off _sbc_valid_deadline _sbc_before_proxy _sbc_forget_proxy _sbc_remember_proxy _sbc_clear_proxy\n"
+		unexportFunctions = "export -n -f _sbc_apply _sbc_apply_local _sbc_private _sbc_capture_off _sbc_before_proxy _sbc_forget_proxy _sbc_remember_proxy _sbc_clear_proxy\n"
 	}
 	return `# sbc shell integration, printed by 'sbc init ` + shellName + `'.
 case $- in

@@ -30,7 +30,6 @@ func Run(env Env, args []string) (code int) {
 	}()
 	exit := 0
 	root := newCommand(env, &exit)
-	args = normalizeArgs(root, args)
 	if len(args) > 0 && (args[0] == cobra.ShellCompRequestCmd || args[0] == cobra.ShellCompNoDescRequestCmd) {
 		// Cobra's informational stderr can become a terminating native-command
 		// error in PowerShell 5.1 when ErrorActionPreference is Stop.
@@ -93,7 +92,7 @@ func newCommand(env Env, exit *int) *cobra.Command {
 	var options installOptions
 	var auth string
 	installer := add("install", i18n.T("Install from a subscription link read from standard input"), "setup", argumentRange(0, 0), func(_ []string) int {
-		return withRecovery(env, func(env Env) int { return runInstall(env, options) })
+		return withOperation(env, func(env Env) int { return runInstall(env, options) })
 	})
 	installer.Flags().StringVar(&options.shell, "shell", "", i18n.T("Shell integration: bash or zsh"))
 	installer.Flags().BoolVar(&options.noRC, "no-rc", false, i18n.T("Do not edit shell rc files"))
@@ -134,16 +133,16 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		if len(args) == 0 {
 			return runLink(env, args)
 		}
-		return withRecovery(env, func(env Env) int { return runLink(env, args) })
+		return withOperation(env, func(env Env) int { return runLink(env, args) })
 	})
 	link.ValidArgsFunction = fixedChoices("set")
 	upgrade := add("upgrade", i18n.T("Install newer binaries from the signed release"), "setup", argumentRange(0, 0), func([]string) int { return runMaintenance(env, "upgrade", false) })
 	maintenanceCommands(upgrade, env, exit, "upgrade")
 	var yes bool
-	uninstall := add("uninstall", i18n.T("Stop the service and remove sbc's files"), "setup", argumentRange(0, 0), func([]string) int { return withOperation(env, func(env Env) int { return runUninstall(env, yes) }) })
+	uninstall := add("uninstall", i18n.T("Stop the service and remove sbc's files"), "setup", argumentRange(0, 0), func([]string) int { return runUninstall(env, yes) })
 	uninstall.Flags().BoolVar(&yes, "yes", false, i18n.T("Proceed without confirmation"))
 
-	add("on", i18n.T("Enable the shell proxy and any opted-in desktop proxy"), "shell", argumentRange(0, 0), func([]string) int { return withRecovery(env, func(env Env) int { return runOn(env) }) })
+	add("on", i18n.T("Enable the shell proxy and any opted-in desktop proxy"), "shell", argumentRange(0, 0), func([]string) int { return withOperation(env, func(env Env) int { return runOn(env) }) })
 	add("off", i18n.T("Disable the shell and opted-in desktop proxies. Keep sing-box running"), "shell", argumentRange(0, 0), func([]string) int { return withOperation(env, func(env Env) int { return runOff(env) }) })
 	for _, entry := range []struct {
 		use, description, group string
@@ -155,9 +154,6 @@ func newCommand(env Env, exit *int) *cobra.Command {
 	} {
 		cmd := add(entry.use, entry.description, entry.group, choiceArgs(entry.minimum, "on", "off"), func(args []string) int {
 			if entry.use == "desktop [on|off]" && len(args) != 0 {
-				if args[0] == "on" {
-					return withRecovery(env, func(env Env) int { return entry.run(env, args) })
-				}
 				return withOperation(env, func(env Env) int { return entry.run(env, args) })
 			}
 			return entry.run(env, args)
@@ -170,10 +166,7 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		if len(args) != 0 {
 			action = args[0]
 		}
-		if action == "on" {
-			return withRecovery(env, func(env Env) int { return runDocker(env, action, dockerYes) })
-		}
-		if action == "off" {
+		if action == "on" || action == "off" {
 			return withOperation(env, func(env Env) int { return runDocker(env, action, dockerYes) })
 		}
 		return runDocker(env, action, dockerYes)
@@ -183,20 +176,19 @@ func newCommand(env Env, exit *int) *cobra.Command {
 
 	tunCmd := add("tun on|off", i18n.T("Enable or disable the root-owned Linux TUN service"), "proxy", choiceArgs(1, "on", "off"), func(args []string) int {
 		if args[0] == "on" {
-			return withRecovery(env, func(env Env) int { return runTunOn(env) })
+			return withOperation(env, func(env Env) int { return runTunOn(env) })
 		}
 		return withOperation(env, func(env Env) int { return runTunOff(env) })
 	})
 	tunCmd.ValidArgsFunction = fixedChoices("on", "off")
 
-	var tunConfig, tunBinDir, tunRules, tunOwnerUser, tunTransaction string
+	var tunConfig, tunBinDir, tunRules, tunOwnerUser string
 	var tunSelection tun.Selection
 	var tunOwnerUID int
 	tunApply := add("_tun-apply", "", "proxy", argumentRange(0, 0), func([]string) int {
-		return runTunApply(env, tunConfig, tunBinDir, tunRules, tunOwnerUID, tunOwnerUser, tunTransaction, tunSelection)
+		return runTunApply(env, tunConfig, tunBinDir, tunRules, tunOwnerUID, tunOwnerUser, tunSelection)
 	})
 	tunApply.Hidden = true
-	tunApply.Flags().StringVar(&tunTransaction, "transaction", "", "")
 	tunApply.Flags().StringVar(&tunConfig, "config", "", "")
 	tunApply.Flags().StringVar(&tunBinDir, "bin-dir", "", "")
 	tunApply.Flags().StringVar(&tunRules, "rules", "", "")
@@ -208,7 +200,7 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		if err := argumentRange(0, 0)(cmd, args); err != nil {
 			return err
 		}
-		if tunConfig == "" || tunBinDir == "" || tunRules == "" || tunOwnerUID <= 0 || tunOwnerUser == "" || tunTransaction == "" {
+		if tunConfig == "" || tunBinDir == "" || tunRules == "" || tunOwnerUID <= 0 || tunOwnerUser == "" {
 			return i18n.New("_tun-apply: missing staging arguments")
 		}
 		return nil
@@ -217,31 +209,6 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		return runTunOffRoot(env)
 	})
 	tunOffRoot.Hidden = true
-	checkTunStart := add("_tun-check-start", "", "proxy", argumentRange(0, 0), func([]string) int {
-		if err := tun.AllowStart(tun.StopOptions{Paths: tun.DefaultPaths()}); err != nil {
-			return fail(env, err)
-		}
-		return 0
-	})
-	checkTunStart.Hidden = true
-	for _, action := range []string{"commit", "recover"} {
-		var id string
-		cmd := add("_tun-"+action, "", "proxy", argumentRange(0, 0), func([]string) int {
-			opts := tun.StopOptions{Paths: tun.DefaultPaths()}
-			var err error
-			if action == "commit" {
-				err = tun.Commit(opts, id)
-			} else {
-				err = tun.Recover(opts, id)
-			}
-			if err != nil {
-				return fail(env, err)
-			}
-			return 0
-		})
-		cmd.Hidden = true
-		cmd.Flags().StringVar(&id, "transaction", "", "")
-	}
 
 	add("status", i18n.T("Show service, proxy, route, protocol, shells, and traffic"), "proxy", argumentRange(0, 0), func([]string) int { return runStatus(env) })
 	diagnosticCommands(root, env, exit)
@@ -276,12 +243,10 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		if len(args) == 0 {
 			return runPort(env, args)
 		}
-		return withRecovery(env, func(env Env) int { return runPort(env, args) })
+		return withOperation(env, func(env Env) int { return runPort(env, args) })
 	})
 	refresh := add("refresh", i18n.T("Refresh the subscription config now"), "proxy", argumentRange(0, 0), func([]string) int { return runMaintenance(env, "refresh", false) })
 	maintenanceCommands(refresh, env, exit, "refresh")
-	legacy := add("update", "", "proxy", argumentRange(0, 0), func([]string) int { return runLegacyUpdate(env) })
-	legacy.Hidden = true
 	worker := add("_maintenance refresh|upgrade", "", "proxy", choiceArgs(1, "refresh", "upgrade"), func(args []string) int { return runMaintenance(env, args[0], true) })
 	worker.Hidden = true
 	for _, action := range []string{"start", "stop", "restart"} {
@@ -289,10 +254,7 @@ func newCommand(env Env, exit *int) *cobra.Command {
 			"start": i18n.T("Start the sing-box service"), "stop": i18n.T("Stop the sing-box service"), "restart": i18n.T("Restart the sing-box service"),
 		}[action]
 		add(action, description, "proxy", argumentRange(0, 0), func([]string) int {
-			if action == "stop" {
-				return withOperation(env, func(env Env) int { return runService(env, action) })
-			}
-			return withRecovery(env, func(env Env) int { return runService(env, action) })
+			return withOperation(env, func(env Env) int { return runService(env, action) })
 		})
 	}
 	add("run", i18n.T("Run sing-box in the foreground without a service manager"), "proxy", argumentRange(0, 0), func([]string) int { return runSingBox(env) })
@@ -359,33 +321,6 @@ func choiceArgs(minimum int, choices ...string) cobra.PositionalArgs {
 		}
 		return nil
 	}
-}
-
-// normalizeArgs preserves install's standard-library flag spelling.
-// Parsing itself belongs to Cobra.
-func normalizeArgs(root *cobra.Command, args []string) []string {
-	result := append([]string{}, args...)
-	if len(result) == 0 {
-		return result
-	}
-	cmd, _, _ := root.Find(result[:1])
-	for index := 1; index < len(result) && result[index] != "--"; index++ {
-		arg := result[index]
-		if cmd.Name() == "install" && strings.HasPrefix(arg, "-") {
-			name, _, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-			flag := cmd.Flags().Lookup(name)
-			if flag != nil {
-				if !strings.HasPrefix(arg, "--") && len(name) > 1 {
-					result[index] = "-" + arg
-				}
-				// A string value can itself start with a dash. Do not rewrite it.
-				if !hasValue && flag.NoOptDefVal == "" {
-					index++
-				}
-			}
-		}
-	}
-	return result
 }
 
 func localizeFlagError(cmd *cobra.Command, err error) error {

@@ -80,17 +80,17 @@ func TestOperationLockAcrossProcesses(t *testing.T) {
 	if out, err := child.CombinedOutput(); err != nil {
 		t.Fatalf("child: %v %s", err, out)
 	}
-	// Uninstallation can remove the config tree without unlinking the guard.
-	os.RemoveAll(l.Config)
-	if other, err := Lock(l); !errors.Is(err, ErrBusy) {
-		if other != nil {
-			other()
-		}
-		t.Fatalf("lock lost after config removal: %v", err)
-	}
 	unlock()
 	unlock, err = Lock(l)
 	if err != nil {
 		t.Fatal(err)
+	}
+	unlock()
+	unlock = nil
+	if err := os.RemoveAll(l.Config); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(l.Config, ".lock")); !os.IsNotExist(err) {
+		t.Fatal("lock stayed after config removal")
 	}
 }

@@ -23,7 +23,7 @@ func TestMaintenanceSelectionUsesFreshDefaultsBeforeStartup(t *testing.T) {
 	if err = os.WriteFile(file, patched, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err = checkSelection(file, selection, id); err != nil {
+	if err = checkSelection(file, selection); err != nil {
 		t.Fatal(err)
 	}
 	var root struct {
@@ -55,11 +55,11 @@ func TestMaintenanceSelectionUsesFreshDefaultsBeforeStartup(t *testing.T) {
 			t.Fatal("invalid selection passed preparation")
 		}
 	}
-	for _, bad := range []string{strings.Replace(string(patched), "sbc-tun-"+id, "stale", 1), strings.Replace(string(patched), `"default": "naive"`, `"default": "trojan"`, 1)} {
+	for _, bad := range []string{strings.Replace(string(patched), "sbc-tun-"+id, "", 1), strings.Replace(string(patched), `"default": "naive"`, `"default": "trojan"`, 1)} {
 		if err = os.WriteFile(file, []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err = checkSelection(file, selection, id); err == nil {
+		if err = checkSelection(file, selection); err == nil {
 			t.Fatal("stale startup state passed root validation")
 		}
 	}

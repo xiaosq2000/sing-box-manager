@@ -3,32 +3,20 @@ package diagnostic
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/netip"
 	"net/url"
-	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 )
 
 const MaxTargets = 24
-const MaxListBytes = 64 << 10
-
-var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
 type Target struct {
 	ID       string `json:"id"`
 	URL      string `json:"url"`
 	Category string `json:"category,omitempty"`
-}
-
-type TargetList struct {
-	SchemaVersion int      `json:"schema_version"`
-	Targets       []Target `json:"targets"`
 }
 
 var presets = map[string][]Target{
@@ -60,20 +48,25 @@ var presets = map[string][]Target{
 	},
 }
 
-func Preset(name string) (TargetList, error) {
-	if name == "default" {
-		targets := append([]Target{}, presets["china"]...)
-		return TargetList{1, append(targets, presets["global"]...)}, nil
+// Preset returns a copy of a built-in website group: default, china, global, ai, or all.
+func Preset(name string) ([]Target, error) {
+	switch name {
+	case "default":
+		out := append([]Target{}, presets["china"]...)
+		return append(out, presets["global"]...), nil
+	case "all":
+		out := append([]Target{}, presets["china"]...)
+		out = append(out, presets["global"]...)
+		return append(out, presets["ai"]...), nil
 	}
 	targets, ok := presets[name]
 	if !ok {
-		return TargetList{}, errors.New("unknown-preset")
+		return nil, errors.New("unknown-preset")
 	}
-	return TargetList{1, append([]Target{}, targets...)}, nil
+	return append([]Target{}, targets...), nil
 }
 
-// TargetCategory recognizes exact built-in URLs in lists without category metadata.
-// A category describes a website group, not its observed traffic path.
+// TargetCategory classifies exact built-in URLs or returns "custom".
 func TargetCategory(target Target) string {
 	if target.Category != "" {
 		return target.Category
@@ -88,17 +81,7 @@ func TargetCategory(target Target) string {
 	return "custom"
 }
 
-func validCategory(category string) bool {
-	switch category {
-	case "", "china", "global", "ai", "custom":
-		return true
-	default:
-		return false
-	}
-}
-
-// ParseTarget validates syntax without local DNS resolution. Literal-local
-// refusal does not imply protection against all DNS-based private destinations.
+// ParseTarget validates syntax without local DNS resolution.
 func ParseTarget(value string) (Target, error) {
 	bad := func() (Target, error) { return Target{}, errors.New("invalid-target") }
 	if len(value) > 4096 || strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
@@ -128,39 +111,7 @@ func ParseTarget(value string) (Target, error) {
 	return Target{ID: "url-" + hex.EncodeToString(sum[:6]), URL: value}, nil
 }
 
-func ReadList(path string, missingDefault bool) (TargetList, error) {
-	data, err := ReadRegular(path, MaxListBytes)
-	if os.IsNotExist(err) && missingDefault {
-		return Preset("default")
-	}
-	if err != nil {
-		return TargetList{}, errors.New("list-read")
-	}
-	return DecodeList(strings.NewReader(string(data)))
-}
-
-func DecodeList(reader io.Reader) (TargetList, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, MaxListBytes+1))
-	if err != nil || len(data) > MaxListBytes {
-		return TargetList{}, errors.New("invalid-list")
-	}
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.DisallowUnknownFields()
-	var list TargetList
-	if decoder.Decode(&list) != nil || decoder.Decode(new(any)) != io.EOF || list.SchemaVersion != 1 || list.Targets == nil || len(list.Targets) > MaxTargets {
-		return TargetList{}, errors.New("invalid-list")
-	}
-	ids, urls := map[string]bool{}, map[string]bool{}
-	for _, target := range list.Targets {
-		if _, err := ParseTarget(target.URL); err != nil || !idPattern.MatchString(target.ID) || !validCategory(target.Category) || ids[target.ID] || urls[target.URL] {
-			return TargetList{}, errors.New("invalid-list")
-		}
-		ids[target.ID], urls[target.URL] = true, true
-	}
-	return list, nil
-}
-
-// Host is intentionally lossy. Neither URL paths nor query values reach reports.
+// Host returns the sanitized hostname for display in reports.
 func Host(page string) string {
 	u, err := url.Parse(page)
 	if err != nil {

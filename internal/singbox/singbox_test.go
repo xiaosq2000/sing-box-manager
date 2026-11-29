@@ -105,24 +105,3 @@ func TestSingBoxAcceptsAPatchedConfigAndRejectsABrokenOne(t *testing.T) {
 		t.Fatal("accepted broken config")
 	}
 }
-
-func TestPatchRemovesRetiredDiagnosticOverridesWithoutChangingProtocols(t *testing.T) {
-	config := `{"inbounds":[{"type":"mixed","tag":"mixed"},{"type":"mixed","tag":"speed-test","listen_port":3080}],"outbounds":[{"type":"selector","tag":"proxy","outbounds":["snell"]},{"type":"selector","tag":"speed-test","outbounds":["snell"]}],"route":{"rules":[{"inbound":["speed-test"],"outbound":"speed-test"},{"clash_mode":"global","outbound":"proxy"}]},"experimental":{"clash_api":{}}}`
-	if !HasDiagnosticOverride([]byte(config)) {
-		t.Fatal("retired config not recognized")
-	}
-	patched, err := Patch([]byte(config), Local{ListenPort: 2080, APIPort: 9091, APISecret: "s3cret"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if HasDiagnosticOverride(patched) || strings.Contains(string(patched), "speed-test") || !strings.Contains(string(patched), "snell") {
-		t.Fatal(string(patched))
-	}
-	if HasDiagnosticOverride([]byte("invalid")) {
-		t.Fatal("invalid JSON claimed an override")
-	}
-	second, err := Patch(patched, Local{ListenPort: 2080, APIPort: 9091, APISecret: "s3cret"})
-	if err != nil || string(second) != string(patched) {
-		t.Fatal("patch not idempotent")
-	}
-}

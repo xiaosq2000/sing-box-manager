@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -15,10 +18,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xiaosq2000/sing-box-manager/internal/api"
 	"github.com/xiaosq2000/sing-box-manager/internal/diagnostic"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
-	"github.com/xiaosq2000/sing-box-manager/internal/probe"
+	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tui"
+	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
 
 type diagnosticOptions struct {
@@ -28,16 +33,16 @@ type diagnosticOptions struct {
 }
 
 type diagnosticObservation struct {
-	ID           string              `json:"id"`
-	Host         string              `json:"host"`
-	Category     string              `json:"category,omitempty"`
-	Source       string              `json:"source,omitempty"`
-	Family       int                 `json:"family,omitempty"`
-	Policy       string              `json:"policy,omitempty"`
-	IP           string              `json:"ip,omitempty"`
-	IPValidation string              `json:"ip_validation,omitempty"`
-	Details      *probe.IPDetails    `json:"details,omitempty"`
-	Samples      []diagnostic.Sample `json:"samples"`
+	ID           string                `json:"id"`
+	Host         string                `json:"host"`
+	Category     string                `json:"category,omitempty"`
+	Source       string                `json:"source,omitempty"`
+	Family       int                   `json:"family,omitempty"`
+	Policy       string                `json:"policy,omitempty"`
+	IP           string                `json:"ip,omitempty"`
+	IPValidation string                `json:"ip_validation,omitempty"`
+	Details      *diagnostic.IPDetails `json:"details,omitempty"`
+	Samples      []diagnostic.Sample   `json:"samples"`
 }
 
 type diagnosticReport struct {
@@ -52,6 +57,56 @@ type diagnosticReport struct {
 	Observations  []diagnosticObservation `json:"observations"`
 	Warnings      []string                `json:"warnings"`
 	Issue         string                  `json:"issue,omitempty"`
+}
+
+type diagnosticRuntime struct {
+	mode, route, protocol, policy string
+	requester                     diagnostic.Requester
+}
+
+func openDiagnostic(ctx context.Context, env Env) (*diagnosticRuntime, error) {
+	layout, err := env.Layout()
+	if err != nil {
+		return nil, errors.New("unavailable-runtime")
+	}
+	r := &diagnosticRuntime{}
+	r.requester.Roots = env.DiagnosticRoots
+	if r.requester.Roots == nil {
+		r.requester.Roots, err = x509.SystemCertPool()
+		if err != nil {
+			return nil, errors.New("unavailable-runtime")
+		}
+	}
+	var client *api.Client
+	if !tunActive(env) {
+		data, err := os.ReadFile(layout.ConfigFile())
+		if err != nil {
+			return nil, errors.New("unavailable-runtime")
+		}
+		local, err := singbox.ReadLocal(data)
+		if err != nil || local.ListenPort < 1 || local.ListenPort > 65535 || local.APIPort < 1 || local.APIPort > 65535 || local.APISecret == "" {
+			return nil, errors.New("unavailable-runtime")
+		}
+		client, r.mode = api.New(local.APIPort, local.APISecret), "mixed"
+		r.requester.Proxy = &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(local.ListenPort))}
+		if local.Username != "" {
+			r.requester.Proxy.User = url.UserPassword(local.Username, local.Password)
+		}
+	} else {
+		state, err := tun.ReadState(layout)
+		if err != nil || state.APIPort < 1 || state.APIPort > 65535 || state.APISecret == "" || state.Interface != tun.InterfaceName {
+			return nil, errors.New("unsafe-runtime")
+		}
+		client, r.mode, r.policy = api.New(state.APIPort, state.APISecret), "tun", state.IPv6Policy
+	}
+	probeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+	snapshot, err := client.RuntimeContext(probeCtx)
+	stop()
+	if err != nil {
+		return nil, errors.New("unavailable-runtime")
+	}
+	r.route, r.protocol = snapshot.Route, snapshot.Protocol
+	return r, nil
 }
 
 func runDiagnostic(env Env, command string, targets []diagnostic.Target, options diagnosticOptions) int {
@@ -94,6 +149,7 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 		}
 		return renderDiagnostic(env, report, options.json, 1)
 	}
+	report.ContextValid = true
 	report.Mode, report.Route, report.Protocol = &runtime.mode, &runtime.route, &runtime.protocol
 	var entries []diagnostic.Target
 	if command == "ip" {
@@ -104,7 +160,6 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 	} else if command == "speed.download" {
 		page, parseErr := url.Parse(env.Sites.Download)
 		if parseErr != nil {
-			runtime.observer.Stop()
 			report.Issue = "invalid-target"
 			return renderDiagnostic(env, report, options.json, 2)
 		}
@@ -116,10 +171,6 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 	} else {
 		entries = targets
 	}
-	if command == "check" && options.preset == "ai" {
-		report.Warnings = append(report.Warnings, "direct-exposure")
-	}
-	// The same notice applies to arbitrary explicit URLs, not only known AI names.
 	if command == "check" {
 		report.Warnings = append(report.Warnings, "active-rules")
 	}
@@ -148,27 +199,10 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 			}
 		}
 		for range samples {
-			row.Samples = append(row.Samples, diagnostic.Sample{Transport: "not-tested", HTTPOutcome: "not-tested", Issue: "not-started", Capture: diagnostic.Evidence{Path: "unknown"}, Socket: -1})
+			row.Samples = append(row.Samples, diagnostic.Sample{Transport: "not-tested", HTTPOutcome: "not-tested", Issue: "not-started"})
 		}
 		report.Observations = append(report.Observations, row)
 	}
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if !runtime.check(ctx) {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
 	var progressMu sync.Mutex
 	var liveProg *tui.Program
 	var liveDone chan struct{}
@@ -222,8 +256,7 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 					continue
 				}
 				for attempt := range samples {
-					if !runtime.check(ctx) {
-						cancel()
+					if ctx.Err() != nil {
 						break
 					}
 					limit := int64(8 << 10)
@@ -238,10 +271,6 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 					row.Samples[attempt] = sample
 					progressMu.Unlock()
 					sendProgress()
-					if !runtime.check(ctx) {
-						cancel()
-						break
-					}
 				}
 			}
 		}()
@@ -251,8 +280,6 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 	}
 	close(jobs)
 	workers.Wait()
-	// Parse every completed source independently of cancellation or optional lookups.
-	// Raw response bodies do not enter JSON, so parsing cannot wait for detail I/O.
 	if command == "ip" {
 		for index := range report.Observations {
 			row := &report.Observations[index]
@@ -263,7 +290,7 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 			if sample.HTTPStatus == nil || *sample.HTTPStatus != 200 || sample.Issue != "" {
 				continue
 			}
-			row.IP, err = probe.ParseExitIP(sample.Body, row.Family)
+			row.IP, err = diagnostic.ParseExitIP(sample.Body, row.Family)
 			if err != nil {
 				row.IPValidation = "failed"
 				sample.Issue = "invalid-ip"
@@ -273,24 +300,16 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 		}
 		sendProgress()
 	}
-	// Optional lookups never prevent retaining an already observed address.
 	if command == "ip" && ctx.Err() == nil {
-		details := map[string]*probe.IPDetails{}
+		details := map[string]*diagnostic.IPDetails{}
 		for index := range report.Observations {
 			row := &report.Observations[index]
-			if row.Policy != "" {
-				continue
-			}
-			if row.IPValidation != "valid" {
+			if row.Policy != "" || row.IPValidation != "valid" {
 				continue
 			}
 			if found, ok := details[row.IP]; ok {
 				row.Details = found
 				continue
-			}
-			if !runtime.check(ctx) {
-				cancel()
-				break
 			}
 			page, joinErr := url.JoinPath(env.Sites.IPDetails, row.IP)
 			if joinErr != nil {
@@ -299,9 +318,9 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 				continue
 			}
 			lookup := runtime.requester.Fetch(ctx, page, 64<<10, false)
-			var value probe.IPDetails
+			var value diagnostic.IPDetails
 			if lookup.HTTPStatus != nil && *lookup.HTTPStatus == 200 && lookup.Issue == "" {
-				value, err = probe.ParseIPDetails(lookup.Body, row.IP)
+				value, err = diagnostic.ParseIPDetails(lookup.Body, row.IP)
 			} else {
 				err = fmt.Errorf("details-unavailable")
 			}
@@ -314,23 +333,14 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 			}
 		}
 	}
-	if ctx.Err() == nil && !runtime.check(ctx) {
-		cancel()
-	}
 	commandExpired := ctx.Err() == context.DeadlineExceeded
 	if parent.Err() != nil && interrupted.Load() == 0 {
 		interrupted.Store(130)
 	}
-	runtime.observer.Stop()
 	cancel()
-	<-watchDone
 	if liveProg != nil {
 		liveProg.Send(tui.LiveTableDoneMsg{})
 		<-liveDone
-	}
-	report.ContextValid = runtime.isValid()
-	if !report.ContextValid {
-		report.Issue = "runtime-changed"
 	}
 	if commandExpired {
 		report.Issue = "command-timeout"
@@ -343,8 +353,7 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 		}
 		for attempt := range row.Samples {
 			sample := &row.Samples[attempt]
-			sample.Capture = runtime.observer.Evidence(sample.Socket)
-			if !sample.Passed(runtime.mode == "tun", command == "speed.download") {
+			if !sample.Passed(command == "speed.download") {
 				code = 1
 			}
 		}
@@ -367,10 +376,10 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 }
 
 func diagnosticHeaders(command string) []string {
-	raw := strings.TrimSuffix(i18n.T("Target / source\tFirst response\tResponses\tHTTP\tCapture\tPath\tExit IP / rate\n"), "\n")
+	raw := strings.TrimSuffix(i18n.T("Target / source\tFirst response\tResponses\tHTTP\tExit IP / rate\n"), "\n")
 	headers := strings.Split(raw, "\t")
 	if command == "check" {
-		headers[6] = i18n.T("Category")
+		headers[4] = i18n.T("Category")
 	}
 	return headers
 }
@@ -394,11 +403,11 @@ func formatObservationRow(row diagnosticObservation) ([]string, bool) {
 		name = fmt.Sprintf("%s IPv%d", row.Source, row.Family)
 	}
 	if row.Policy != "" {
-		return []string{name, "-", "-", "-", i18n.T("policy-skipped, not verified"), "-", "-"}, false
+		return []string{name, "-", "-", "-", i18n.T("policy-skipped")}, false
 	}
 	var durations []float64
 	var statuses []string
-	verified, responses, path, pending := true, 0, "unknown", false
+	responses, pending := 0, false
 	for _, sample := range row.Samples {
 		if sample.Issue == "not-started" {
 			pending = true
@@ -410,10 +419,6 @@ func formatObservationRow(row diagnosticObservation) ([]string, bool) {
 			responses++
 			statuses = append(statuses, strconv.Itoa(*sample.HTTPStatus))
 		}
-		verified = verified && sample.Capture.Verified
-		if sample.Capture.Path != "unknown" {
-			path = sample.Capture.Path
-		}
 	}
 	latency := "-"
 	if len(durations) > 0 {
@@ -424,10 +429,6 @@ func formatObservationRow(row diagnosticObservation) ([]string, bool) {
 			median = (median + durations[middle-1]) / 2
 		}
 		latency = fmt.Sprintf("%.1f ms", median)
-	}
-	capture := i18n.T("unverified")
-	if verified {
-		capture = i18n.T("verified")
 	}
 	value := row.IP
 	if row.Category != "" {
@@ -448,8 +449,6 @@ func formatObservationRow(row diagnosticObservation) ([]string, bool) {
 		latency,
 		fmt.Sprintf("%d/%d", responses, len(row.Samples)),
 		httpText,
-		capture,
-		diagnostic.SafeText(path),
 		value,
 	}, pending
 }
@@ -517,9 +516,6 @@ func renderDiagnostic(env Env, report diagnosticReport, asJSON bool, code int) i
 			if sample.Issue != "" {
 				fmt.Fprintf(env.Stdout, "%s: %s\n", row.ID, diagnosticMessage(sample.Issue))
 			}
-			if report.Mode != nil && *report.Mode == "tun" && sample.HTTPStatus != nil && !sample.Capture.Verified {
-				fmt.Fprintf(env.Stdout, "%s: %s\n", row.ID, i18n.T("TUN scope is unverified. The HTTP observation does not prove that TUN captured this request."))
-			}
 		}
 	}
 	if report.Issue != "" {
@@ -548,12 +544,8 @@ func diagnosticMessage(code string) string {
 	switch code {
 	case "unsafe-runtime":
 		return i18n.T("TUN state is unsafe or unavailable for this owner. Run 'sbc tun off' locally to recover.")
-	case "missing-diagnostic-state":
-		return i18n.T("The active TUN has no generation-bound diagnostic metadata. Run 'sbc refresh' locally first.")
 	case "unavailable-runtime":
 		return i18n.T("The installed sbc runtime or its authenticated API is unavailable.")
-	case "runtime-changed":
-		return i18n.T("Runtime context changed or became unavailable. Results are not comparable. Run the check again.")
 	case "command-timeout", "timeout":
 		return i18n.T("The diagnostic time limit expired.")
 	case "dns":
@@ -576,7 +568,7 @@ func diagnosticMessage(code string) string {
 		return i18n.T("The download stopped receiving data.")
 	case "details-unavailable":
 		return i18n.T("IP details are unavailable. Observed IP addresses remain valid.")
-	case "active-rules", "direct-exposure":
+	case "active-rules":
 		return i18n.T("Checks follow active rules. Direct destinations can see this network's public IP. No account eligibility is tested.")
 	default:
 		return i18n.T("Invalid diagnostic target or configuration.")

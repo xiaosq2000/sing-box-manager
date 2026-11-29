@@ -91,9 +91,6 @@ type Installer struct {
 	Arch   string
 	Log    io.Writer
 	Auth   Auth
-	// BeforeRestore revokes startup permission and stops a failed candidate.
-	// An error must preserve recovery files without overwriting live files.
-	BeforeRestore func() error
 	// Shared reports whether other people use this machine. Nil means
 	// SharedHost.
 	Shared func() bool
@@ -457,6 +454,55 @@ func ReadLink(layout paths.Layout) (Link, error) {
 	return ParseLink(string(data))
 }
 
+// ApplyConfig checks patched config bytes with sing-box, writes config.json
+// atomically, and restarts sing-box if restart is non-nil. On restart or
+// readiness failure it restores previous bytes and restarts the old config.
+func ApplyConfig(layout paths.Layout, current, patched []byte, restart, ready func() error) error {
+	if err := os.MkdirAll(layout.Config, 0o700); err != nil {
+		return err
+	}
+	stagedFile, err := os.CreateTemp(layout.Config, ".config.json.new-*")
+	if err != nil {
+		return err
+	}
+	staged := stagedFile.Name()
+	_ = stagedFile.Close()
+	defer os.Remove(staged)
+	if err := paths.WriteFile(staged, patched, 0o600); err != nil {
+		return err
+	}
+	if err := singbox.Check(layout.SingBox(), layout.Data, staged); err != nil {
+		return err
+	}
+	if err := paths.WriteFile(layout.ConfigFile(), patched, 0o600); err != nil {
+		return err
+	}
+	if restart == nil {
+		return nil
+	}
+	if err := restart(); err == nil {
+		if ready == nil || ready() == nil {
+			return nil
+		}
+	}
+	if err := paths.WriteFile(layout.ConfigFile(), current, 0o600); err != nil {
+		return err
+	}
+	if err := restart(); err != nil {
+		return err
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
+	return ErrConfigRollback
+}
+
+// ErrConfigRollback signals that a new config failed startup and the previous
+// config was restored cleanly.
+var ErrConfigRollback = errors.New("config rollback")
+
 // Refresh fetches the subscription config and applies it when it changed.
 // A new config must pass `sing-box check`, and when sing-box does not come back
 // up with it, the previous config is restored. It reports whether the config
@@ -470,8 +516,6 @@ func (i *Installer) Refresh(link Link, restart func() error, ready func() error)
 	if err != nil {
 		return RefreshResult{}, err
 	}
-	// Retired diagnostic overrides leave only through complete candidate publication.
-	conditional := !singbox.HasDiagnosticOverride(current)
 	version, err := os.ReadFile(i.Layout.SingBoxVersion())
 	if err != nil {
 		return RefreshResult{}, i18n.New("the installed sing-box version is unknown; run 'sbc install'")
@@ -481,7 +525,7 @@ func (i *Installer) Refresh(link Link, restart func() error, ready func() error)
 	if err != nil {
 		return RefreshResult{}, link.redact(err)
 	}
-	if etag, err := os.ReadFile(i.Layout.ETag()); err == nil && conditional {
+	if etag, err := os.ReadFile(i.Layout.ETag()); err == nil {
 		request.Header.Set("If-None-Match", strings.TrimSpace(string(etag)))
 	}
 	response, err := i.Client.Do(request)
@@ -518,41 +562,13 @@ func (i *Installer) Refresh(link Link, restart func() error, ready func() error)
 	if bytes.Equal(patched, current) {
 		return RefreshResult{Envelope: &envelope}, paths.WriteFile(i.Layout.ETag(), []byte(etag+"\n"), 0o600)
 	}
-	staged := i.Layout.ConfigFile() + ".new"
-	if err := paths.WriteFile(staged, patched, 0o600); err != nil {
-		return RefreshResult{}, err
-	}
-	if err := singbox.Check(i.Layout.SingBox(), i.Layout.Data, staged); err != nil {
-		os.Remove(staged)
-		return RefreshResult{}, err
-	}
-	previous := i.Layout.ConfigFile() + ".prev"
-	if err := paths.WriteFile(previous, current, 0o600); err != nil {
-		return RefreshResult{}, err
-	}
-	if err := os.Rename(staged, i.Layout.ConfigFile()); err != nil {
-		return RefreshResult{}, err
-	}
-	if err := restart(); err == nil {
-		if err := ready(); err == nil {
-			return RefreshResult{ConfigChanged: true, Envelope: &envelope}, paths.WriteFile(i.Layout.ETag(), []byte(etag+"\n"), 0o600)
+	if err := ApplyConfig(i.Layout, current, patched, restart, ready); err != nil {
+		if errors.Is(err, ErrConfigRollback) {
+			return RefreshResult{}, i18n.New("sing-box did not start with the new config, so the previous one is back")
 		}
-	}
-	if i.BeforeRestore != nil {
-		if err := i.BeforeRestore(); err != nil {
-			return RefreshResult{}, err
-		}
-	}
-	if err := os.Rename(previous, i.Layout.ConfigFile()); err != nil {
 		return RefreshResult{}, err
 	}
-	if err := restart(); err != nil {
-		return RefreshResult{}, err
-	}
-	if err := ready(); err != nil {
-		return RefreshResult{}, err
-	}
-	return RefreshResult{}, i18n.New("sing-box did not start with the new config, so the previous one is back")
+	return RefreshResult{ConfigChanged: true, Envelope: &envelope}, paths.WriteFile(i.Layout.ETag(), []byte(etag+"\n"), 0o600)
 }
 
 // Available reports what the release offers that this machine lacks.

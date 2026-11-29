@@ -17,12 +17,12 @@ import (
 
 	"github.com/xiaosq2000/sing-box-manager/internal/api"
 	"github.com/xiaosq2000/sing-box-manager/internal/desktop"
+	"github.com/xiaosq2000/sing-box-manager/internal/diagnostic"
 	"github.com/xiaosq2000/sing-box-manager/internal/docker"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/probe"
 	"github.com/xiaosq2000/sing-box-manager/internal/routes"
 	"github.com/xiaosq2000/sing-box-manager/internal/service"
 	"github.com/xiaosq2000/sing-box-manager/internal/shell"
@@ -39,15 +39,13 @@ type Env struct {
 	Windows *winsettings.Environment
 	Version string
 	// OS is the platform sbc runs on, as runtime.GOOS names it.
-	OS             string
-	Stdin          io.Reader
-	Stdout         io.Writer
-	Stderr         io.Writer
-	Layout         func() (paths.Layout, error)
-	CheckVacant    func(paths.Layout) error
-	startup        *startupGuard
-	outputState    *humanOutput
-	startupTimeout time.Duration
+	OS          string
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Layout      func() (paths.Layout, error)
+	CheckVacant func(paths.Layout) error
+	outputState *humanOutput
 	// Exec replaces the process with another program. On Windows it runs the
 	// program as a child instead, writing its output to the writer and its
 	// process id to pidFile.
@@ -68,12 +66,12 @@ type Env struct {
 	Context         context.Context
 	DiagnosticRoots *x509.CertPool
 	// Sites are the exit-IP and explicit download endpoints.
-	Sites probe.Sites
+	Sites diagnostic.Sites
 	// TunHost reads the Linux TUN environment checks.
 	TunHost func() tun.Host
-	// TunCapture reads public root transaction metadata. Tests replace it.
-	TunCapture func() tun.CaptureState
-	// TunPaths names public capture metadata for shell integration.
+	// TunActive reports whether Linux TUN capture is active. Tests replace it.
+	TunActive func() bool
+	// TunPaths names the active marker path for shell integration.
 	TunPaths func() tun.Paths
 	// Getenv supplies the current command's inherited environment, not other processes.
 	Getenv func(string) string
@@ -114,7 +112,7 @@ func DefaultEnv(version string, stdin io.Reader, stdout, stderr io.Writer) Env {
 		Docker: func() (*docker.Daemon, error) {
 			return docker.New(runtime.GOOS, docker.Exec)
 		},
-		Sites:    probe.DefaultSites,
+		Sites:    diagnostic.DefaultSites,
 		TunHost:  tun.SystemHost,
 		TunPaths: tun.DefaultPaths,
 		Getenv:   os.Getenv,
@@ -328,15 +326,10 @@ func runStatusPanel(env Env) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	capture := tunCapture(env)
-	if !captureOff(capture) {
+	if tunActive(env) {
 		warnProxyEnvironment(env, layout)
-		if !activeTunGeneration(capture) {
-			printStatusLine(env, i18n.T("tun:      dirty. Capture state is unconfirmed. Run 'sbc tun off'")+"\n")
-			return 1
-		}
 		printStatusLine(env, fmt.Sprintf(i18n.T("tun:      active (%s)\n"), tun.InterfaceName))
-		client, stateErr := activeTunAPI(layout, capture)
+		client, stateErr := activeTunAPI(layout)
 		if stateErr != nil {
 			return fail(env, stateErr)
 		}
@@ -399,7 +392,6 @@ func runStatusPanel(env Env) int {
 	} else {
 		fmt.Fprintln(env.Stderr, err)
 	}
-	discardStaleUpgradeHint(layout, env.Version)
 	if hint, err := os.ReadFile(layout.UpgradeHint()); err == nil {
 		printStatusLine(env, fmt.Sprintf(i18n.T("upgrade:  %s is available; run 'sbc upgrade'\n"), tui.SafeText(strings.TrimSpace(string(hint)))))
 	}
@@ -545,6 +537,15 @@ func runUninstall(env Env, yes bool) int {
 	if err != nil {
 		return fail(env, err)
 	}
+	unlock, err := maintenance.Lock(layout)
+	if err != nil {
+		return fail(env, err)
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if tunActive(env) {
 		return fail(env, i18n.New("Linux TUN capture is active; run 'sbc tun off' before uninstalling"))
 	}
@@ -607,11 +608,10 @@ func runUninstall(env Env, yes bool) int {
 			}
 		}
 	}
-	if env.startup != nil {
-		if err := env.startup.waitEngine(false); err != nil {
-			return fail(env, err)
-		}
-	}
+	// Release the lock file inside layout.Config before deleting the directory
+	// so Windows does not refuse os.RemoveAll on an open handle.
+	unlock()
+	unlock = nil
 	dirs := []string{layout.Config}
 	if layout.Data != layout.Config {
 		dirs = append(dirs, layout.Data)
@@ -646,11 +646,6 @@ func runSingBox(env Env) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	engine, err := prepareStartup(env, layout)
-	if err != nil {
-		return fail(env, err)
-	}
-	defer engine.Close()
 	if err := env.CheckVacant(layout); err != nil {
 		return fail(env, err)
 	}
@@ -676,9 +671,6 @@ func runSingBox(env Env) int {
 			defer log.Close()
 			output = log
 		}
-	}
-	if err := engine.KeepAcrossExec(); err != nil {
-		return fail(env, err)
 	}
 	if err := env.Exec(binary, args, output, layout.PIDFile()); err != nil {
 		return fail(env, i18n.Errorf("start sing-box: %w; run 'sbc install' first", err))
