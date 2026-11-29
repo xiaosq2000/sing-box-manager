@@ -75,7 +75,6 @@ func newCommand(env Env, exit *int) *cobra.Command {
 	root.AddGroup(
 		&cobra.Group{ID: "setup", Title: i18n.T("Setup:")},
 		&cobra.Group{ID: "shell", Title: i18n.T("Shells and programs:")},
-		&cobra.Group{ID: "privacy", Title: i18n.T("Privacy:")},
 		&cobra.Group{ID: "proxy", Title: i18n.T("Proxy:")},
 		&cobra.Group{ID: "help", Title: i18n.T("Help:")},
 	)
@@ -165,83 +164,6 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		})
 		cmd.ValidArgsFunction = fixedChoices("on", "off")
 	}
-	privacy := add("privacy", i18n.T("Show or change browser and region privacy settings"), "privacy", argumentRange(0, 0), func([]string) int {
-		return runPrivacy(env)
-	})
-	browser := &cobra.Command{
-		Use:   "browser [on|off|status]",
-		Short: i18n.T("Show or change Chrome WebRTC, geolocation and language protection (Linux)"),
-		Args:  choiceArgs(0, "on", "off", "status"),
-		Run: func(_ *cobra.Command, args []string) {
-			*exit = browserOperation(env, args, runPrivacyBrowser)
-		},
-	}
-	browser.Flags().BoolP("help", "h", false, i18n.T("Show help for this command"))
-	browser.ValidArgsFunction = fixedChoices("on", "off", "status")
-	for _, component := range []struct {
-		name string
-		help string
-		run  func(Env, []string) int
-	}{
-		{"webrtc", i18n.T("Show or change Chrome WebRTC protection (Linux)"), runPrivacyWebRTC},
-		{"language", i18n.T("Show or match Chrome languages to the node (Linux)"), runPrivacyBrowserLanguage},
-		{"geolocation", i18n.T("Show or block Chrome website geolocation (Linux, all accounts)"), runPrivacyBrowserGeolocation},
-	} {
-		child := &cobra.Command{
-			Use: component.name + " [on|off|status]", Short: component.help,
-			Args: choiceArgs(0, "on", "off", "status"),
-			Run: func(_ *cobra.Command, args []string) {
-				*exit = browserOperation(env, args, component.run)
-			},
-			ValidArgsFunction: fixedChoices("on", "off", "status"),
-		}
-		child.Flags().BoolP("help", "h", false, i18n.T("Show help for this command"))
-		browser.AddCommand(child)
-	}
-	privacy.AddCommand(browser)
-	var regionTimezone, regionLanguage, regionSystem, regionYes bool
-	region := &cobra.Command{
-		Use:   "region [on|off|status]",
-		Short: i18n.T("Match the time zone and language to the node (Linux)"),
-		Args:  choiceArgs(0, "on", "off", "status"),
-		Run: func(_ *cobra.Command, args []string) {
-			action := ""
-			if len(args) != 0 {
-				action = args[0]
-			}
-			if action == "on" || action == "off" {
-				*exit = withOperation(env, func(env Env) int {
-					return runPrivacyRegion(env, args, regionTimezone, regionLanguage, regionSystem, regionYes)
-				})
-				return
-			}
-			*exit = runPrivacyRegion(env, args, regionTimezone, regionLanguage, regionSystem, regionYes)
-		},
-	}
-	region.Flags().BoolVar(&regionTimezone, "timezone", false, i18n.T("Change only the time zone"))
-	region.Flags().BoolVar(&regionLanguage, "language", false, i18n.T("Change only the language"))
-	region.Flags().BoolVar(&regionSystem, "system", false, i18n.T("Change the system time zone and language for all users"))
-	region.Flags().BoolVar(&regionYes, "yes", false, i18n.T("Proceed without confirmation"))
-	region.Flags().BoolP("help", "h", false, i18n.T("Show help for this command"))
-	region.ValidArgsFunction = fixedChoices("on", "off", "status")
-	privacy.AddCommand(region)
-	var systemTimezoneValue, systemLanguageValue string
-	var systemTimezone, systemLanguage bool
-	systemOn := add("_region-system-on", "", "privacy", argumentRange(0, 0), func([]string) int {
-		return runRegionSystemOn(env, systemTimezoneValue, systemLanguageValue, systemTimezone, systemLanguage)
-	})
-	systemOn.Hidden = true
-	systemOn.Flags().StringVar(&systemTimezoneValue, "timezone-value", "", "")
-	systemOn.Flags().StringVar(&systemLanguageValue, "language-value", "", "")
-	systemOn.Flags().BoolVar(&systemTimezone, "timezone", false, "")
-	systemOn.Flags().BoolVar(&systemLanguage, "language", false, "")
-	var systemOffTimezone, systemOffLanguage bool
-	systemOff := add("_region-system-off", "", "privacy", argumentRange(0, 0), func([]string) int {
-		return runRegionSystemOff(env, systemOffTimezone, systemOffLanguage)
-	})
-	systemOff.Hidden = true
-	systemOff.Flags().BoolVar(&systemOffTimezone, "timezone", false, "")
-	systemOff.Flags().BoolVar(&systemOffLanguage, "language", false, "")
 	var dockerYes bool
 	docker := add("docker [on|off]", i18n.T("Show or switch the Docker daemon's proxy (Linux). Restarts Docker"), "shell", choiceArgs(0, "on", "off"), func(args []string) int {
 		action := ""

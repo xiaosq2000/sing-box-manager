@@ -76,7 +76,7 @@ func proxyNames() []string {
 
 func proxyHelpers(shellName string, state ProxyState) string {
 	var code strings.Builder
-	names := []string{"_sbc_matched", "_sbc_record", "_sbc_extra", "_sbc_id", "_sbc_tail", "_sbc_date", "_sbc_committed", "_sbc_main", "_sbc_fraction", "_sbc_year", "_sbc_month", "_sbc_day", "_sbc_hour", "_sbc_minute", "_sbc_second", "_sbc_days", "_sbc_zone", "_sbc_zone_hour", "_sbc_zone_minute", "_sbc_region_prev", "_sbc_region_tz", "_sbc_region_lang"}
+	names := []string{"_sbc_matched", "_sbc_record", "_sbc_extra", "_sbc_id", "_sbc_tail", "_sbc_date", "_sbc_committed", "_sbc_main", "_sbc_fraction", "_sbc_year", "_sbc_month", "_sbc_day", "_sbc_hour", "_sbc_minute", "_sbc_second", "_sbc_days", "_sbc_zone", "_sbc_zone_hour", "_sbc_zone_minute"}
 	for _, name := range proxyNames() {
 		names = append(names, "_sbc_seen_"+name, "_sbc_before_"+name)
 	}

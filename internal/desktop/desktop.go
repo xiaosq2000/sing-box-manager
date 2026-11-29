@@ -59,12 +59,6 @@ func Exec(name string, args ...string) (string, error) {
 		if detail == "" {
 			detail = err.Error()
 		}
-		if name == "sudo" && len(args) > 2 && args[2] == linuxPolicyScript {
-			return "", i18n.Errorf("could not change WebRTC browser policies: %s", detail)
-		}
-		if name == "sudo" && len(args) > 2 && args[2] == geolocationPolicyScript {
-			return "", i18n.Errorf("Chrome geolocation policy helper failed: %s", detail)
-		}
 		return "", fmt.Errorf("%s %s: %s", name, strings.Join(args, " "), detail)
 	}
 	return string(output), nil
@@ -93,8 +87,7 @@ func New(goos string, getenv func(string) string, run Runner) (Desktop, error) {
 		if !isGNOME(getenv) {
 			return nil, ErrUnsupported
 		}
-		privacy, err := newChromePrivacy("linux", run)
-		return &GNOME{Run: run, Privacy: privacy}, err
+		return &GNOME{Run: run}, nil
 	case "darwin":
 		service, err := activeService(run)
 		if err != nil {
@@ -115,8 +108,7 @@ func isGNOME(getenv func(string) string) bool {
 
 // GNOME changes org.gnome.system.proxy through gsettings.
 type GNOME struct {
-	Privacy WebRTCSettings
-	Run     Runner
+	Run Runner
 }
 
 const gnomeSchema = "org.gnome.system.proxy"
@@ -172,11 +164,6 @@ func (g *GNOME) State(port int) (State, error) {
 // On writes the hosts first and switches the mode last, so the desktop never
 // uses a half-written proxy.
 func (g *GNOME) On(port int) error {
-	if g.Privacy != nil {
-		if err := g.Privacy.Ensure(); err != nil {
-			return err
-		}
-	}
 	for _, scheme := range gnomeSchemes {
 		if err := g.set(gnomeSchema+"."+scheme, "host", "'"+Host+"'"); err != nil {
 			return err

@@ -23,7 +23,6 @@ import (
 
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/region"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/trust"
 )
@@ -122,30 +121,8 @@ type Envelope struct {
 
 // Node is one server in the subscription.
 type Node struct {
-	Name      string          `json:"name"`
-	Protocols []string        `json:"protocols"`
-	Region    *region.Profile `json:"region"`
-}
-
-// ClientRegion returns the region for the default node. A subscription from a
-// portal that predates the field has no region, which is not an error.
-func (e *Envelope) ClientRegion() (*region.Profile, string, error) {
-	if len(e.Nodes) == 0 {
-		return nil, "", nil
-	}
-	name := e.DefaultNode
-	if name == "" {
-		if len(e.Nodes) != 1 {
-			return nil, "", i18n.New("the subscription lists multiple nodes without a default node")
-		}
-		name = e.Nodes[0].Name
-	}
-	for _, node := range e.Nodes {
-		if node.Name == name {
-			return node.Region, name, nil
-		}
-	}
-	return nil, "", i18n.Errorf("the subscription's default node %q is missing", name)
+	Name      string   `json:"name"`
+	Protocols []string `json:"protocols"`
 }
 
 // RefreshResult reports what a refresh fetched. Envelope is nil when the
@@ -425,8 +402,7 @@ func (i *Installer) installRules(link Link, manifest *trust.Manifest) error {
 	return nil
 }
 
-// fetchConfig returns the subscription's envelope and the traffic count
-// header. The envelope also carries the node region.
+// fetchConfig returns the subscription's envelope and the traffic count header.
 func (i *Installer) fetchConfig(link Link, singBoxVersion string) (*Envelope, string, error) {
 	envelope, header, err := i.fetchEnvelope(link, singBoxVersion)
 	if err != nil {
@@ -464,16 +440,6 @@ func (i *Installer) fetchEnvelope(link Link, singBoxVersion string) (*Envelope, 
 	return &envelope, header, nil
 }
 
-// FetchRegion returns the region for the default node without applying or
-// writing the config. 'sbc privacy region on' uses it when no profile is cached.
-func (i *Installer) FetchRegion(link Link, singBoxVersion string) (*region.Profile, string, error) {
-	envelope, _, err := i.fetchEnvelope(link, singBoxVersion)
-	if err != nil {
-		return nil, "", err
-	}
-	return envelope.ClientRegion()
-}
-
 // NewClient returns the HTTP client sbc uses. It ignores proxy variables, since
 // the proxy they name may be the one being installed.
 func NewClient() *http.Client {
@@ -494,7 +460,7 @@ func ReadLink(layout paths.Layout) (Link, error) {
 // Refresh fetches the subscription config and applies it when it changed.
 // A new config must pass `sing-box check`, and when sing-box does not come back
 // up with it, the previous config is restored. It reports whether the config
-// changed and returns the fetched envelope, including the node region.
+// changed and returns the fetched envelope.
 func (i *Installer) Refresh(link Link, restart func() error, ready func() error) (RefreshResult, error) {
 	current, err := os.ReadFile(i.Layout.ConfigFile())
 	if err != nil {

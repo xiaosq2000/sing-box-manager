@@ -170,9 +170,6 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 	if err = saveTunUpdateHint(layout, plan.Pending.Any()); err != nil {
 		fmt.Fprintln(env.Stderr, i18n.Errorf("The TUN update committed, but its update hint could not be saved: %w", err))
 	}
-	if action == "refresh" {
-		refreshRegion(env, layout, plan.Envelope, false)
-	}
 	fmt.Fprintln(env.Stdout, i18n.T("Linux TUN maintenance committed. The mixed proxy remains off."))
 	return 0
 }

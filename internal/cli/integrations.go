@@ -110,7 +110,6 @@ func switchDesktop(env Env, layout paths.Layout, local singbox.Local, on bool) e
 	switch {
 	case state == desktop.Other:
 		fmt.Fprintf(env.Stdout, i18n.T("The desktop proxy (%s) points at another proxy, so sbc left it alone.\n"), desk.Name())
-	// Repair browser policies even when the desktop already uses this proxy.
 	case on:
 		if local.Username != "" {
 			return errPasswordOnDesktop

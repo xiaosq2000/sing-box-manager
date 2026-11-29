@@ -121,10 +121,10 @@ func TestTerminalHelper(t *testing.T) {
 		}
 		args = []string{"protocol"}
 	}
-	if kind == "privacy" {
+	if kind == "status" {
 		i18n.SetChinese(true)
 		defer i18n.SetChinese(false)
-		args = []string{"privacy"}
+		args = []string{"status"}
 	}
 	if kind == "ip" || kind == "ip-json" {
 		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -476,8 +476,8 @@ func TestTerminalIncompleteChoiceListsStayReadOnly(t *testing.T) {
 
 func TestTerminalPanelAndJSONOutput(t *testing.T) {
 	for _, output := range []string{"pty", "pipe"} {
-		t.Run("privacy-"+output, func(t *testing.T) {
-			s := startTerminal(t, "privacy", "pty", output, "xterm-256color", "1", 120, 30)
+		t.Run("status-"+output, func(t *testing.T) {
+			s := startTerminal(t, "status", "pty", output, "xterm-256color", "1", 120, 30)
 			if r := s.finish(t); r.Code != 0 {
 				t.Fatalf("result %+v", r)
 			}

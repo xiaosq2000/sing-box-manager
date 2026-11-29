@@ -19,7 +19,6 @@ import (
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/region"
 	"github.com/xiaosq2000/sing-box-manager/internal/service"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tun"
@@ -206,8 +205,6 @@ func newHarness(t *testing.T) *harness {
 	os.MkdirAll(home, 0o755)
 	h.env.Home = func() (string, error) { return home, nil }
 	// Fixtures must not read operator state or request real sudo.
-	system := newSystemCLIFixture(t)
-	h.env.SystemRegion = func() region.SystemPaths { return system.paths }
 	h.env.TunCapture = func() tun.CaptureState { return tun.CaptureState{Status: "off", Phase: "off"} }
 	h.env.Getenv = func(string) string { return "" }
 	p := tun.DefaultPaths()
@@ -218,9 +215,6 @@ func newHarness(t *testing.T) *harness {
 		t.Errorf("unexpected privileged fixture operation: %s", args[0])
 		return errors.New("fixture rejected sudo")
 	}
-	isolateBrowserLanguage(t, &h.env, h.layout)
-	isolateBrowserGeolocation(t, &h.env, h.layout)
-	h.env.Privacy = func() (desktop.BrowserPrivacy, error) { return &fakeDesktop{}, nil }
 	h.env.Desktop = func() (desktop.Desktop, error) { return nil, desktop.ErrUnsupported }
 	h.env.Docker = func() (*docker.Daemon, error) { return nil, docker.ErrUnsupported }
 	return h
@@ -244,14 +238,9 @@ func (h *harness) writeLocal(t *testing.T, change func(*singbox.Local)) {
 
 // fakeDesktop keeps one proxy setting, as GNOME or macOS would.
 type fakeDesktop struct {
-	state             desktop.State
-	port              int
-	calls             []string
-	privacyCalls      []bool
-	privacyCleanups   int
-	privacyErr        error
-	privacyOptedOut   bool
-	remainingPolicies []string
+	state desktop.State
+	port  int
+	calls []string
 }
 
 func (f *fakeDesktop) Name() string { return "GNOME" }
@@ -275,29 +264,9 @@ func (f *fakeDesktop) Off() error {
 	return nil
 }
 
-func (f *fakeDesktop) SetWebRTC(enabled bool) error {
-	f.privacyCalls = append(f.privacyCalls, enabled)
-	f.privacyOptedOut = !enabled
-	return f.privacyErr
-}
-
-func (f *fakeDesktop) CleanupWebRTC() error {
-	f.privacyCleanups++
-	return f.privacyErr
-}
-
-func (f *fakeDesktop) RemainingWebRTC() ([]string, error) {
-	return f.remainingPolicies, nil
-}
-
-func (f *fakeDesktop) WebRTCOptedOut() (bool, error) {
-	return f.privacyOptedOut, f.privacyErr
-}
-
 func (h *harness) useDesktop() *fakeDesktop {
 	desk := &fakeDesktop{}
 	h.env.Desktop = func() (desktop.Desktop, error) { return desk, nil }
-	h.env.Privacy = func() (desktop.BrowserPrivacy, error) { return desk, nil }
 	return desk
 }
 

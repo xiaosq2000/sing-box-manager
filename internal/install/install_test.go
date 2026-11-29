@@ -41,9 +41,7 @@ type portal struct {
 	tamper    string
 	config    string
 	configTun string
-	// region is the JSON object the envelope reports for its node, when set.
-	region   string
-	requests []string
+	requests  []string
 	// usage is the traffic count the subscription sends, when set.
 	usage       string
 	notModified int
@@ -121,9 +119,6 @@ func (p *portal) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		response := `{"version":1,"config":` + p.config
-		if p.region != "" {
-			response += `,"default_node":"node.example","nodes":[{"name":"node.example","protocols":["trojan"],"region":` + p.region + `}]`
-		}
 		if p.configTun != "" {
 			response += `,"config_tun":` + p.configTun
 		}
@@ -690,49 +685,5 @@ func TestFetchTunReadsTheAdditiveField(t *testing.T) {
 	p.configTun = ""
 	if _, err := i.FetchTun(link(t, p), "1.14.2"); err == nil {
 		t.Fatal("expected an error when the portal has no TUN config")
-	}
-}
-
-func TestInstallAndRefreshReturnTheNodeRegion(t *testing.T) {
-	p := newPortal(t)
-	p.region = `{"timezone":"UTC","language":"en-US"}`
-	i, _ := installer(t, p)
-
-	result, err := i.Install(link(t, p))
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile, node, err := result.Envelope.ClientRegion()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if node != "node.example" || profile == nil || profile.Timezone != "UTC" || profile.Language != "en-US" {
-		t.Fatalf("install region: %#v %q", profile, node)
-	}
-
-	refreshed, err := i.Refresh(link(t, p), func() error { return nil }, func() error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if refreshed.ConfigChanged || refreshed.Envelope == nil {
-		t.Fatalf("refresh result: %#v", refreshed)
-	}
-	profile, node, err = refreshed.Envelope.ClientRegion()
-	if err != nil || node != "node.example" || profile == nil || profile.Timezone != "UTC" {
-		t.Fatalf("refresh region: %#v %q %v", profile, node, err)
-	}
-}
-
-func TestFetchRegionReadsTheDefaultNodeWithoutAnInstall(t *testing.T) {
-	p := newPortal(t)
-	p.region = `{"timezone":"Europe/Berlin","language":"de-DE"}`
-	i, _ := installer(t, p)
-
-	profile, node, err := i.FetchRegion(link(t, p), "1.14.2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if node != "node.example" || profile == nil || profile.Timezone != "Europe/Berlin" || profile.Language != "de-DE" {
-		t.Fatalf("unexpected region: %#v %q", profile, node)
 	}
 }

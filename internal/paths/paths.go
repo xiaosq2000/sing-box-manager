@@ -89,19 +89,6 @@ func (l Layout) EnvFile() string { return filepath.Join(l.Config, "env.sh") }
 // along with the shells.
 func (l Layout) DesktopFile() string { return filepath.Join(l.Config, "desktop") }
 
-// WebRTCFile records an explicit opt-out from browser policy setup.
-func (l Layout) WebRTCFile() string { return filepath.Join(l.Config, "webrtc-mode") }
-
-// BrowserGeolocationFile records the explicit Chrome geolocation choice.
-func (l Layout) BrowserGeolocationFile() string {
-	return filepath.Join(l.Config, "geolocation-mode")
-}
-
-// BrowserLanguageState keeps the Chrome language choice and recovery records.
-func (l Layout) BrowserLanguageState() string {
-	return filepath.Join(l.Config, "browser-language.json")
-}
-
 // LanguageFile holds the CLI language choice. Its absence means automatic
 // selection from SBC_LANG and the locale.
 func (l Layout) LanguageFile() string { return filepath.Join(l.Config, "language") }
@@ -117,21 +104,6 @@ func (l Layout) TunUpdateHint() string { return filepath.Join(l.Config, "tun-upd
 
 // Usage holds the traffic count the portal sent with the last refresh.
 func (l Layout) Usage() string { return filepath.Join(l.Config, "usage") }
-
-// RegionState is the client region the portal last sent for the active node.
-func (l Layout) RegionState() string { return filepath.Join(l.Config, "region.json") }
-
-// RegionMode records which region components the user enabled.
-func (l Layout) RegionMode() string { return filepath.Join(l.Config, "region-mode") }
-
-// RegionEnv holds the region variables new shells load.
-func (l Layout) RegionEnv() string { return filepath.Join(l.Config, "region.sh") }
-
-// RegionEnvironmentD is the systemd user environment file that applies the
-// region at login. It sits beside the sbc config directory, under XDG_CONFIG_HOME.
-func (l Layout) RegionEnvironmentD() string {
-	return filepath.Join(filepath.Dir(l.Config), "environment.d", "90-sbc-region.conf")
-}
 
 // Log is where sing-box's output goes when no service manager keeps it: on
 // macOS and Windows.

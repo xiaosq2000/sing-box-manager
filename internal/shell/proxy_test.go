@@ -11,7 +11,7 @@ import (
 
 func (s setup) useProxyState(t *testing.T, name string, state ProxyState) {
 	t.Helper()
-	code, err := Init(name, s.cli, s.env, s.region, s.hint, state)
+	code, err := Init(name, s.cli, s.env, s.hint, state)
 	if err != nil {
 		t.Fatal(err)
 	}
