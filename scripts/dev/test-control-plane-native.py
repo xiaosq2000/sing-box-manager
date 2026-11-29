@@ -23,6 +23,15 @@ def command(value: str) -> None:
     subprocess.run(["sudo", "bash", "-eu", "-c", value], check=True)
 
 
+def assert_http_status(url: str, expected: int) -> None:
+    command(
+        'code=""; for _ in $(seq 50); do '
+        f'code=$(curl --noproxy "*" -s -o /dev/null -w "%{{http_code}}" {shlex.quote(url)}); '
+        f'[ "$code" = "{expected}" ] && exit 0; sleep 0.1; done; '
+        f'echo "Expected {expected} from {url}, got $code" >&2; exit 1'
+    )
+
+
 def local_ssh(_hostname, value, _error, *, dry_run=False):
     if dry_run:
         raise RuntimeError("The native smoke test must not use a dry run")
@@ -113,9 +122,7 @@ node_sync.sync_node_config(django_settings.runtime, restart_service=False)
         if pid == "0" or subprocess.check_output(pid_command, text=True).strip() != pid:
             raise RuntimeError("An unchanged deploy restarted the node again")
         command(f"grep -q native_only {node}")
-    command(
-        'test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:48080/install.sh)" = 200'
-    )
+    assert_http_status("http://127.0.0.1:48080/install.sh", 200)
     for enabled in (False, True):
         subprocess.run(
             env,
@@ -281,9 +288,7 @@ def main() -> None:
             ),
         ):
             deployment.deploy("fixture-local", str(ROOT), settings)
-            command(
-                'test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:48080/admin/)" = 404'
-            )
+            assert_http_status("http://127.0.0.1:48080/admin/", 404)
             python = ROOT / ".pixi/envs/default/bin/python"
             env = [
                 "sudo",
