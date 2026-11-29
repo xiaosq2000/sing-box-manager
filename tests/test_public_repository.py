@@ -115,19 +115,23 @@ def test_document_fingerprint_exception_is_exact_and_path_scoped() -> None:
         assert not re.fullmatch(value_pattern, value)
 
 
-@pytest.mark.parametrize("workflow", ["ci.yml", "sbc.yml"])
-def test_stacked_pr_workflows_keep_read_only_hosted_checks(workflow: str) -> None:
+@pytest.mark.parametrize(
+    ("workflow", "expected_triggers"),
+    [
+        ("ci.yml", {"push", "pull_request"}),
+        ("sbc.yml", {"push", "pull_request", "workflow_dispatch"}),
+    ],
+)
+def test_workflows_keep_read_only_hosted_checks(
+    workflow: str, expected_triggers: set[str]
+) -> None:
     # BaseLoader preserves the Actions 'on' key instead of YAML 1.1 booleans.
     config = yaml.load(
         (ROOT / ".github/workflows" / workflow).read_text(), Loader=yaml.BaseLoader
     )
-    assert set(config["on"]) == {"push", "pull_request"}
+    assert set(config["on"]) == expected_triggers
     assert config["on"]["push"]["branches"] == ["main"]
-    assert config["on"]["pull_request"]["branches"] == [
-        "main",
-        "feat/m1b-tun-core",
-        "feat/m1b-tun-maintenance",
-    ]
+    assert config["on"]["pull_request"]["branches"] == ["main"]
     assert config["permissions"] == {"contents": "read"}
     for job in config["jobs"].values():
         runner = job["runs-on"]

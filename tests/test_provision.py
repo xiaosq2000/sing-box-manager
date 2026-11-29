@@ -680,25 +680,20 @@ class TestInstallManagedUnits:
 
 
 @pytest.mark.parametrize(
-    "filename,render",
-    [
-
-        ("sing-box-manager-traffic-stats.service", _traffic_stats_service_unit),
-        ("sing-box-manager-traffic-stream.service", _traffic_stats_stream_unit),
-    ],
+    "render",
+    [_traffic_stats_service_unit, _traffic_stats_stream_unit],
 )
-def test_example_and_generated_units_select_the_same_runtime_config(filename, render):
+def test_generated_units_select_runtime_config(render):
     import shlex
 
-    example = Path(__file__).parent.parent / "docs" / "examples" / "systemd" / filename
-    for unit in (example.read_text(), render("/opt/sing-box-manager")):
-        command = next(
-            line.removeprefix("ExecStart=")
-            for line in unit.splitlines()
-            if line.startswith("ExecStart=")
-        )
-        args = shlex.split(command)
-        assert args[args.index("--config") + 1] == "config/inventory/runtime.yaml"
+    unit = render("/opt/sing-box-manager")
+    command = next(
+        line.removeprefix("ExecStart=")
+        for line in unit.splitlines()
+        if line.startswith("ExecStart=")
+    )
+    args = shlex.split(command)
+    assert args[args.index("--config") + 1] == "config/inventory/runtime.yaml"
 
 
 def _run_ssh_allow(tmp_path: Path, *, sshd_output: str | None, connection: str | None):

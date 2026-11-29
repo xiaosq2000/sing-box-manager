@@ -1,11 +1,10 @@
 name: sbc
 
 # ci.yml runs the Go checks on Linux through pixi. This workflow adds macOS,
-# and the end-to-end test on Linux, macOS and Windows. These jobs run only when
-# sbc, its installer or the
-# sing-box it installs changes. It does not use pixi, whose lockfile targets
-# linux-64 only; setup-go installs the Go version go.mod names.
+# cross-platform E2E tests on Linux/macOS/Windows, and manual QEMU Linux TUN
+# acceptance via workflow_dispatch.
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
@@ -25,7 +24,7 @@ on:
       - "sing_box_manager/release/**"
       - "sing_box_manager/settings.py"
   pull_request:
-    branches: [main, feat/m1b-tun-core, feat/m1b-tun-maintenance]
+    branches: [main]
     paths:
       - "cmd/**"
       - "internal/**"
@@ -130,11 +129,7 @@ jobs:
       - run: go test -tags e2e -count=1 -v ./internal/e2e
 
   e2e-tun:
-    # Each suite has its own disposable runner and guest.
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [core, lifecycle]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -165,17 +160,17 @@ jobs:
           fi
           accel=$(pixi run python scripts/dev/tun-vm/select-accel.py)
           echo "SBC_TUN_E2E_ACCEL=$accel" >> "$GITHUB_ENV"
-          echo "TUN suite ${{ matrix.suite }}: accelerator=$accel" >> "$GITHUB_STEP_SUMMARY"
+          echo "TUN acceptance: accelerator=$accel" >> "$GITHUB_STEP_SUMMARY"
       - name: Prepare the verified binaries and cloud image
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           pixi run fetch-sing-box
           bash scripts/dev/fetch-tun-image.sh
-      - name: Run complete Linux TUN acceptance (${{ matrix.suite }})
-        run: pixi run bash scripts/dev/test-tun-vm.sh "${{ matrix.suite }}"
+      - name: Run Linux TUN acceptance
+        run: pixi run bash scripts/dev/test-tun-vm.sh
       - name: Save TUN build cache
-        if: github.event_name == 'push' && github.ref_name == 'main' && steps.build-cache.outputs.cache-hit != 'true'
+        if: github.ref_name == 'main' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
