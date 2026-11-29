@@ -2,6 +2,7 @@
 
 # ruff: noqa: INP001 -- standalone CI script, not an importable package
 
+import json
 import os
 import secrets
 import shlex
@@ -63,13 +64,6 @@ def check_node_sync(settings, env):
 
     package = ROOT / "fixture-server"
     node = Path("/usr/local/etc/sing-box/config.json")
-    command(
-        f"cp -a {ROOT}/scripts {package} && "
-        f"cp {SOURCE}/.cache/sing-box-manager/bin/sing-box {package}/sing-box && "
-        f"openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost "
-        f"-keyout {ROOT}/config/generated/node.key -out {ROOT}/config/generated/node.crt "
-        ">/dev/null 2>&1"
-    )
     subprocess.run(
         env,
         input=b"""
@@ -86,17 +80,12 @@ for protocol in ('trojan', 'hysteria2', 'naive'):
     root_env = [env[0], *env[3:]]
     subprocess.run(
         root_env,
-        input=f"""
-import json
-from pathlib import Path
+        input=b"""
 import django
 django.setup()
 from sing_box_manager.control_plane import django_settings, node_sync
-from sing_box_manager.release.profiles import build_server_config
-runtime = django_settings.runtime
-Path('{package}/config.json').write_text(json.dumps(build_server_config(runtime)))
-node_sync.sync_node_config(runtime, restart_service=False)
-""".encode(),
+node_sync.sync_node_config(django_settings.runtime, restart_service=False)
+""",
         check=True,
         cwd=ROOT,
     )
@@ -244,6 +233,24 @@ def prepare_runtime():
         f"ln -s {deployment.NGINX_SITE_PATH} /etc/nginx/sites-enabled/sbm-smoke && "
         "nginx -t && systemctl restart nginx && systemctl daemon-reload"
     )
+    from sing_box_manager.deploy import node_install_command
+    from sing_box_manager.release.profiles import build_server_config
+
+    package = ROOT / "fixture-server"
+    command(
+        f"cp -a {ROOT}/scripts {package} && "
+        f"cp {SOURCE}/.cache/sing-box-manager/bin/sing-box {package}/sing-box && "
+        f"openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost "
+        f"-keyout {ROOT}/config/generated/node.key -out {ROOT}/config/generated/node.crt "
+        ">/dev/null 2>&1"
+    )
+    local_write(
+        "fixture-local",
+        str(package / "config.json"),
+        json.dumps(build_server_config(settings)) + "\n",
+        mode="0600",
+    )
+    command(node_install_command(str(ROOT), str(package), []))
     return config, settings
 
 

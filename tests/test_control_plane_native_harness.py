@@ -87,6 +87,13 @@ def test_native_harness_keeps_all_host_commands_local(harness, monkeypatch, tmp_
     assert sum("control-plane --action health" in value for value in commands) == 4
     assert any("--preserve-config" in value for value in commands)
     assert any("--action sync-node" in value for value in commands)
+    first_install = next(
+        i for i, value in enumerate(commands) if "server-install.sh" in value
+    )
+    first_sync = next(
+        i for i, value in enumerate(commands) if "--action sync-node" in value
+    )
+    assert first_install < first_sync
     assert any("native_only" in value for value in commands)
     assert any("48080/install.sh" in value and "200" in value for value in commands)
     assert any("48080/admin/" in value and "404" in value for value in commands)
