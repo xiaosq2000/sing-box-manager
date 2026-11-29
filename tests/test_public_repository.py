@@ -160,10 +160,29 @@ def test_public_index_contains_no_operational_files() -> None:
         "control-plane.dump",
     ],
 )
-def test_operational_files_are_gitignored(path: str) -> None:
-    result = subprocess.run(
-        ["git", "check-ignore", "--no-index", path], cwd=ROOT, capture_output=True
-    )
+def test_operational_files_are_gitignored(path: str, tmp_path: Path) -> None:
+    target = path
+    head = Path(path).parts[0]
+    if (ROOT / head).is_symlink():
+        # git check-ignore refuses paths crossing a symlinked directory such as
+        # the workstation's releases -> /data/... link; verify the ignore rule
+        # in an isolated repo using the same .gitignore files.
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        for ignore in (ROOT / ".gitignore", ROOT / "config" / ".gitignore"):
+            dest = tmp_path / ignore.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(ignore.read_bytes())
+        result = subprocess.run(
+            ["git", "check-ignore", "--no-index", target],
+            cwd=tmp_path,
+            capture_output=True,
+        )
+    else:
+        result = subprocess.run(
+            ["git", "check-ignore", "--no-index", target],
+            cwd=ROOT,
+            capture_output=True,
+        )
     assert result.returncode == 0
 
 
