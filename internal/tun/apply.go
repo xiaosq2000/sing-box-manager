@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
@@ -135,8 +136,8 @@ func acquireRootLock(p Paths) (func(), error) {
 
 // Apply validates the candidate with sing-box check, swaps it into place with a
 // single temporary backup, enables and starts sbc-tun.service, verifies
-// readiness, and always deletes the temporary backup afterward.
-func Apply(opts Options) error {
+// readiness, and cleans temporary backups when live state is healthy.
+func Apply(opts Options) (resultErr error) {
 	opts = withDefaults(opts)
 	if opts.Euid() != 0 {
 		return i18n.New("Linux TUN setup must run as root")
@@ -163,9 +164,16 @@ func Apply(opts Options) error {
 	if err := ensureDirs(opts, uid, gid); err != nil {
 		return err
 	}
-	if err := ensureOwner(opts, gid); err != nil {
+	ownerCreated, err := ensureOwner(opts)
+	if err != nil {
 		return err
 	}
+	keepBackups := false
+	defer func() {
+		if resultErr != nil && ownerCreated && !keepBackups {
+			_ = removeIfPresent(opts.Paths.Owner)
+		}
+	}()
 
 	nextBin := opts.Paths.BinaryDir + ".next"
 	nextCfg := opts.Paths.ConfigDir + ".next"
@@ -210,65 +218,145 @@ func Apply(opts Options) error {
 	if err := os.WriteFile(checkPath, checkContent, 0o640); err != nil {
 		return err
 	}
-	checkErr := opts.Runner.Run(
-		"env", "LD_LIBRARY_PATH="+candidate.BinaryDir,
-		candidate.Binary, "check", "-D", candidate.StateDir, "-c", checkPath,
-	)
+	if err := opts.Chown(checkPath, 0, gid); err != nil {
+		_ = os.Remove(checkPath)
+		return err
+	}
+	if err := os.Chmod(checkPath, 0o640); err != nil {
+		_ = os.Remove(checkPath)
+		return err
+	}
+	checkErr := runSingBoxCheck(opts.Runner, uid, gid, candidate.BinaryDir, candidate.Binary, candidate.StateDir, checkPath)
 	_ = os.Remove(checkPath)
 	if checkErr != nil {
 		return i18n.New("the TUN candidate did not pass sing-box check. Live files were not changed")
 	}
 
-	wasActive := opts.Runner.Run(tools.Systemctl, "is-active", "--quiet", ServiceName) == nil
-	if wasActive {
-		_ = opts.Runner.Run(tools.Systemctl, "stop", ServiceName)
-	}
-
 	backupBin := opts.Paths.BinaryDir + ".backup"
 	backupCfg := opts.Paths.ConfigDir + ".backup"
 	backupUnit := opts.Paths.Unit + ".backup"
+	for _, existing := range []string{backupBin, backupCfg, backupUnit} {
+		if _, statErr := os.Lstat(existing); statErr == nil {
+			return i18n.New("unresolved TUN backup files exist; restore or remove .backup paths before retrying")
+		} else if !os.IsNotExist(statErr) {
+			return statErr
+		}
+	}
+
+	wasActive := opts.Runner.Run(tools.Systemctl, "is-active", "--quiet", ServiceName) == nil
+	wasEnabled := opts.Runner.Run(tools.Systemctl, "is-enabled", "--quiet", ServiceName) == nil
+	if wasActive {
+		if err := opts.Runner.Run(tools.Systemctl, "stop", ServiceName); err != nil {
+			return i18n.New("the TUN service did not stop")
+		}
+	}
+
 	cleanBackups := func() {
 		_ = os.RemoveAll(backupBin)
 		_ = os.RemoveAll(backupCfg)
 		_ = os.Remove(backupUnit)
 	}
-	cleanBackups()
-	defer cleanBackups()
+	defer func() {
+		if !keepBackups {
+			cleanBackups()
+		}
+	}()
 
-	haveBackupBin := moveIfExists(opts.Paths.BinaryDir, backupBin)
-	haveBackupCfg := moveIfExists(opts.Paths.ConfigDir, backupCfg)
-	haveBackupUnit := copyIfExists(opts.Paths.Unit, backupUnit, opts.Chown)
-
+	var haveBackupBin, haveBackupCfg, haveBackupUnit bool
+	var replacedBin, replacedCfg, wroteUnit bool
 	rollback := func(cause error) error {
-		_ = opts.Runner.Run(tools.Systemctl, "disable", "--now", ServiceName)
-		_ = removeIfPresent(opts.Paths.Active)
-		if wasActive {
-			if haveBackupBin {
-				_ = os.RemoveAll(opts.Paths.BinaryDir)
-				_ = os.Rename(backupBin, opts.Paths.BinaryDir)
+		var recovery error
+		if wroteUnit || wasActive {
+			disableErr := opts.Runner.Run(tools.Systemctl, "disable", "--now", ServiceName)
+			_, activeState, unitFileState, showErr := queryUnitState(opts.Runner, tools.Systemctl)
+			if disableErr != nil || showErr != nil || !unitStoppedAndDisabled(activeState, unitFileState) {
+				keepBackups = true
+				return errors.Join(cause, i18n.New("TUN stop is unconfirmed. Capture may remain active. Run 'sbc tun off' again"))
 			}
-			if haveBackupCfg {
-				_ = os.RemoveAll(opts.Paths.ConfigDir)
-				_ = os.Rename(backupCfg, opts.Paths.ConfigDir)
+			_ = removeIfPresent(opts.Paths.Active)
+		}
+		if haveBackupBin {
+			if err := os.RemoveAll(opts.Paths.BinaryDir); err != nil {
+				recovery = errors.Join(recovery, err)
+			} else if err := os.Rename(backupBin, opts.Paths.BinaryDir); err != nil {
+				recovery = errors.Join(recovery, err)
 			}
+		} else if replacedBin {
+			if err := os.RemoveAll(opts.Paths.BinaryDir); err != nil {
+				recovery = errors.Join(recovery, err)
+			}
+		}
+		if haveBackupCfg {
+			if err := os.RemoveAll(opts.Paths.ConfigDir); err != nil {
+				recovery = errors.Join(recovery, err)
+			} else if err := os.Rename(backupCfg, opts.Paths.ConfigDir); err != nil {
+				recovery = errors.Join(recovery, err)
+			}
+		} else if replacedCfg {
+			if err := os.RemoveAll(opts.Paths.ConfigDir); err != nil {
+				recovery = errors.Join(recovery, err)
+			}
+		}
+		if wroteUnit {
 			if haveBackupUnit {
-				_ = copyFileAtomic(backupUnit, opts.Paths.Unit, 0o644, 0, 0, opts.Chown)
+				if err := copyFileAtomic(backupUnit, opts.Paths.Unit, 0o644, 0, 0, opts.Chown); err != nil {
+					recovery = errors.Join(recovery, err)
+				}
+			} else if err := removeIfPresent(opts.Paths.Unit); err != nil {
+				recovery = errors.Join(recovery, err)
 			}
-			_ = opts.Runner.Run(tools.Systemctl, "daemon-reload")
-			_ = opts.Runner.Run(tools.Systemctl, "enable", "--now", ServiceName)
+			if err := opts.Runner.Run(tools.Systemctl, "daemon-reload"); err != nil {
+				recovery = errors.Join(recovery, err)
+			}
+		}
+		if recovery == nil {
+			if wasActive && wasEnabled {
+				if err := ensureActiveMarker(opts.Paths, opts.Chown); err != nil {
+					recovery = errors.Join(recovery, err)
+				} else if err := opts.Runner.Run(tools.Systemctl, "enable", "--now", ServiceName); err != nil {
+					recovery = errors.Join(recovery, err)
+				}
+			} else if wasActive {
+				if err := ensureActiveMarker(opts.Paths, opts.Chown); err != nil {
+					recovery = errors.Join(recovery, err)
+				} else if err := opts.Runner.Run(tools.Systemctl, "start", ServiceName); err != nil {
+					recovery = errors.Join(recovery, err)
+				}
+			} else if wasEnabled {
+				if err := opts.Runner.Run(tools.Systemctl, "enable", ServiceName); err != nil {
+					recovery = errors.Join(recovery, err)
+				}
+			}
+		}
+		if recovery != nil {
+			keepBackups = true
+			return errors.Join(cause, recovery)
 		}
 		return cause
+	}
+
+	if haveBackupBin, err = moveIfExists(opts.Paths.BinaryDir, backupBin); err != nil {
+		return rollback(err)
+	}
+	if haveBackupCfg, err = moveIfExists(opts.Paths.ConfigDir, backupCfg); err != nil {
+		return rollback(err)
+	}
+	if haveBackupUnit, err = copyIfExists(opts.Paths.Unit, backupUnit, opts.Chown); err != nil {
+		return rollback(err)
 	}
 
 	if err := os.Rename(nextBin, opts.Paths.BinaryDir); err != nil {
 		return rollback(err)
 	}
+	replacedBin = true
 	if err := os.Rename(nextCfg, opts.Paths.ConfigDir); err != nil {
 		return rollback(err)
 	}
+	replacedCfg = true
 	if err := writeUnit(opts); err != nil {
 		return rollback(err)
 	}
+	wroteUnit = true
 	if err := opts.Runner.Run(tools.Systemctl, "daemon-reload"); err != nil {
 		return rollback(i18n.New("systemd could not reload the TUN unit"))
 	}
@@ -284,7 +372,7 @@ func Apply(opts Options) error {
 	return nil
 }
 
-// StopOptions configures a root-side TUN stop.
+// StopOptions configures a root-side TUN stop or transition cleanup.
 type StopOptions struct {
 	Paths    Paths
 	Runner   Runner
@@ -292,7 +380,61 @@ type StopOptions struct {
 	Euid     func() int
 }
 
-// Stop disables and stops the TUN service and removes the active marker.
+// Commit cleans up retired transactional control files left by older sbc
+// binaries during a cross-version TUN upgrade.
+func Commit(opts StopOptions) error {
+	if opts.Paths.ConfigDir == "" {
+		opts.Paths = DefaultPaths()
+	}
+	if opts.Euid == nil {
+		opts.Euid = os.Geteuid
+	}
+	if opts.Euid() != 0 {
+		return i18n.New("Linux TUN setup must run as root")
+	}
+	unlock, err := acquireRootLock(opts.Paths)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return CleanRetiredControl(opts.Paths)
+}
+
+func queryUnitState(runner Runner, systemctl string) (loadState, activeState, unitFileState string, err error) {
+	out, err := runner.Output(
+		systemctl, "show",
+		"--property=LoadState,ActiveState,UnitFileState",
+		"--value", ServiceName,
+	)
+	if err != nil {
+		return "", "", "", err
+	}
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	field := func(index int) string {
+		if index < len(lines) {
+			return strings.TrimSpace(lines[index])
+		}
+		return ""
+	}
+	return field(0), field(1), field(2), nil
+}
+
+func unitStoppedAndDisabled(activeState, unitFileState string) bool {
+	switch activeState {
+	case "", "inactive", "failed":
+	default:
+		return false
+	}
+	switch unitFileState {
+	case "", "disabled", "masked", "static":
+		return true
+	default:
+		return false
+	}
+}
+
+// Stop disables and stops the TUN service, confirms it is inactive and disabled,
+// and removes the active marker, owner manifest, and any retired control files.
 func Stop(opts StopOptions) error {
 	if opts.Paths.ConfigDir == "" {
 		opts.Paths = DefaultPaths()
@@ -318,25 +460,57 @@ func Stop(opts StopOptions) error {
 	if err != nil {
 		return err
 	}
-	_ = opts.Runner.Run(tools.Systemctl, "disable", "--now", ServiceName)
-	if opts.Runner.Run(tools.Systemctl, "is-active", "--quiet", ServiceName) == nil {
-		return i18n.New("TUN stop is unconfirmed. Capture may remain active. Run 'sbc tun off' again")
+	unconfirmed := i18n.New("TUN stop is unconfirmed. Capture may remain active. Run 'sbc tun off' again")
+	loadState, activeState, unitFileState, err := queryUnitState(opts.Runner, tools.Systemctl)
+	if err != nil {
+		return unconfirmed
 	}
-	return removeIfPresent(opts.Paths.Active)
+	unitPresent := loadState != "not-found" || !unitStoppedAndDisabled(activeState, unitFileState)
+	if unitPresent {
+		if err := opts.Runner.Run(tools.Systemctl, "disable", "--now", ServiceName); err != nil {
+			return unconfirmed
+		}
+	}
+	_, activeState, unitFileState, err = queryUnitState(opts.Runner, tools.Systemctl)
+	if err != nil || !unitStoppedAndDisabled(activeState, unitFileState) {
+		return unconfirmed
+	}
+	if err := removeIfPresent(opts.Paths.Active); err != nil {
+		return err
+	}
+	if err := removeIfPresent(opts.Paths.Owner); err != nil {
+		return err
+	}
+	if legacyOwner := filepath.Join(opts.Paths.StateDir, "owner"); opts.Paths.StateDir != "" && legacyOwner != opts.Paths.Owner {
+		_ = removeIfPresent(legacyOwner)
+	}
+	return CleanRetiredControl(opts.Paths)
 }
 
-func moveIfExists(src, dst string) bool {
+func moveIfExists(src, dst string) (bool, error) {
 	if _, err := os.Lstat(src); err != nil {
-		return false
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return os.Rename(src, dst) == nil
+	if err := os.Rename(src, dst); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func copyIfExists(src, dst string, chown func(string, int, int) error) bool {
-	if _, err := os.Stat(src); err != nil {
-		return false
+func copyIfExists(src, dst string, chown func(string, int, int) error) (bool, error) {
+	if _, err := os.Lstat(src); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return copyFileAtomic(src, dst, 0o644, 0, 0, chown) == nil
+	if err := copyFileAtomic(src, dst, 0o644, 0, 0, chown); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func removeIfPresent(path string) error {
@@ -423,30 +597,52 @@ func ensureDirs(opts Options, uid, gid int) error {
 	return nil
 }
 
-func ensureOwner(opts Options, gid int) error {
+func ensureOwner(opts Options) (bool, error) {
 	owner, err := ReadOwner(opts.Paths.Owner)
 	if err == nil {
 		if owner.UID != opts.OwnerUID {
-			return i18n.Errorf(
+			return false, i18n.Errorf(
 				"Linux TUN is owned by %s; run 'sbc tun off' as that user first",
 				owner.User,
 			)
 		}
-		return nil
+		return false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
 	if err := WriteOwner(opts.Paths.Owner, Owner{UID: opts.OwnerUID, User: opts.OwnerUser}); err != nil {
+		return false, err
+	}
+	if err := opts.Chown(opts.Paths.Owner, 0, 0); err != nil {
+		_ = removeIfPresent(opts.Paths.Owner)
+		return false, err
+	}
+	if err := os.Chmod(opts.Paths.Owner, 0o640); err != nil {
+		_ = removeIfPresent(opts.Paths.Owner)
+		return false, err
+	}
+	return true, nil
+}
+
+func requireRealDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
 		return err
 	}
-	if err := opts.Chown(opts.Paths.Owner, 0, gid); err != nil {
-		return err
+	if !info.IsDir() {
+		return i18n.New("staged TUN file must be a regular file")
 	}
-	return os.Chmod(opts.Paths.Owner, 0o640)
+	return nil
 }
 
 func stageFiles(opts Options, gid int) error {
+	if err := requireRealDir(opts.BinDir); err != nil {
+		return i18n.Errorf("read the staged binary directory: %w", err)
+	}
+	if err := requireRealDir(opts.RulesDir); err != nil {
+		return i18n.Errorf("read the staged rule snapshots: %w", err)
+	}
 	if err := ensureDir(opts.Paths.BinaryDir, 0o755, 0, 0, opts.Chown); err != nil {
 		return err
 	}
@@ -459,34 +655,27 @@ func stageFiles(opts Options, gid int) error {
 	if err := copyRules(opts, gid); err != nil {
 		return err
 	}
-	if err := copyFileAtomic(opts.Config, opts.Paths.Config, 0o640, 0, gid, opts.Chown); err != nil {
+	if err := copyRegularFromDir(filepath.Dir(opts.Config), filepath.Base(opts.Config), opts.Paths.Config, 0o640, 0, gid, opts.Chown); err != nil {
 		return i18n.Errorf("stage the TUN config: %w", err)
 	}
 	return nil
 }
 
 func copyBinDir(opts Options, uid, gid int) error {
-	entries, err := os.ReadDir(opts.BinDir)
+	dir, err := openStagedDir(opts.BinDir)
 	if err != nil {
 		return i18n.Errorf("read the staged binary directory: %w", err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	defer dir.Close()
+	if err := dir.Walk(true, func(name string, mode os.FileMode, r io.Reader) error {
+		targetMode := os.FileMode(0o644)
+		if mode&0o111 != 0 {
+			targetMode = 0o755
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0o644)
-		if info.Mode()&0o111 != 0 {
-			mode = 0o755
-		}
-		source := filepath.Join(opts.BinDir, entry.Name())
-		target := filepath.Join(opts.Paths.BinaryDir, entry.Name())
-		if err := copyFileAtomic(source, target, mode, uid, gid, opts.Chown); err != nil {
-			return err
-		}
+		target := filepath.Join(opts.Paths.BinaryDir, name)
+		return writeStreamAtomic(r, target, targetMode, uid, gid, opts.Chown)
+	}); err != nil {
+		return err
 	}
 	if _, err := os.Stat(opts.Paths.Binary); err != nil {
 		return i18n.New("the staged TUN binary is missing")
@@ -495,42 +684,40 @@ func copyBinDir(opts Options, uid, gid int) error {
 }
 
 func copyRules(opts Options, gid int) error {
-	entries, err := os.ReadDir(opts.RulesDir)
+	dir, err := openStagedDir(opts.RulesDir)
 	if err != nil {
 		return i18n.Errorf("read the staged rule snapshots: %w", err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			return i18n.New("a TUN rule snapshot must be a file")
-		}
-		source := filepath.Join(opts.RulesDir, entry.Name())
-		target := filepath.Join(opts.Paths.RulesDir, entry.Name())
-		if err := copyFileAtomic(source, target, 0o640, 0, gid, opts.Chown); err != nil {
-			return err
-		}
-	}
-	return nil
+	defer dir.Close()
+	return dir.Walk(false, func(name string, _ os.FileMode, r io.Reader) error {
+		target := filepath.Join(opts.Paths.RulesDir, name)
+		return writeStreamAtomic(r, target, 0o640, 0, gid, opts.Chown)
+	})
 }
 
 func writeUnit(opts Options) error {
-	if err := os.MkdirAll(filepath.Dir(opts.Paths.Unit), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(opts.Paths.Unit, []byte(Unit(opts.Paths)), 0o644); err != nil {
-		return err
-	}
-	if err := opts.Chown(opts.Paths.Unit, 0, 0); err != nil {
-		return err
-	}
-	return os.Chmod(opts.Paths.Unit, 0o644)
+	return writeStreamAtomic(strings.NewReader(Unit(opts.Paths)), opts.Paths.Unit, 0o644, 0, 0, opts.Chown)
 }
 
-func copyFileAtomic(source, target string, mode os.FileMode, uid, gid int, chown func(string, int, int) error) error {
-	input, err := os.Open(source)
+func copyRegularFromDir(dirPath, name, target string, mode os.FileMode, uid, gid int, chown func(string, int, int) error) error {
+	input, err := openRegularInDir(dirPath, name)
 	if err != nil {
 		return err
 	}
 	defer input.Close()
+	return writeStreamAtomic(input, target, mode, uid, gid, chown)
+}
+
+func copyFileAtomic(source, target string, mode os.FileMode, uid, gid int, chown func(string, int, int) error) error {
+	input, err := openRegularNoFollow(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	return writeStreamAtomic(input, target, mode, uid, gid, chown)
+}
+
+func writeStreamAtomic(input io.Reader, target string, mode os.FileMode, uid, gid int, chown func(string, int, int) error) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}

@@ -537,15 +537,6 @@ func runUninstall(env Env, yes bool) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	unlock, err := maintenance.Lock(layout)
-	if err != nil {
-		return fail(env, err)
-	}
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
 	if tunActive(env) {
 		return fail(env, i18n.New("Linux TUN capture is active; run 'sbc tun off' before uninstalling"))
 	}
@@ -608,10 +599,6 @@ func runUninstall(env Env, yes bool) int {
 			}
 		}
 	}
-	// Release the lock file inside layout.Config before deleting the directory
-	// so Windows does not refuse os.RemoveAll on an open handle.
-	unlock()
-	unlock = nil
 	dirs := []string{layout.Config}
 	if layout.Data != layout.Config {
 		dirs = append(dirs, layout.Data)
@@ -623,7 +610,7 @@ func runUninstall(env Env, yes bool) int {
 			if self, selfErr := env.Self(); env.OS != "windows" || selfErr != nil || !within(self, dir) {
 				return fail(env, err)
 			}
-			if err := deleteWhenExited(dir); err != nil {
+			if err := deleteWhenExited(dir, layout.Config+".operation.lock"); err != nil {
 				return fail(env, err)
 			}
 		}
@@ -649,6 +636,11 @@ func runSingBox(env Env) int {
 	if err := env.CheckVacant(layout); err != nil {
 		return fail(env, err)
 	}
+	releaseEngine, err := maintenance.HoldEngineLock(layout)
+	if err != nil {
+		return fail(env, err)
+	}
+	defer releaseEngine()
 	binary := layout.SingBox()
 	args := []string{binary, "run", "-D", layout.Data, "-c", layout.ConfigFile()}
 	output := env.Stdout

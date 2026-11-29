@@ -66,7 +66,10 @@ class Store:
         return self.upstream_dir / platform / asset_digest
 
     def unreferenced_payloads(
-        self, referenced_payload_digests: Iterable[str]
+        self,
+        referenced_payload_digests: Iterable[str],
+        *,
+        keep_legacy_prefixes: bool = False,
     ) -> list[Path]:
         """Return payload directories (plus any legacy prefix dir) safe to remove."""
         keep = set(referenced_payload_digests)
@@ -77,13 +80,21 @@ class Store:
                 for path in sorted(self.payload_dir.iterdir())
                 if path.is_dir() and path.name not in keep
             )
-        if self.legacy_prefix_dir.is_dir():
+        if not keep_legacy_prefixes and self.legacy_prefix_dir.is_dir():
             removable.append(self.legacy_prefix_dir)
         return removable
 
-    def gc(self, referenced_payload_digests: Iterable[str] = ()) -> list[Path]:
+    def gc(
+        self,
+        referenced_payload_digests: Iterable[str] = (),
+        *,
+        keep_legacy_prefixes: bool = False,
+    ) -> list[Path]:
         """Delete payload store entries no retained release points at."""
-        removed = self.unreferenced_payloads(referenced_payload_digests)
+        removed = self.unreferenced_payloads(
+            referenced_payload_digests,
+            keep_legacy_prefixes=keep_legacy_prefixes,
+        )
         for path in removed:
             shutil.rmtree(path)
         return removed

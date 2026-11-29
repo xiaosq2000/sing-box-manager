@@ -143,7 +143,7 @@ def prepare(assets: Path, binary: Path) -> dict:
         json.dumps({"version": 1, "config": mixed, "config_tun": failed})
     )
     (assets / "subscription").write_text(
-        f"http://10.0.2.100:{ports['portal']}/sub/{TOKEN}\n"
+        f"http://127.0.0.1:{ports['portal']}/sub/{TOKEN}\n"
     )
     return config
 

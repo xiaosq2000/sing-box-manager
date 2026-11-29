@@ -98,7 +98,7 @@ assert client.get(url, {'format':'mobile', 'protocol':'naive'}).status_code == 4
 assert client.get(url, {**query, 'sing-box':'1.13.0'}).status_code == 409
 assert client.get(url, {**query, 'os':'freebsd'}).status_code == 400
 assert client.head(url, query).content == b''
-bob_url = '/sub/' + subscription_token(runtime.web.subscription_secret, bob.username)
+bob_url = '/sub/' + subscription_token(runtime.web.subscription_secret, bob.username, bob.subscription_counter)
 assert client.get(bob_url).status_code == 200
 """)
 
@@ -241,9 +241,10 @@ for path in (
     '/subscription/reset',
 ):
     assert client.get(path).status_code == 404, path
+before_counter = alice.subscription_counter
 assert client.post(url + '/').status_code == 403
 alice.refresh_from_db()
-assert alice.subscription_counter == 0
+assert alice.subscription_counter == before_counter
 """)
 
 

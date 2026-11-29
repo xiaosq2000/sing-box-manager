@@ -94,8 +94,10 @@ def nginx_route_script(
     )
 
 
-def service_unit(remote_root: str) -> str:
-    generated_dir = shlex.quote(str(Path(remote_root) / "config/generated"))
+def service_unit(
+    remote_root: str, *, generated_root: Path = Path("config/generated")
+) -> str:
+    generated_dir = shlex.quote(str(Path(remote_root) / generated_root))
     return _sbm_unit(
         description="Subscriptions and private service administration",
         after="network-online.target postgresql.service",
@@ -137,8 +139,10 @@ def sync_service_unit(remote_root: str) -> str:
     )
 
 
-def sync_path_unit(remote_root: str) -> str:
-    trigger = Path(remote_root) / "config/generated/node-sync.trigger"
+def sync_path_unit(
+    remote_root: str, *, generated_root: Path = Path("config/generated")
+) -> str:
+    trigger = Path(remote_root) / generated_root / "node-sync.trigger"
     return (
         "[Unit]\n"
         "Description=Watch for control-plane node sync requests\n"
@@ -249,7 +253,9 @@ def deploy(
         "Failed to provision PostgreSQL for the control plane.",
         dry_run=dry_run,
     )
-    sql_path = str(Path(remote_root) / "config/generated/control-plane-provision.sql")
+    sql_path = str(
+        Path(remote_root) / settings.generated_root / "control-plane-provision.sql"
+    )
     _ssh_write(
         hostname,
         sql_path,
@@ -280,13 +286,12 @@ def deploy(
         "Failed to prepare the dedicated control-plane database. Existing data was not replaced.",
         dry_run=dry_run,
     )
-    for action in ("check", "migrate"):
-        _ssh(
-            hostname,
-            management_command(remote_root, action),
-            f"Control-plane {action} failed.",
-            dry_run=dry_run,
-        )
+    _ssh(
+        hostname,
+        management_command(remote_root, "check"),
+        "Control-plane check failed.",
+        dry_run=dry_run,
+    )
     _ssh(
         hostname,
         management_command(remote_root, "collect-static", service_user=False),
@@ -301,7 +306,18 @@ def deploy(
         "Failed to protect control-plane static files.",
         dry_run=dry_run,
     )
-    _install_unit(hostname, service_unit(remote_root), SERVICE_NAME, dry_run=dry_run)
+    _install_unit(
+        hostname,
+        service_unit(remote_root, generated_root=settings.generated_root),
+        SERVICE_NAME,
+        dry_run=dry_run,
+    )
+    _ssh(
+        hostname,
+        management_command(remote_root, "migrate"),
+        "Control-plane migrate failed.",
+        dry_run=dry_run,
+    )
     _ssh(
         hostname,
         f"sudo systemctl daemon-reload && sudo systemctl enable {SERVICE_NAME} && "
@@ -324,11 +340,13 @@ def deploy(
     )
     _install_unit(
         hostname,
-        sync_path_unit(remote_root),
+        sync_path_unit(remote_root, generated_root=settings.generated_root),
         SYNC_PATH_NAME,
         dry_run=dry_run,
     )
-    trigger = shlex.quote(str(Path(remote_root) / "config/generated/node-sync.trigger"))
+    trigger = shlex.quote(
+        str(Path(remote_root) / settings.generated_root / "node-sync.trigger")
+    )
     _ssh(
         hostname,
         f"sudo install -o {SERVICE_USER} -g {SERVICE_USER} -m 0600 /dev/null {trigger} && "

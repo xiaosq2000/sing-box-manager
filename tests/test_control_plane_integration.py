@@ -624,8 +624,8 @@ carol = Account.objects.create(username="carol", enabled=True)
 secret = runtime.web.subscription_secret
 alice_token = subscription_token(secret, "alice", 2)
 old_alice_token = subscription_token(secret, "alice", 1)
-bob_token = subscription_token(secret, "bob", 0)
-carol_token = subscription_token(secret, "carol", 0)
+bob_token = subscription_token(secret, "bob", bob.subscription_counter)
+carol_token = subscription_token(secret, "carol", carol.subscription_counter)
 
 client = Client(HTTP_HOST="127.0.0.1")
 assert client.get(f"/sub/{old_alice_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
@@ -689,7 +689,7 @@ assert client.get("/install.ps1").status_code == 200
 frank = Account.objects.create(username="frank")
 created_protos = ensure_default_credentials(frank)
 assert set(created_protos) == {"trojan", "hysteria2", "naive", "snell"}
-frank_token = subscription_token(secret, "frank", 0)
+frank_token = subscription_token(secret, "frank", frank.subscription_counter)
 assert client.get(f"/sub/{frank_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 200
 trigger = request_node_sync(runtime)
 assert trigger.is_file()
@@ -699,6 +699,26 @@ Account.objects.filter(pk=alice.pk).update(subscription_counter=3)
 assert client.get(f"/sub/{alice_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
 new_token = subscription_token(secret, "alice", 3)
 assert client.get(f"/sub/{new_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 200
+
+from django.contrib import admin as django_admin
+from django.db.models import F
+from django.test import RequestFactory
+from sing_box_manager.control_plane.admin import AccountAdmin
+
+stale_alice = Account.objects.get(pk=alice.pk)
+Account.objects.filter(pk=alice.pk).update(subscription_counter=F("subscription_counter") + 1)
+revoked_token = new_token
+active_token = subscription_token(secret, "alice", 4)
+admin_request = RequestFactory().post(f"/admin/control_plane/account/{alice.pk}/change/")
+model_admin = AccountAdmin(Account, django_admin.site)
+form_cls = model_admin.get_form(admin_request, stale_alice, change=True)
+form = form_cls({"enabled": "on"}, instance=stale_alice)
+assert form.is_valid(), form.errors
+model_admin.save_model(admin_request, form.save(commit=False), form, change=True)
+alice.refresh_from_db()
+assert alice.subscription_counter == 4
+assert client.get(f"/sub/{revoked_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 404
+assert client.get(f"/sub/{active_token}?format=sbc&os=linux&sing-box=1.14.2").status_code == 200
 
 roster = build_server_roster_from_db(runtime)
 assert [(u.username, u.enabled) for u in roster.trojan] == [("alice", True), ("bob", False)]

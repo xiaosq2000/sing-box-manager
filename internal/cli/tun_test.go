@@ -73,3 +73,44 @@ func TestTunOffStopsRootAndClearsLocalState(t *testing.T) {
 		t.Fatalf("state survived tun off: %v", err)
 	}
 }
+
+func TestHiddenTunTransitionCommandsAcceptTransactionFlag(t *testing.T) {
+	root := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	env := Env{
+		OS:     "linux",
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}
+	// Verify Cobra command/flag parsing without invoking the root Apply handler
+	// (which could call useradd if tests run as root).
+	cases := [][]string{
+		{
+			"_tun-apply", "--transaction", "legacy-tx-1",
+			"--config", filepath.Join(root, "missing-config"),
+			"--bin-dir", filepath.Join(root, "missing-bin"),
+			"--rules", filepath.Join(root, "missing-rules"),
+			"--owner-uid", "1000", "--owner-user", "alice",
+		},
+		{"_tun-commit", "--transaction", "legacy-tx-1"},
+	}
+	for _, args := range cases {
+		var exit int
+		cmd := newCommand(env, &exit)
+		sub, rest, err := cmd.Find(args)
+		if err != nil {
+			t.Fatalf("Find(%v): %v", args, err)
+		}
+		if err := sub.ParseFlags(rest); err != nil {
+			t.Fatalf("%s ParseFlags(%v): %v", sub.Name(), rest, err)
+		}
+		if err := sub.ValidateRequiredFlags(); err != nil {
+			t.Fatalf("%s ValidateRequiredFlags: %v", sub.Name(), err)
+		}
+		if sub.Args != nil {
+			if err := sub.Args(sub, sub.Flags().Args()); err != nil {
+				t.Fatalf("%s Args: %v", sub.Name(), err)
+			}
+		}
+	}
+}

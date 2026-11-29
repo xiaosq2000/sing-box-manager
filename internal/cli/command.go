@@ -139,7 +139,9 @@ func newCommand(env Env, exit *int) *cobra.Command {
 	upgrade := add("upgrade", i18n.T("Install newer binaries from the signed release"), "setup", argumentRange(0, 0), func([]string) int { return runMaintenance(env, "upgrade", false) })
 	maintenanceCommands(upgrade, env, exit, "upgrade")
 	var yes bool
-	uninstall := add("uninstall", i18n.T("Stop the service and remove sbc's files"), "setup", argumentRange(0, 0), func([]string) int { return runUninstall(env, yes) })
+	uninstall := add("uninstall", i18n.T("Stop the service and remove sbc's files"), "setup", argumentRange(0, 0), func([]string) int {
+		return withOperation(env, func(env Env) int { return runUninstall(env, yes) })
+	})
 	uninstall.Flags().BoolVar(&yes, "yes", false, i18n.T("Proceed without confirmation"))
 
 	add("on", i18n.T("Enable the shell proxy and any opted-in desktop proxy"), "shell", argumentRange(0, 0), func([]string) int { return withOperation(env, func(env Env) int { return runOn(env) }) })
@@ -182,11 +184,11 @@ func newCommand(env Env, exit *int) *cobra.Command {
 	})
 	tunCmd.ValidArgsFunction = fixedChoices("on", "off")
 
-	var tunConfig, tunBinDir, tunRules, tunOwnerUser string
+	var tunConfig, tunBinDir, tunRules, tunOwnerUser, tunTransaction string
 	var tunSelection tun.Selection
 	var tunOwnerUID int
 	tunApply := add("_tun-apply", "", "proxy", argumentRange(0, 0), func([]string) int {
-		return runTunApply(env, tunConfig, tunBinDir, tunRules, tunOwnerUID, tunOwnerUser, tunSelection)
+		return runTunApply(env, tunConfig, tunBinDir, tunRules, tunOwnerUID, tunOwnerUser, tunSelection, tunTransaction)
 	})
 	tunApply.Hidden = true
 	tunApply.Flags().StringVar(&tunConfig, "config", "", "")
@@ -196,6 +198,7 @@ func newCommand(env Env, exit *int) *cobra.Command {
 	tunApply.Flags().StringVar(&tunOwnerUser, "owner-user", "", "")
 	tunApply.Flags().StringVar(&tunSelection.Mode, "route", "", "")
 	tunApply.Flags().StringVar(&tunSelection.Protocol, "protocol", "", "")
+	tunApply.Flags().StringVar(&tunTransaction, "transaction", "", "")
 	tunApply.Args = func(cmd *cobra.Command, args []string) error {
 		if err := argumentRange(0, 0)(cmd, args); err != nil {
 			return err
@@ -205,6 +208,12 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		}
 		return nil
 	}
+	var tunCommitTx string
+	tunCommit := add("_tun-commit", "", "proxy", argumentRange(0, 0), func([]string) int {
+		return runTunCommit(env)
+	})
+	tunCommit.Hidden = true
+	tunCommit.Flags().StringVar(&tunCommitTx, "transaction", "", "")
 	tunOffRoot := add("_tun-off", "", "proxy", argumentRange(0, 0), func([]string) int {
 		return runTunOffRoot(env)
 	})

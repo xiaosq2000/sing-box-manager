@@ -18,10 +18,11 @@ LINK = f"{PORTAL}/sub/{TOKEN_SEGMENT}"
 # Reads the URL from the command line or, with -K -, from its config on
 # standard input, the way install.sh passes credentials.
 FAKE_CURL = r"""#!/bin/sh
-url="" out="" config="" prev=""
+url="" out="" config="" write_out="" prev=""
 for arg in "$@"; do
 	case "$prev" in
 	-o | --output) out=$arg ;;
+	-w | --write-out) write_out=$arg ;;
 	-K) if [ "$arg" = - ]; then config=$(cat); fi ;;
 	esac
 	case "$arg" in http://* | https://*) url=$arg ;; esac
@@ -32,8 +33,18 @@ if [ -n "$config" ]; then
 fi
 printf 'curl args: %s\ncurl url: %s\n' "$*" "$url" >> "$FAKE_LOG"
 if [ -n "${FAKE_DOWNLOAD_FAILS:-}" ]; then exit 22; fi
+code=${FAKE_HTTP_CODE:-200}
 case "$url" in
-*/files/sbc/*) cp "$FAKE_SBC" "$out" ;;
+*/files/sbc/*)
+	if [ -n "${FAKE_EMPTY_BODY:-}" ]; then
+		: > "$out"
+	else
+		cp "$FAKE_SBC" "$out"
+	fi
+	if [ -n "$write_out" ]; then
+		printf '%s' "$code"
+	fi
+	;;
 *) exit 22 ;;
 esac
 """
@@ -52,7 +63,13 @@ done
 printf 'wget args: %s\nwget url: %s\n' "$*" "$url" >> "$FAKE_LOG"
 if [ -n "${FAKE_DOWNLOAD_FAILS:-}" ]; then exit 1; fi
 case "$url" in
-*/files/sbc/*) cp "$FAKE_SBC" "$out" ;;
+*/files/sbc/*)
+	if [ -n "${FAKE_EMPTY_BODY:-}" ]; then
+		: > "$out"
+	else
+		cp "$FAKE_SBC" "$out"
+	fi
+	;;
 *) exit 1 ;;
 esac
 """
@@ -148,6 +165,8 @@ def test_the_link_reaches_curl_and_sbc_only_on_standard_input(tmp_path: Path) ->
     result, log = _run(tmp_path, "--shell", "zsh", "--no-rc", answer=f"  {LINK}/ ")
 
     assert result.returncode == 0, result.stderr
+    assert "--proto =https" in log
+    assert "--max-redirs 0" in log
     assert f"curl url: {LINK}/files/sbc/linux-amd64/sbc" in log
     assert "sbc install --shell zsh --no-rc\n" in log
     assert f"sbc stdin: {LINK}" in log
@@ -158,6 +177,7 @@ def test_wget_fallback_keeps_the_link_off_command_lines(tmp_path: Path) -> None:
     result, log = _run(tmp_path, with_curl=False, with_wget=True)
 
     assert result.returncode == 0, result.stderr
+    assert "--max-redirect=0" in log
     assert f"wget url: {LINK}/files/sbc/linux-amd64/sbc" in log
     assert "sbc install\n" in log
     assert f"sbc stdin: {LINK}" in log
@@ -216,7 +236,18 @@ def test_unsupported_platform_stops_before_downloading(
 
 
 @pytest.mark.parametrize(
-    "answer", ["", "https://vpn.example.com/files/x", "not a link"]
+    "answer",
+    [
+        "",
+        "https://vpn.example.com/files/x",
+        "not a link",
+        f"http://vpn.example.com/sub/{TOKEN_SEGMENT}",
+        f"http://10.0.2.100:8080/sub/{TOKEN_SEGMENT}",
+        f"http://localhost:8080@evil.com/sub/{TOKEN_SEGMENT}",
+        f"http://127.0.0.1:@evil.com:8080/sub/{TOKEN_SEGMENT}",
+        f"http://[::1]:@evil.com:8080/sub/{TOKEN_SEGMENT}",
+        f"https://user:pass@vpn.example.com/sub/{TOKEN_SEGMENT}",
+    ],
 )
 def test_anything_but_a_link_stops_before_downloading(
     tmp_path: Path, answer: str
@@ -226,6 +257,24 @@ def test_anything_but_a_link_stops_before_downloading(
     assert result.returncode == 1
     assert "not a subscription link" in result.stderr
     assert log == ""
+
+
+@pytest.mark.parametrize(
+    "loopback_link",
+    [
+        f"http://127.0.0.1:8080/sub/{TOKEN_SEGMENT}",
+        f"http://localhost/sub/{TOKEN_SEGMENT}",
+        f"http://[::1]:8080/sub/{TOKEN_SEGMENT}",
+    ],
+)
+def test_loopback_http_link_is_allowed_for_local_testing(
+    tmp_path: Path, loopback_link: str
+) -> None:
+    result, log = _run(tmp_path, answer=loopback_link)
+
+    assert result.returncode == 0, result.stderr
+    assert "--proto =https" not in log
+    assert f"curl url: {loopback_link}/files/sbc/linux-amd64/sbc" in log
 
 
 @pytest.mark.parametrize(
@@ -273,6 +322,24 @@ def test_unknown_options_show_usage(tmp_path: Path) -> None:
 
     assert result.returncode == 2
     assert "Usage: install.sh" in result.stderr
+
+
+def test_curl_redirect_or_empty_download_fails(tmp_path: Path) -> None:
+    result, log = _run(tmp_path, FAKE_HTTP_CODE="302", FAKE_EMPTY_BODY="1")
+
+    assert result.returncode == 1
+    assert "download failed" in result.stderr
+    assert "sbc install" not in log
+
+
+def test_wget_empty_download_fails(tmp_path: Path) -> None:
+    result, log = _run(
+        tmp_path, with_curl=False, with_wget=True, FAKE_EMPTY_BODY="1"
+    )
+
+    assert result.returncode == 1
+    assert "download failed" in result.stderr
+    assert "sbc install" not in log
 
 
 def _messages_and_translations() -> tuple[set[str], dict[str, str]]:

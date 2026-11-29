@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"os"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -11,6 +12,10 @@ var (
 	lock   = kernel.NewProc("LockFileEx")
 	unlock = kernel.NewProc("UnlockFileEx")
 )
+
+func lockFileInheritable(path string) (func(), error) {
+	return lockFile(path)
+}
 
 func lockFile(path string) (func(), error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
@@ -27,13 +32,11 @@ func lockFile(path string) (func(), error) {
 		}
 		return nil, callErr
 	}
-	released := false
+	var once sync.Once
 	return func() {
-		if released {
-			return
-		}
-		released = true
-		_, _, _ = unlock.Call(file.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(overlapped)))
-		_ = file.Close()
+		once.Do(func() {
+			_, _, _ = unlock.Call(file.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(overlapped)))
+			_ = file.Close()
+		})
 	}, nil
 }

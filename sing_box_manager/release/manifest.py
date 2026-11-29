@@ -8,7 +8,8 @@ from typing import Any, cast
 
 from sing_box_manager.release.digest_cache import is_sha256_hex, sha256_for_text
 
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 3
+SUPPORTED_MANIFEST_VERSIONS = (2, MANIFEST_VERSION)
 MANIFEST_FILENAME = "manifest.json"
 RELEASE_DIR_PREFIX = "rel-"
 RELEASE_ID_LENGTH = 12
@@ -120,6 +121,8 @@ class Manifest:
         manifest_version = _expect_int(
             payload.get("manifest_version"), "manifest.manifest_version"
         )
+        if manifest_version not in SUPPORTED_MANIFEST_VERSIONS:
+            raise ManifestError(f"unsupported manifest_version: {manifest_version}")
         raw_digests = payload.get("payload_digests", [])
         if not isinstance(raw_digests, list) or not all(
             isinstance(item, str) for item in raw_digests
@@ -142,9 +145,10 @@ class Manifest:
 
         recorded_id = payload.get("release_id")
         if isinstance(recorded_id, str) and recorded_id != manifest.release_id:
-            # Older on-disk releases include retired `prefixes`/`archives` keys
-            # in their hashed body; accept them if the recorded hash matches
-            # that raw body so `sbm gc` can collect existing release trees.
+            # Older on-disk releases (manifest_version 2) include retired
+            # `prefixes`/`archives` keys in their hashed body; accept them if
+            # the recorded hash matches that raw body so `sbm gc` can collect
+            # existing release trees.
             legacy_body = {k: v for k, v in payload.items() if k != "release_id"}
             legacy_id = sha256_for_text(
                 json.dumps(
@@ -154,7 +158,9 @@ class Manifest:
                     ensure_ascii=True,
                 )
             )
-            has_legacy_fields = "prefixes" in payload or "archives" in payload
+            has_legacy_fields = manifest_version == 2 and (
+                "prefixes" in payload or "archives" in payload
+            )
             if not (has_legacy_fields and recorded_id == legacy_id):
                 raise ManifestError(
                     "manifest release_id does not match its contents "

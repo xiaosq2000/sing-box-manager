@@ -26,12 +26,14 @@ type Candidate struct {
 	Pending       Available
 	RestartNeeded bool
 	stage         string
+	keepStage     bool
 	files         map[string]string
 }
 
-// Close removes the temporary staging directory.
+// Close removes the temporary staging directory unless recovery failed and
+// previous backups must remain on disk.
 func (c *Candidate) Close() {
-	if c != nil && c.stage != "" {
+	if c != nil && c.stage != "" && !c.keepStage {
 		_ = os.RemoveAll(c.stage)
 	}
 }
@@ -130,11 +132,14 @@ func (i *Installer) StageCandidate(link Link, sbcVersion string, upgrade bool, c
 			continue
 		}
 		if err = filepath.WalkDir(pair[0], func(path string, entry os.DirEntry, walkErr error) error {
-			if os.IsNotExist(walkErr) || entry.IsDir() {
+			if os.IsNotExist(walkErr) {
 				return nil
 			}
 			if walkErr != nil {
 				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
 			}
 			rel, err := filepath.Rel(pair[0], path)
 			if err == nil {
@@ -160,6 +165,24 @@ func (i *Installer) StageCandidate(link Link, sbcVersion string, upgrade bool, c
 		cand.files[entry.live] = entry.staged
 	}
 	return cand, nil
+}
+
+// Preflight verifies that every destination file is either absent or a regular
+// file before callers perform external side effects such as root TUN apply.
+func (c *Candidate) Preflight() error {
+	for path := range c.files {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return i18n.New("upgrade destination is not a regular file")
+		}
+	}
+	return nil
 }
 
 // Apply writes all staged files atomically, keeping in-command backups in the
@@ -212,6 +235,7 @@ func (c *Candidate) Apply(layout paths.Layout, restart, ready func() error) erro
 			}
 		}
 		if recovery != nil {
+			c.keepStage = true
 			return errors.Join(cause, recovery)
 		}
 		return i18n.Errorf("Upgrade failed. The previous binaries and configuration were restored: %w", cause)

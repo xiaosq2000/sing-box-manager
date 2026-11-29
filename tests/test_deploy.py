@@ -540,7 +540,7 @@ def test_a_dry_run_transfers_and_changes_nothing(
         assert "--dry-run" in command
         assert "--stats" in command
 
-    mutating = ("server-install.sh", "mv -f", "chown", "systemctl restart")
+    mutating = ("mkdir -p", "server-install.sh", "mv -f", "chown", "systemctl restart")
     for remote_command in recorder.remote_commands:
         assert not any(fragment in remote_command for fragment in mutating), (
             f"dry run issued a mutating command: {remote_command}"
@@ -646,9 +646,12 @@ def test_the_tree_is_locked_down_before_root_runs_anything_from_it(
     assert "__pycache__" in command
     assert lockdown < recorder.index_of("server-install.sh")
     assert lockdown < recorder.index_of("sing_box_manager.remote_config")
+    # Only the pre-existing node-sync.trigger file is returned to sbm ownership.
+    trigger = shlex.quote(f"{REMOTE_ROOT}/config/generated/node-sync.trigger")
+    assert f"sudo chown sbm:sbm {trigger} && sudo chmod 0600 {trigger}" in command
     assert not any(
-        "chown" in command and "sbm:" in command
-        for command in recorder.remote_commands
+        "chown" in cmd and "sbm:" in cmd and trigger not in cmd
+        for cmd in recorder.remote_commands
     )
 
 
@@ -1211,4 +1214,109 @@ def test_deploy_validates_control_plane_remote_root_before_contact(
             settings=settings,
         )
 
+    assert recorder.commands == []
+
+
+def test_skip_code_restores_node_sync_trigger_ownership_after_lockdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _deploy(tmp_path, monkeypatch, options=DeployOptions(skip_code=True))
+    trigger = shlex.quote(f"{REMOTE_ROOT}/config/generated/node-sync.trigger")
+    lockdown = next(
+        cmd for cmd in recorder.remote_commands if f"chown -R root:sbm {REMOTE_ROOT}" in cmd
+    )
+    assert f"[ -f {trigger} ] && [ ! -L {trigger} ]" in lockdown
+    assert f"sudo chown sbm:sbm {trigger} && sudo chmod 0600 {trigger}" in lockdown
+
+
+def test_protocol_override_is_rejected_in_preflight_on_configured_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ConfiguredHost(_Recorder):
+        def __call__(self, command, **kwargs):
+            if command[0] == "ssh" and "! test -f /usr/local/etc/sing-box/config.json" in command[-1]:
+                raise subprocess.CalledProcessError(1, command)
+            return super().__call__(command, **kwargs)
+
+    recorder = ConfiguredHost()
+    with pytest.raises(DeploymentError, match="--protocol only applies to initial"):
+        _deploy(tmp_path, monkeypatch, recorder=recorder, protocols=["trojan"])
+    assert not recorder.rsync_commands
+    assert not any("sing-box-manager-sync.path" in cmd for cmd in recorder.remote_commands)
+
+    cmd = node_install_command(
+        REMOTE_ROOT, f"{REMOTE_ROOT}/releases/{RELEASE_DIR_NAME}/server", ["trojan"]
+    )
+    preserve_branch, initial_branch = cmd.split("; else ", 1)
+    assert "--preserve-config" in preserve_branch
+    assert "-p trojan" not in preserve_branch
+    assert "-p trojan" in initial_branch
+
+
+def test_deploy_failure_after_pause_resumes_node_sync_watcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingInstall(_Recorder):
+        def __call__(self, command, **kwargs):
+            if command[0] == "ssh" and "server-install.sh" in command[-1]:
+                raise subprocess.CalledProcessError(1, command)
+            return super().__call__(command, **kwargs)
+
+    recorder = FailingInstall()
+    with pytest.raises(DeploymentError, match="Failed to install sing-box"):
+        _deploy(tmp_path, monkeypatch, recorder=recorder)
+
+    pause_idx = recorder.index_of("disable --now sing-box-manager-sync.path")
+    resume_idx = recorder.index_of("enable --now sing-box-manager-sync.path")
+    reconcile_idx = recorder.index_of("start sing-box-manager-sync.service")
+    assert pause_idx < resume_idx
+    assert resume_idx == reconcile_idx
+
+
+def test_deploy_publishes_release_metadata_only_after_control_plane_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _deploy(tmp_path, monkeypatch)
+    publish_cmd = "mv -f " + shlex.quote(
+        f"{REMOTE_ROOT}/config/generated/release-info.json.tmp"
+    )
+    assert recorder.index_of("--action health") < recorder.index_of(publish_cmd)
+    assert recorder.index_of("update_nginx_site_text") < recorder.index_of(publish_cmd)
+
+
+def test_bootstrap_and_skip_code_cannot_be_combined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _Recorder()
+    with pytest.raises(DeploymentError, match="cannot be combined"):
+        _deploy(
+            tmp_path,
+            monkeypatch,
+            recorder=recorder,
+            options=DeployOptions(bootstrap=True, skip_code=True),
+        )
+    assert recorder.commands == []
+
+
+def test_deploy_rejects_protocol_absent_from_packaged_bootstrap_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings()
+    _, release_dir = _prepare_release_artifacts(tmp_path, settings)
+    _prepare_code_tree(tmp_path)
+    (release_dir / "server" / "config.json").write_text(
+        '{"inbounds": [{"type": "trojan"}, {"type": "hysteria2"}]}',
+        encoding="utf-8",
+    )
+    recorder = _Recorder()
+    monkeypatch.setattr(artifacts, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("sing_box_manager.deploy.subprocess.run", recorder)
+
+    with pytest.raises(DeploymentError, match="not present in the packaged bootstrap"):
+        deploy_release(
+            hostname=HOST,
+            protocols=["naive"],
+            remote_root=REMOTE_ROOT,
+            settings=settings,
+        )
     assert recorder.commands == []

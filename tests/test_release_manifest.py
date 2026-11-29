@@ -116,9 +116,10 @@ def test_from_json_rejects_a_tampered_release_id() -> None:
 
 
 def test_from_json_tolerates_legacy_manifest_with_prefixes_and_archives() -> None:
-    """Existing on-disk releases carrying retired keys must remain readable for gc."""
+    """Existing v2 on-disk releases carrying retired keys must remain readable for gc."""
+    assert MANIFEST_VERSION == 3
     legacy_body = {
-        "manifest_version": MANIFEST_VERSION,
+        "manifest_version": 2,
         "upstream_version": "1.14.2",
         "server_members": [_member("config.json", mode=0o600).to_dict()],
         "payload_digests": [PAYLOAD_A],
@@ -134,12 +135,23 @@ def test_from_json_tolerates_legacy_manifest_with_prefixes_and_archives() -> Non
 
     restored = Manifest.from_json(json.dumps(payload))
 
+    assert restored.manifest_version == 2
     assert restored.upstream_version == "1.14.2"
     assert restored.payload_digests == (PAYLOAD_A,)
 
     tampered = {**legacy_body, "release_id": "f" * 64}
     with pytest.raises(ManifestError, match="does not match its contents"):
         Manifest.from_json(json.dumps(tampered))
+
+
+@pytest.mark.parametrize("bad_version", [1, 4, 99])
+def test_from_json_rejects_unsupported_manifest_versions(bad_version: int) -> None:
+    payload = json.loads(_manifest().to_json())
+    payload["manifest_version"] = bad_version
+    payload.pop("release_id")
+
+    with pytest.raises(ManifestError, match="unsupported manifest_version"):
+        Manifest.from_json(json.dumps(payload))
 
 
 def test_from_json_rejects_duplicate_arcnames() -> None:

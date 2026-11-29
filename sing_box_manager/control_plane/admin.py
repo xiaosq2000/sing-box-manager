@@ -54,6 +54,12 @@ class AccountAdmin(admin.ModelAdmin):
     )
     actions: ClassVar[list[str]] = ["reset_subscription_links", "sync_node_now"]
 
+    def get_readonly_fields(self, request, obj: Account | None = None):
+        fields = super().get_readonly_fields(request, obj)
+        if obj is not None and "username" not in fields:
+            return (*fields, "username")
+        return fields
+
     @admin.display(description="Enabled protocols")
     def protocols_summary(self, obj: Account) -> str:
         enabled = [
@@ -110,6 +116,17 @@ class AccountAdmin(admin.ModelAdmin):
                 )
 
         transaction.on_commit(sync_after_commit)
+
+    def save_model(self, request, obj: Account, form, change: bool) -> None:
+        if change:
+            obj.save(
+                update_fields=[
+                    *(name for name in form.fields if name != "subscription_counter"),
+                    "updated_at",
+                ]
+            )
+            return
+        super().save_model(request, obj, form, change)
 
     def save_related(self, request, form, formsets, change) -> None:
         super().save_related(request, form, formsets, change)

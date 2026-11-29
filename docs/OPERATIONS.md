@@ -56,14 +56,19 @@ pixi run sbm --config /path/to/runtime.sops.yaml gc --remote <host> --keep 3
 First-time setup on an Ubuntu/Debian host uses `--bootstrap`:
 
 ```sh
-pixi run sbm --config /path/to/runtime.sops.yaml deploy <host> --bootstrap --certbot-email ops@example.com
+pixi run sbm --config /path/to/runtime.sops.yaml deploy --hostname <host> --bootstrap --certbot-email ops@example.com
+pixi run sbm --config /path/to/runtime.sops.yaml control-plane create-admin --remote <host>
 ```
+
+Then open Django Admin over SSH port forwarding to add accounts and per-protocol
+credentials; saving accounts triggers `sing-box-manager-sync.service`
+automatically, or run `control-plane sync-node --remote <host>` manually.
 
 Subsequent code and release updates run without `--bootstrap`:
 
 ```sh
-pixi run sbm --config /path/to/runtime.sops.yaml deploy <host> --dry-run
-pixi run sbm --config /path/to/runtime.sops.yaml deploy <host>
+pixi run sbm --config /path/to/runtime.sops.yaml deploy --hostname <host> --dry-run
+pixi run sbm --config /path/to/runtime.sops.yaml deploy --hostname <host>
 ```
 
 Pass `--skip-code` to sync only release artifacts. Provisioning configures
@@ -110,20 +115,20 @@ Forward the loopback port over SSH:
 ssh -L 47071:127.0.0.1:47071 <host>
 ```
 
-Open `http://127.0.0.1:47071/admin/` in a local browser. Disabling an account,
-disabling portal access, or rotating a user's subscription link invalidates the
-affected subscription URLs immediately.
+Open `http://127.0.0.1:47071/admin/` in a local browser. Disabling an account or
+rotating a user's subscription link invalidates the affected subscription URLs
+immediately.
 
 ### Public endpoints
 
-| Route                         | Purpose                                                                       |
-| ----------------------------- | ----------------------------------------------------------------------------- |
-| `/install.sh`                 | POSIX `sh` one-liner installer for Linux and macOS (`sbc`)                    |
-| `/install.ps1`                | Windows PowerShell 5.1+ installer (`sbc.exe`)                                 |
-| `/sub/<token>/`               | User portal page (QR codes, import links, traffic overview)                   |
-| `/sub/<token>?format=mobile`  | Unified mobile JSON profile (`ios` / `android`)                               |
-| `/sub/<token>?format=desktop` | Desktop JSON envelope (`config` + `config_tun`) for `sbc`                     |
-| `/sub/<token>/files/...`      | Authenticated signed release downloads (`manifest.json`, binaries, rule sets) |
+| Route                        | Purpose                                                                       |
+| ---------------------------- | ----------------------------------------------------------------------------- |
+| `/install.sh`                | POSIX `sh` one-liner installer for Linux and macOS (`sbc`)                    |
+| `/install.ps1`               | Windows PowerShell 5.1+ installer (`sbc.exe`)                                 |
+| `/sub/<token>/`              | User portal page (QR codes, import links, traffic overview)                   |
+| `/sub/<token>?format=mobile` | Unified mobile JSON profile (`ios` / `android`)                               |
+| `/sub/<token>?format=sbc`    | Desktop JSON envelope (`config` + `config_tun`) for `sbc`                     |
+| `/sub/<token>/files/...`     | Authenticated signed release downloads (`manifest.json`, binaries, rule sets) |
 
 Subscription responses set `Cache-Control: private, no-store` and
 `Referrer-Policy: no-referrer`.
@@ -135,7 +140,7 @@ Subscription responses set `Cache-Control: private, no-store` and
 Client configs emit a `snell` outbound for accounts with Snell enabled.
 
 1. Set `deployment.snell_port` and `snell.psk` in your runtime inventory.
-2. Run `sbm release` and `sbm deploy <host>`.
+2. Run `sbm release` and `sbm deploy --hostname <host>`.
 3. Generate credentials for existing accounts:
 
 ```sh
@@ -160,13 +165,14 @@ the local SQLite database at `traffic_stats.database_path` (default
 - `relay_multiplier` scales displayed usage when a VPS provider counts ingress
   and egress together.
 
-## Operator upgrade checklist
+## Operator deploy checklist
 
-Before deploying to an existing VPS:
+All user accounts and credentials live in PostgreSQL (starting at migration
+`0005_snell` or on a fresh `--bootstrap` host). Before deploying to a VPS:
 
-| Check                                   | Action                                                                                                                                                                                                                                                                                                                                    |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime inventory (`runtime.sops.yaml`) | Remove any retired YAML keys (`web_portal`, `trojan`, `naive`, `hysteria2.users`, `snell.users`, `deployment.self_signed_cert`, `deployment.client_region`, `web.port`, `web.host`, `web.session_secret`, `web.subscription_database_path`, `control_plane.enabled`, `control_plane.authoritative`) so strict Pydantic validation passes. |
-| PostgreSQL migrations                   | Run `sbm control-plane migrate --remote <host>` (included in `sbm deploy`) to apply `0006_remove_legacy_portal_fields`.                                                                                                                                                                                                                   |
-| Dry run                                 | Preview file transfers and remote commands with `sbm deploy <host> --dry-run` before deploying.                                                                                                                                                                                                                                           |
-| Health check                            | Confirm `sbm control-plane health --remote <host>` and `systemctl status sing-box sing-box-manager-control-plane` succeed after deploy.                                                                                                                                                                                                   |
+| Check                 | Action                                                                                                                                                                    |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime inventory     | Verify `runtime.sops.yaml` passes strict validation via `sbm --config /path/to/runtime.sops.yaml release` (infrastructure, ports, TLS, and settings only; no YAML users). |
+| Dry run               | Preview file transfers and remote commands with `sbm deploy --hostname <host> --dry-run` before deploying.                                                                |
+| PostgreSQL migrations | `sbm deploy` runs `control-plane migrate` automatically (applying `0006_remove_legacy_portal_fields` on `0005_snell` databases).                                          |
+| Health check          | Confirm `sbm control-plane health --remote <host>` and `systemctl status sing-box sing-box-manager-control-plane` succeed after deploy.                                   |

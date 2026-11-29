@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import secrets
 from typing import ClassVar
 
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
 
 from sing_box_manager.settings import (
     SUPPORTED_PROTOCOLS,
     USERNAME_PATTERN,
     SnellUser,
 )
+
+
+def initial_subscription_counter() -> int:
+    """Start each account at a random counter so recreated usernames reject old tokens."""
+    return secrets.randbits(48) + 1
 
 
 class User(AbstractUser):
@@ -26,7 +32,9 @@ class Account(models.Model):
 
     username = models.CharField(max_length=32, unique=True)
     enabled = models.BooleanField(default=True)
-    subscription_counter = models.PositiveBigIntegerField(default=0)
+    subscription_counter = models.PositiveBigIntegerField(
+        default=initial_subscription_counter
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     credentials: models.Manager[Credential]
@@ -40,6 +48,27 @@ class Account(models.Model):
 
     def __str__(self) -> str:
         return str(self.username)
+
+    def save(self, *args, **kwargs) -> None:
+        if self.pk is not None:
+            with transaction.atomic():
+                previous = (
+                    Account.objects.select_for_update()
+                    .filter(pk=self.pk)
+                    .values_list("username", flat=True)
+                    .first()
+                )
+                if previous is not None and previous != self.username:
+                    self.subscription_counter = initial_subscription_counter()
+                    update_fields = kwargs.get("update_fields")
+                    if update_fields is not None:
+                        kwargs["update_fields"] = {
+                            *update_fields,
+                            "subscription_counter",
+                        }
+                super().save(*args, **kwargs)
+                return
+        super().save(*args, **kwargs)
 
     def clean(self) -> None:
         if not USERNAME_PATTERN.fullmatch(str(self.username)):

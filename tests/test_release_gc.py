@@ -31,12 +31,13 @@ def _write_release(
     *,
     upstream_version: str = "1.0.0",
     payload_digest: str | None = None,
+    manifest_version: int | None = None,
     mtime: int = 0,
 ) -> tuple[Path, str]:
     digest = payload_digest if payload_digest is not None else seed[0] * 64
-    manifest = Manifest(
-        upstream_version=upstream_version,
-        server_members=(
+    manifest_kwargs: dict[str, object] = {
+        "upstream_version": upstream_version,
+        "server_members": (
             Member(
                 arcname="config.json",
                 mode=0o600,
@@ -45,8 +46,11 @@ def _write_release(
                 src="server/config.json",
             ),
         ),
-        payload_digests=(digest,),
-    )
+        "payload_digests": (digest,),
+    }
+    if manifest_version is not None:
+        manifest_kwargs["manifest_version"] = manifest_version
+    manifest = Manifest(**manifest_kwargs)  # ty: ignore[invalid-argument-type]
     release_dir = releases_root / f"rel-{manifest.release_id[:12]}"
     release_dir.mkdir(parents=True, exist_ok=True)
     (release_dir / MANIFEST_FILENAME).write_text(manifest.to_json(), encoding="utf-8")
@@ -218,3 +222,62 @@ def test_collecting_before_any_release_exists_is_not_an_error(tmp_path: Path) ->
 
     assert result.removed_releases == ()
     assert result.notes
+
+
+def test_legacy_prefix_dir_survives_while_a_v2_release_is_retained(
+    tmp_path: Path,
+) -> None:
+    """Deleting store/prefix while a retained v2 release exists would break rollbacks."""
+    settings = _settings(tmp_path)
+    releases_root = tmp_path / "releases"
+    legacy, _ = _write_release(releases_root, "a", manifest_version=2, mtime=1_000)
+    current, _ = _write_release(releases_root, "b", mtime=2_000)
+    _set_active(tmp_path, settings, legacy)
+
+    store = Store(releases_root / STORE_DIR_NAME)
+    store.legacy_prefix_dir.mkdir(parents=True)
+    (store.legacy_prefix_dir / "old.tar.gz.part").write_bytes(b"legacy")
+
+    dry = collect_garbage(settings, keep=1, dry_run=True)
+    assert "prefix" not in dry.removed_store_entries
+
+    kept = collect_garbage(settings, keep=1)
+    assert legacy.name in kept.kept_releases
+    assert "prefix" not in kept.removed_store_entries
+    assert store.legacy_prefix_dir.is_dir()
+
+    # Once the active release moves to v3 and the v2 release is dropped, prefix is collected.
+    _set_active(tmp_path, settings, current)
+    cleaned = collect_garbage(settings, keep=1)
+    assert legacy.name in cleaned.removed_releases
+    assert "prefix" in cleaned.removed_store_entries
+    assert not store.legacy_prefix_dir.exists()
+
+
+def test_unreadable_or_dangling_active_pointer_aborts_collection(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    releases_root = tmp_path / "releases"
+    legacy, _ = _write_release(releases_root, "a", manifest_version=2, mtime=1_000)
+    _write_release(releases_root, "b", mtime=2_000)
+
+    store = Store(releases_root / STORE_DIR_NAME)
+    store.legacy_prefix_dir.mkdir(parents=True)
+    (store.legacy_prefix_dir / "old.tar.gz.part").write_bytes(b"legacy")
+
+    info_path = Path(settings.release_info_path)
+    info_path.parent.mkdir(parents=True, exist_ok=True)
+    info_path.write_text("{corrupt json", encoding="utf-8")
+
+    with pytest.raises(GarbageCollectionError, match="Cannot read active release pointer"):
+        collect_garbage(settings, keep=1)
+
+    assert legacy.exists()
+    assert store.legacy_prefix_dir.is_dir()
+
+    # Dangling pointer to a non-existent release must also abort.
+    _set_active(tmp_path, settings, releases_root / "rel-000000000000")
+    with pytest.raises(GarbageCollectionError, match="missing from"):
+        collect_garbage(settings, keep=1)
+
+    assert legacy.exists()
+    assert store.legacy_prefix_dir.is_dir()

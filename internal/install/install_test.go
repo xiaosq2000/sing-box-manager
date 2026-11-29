@@ -261,8 +261,21 @@ func TestInstallRefusesAFileThatDoesNotMatchTheManifest(t *testing.T) {
 
 func TestInstallStopsWhenSingBoxRejectsTheConfig(t *testing.T) {
 	p := newPortal(t)
-	p.config = strings.Replace(p.config, `"china"`, `"reject"`, 1)
 	i, layout := installer(t, p)
+	sentinel := filepath.Join(layout.Data, ".sbc-uninstall-deadbeef")
+	if err := paths.WriteFile(sentinel, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a prior working config and binary to verify failed reinstall leaves both intact.
+	priorConfig := []byte(`{"inbounds":[{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":1080}],"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"prior"}}}`)
+	if err := paths.WriteFile(layout.ConfigFile(), priorConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	priorBin := []byte("prior-sing-box-binary")
+	if err := paths.WriteFile(layout.SingBox(), priorBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.config = strings.Replace(p.config, `"china"`, `"reject"`, 1)
 
 	_, err := i.Install(link(t, p))
 
@@ -271,6 +284,20 @@ func TestInstallStopsWhenSingBoxRejectsTheConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(layout.Link()); !os.IsNotExist(err) {
 		t.Error("the link was saved for a failed install")
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Error("install did not clear deferred uninstall sentinel")
+	}
+	got, err := os.ReadFile(layout.ConfigFile())
+	if err != nil || !bytes.Equal(got, priorConfig) {
+		t.Fatalf("failed reinstall overwrote existing config: %q %v", got, err)
+	}
+	gotBin, err := os.ReadFile(layout.SingBox())
+	if err != nil || !bytes.Equal(gotBin, priorBin) {
+		t.Fatalf("failed reinstall overwrote existing sing-box binary: %q %v", gotBin, err)
+	}
+	if stages, _ := filepath.Glob(filepath.Join(layout.Data, ".install-*")); len(stages) != 0 {
+		t.Errorf("temporary install staging directory remained: %v", stages)
 	}
 }
 
@@ -293,6 +320,9 @@ func TestParseLinkAcceptsOnlySubscriptionLinks(t *testing.T) {
 		"https://vpn.example.com/sub/" + token + "/",
 		"\ufeffhttps://vpn.example.com/sub/" + token,
 		"\ufeff  https://vpn.example.com/sub/" + token + "/ \r\n",
+		"http://127.0.0.1:8080/sub/" + token,
+		"http://localhost/sub/" + token,
+		"http://[::1]:8080/sub/" + token,
 	} {
 		if _, err := ParseLink(text); err != nil {
 			t.Errorf("%s: %v", text, err)
@@ -303,10 +333,51 @@ func TestParseLinkAcceptsOnlySubscriptionLinks(t *testing.T) {
 		"https://vpn.example.com/sub/short",
 		"ftp://vpn.example.com/sub/" + token,
 		"https://vpn.example.com/files/" + token,
+		"http://vpn.example.com/sub/" + token,
+		"http://10.0.2.100:8080/sub/" + token,
+		"https://user:pass@vpn.example.com/sub/" + token,
+		"https://vpn.example.com/sub/" + token + "?foo=bar",
+		"https://vpn.example.com/sub/" + token + "#frag",
 	} {
 		if _, err := ParseLink(text); err == nil {
 			t.Errorf("%s was accepted", text)
 		}
+	}
+}
+
+func TestPortalErrorsRedactResponseBodiesAndRefuseInsecureRedirects(t *testing.T) {
+	secretBody := "internal-secret-body-token-xyz"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/manifest.json") {
+			http.Redirect(w, r, "https://other.example.com/sub/"+token, http.StatusFound)
+			return
+		}
+		http.Error(w, secretBody, http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	parsed, err := ParseLink(srv.URL + "/sub/" + token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := paths.Layout{Config: filepath.Join(t.TempDir(), "config"), Data: filepath.Join(t.TempDir(), "data")}
+	inst := &Installer{Client: client, Layout: layout, OS: "linux", Arch: "amd64", Log: io.Discard}
+
+	if _, err := inst.manifest(parsed); err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		t.Fatalf("expected cross-origin redirect error, got %v", err)
+	}
+	if _, _, err := inst.fetch(parsed, parsed.base); err == nil || !strings.Contains(err.Error(), "502") || strings.Contains(err.Error(), secretBody) {
+		t.Fatalf("fetch error leaked body or lost status: %v", err)
+	}
+	if err := paths.WriteFile(layout.ConfigFile(), []byte(`{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":1080}],"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"s"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.WriteFile(layout.SingBoxVersion(), []byte("1.14.2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inst.Refresh(parsed, nil, nil); err == nil || !strings.Contains(err.Error(), "502") || strings.Contains(err.Error(), secretBody) {
+		t.Fatalf("refresh error leaked body or lost status: %v", err)
 	}
 }
 
@@ -612,35 +683,42 @@ func zipArchive(t *testing.T, files map[string]string) []byte {
 }
 
 func TestWindowsGetsSingBoxAndItsLibraryFromTheZip(t *testing.T) {
-	p := newPortal(t)
-	p.files["sing-box/sing-box-1.14.2-windows-amd64.zip"] = zipArchive(t, map[string]string{
+	zipData := zipArchive(t, map[string]string{
 		"sing-box-1.14.2-windows-amd64/sing-box.exe":  "program",
 		"sing-box-1.14.2-windows-amd64/libcronet.dll": "library",
 		"sing-box-1.14.2-windows-amd64/LICENSE":       "license",
 	})
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := extractSingBox(zipData, "windows", binDir); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"sing-box.exe": "program", "libcronet.dll": "library"} {
+		data, err := os.ReadFile(filepath.Join(binDir, name))
+		if err != nil || string(data) != want {
+			t.Errorf("%s: %q, %v", name, data, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(binDir, "LICENSE")); !os.IsNotExist(err) {
+		t.Error("the license was written")
+	}
+	if _, err := os.Stat(filepath.Join(binDir, "sing-box")); !os.IsNotExist(err) {
+		t.Error("a program without the .exe suffix was written")
+	}
+
+	// A full Windows install whose stand-in sing-box.exe fails check leaves no live files behind.
+	p := newPortal(t)
+	p.files["sing-box/sing-box-1.14.2-windows-amd64.zip"] = zipData
 	i, layout := installer(t, p)
 	i.OS = "windows"
 	layout.Exe = ".exe"
 	i.Layout = layout
 
-	// A stand-in sing-box.exe cannot check the config here, so the install
-	// stops right after the download.
 	_, err := i.Install(link(t, p))
-
 	if err == nil || !strings.Contains(err.Error(), "sing-box rejected the config") {
 		t.Fatalf("got %v", err)
 	}
-	for name, want := range map[string]string{"sing-box.exe": "program", "libcronet.dll": "library"} {
-		data, err := os.ReadFile(filepath.Join(layout.Bin(), name))
-		if err != nil || string(data) != want {
-			t.Errorf("%s: %q, %v", name, data, err)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(layout.Bin(), "LICENSE")); !os.IsNotExist(err) {
-		t.Error("the license was written")
-	}
-	if _, err := os.Stat(filepath.Join(layout.Bin(), "sing-box")); !os.IsNotExist(err) {
-		t.Error("a program without the .exe suffix was written")
+	if _, err := os.Stat(layout.SingBox()); !os.IsNotExist(err) {
+		t.Error("failed staged install leaked sing-box.exe into live bin")
 	}
 }
 

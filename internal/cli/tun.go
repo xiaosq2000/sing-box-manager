@@ -83,6 +83,21 @@ func runTunOn(env Env) int {
 	if err != nil {
 		return fail(env, i18n.New("cannot find the current user"))
 	}
+	inboundTag, ipv6Policy := tun.DiagnosticMetadata(config)
+	state := tun.State{
+		InboundTag: inboundTag,
+		IPv6Policy: ipv6Policy,
+		APIPort:    apiPort,
+		APISecret:  secret,
+		Interface:  tun.InterfaceName,
+		Since:      time.Now().UTC().Format(time.RFC3339),
+		SourceHash: sourceHash,
+	}
+	stagedState, err := tun.StageState(layout, state)
+	if err != nil {
+		return fail(env, err)
+	}
+	defer os.Remove(stagedState)
 	args := []string{
 		"_tun-apply",
 		"--config", staged.Config,
@@ -94,17 +109,7 @@ func runTunOn(env Env) int {
 	if err := env.Sudo(self, args); err != nil {
 		return fail(env, i18n.Errorf("Linux TUN setup failed: %w; the mixed proxy remains off", err))
 	}
-	inboundTag, ipv6Policy := tun.DiagnosticMetadata(config)
-	state := tun.State{
-		InboundTag: inboundTag,
-		IPv6Policy: ipv6Policy,
-		APIPort:    apiPort,
-		APISecret:  secret,
-		Interface:  tun.InterfaceName,
-		Since:      time.Now().UTC().Format(time.RFC3339),
-		SourceHash: sourceHash,
-	}
-	if err := tun.WriteState(layout, state); err != nil {
+	if err := os.Rename(stagedState, tun.StatePath(layout)); err != nil {
 		stopErr := env.Sudo(self, []string{"_tun-off"})
 		return fail(env, errors.Join(err, stopErr))
 	}
@@ -139,10 +144,18 @@ func runTunOff(env Env) int {
 	return 0
 }
 
+func tunPaths(env Env) tun.Paths {
+	if env.TunPaths != nil {
+		return env.TunPaths()
+	}
+	return tun.DefaultPaths()
+}
+
 // runTunApply is the root-side hidden command.
-func runTunApply(env Env, config, binDir, rules string, ownerUID int, ownerUser string, selection tun.Selection) int {
+func runTunApply(env Env, config, binDir, rules string, ownerUID int, ownerUser string, selection tun.Selection, transaction string) int {
+	paths := tunPaths(env)
 	if err := tun.Apply(tun.Options{
-		Paths:     tun.DefaultPaths(),
+		Paths:     paths,
 		Config:    config,
 		BinDir:    binDir,
 		RulesDir:  rules,
@@ -152,13 +165,25 @@ func runTunApply(env Env, config, binDir, rules string, ownerUID int, ownerUser 
 	}); err != nil {
 		return fail(env, err)
 	}
+	if transaction == "" {
+		_ = tun.CleanRetiredControl(paths)
+	}
 	fmt.Fprintln(env.Stdout, i18n.T("Linux TUN service verified."))
+	return 0
+}
+
+// runTunCommit is a hidden transition shim called by older sbc versions
+// finishing a cross-version TUN upgrade.
+func runTunCommit(env Env) int {
+	if err := tun.Commit(tun.StopOptions{Paths: tunPaths(env)}); err != nil {
+		return fail(env, err)
+	}
 	return 0
 }
 
 // runTunOffRoot is the root-side hidden stop command.
 func runTunOffRoot(env Env) int {
-	if err := tun.Stop(tun.StopOptions{Paths: tun.DefaultPaths()}); err != nil {
+	if err := tun.Stop(tun.StopOptions{Paths: tunPaths(env)}); err != nil {
 		return fail(env, err)
 	}
 	return 0

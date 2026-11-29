@@ -54,6 +54,7 @@ type Paths struct {
 func DefaultPaths() Paths {
 	state := "/var/lib/sbc-tun"
 	config := "/etc/sbc/tun"
+	control := "/etc/sbc/tun-control"
 	binary := "/usr/local/lib/sbc-tun"
 	return Paths{
 		BinaryDir: binary,
@@ -63,10 +64,10 @@ func DefaultPaths() Paths {
 		Cache:     filepath.Join(state, "cache.db"),
 		RulesDir:  filepath.Join(config, "rules"),
 		StateDir:  state,
-		Owner:     filepath.Join(state, "owner"),
+		Owner:     filepath.Join(control, "owner"),
 		Unit:      filepath.Join("/etc/systemd/system", ServiceName),
 		Active:    ActivePath,
-		Lock:      "/etc/sbc/tun-control/lock",
+		Lock:      filepath.Join(control, "lock"),
 	}
 }
 
@@ -221,6 +222,21 @@ func WriteState(layout paths.Layout, state State) error {
 	return paths.WriteFile(StatePath(layout), append(data, '\n'), 0o600)
 }
 
+// StageState writes the owner's TUN state to a sibling staging file (mode 0600)
+// so callers verify disk writability before switching the root TUN service and
+// then commit atomically with os.Rename.
+func StageState(layout paths.Layout, state State) (string, error) {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	staged := StatePath(layout) + ".next"
+	if err := paths.WriteFile(staged, append(data, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return staged, nil
+}
+
 // ReadState reads the owner's TUN state.
 func ReadState(layout paths.Layout) (State, error) {
 	data, err := os.ReadFile(StatePath(layout))
@@ -265,13 +281,58 @@ func ReadOwner(path string) (Owner, error) {
 	return owner, nil
 }
 
-// WriteOwner writes the root owner manifest. The caller sets its ownership.
+// WriteOwner writes the root owner manifest atomically, refusing symlinks or
+// non-regular targets. The caller sets its ownership.
 func WriteOwner(path string, owner Owner) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return i18n.New("the TUN owner manifest is not a regular file")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	data, err := json.Marshal(owner)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o640)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o640); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+// CleanRetiredControl removes control files left by older transactional sbc
+// versions under the root TUN control directory.
+func CleanRetiredControl(p Paths) error {
+	if p.Lock == "" {
+		p = DefaultPaths()
+	}
+	dir := filepath.Dir(p.Lock)
+	for _, name := range []string{"transaction.json", "recover-sbc", "blocked"} {
+		if err := removeIfPresent(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RandomSecret returns a 16-byte hex secret.

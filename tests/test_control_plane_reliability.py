@@ -197,16 +197,18 @@ assert new.credentials.count() == 4
 assert set(new.credentials.values_list('protocol', flat=True)) == {'trojan', 'hysteria2', 'naive', 'snell'}
 assert len({c.secret for c in new.credentials.all()}) == 4
 before = list(new.credentials.values('protocol', 'secret', 'enabled'))
-token = subscription_token(runtime.web.subscription_secret, new.username, 0)
+initial_counter = new.subscription_counter
+assert initial_counter > 0
+token = subscription_token(runtime.web.subscription_secret, new.username, initial_counter)
 assert client.get(f'/sub/{token}').status_code == 200
 response = client.post('/admin/control_plane/account/', {
     'action': 'reset_subscription_links', '_selected_action': [str(new.pk)]
 })
 assert response.status_code == 302
 new.refresh_from_db()
-assert new.subscription_counter == 1
+assert new.subscription_counter == initial_counter + 1
 assert client.get(f'/sub/{token}').status_code == 404
-fresh = subscription_token(runtime.web.subscription_secret, new.username, 1)
+fresh = subscription_token(runtime.web.subscription_secret, new.username, initial_counter + 1)
 assert client.get(f'/sub/{fresh}').status_code == 200
 assert before == list(new.credentials.values('protocol', 'secret', 'enabled'))
 # Removing every credential must not silently generate replacements on edit.
@@ -224,7 +226,7 @@ with patch.object(account_admin, 'request_node_sync') as sync:
     sync.assert_called_once()
 assert new.credentials.count() == 0
 new.refresh_from_db()
-assert new.subscription_counter == 1, 'admin edit restored a revoked subscription'
+assert new.subscription_counter == initial_counter + 1, 'admin edit restored a revoked subscription'
 with patch.object(account_admin, 'request_node_sync') as sync:
     response = client.post(f'/admin/control_plane/account/{new.pk}/delete/', {'post': 'yes'})
     assert response.status_code == 302
@@ -500,7 +502,9 @@ from sing_box_manager.control_plane.models import Account, Credential
 assert Account.objects.get(username='portal_only').enabled
 assert Account.objects.get(username='proxy_only').enabled
 assert not Account.objects.get(username='disabled').enabled
-assert set(Account.objects.values_list('subscription_counter', flat=True)) == {7}
+assert Account.objects.get(username='portal_only').subscription_counter == 7
+assert Account.objects.get(username='proxy_only').subscription_counter == 8
+assert Account.objects.get(username='disabled').subscription_counter == 8
 assert set(Credential.objects.values_list('secret', flat=True)) == {'fixture-secret'}
 with connection.cursor() as cursor:
     columns = {
@@ -510,5 +514,42 @@ with connection.cursor() as cursor:
         )
     }
 assert {'portal_enabled', 'is_portal_admin', 'portal_password_hash'}.isdisjoint(columns)
+""",
+    )
+
+
+def test_deleted_and_recreated_username_rejects_previous_subscription_token(
+    account_runtime,
+):
+    _, env = account_runtime
+    python(
+        env,
+        SETUP
+        + """
+old_counter = account.subscription_counter
+assert old_counter > 0
+old_token = subscription_token(runtime.web.subscription_secret, account.username, old_counter)
+assert client.get(f'/sub/{old_token}').status_code == 200
+account.delete()
+recreated = Account.objects.create(username='alice')
+Credential.objects.create(account=recreated, protocol='trojan', secret='fixture-new-secret')
+assert recreated.subscription_counter > 0
+assert recreated.subscription_counter != old_counter
+assert client.get(f'/sub/{old_token}').status_code == 404
+new_token = subscription_token(runtime.web.subscription_secret, recreated.username, recreated.subscription_counter)
+assert client.get(f'/sub/{new_token}').status_code == 200
+# Existing usernames are read-only in Admin and ORM renames rotate subscription_counter.
+model_admin = AccountAdmin(Account, admin.site)
+req = RequestFactory().get('/admin/control_plane/account/')
+assert 'username' not in model_admin.get_readonly_fields(req, None)
+assert 'username' in model_admin.get_readonly_fields(req, recreated)
+migrated = Account.objects.create(username='bob', subscription_counter=0)
+Credential.objects.create(account=migrated, protocol='trojan', secret='fixture-bob-secret')
+revoked_carol_token = subscription_token(runtime.web.subscription_secret, 'carol', 0)
+migrated.username = 'carol'
+migrated.save()
+migrated.refresh_from_db()
+assert migrated.subscription_counter > 0
+assert client.get(f'/sub/{revoked_carol_token}').status_code == 404
 """,
     )

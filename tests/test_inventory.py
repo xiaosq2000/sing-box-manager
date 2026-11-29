@@ -245,6 +245,24 @@ class TestLoadRuntimeInventory:
         with pytest.raises(ValidationError, match="deployment and hysteria2"):
             load_runtime_inventory(hysteria2_only)
 
+    def test_yaml_syntax_error_redacts_decrypted_secrets(self, tmp_path: Path):
+        broken = tmp_path / "broken.yaml"
+        secret_value = "super-secret-obfs-token-do-not-leak"
+        broken.write_text(
+            f"sing_box_version: 1.14.3\nhysteria2:\n  obfs_password: {secret_value}\n  bad: [unterminated\n",
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match=r"Invalid YAML syntax in broken\.yaml") as exc_info:
+            load_runtime_inventory(broken)
+        assert secret_value not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+
+        with pytest.raises(ValueError, match=r"Invalid YAML syntax in broken\.yaml") as settings_exc:
+            settings.load_settings(broken)
+        assert secret_value not in str(settings_exc.value)
+        assert settings_exc.value.__cause__ is None
+
 
 def _deployment(**overrides):
     params = {

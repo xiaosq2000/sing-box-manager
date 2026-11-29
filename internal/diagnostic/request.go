@@ -31,8 +31,9 @@ type Sample struct {
 
 // Requester uses a fresh transport per request and never inherits env proxies.
 type Requester struct {
-	Proxy *url.URL
-	Roots *x509.CertPool
+	Proxy      *url.URL
+	Roots      *x509.CertPool
+	BeforeDial func() error
 }
 
 func number(value float64) *float64 { return &value }
@@ -52,6 +53,25 @@ func (r Requester) Fetch(parent context.Context, page string, bytes int64, downl
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialContext := dialer.DialContext
+	if r.BeforeDial != nil {
+		before := r.BeforeDial
+		dialContext = func(dctx context.Context, network, address string) (net.Conn, error) {
+			if err := before(); err != nil {
+				return nil, err
+			}
+			conn, err := dialer.DialContext(dctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := before(); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		}
+	}
 	transport := &http.Transport{
 		Proxy:                  http.ProxyURL(r.Proxy),
 		TLSClientConfig:        &tls.Config{RootCAs: r.Roots},
@@ -59,7 +79,7 @@ func (r Requester) Fetch(parent context.Context, page string, bytes int64, downl
 		DisableCompression:     true,
 		TLSHandshakeTimeout:    5 * time.Second,
 		MaxResponseHeaderBytes: 64 << 10,
-		DialContext:            (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		DialContext:            dialContext,
 	}
 	if r.Proxy == nil {
 		transport.Proxy = nil

@@ -121,3 +121,19 @@ def test_a_new_config_is_readable_by_the_service_group(
     publish_runtime_config(staged, target, tmp_path)
 
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_publish_redacts_secrets_on_yaml_parse_error(tmp_path: Path) -> None:
+    target = tmp_path / "runtime.yaml"
+    staged = tmp_path / "runtime.staged.yaml"
+    secret = "super-secret-remote-config-token"
+    target.write_text(
+        f"web:\n  subscription_secret: {secret}\n  broken: [unterminated\n",
+        encoding="utf-8",
+    )
+    _write_yaml(staged, {"web": {"subscription_secret": "new"}})
+
+    with pytest.raises(ValueError, match=r"Invalid YAML syntax in runtime\.yaml") as exc:
+        publish_runtime_config(staged, target, tmp_path)
+    assert secret not in str(exc.value)
+    assert exc.value.__cause__ is None

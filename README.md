@@ -33,15 +33,15 @@ credentials.
 
 ## `sbm` commands
 
-| Command                      | Description                                                        |
-| ---------------------------- | ------------------------------------------------------------------ |
-| `sbm release`                | Build signed release packages and cross-compiled `sbc` binaries    |
-| `sbm deploy <host>`          | Sync code and active release to a VPS (`--bootstrap`, `--dry-run`) |
-| `sbm gc`                     | Prune old releases locally or over SSH (`--remote <host>`)         |
-| `sbm serve`                  | Start the Django portal service on `127.0.0.1`                     |
-| `sbm control-plane <action>` | Manage PostgreSQL migrations, admin accounts, health, and sync     |
-| `sbm stats-collect`          | Snapshot per-user V2Ray traffic counters into local SQLite         |
-| `sbm stats-stream`           | Stream per-connection domain statistics into local SQLite          |
+| Command                        | Description                                                        |
+| ------------------------------ | ------------------------------------------------------------------ |
+| `sbm release`                  | Build signed release packages and cross-compiled `sbc` binaries    |
+| `sbm deploy --hostname <host>` | Sync code and active release to a VPS (`--bootstrap`, `--dry-run`) |
+| `sbm gc`                       | Prune old releases locally or over SSH (`--remote <host>`)         |
+| `sbm serve`                    | Start the Django portal service on `127.0.0.1`                     |
+| `sbm control-plane <action>`   | Manage PostgreSQL migrations, admin accounts, health, and sync     |
+| `sbm stats-collect`            | Snapshot per-user V2Ray traffic counters into local SQLite         |
+| `sbm stats-stream`             | Stream per-connection domain statistics into local SQLite          |
 
 ## Documentation
 

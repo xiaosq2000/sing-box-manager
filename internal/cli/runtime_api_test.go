@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -284,5 +285,41 @@ func TestTUNBadOwnerStateRefusesDiagnostics(t *testing.T) {
 			}
 			f.untouched(t)
 		})
+	}
+}
+
+func TestTUNDropMidDiagnosticInvalidatesContext(t *testing.T) {
+	f := newRuntimeFixture(t)
+	var active atomic.Bool
+	active.Store(true)
+	f.h.env.TunActive = active.Load
+	var detailsHits atomic.Int32
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		active.Store(false)
+		w.Write([]byte("203.0.113.7\n"))
+	}))
+	defer site.Close()
+	details := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		detailsHits.Add(1)
+		w.Write([]byte(`{"success":true,"ip":"203.0.113.7"}`))
+	}))
+	defer details.Close()
+	f.h.env.Sites.IPify4 = site.URL
+	f.h.env.Sites.IdentMe4 = site.URL
+	f.h.env.Sites.IPDetails = details.URL
+
+	code := Run(f.h.env, []string{"ip", "--json"})
+	if code != 1 {
+		t.Fatalf("expected exit 1 when TUN drops mid-diagnostic, got %d: %s", code, f.h.out.String())
+	}
+	if detailsHits.Load() != 0 {
+		t.Fatalf("expected IP details dial to be blocked after TUN drop, got %d hits", detailsHits.Load())
+	}
+	var report diagnosticReport
+	if err := json.Unmarshal(f.h.out.Bytes(), &report); err != nil {
+		t.Fatalf("invalid json: %v (%s)", err, f.h.out.String())
+	}
+	if report.ContextValid || report.Issue != "unsafe-runtime" {
+		t.Fatalf("report = %+v, want context_valid=false issue=unsafe-runtime", report)
 	}
 }

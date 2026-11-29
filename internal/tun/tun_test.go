@@ -256,8 +256,12 @@ func TestStateAndOwnerRoundTrip(t *testing.T) {
 
 type fakeRunner struct {
 	runCalls  []string
+	loaded    bool
 	active    bool
+	enabled   bool
 	failStart bool
+	failStop  bool
+	failShow  bool
 }
 
 func (f *fakeRunner) Run(name string, args ...string) error {
@@ -269,19 +273,67 @@ func (f *fakeRunner) Run(name string, args ...string) error {
 				return nil
 			}
 			return errors.New("inactive")
+		case "is-enabled":
+			if f.enabled {
+				return nil
+			}
+			return errors.New("disabled")
 		case "enable":
 			if f.failStart {
 				return os.ErrPermission
 			}
+			f.loaded = true
+			f.enabled = true
+			if len(args) > 1 && args[1] == "--now" {
+				f.active = true
+			}
+		case "start":
+			if f.failStart {
+				return os.ErrPermission
+			}
+			f.loaded = true
 			f.active = true
-		case "stop", "disable":
+		case "stop":
+			if f.failStop {
+				return os.ErrPermission
+			}
 			f.active = false
+		case "disable":
+			if f.failStop {
+				return os.ErrPermission
+			}
+			f.enabled = false
+			if len(args) > 1 && args[1] == "--now" {
+				f.active = false
+			}
 		}
 	}
 	return nil
 }
 
 func (f *fakeRunner) Output(name string, args ...string) (string, error) {
+	f.runCalls = append(f.runCalls, strings.Join(append([]string{name}, args...), " "))
+	if filepath.Base(name) == "systemctl" && len(args) > 0 && args[0] == "show" {
+		if f.failShow {
+			return "", errors.New("systemd unavailable")
+		}
+		loadState := "not-found"
+		if f.loaded {
+			loadState = "loaded"
+		}
+		activeState := "inactive"
+		if f.active {
+			activeState = "active"
+		}
+		unitFileState := ""
+		if f.loaded {
+			unitFileState = "disabled"
+		}
+		if f.enabled {
+			unitFileState = "enabled"
+		}
+		return loadState + "\n" + activeState + "\n" + unitFileState + "\n", nil
+	}
 	return "", nil
 }
 
@@ -384,27 +436,206 @@ func TestApplyStagesEnablesCleansBackupsAndRollsBackOnFailure(t *testing.T) {
 
 func TestStopRemovesTheMarker(t *testing.T) {
 	opts, runner, stop := fixtureOptions(t)
-	if err := os.MkdirAll(filepath.Dir(opts.Paths.Active), 0o755); err != nil {
+	if err := Apply(opts); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(opts.Paths.Active, nil, 0o644); err != nil {
+	legacyOwner := filepath.Join(opts.Paths.StateDir, "owner")
+	if err := os.WriteFile(legacyOwner, []byte(`{"uid":1000,"user":"alice"}`), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	runner.active = true
+	controlDir := filepath.Dir(opts.Paths.Lock)
+	for _, retired := range []string{"transaction.json", "recover-sbc", "blocked"} {
+		if err := os.WriteFile(filepath.Join(controlDir, retired), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// If Stop cannot confirm disable/stop, active marker and owner must survive.
+	runner.failStop = true
+	if err := Stop(stop); err == nil || !strings.Contains(err.Error(), "unconfirmed") {
+		t.Fatalf("expected unconfirmed stop error, got %v", err)
+	}
+	if _, err := os.Stat(opts.Paths.Active); err != nil {
+		t.Fatalf("active marker removed on failed stop: %v", err)
+	}
+	if _, err := os.Stat(opts.Paths.Owner); err != nil {
+		t.Fatalf("owner removed on failed stop: %v", err)
+	}
+
+	runner.failStop = false
 	if err := Stop(stop); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(opts.Paths.Active); !os.IsNotExist(err) {
-		t.Fatalf("active marker survived stop: %v", err)
+	for _, gone := range []string{
+		opts.Paths.Active,
+		opts.Paths.Owner,
+		legacyOwner,
+		filepath.Join(controlDir, "transaction.json"),
+		filepath.Join(controlDir, "recover-sbc"),
+		filepath.Join(controlDir, "blocked"),
+	} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("%s survived stop: %v", gone, err)
+		}
 	}
 	if !strings.Contains(runner.joined(), "systemctl disable --now "+ServiceName) {
 		t.Fatalf("commands = %s", runner.joined())
+	}
+	// After Stop releases ownership, a different UID can enable TUN.
+	opts.OwnerUID = 1001
+	opts.OwnerUser = "bob"
+	if err := Apply(opts); err != nil {
+		t.Fatalf("different user after stop: %v", err)
+	}
+}
+
+func TestApplyRollsBackStoppedPreviousInstallAndRejectsSymlinks(t *testing.T) {
+	opts, runner, _ := fixtureOptions(t)
+	if err := Apply(opts); err != nil {
+		t.Fatal(err)
+	}
+	oldConfig, err := os.ReadFile(opts.Paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing stopped & disabled install.
+	runner.active = false
+	runner.enabled = false
+	if err := os.WriteFile(opts.Config, []byte(`{"experimental":{"clash_api":{"external_controller":"127.0.0.1:63002","secret":"bad"}},"route":{"rule_set":[]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts.Verify = func(Paths, Runner, Tools, Selection) error { return errors.New("verify failed") }
+	if err := Apply(opts); err == nil {
+		t.Fatal("expected verify failure")
+	}
+	restored, err := os.ReadFile(opts.Paths.Config)
+	if err != nil || string(restored) != string(oldConfig) {
+		t.Fatalf("stopped install config was not restored: %q %v", restored, err)
+	}
+	if runner.active || runner.enabled {
+		t.Fatalf("stopped install was unexpectedly restarted: active=%v enabled=%v", runner.active, runner.enabled)
+	}
+
+	// Reject symlinked staged files before invoking sing-box check.
+	opts.Verify = func(Paths, Runner, Tools, Selection) error { return nil }
+	target := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(target, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(t.TempDir(), "config.json")
+	if err := os.Symlink(target, symlink); err != nil {
+		t.Fatal(err)
+	}
+	opts.Config = symlink
+	if err := Apply(opts); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected symlink rejection, got %v", err)
+	}
+}
+
+func TestCommitCleansRetiredControlFiles(t *testing.T) {
+	opts, _, stop := fixtureOptions(t)
+	controlDir := filepath.Dir(opts.Paths.Lock)
+	if err := os.MkdirAll(controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"transaction.json", "recover-sbc", "blocked"} {
+		if err := os.WriteFile(filepath.Join(controlDir, name), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Commit(stop); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"transaction.json", "recover-sbc", "blocked"} {
+		if _, err := os.Stat(filepath.Join(controlDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived commit", name)
+		}
+	}
+}
+
+func TestApplyRefusesUnresolvedBackupsAndRetainsStateOnUnconfirmedRollbackStop(t *testing.T) {
+	opts, runner, _ := fixtureOptions(t)
+	// First install fails verification AND rollback stop cannot be confirmed:
+	// Active marker and newly created Owner must stay on disk.
+	opts.Verify = func(Paths, Runner, Tools, Selection) error {
+		runner.failStop = true
+		return errors.New("verify boom")
+	}
+	if err := Apply(opts); err == nil || !strings.Contains(err.Error(), "unconfirmed") {
+		t.Fatalf("expected unconfirmed rollback stop error, got %v", err)
+	}
+	if _, err := os.Stat(opts.Paths.Active); err != nil {
+		t.Fatalf("active marker was cleared despite unconfirmed rollback stop: %v", err)
+	}
+	if _, err := os.Stat(opts.Paths.Owner); err != nil {
+		t.Fatalf("owner was cleared despite unconfirmed rollback stop: %v", err)
+	}
+
+	// Pre-existing .backup directory must block a retry instead of being deleted.
+	opts2, _, _ := fixtureOptions(t)
+	if err := os.MkdirAll(opts2.Paths.ConfigDir+".backup", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := Apply(opts2); err == nil || !strings.Contains(err.Error(), "unresolved TUN backup") {
+		t.Fatalf("expected unresolved backup refusal, got %v", err)
+	}
+	if _, err := os.Stat(opts2.Paths.ConfigDir + ".backup"); err != nil {
+		t.Fatalf("unresolved backup was deleted on retry: %v", err)
+	}
+}
+
+func TestApplyPreservesUntouchedUnitWhenBackupCopyFails(t *testing.T) {
+	opts, _, _ := fixtureOptions(t)
+	if err := Apply(opts); err != nil {
+		t.Fatal(err)
+	}
+	unitBefore, err := os.ReadFile(opts.Paths.Unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make unit backup copy fail via Chown error on the temp file next to Unit.
+	opts.Chown = func(path string, _, _ int) error {
+		if strings.HasPrefix(filepath.Base(path), "."+filepath.Base(opts.Paths.Unit)+".backup.tmp-") {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	if err := Apply(opts); err == nil {
+		t.Fatal("expected backup failure")
+	}
+	unitAfter, err := os.ReadFile(opts.Paths.Unit)
+	if err != nil || string(unitAfter) != string(unitBefore) {
+		t.Fatalf("untouched live unit was damaged when backup failed: %q %v", unitAfter, err)
+	}
+}
+
+func TestWriteUnitFailurePreservesExistingUnitAtomically(t *testing.T) {
+	opts, _, _ := fixtureOptions(t)
+	if err := os.MkdirAll(filepath.Dir(opts.Paths.Unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte("[Unit]\nDescription=existing working unit\n")
+	if err := os.WriteFile(opts.Paths.Unit, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.Chown = func(path string, _, _ int) error {
+		if strings.HasPrefix(filepath.Base(path), "."+filepath.Base(opts.Paths.Unit)+".tmp-") {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	if err := writeUnit(opts); err == nil {
+		t.Fatal("expected writeUnit to fail on Chown error")
+	}
+	after, err := os.ReadFile(opts.Paths.Unit)
+	if err != nil || string(after) != string(original) {
+		t.Fatalf("live unit was truncated or modified on failed writeUnit: %q %v", after, err)
 	}
 }
 
 func testPaths(root string) Paths {
 	state := filepath.Join(root, "var/lib/sbc-tun")
 	config := filepath.Join(root, "etc/sbc/tun")
+	control := filepath.Join(root, "etc/sbc/tun-control")
 	binary := filepath.Join(root, "usr/local/lib/sbc-tun")
 	return Paths{
 		BinaryDir: binary,
@@ -414,10 +645,10 @@ func testPaths(root string) Paths {
 		Cache:     filepath.Join(state, "cache.db"),
 		RulesDir:  filepath.Join(config, "rules"),
 		StateDir:  state,
-		Owner:     filepath.Join(state, "owner"),
+		Owner:     filepath.Join(control, "owner"),
 		Unit:      filepath.Join(root, "etc/systemd/system/sbc-tun.service"),
 		Active:    filepath.Join(root, "run/sbc-tun/active"),
-		Lock:      filepath.Join(root, "etc/sbc/tun-control/lock"),
+		Lock:      filepath.Join(control, "lock"),
 	}
 }
 

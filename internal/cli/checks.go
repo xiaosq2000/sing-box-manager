@@ -109,6 +109,8 @@ func openDiagnostic(ctx context.Context, env Env) (*diagnosticRuntime, error) {
 	return r, nil
 }
 
+var errTunInactive = errors.New("tun inactive")
+
 func runDiagnostic(env Env, command string, targets []diagnostic.Target, options diagnosticOptions) int {
 	report := diagnosticReport{SchemaVersion: 1, Command: command, Scope: "sbc", Observations: []diagnosticObservation{}, Warnings: []string{}}
 	parent := env.Context
@@ -151,6 +153,17 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 	}
 	report.ContextValid = true
 	report.Mode, report.Route, report.Protocol = &runtime.mode, &runtime.route, &runtime.protocol
+	var tunLost atomic.Bool
+	if runtime.mode == "tun" {
+		runtime.requester.BeforeDial = func() error {
+			if !tunActive(env) {
+				tunLost.Store(true)
+				cancel()
+				return errTunInactive
+			}
+			return nil
+		}
+	}
 	var entries []diagnostic.Target
 	if command == "ip" {
 		entries = []diagnostic.Target{{ID: "ipify4", URL: env.Sites.IPify4}, {ID: "ident4", URL: env.Sites.IdentMe4}}
@@ -280,7 +293,8 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 	}
 	close(jobs)
 	workers.Wait()
-	if command == "ip" {
+	tunDropped := tunLost.Load() || (runtime.mode == "tun" && !tunActive(env))
+	if command == "ip" && !tunDropped {
 		for index := range report.Observations {
 			row := &report.Observations[index]
 			if row.Policy != "" || len(row.Samples) == 0 {
@@ -300,7 +314,7 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 		}
 		sendProgress()
 	}
-	if command == "ip" && ctx.Err() == nil {
+	if command == "ip" && ctx.Err() == nil && !tunDropped {
 		details := map[string]*diagnostic.IPDetails{}
 		for index := range report.Observations {
 			row := &report.Observations[index]
@@ -332,6 +346,9 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 				row.Details = &value
 			}
 		}
+		if tunLost.Load() || (runtime.mode == "tun" && !tunActive(env)) {
+			tunDropped = true
+		}
 	}
 	commandExpired := ctx.Err() == context.DeadlineExceeded
 	if parent.Err() != nil && interrupted.Load() == 0 {
@@ -344,6 +361,10 @@ func runDiagnostic(env Env, command string, targets []diagnostic.Target, options
 	}
 	if commandExpired {
 		report.Issue = "command-timeout"
+	}
+	if tunDropped {
+		report.ContextValid = false
+		report.Issue = "unsafe-runtime"
 	}
 	code := 0
 	for index := range report.Observations {

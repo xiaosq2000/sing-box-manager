@@ -100,14 +100,21 @@ download_sbc() {
 	url="$link/files/sbc/$os-$arch/sbc"
 	say 'Downloading sbc for %s...' "$os-$arch"
 	if command -v curl >/dev/null 2>&1; then
-		printf 'url = "%s"\n' "$url" | curl -fsSL --noproxy '*' -K - -o "$sbc" ||
-			fail "the download failed; check the link"
+		if [ "${link#https://}" != "$link" ]; then
+			status=$(printf 'url = "%s"\n' "$url" | curl -sS --max-redirs 0 --proto '=https' --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
+				fail "the download failed; check the link"
+		else
+			status=$(printf 'url = "%s"\n' "$url" | curl -sS --max-redirs 0 --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
+				fail "the download failed; check the link"
+		fi
+		[ "$status" = "200" ] || fail "the download failed; check the link"
 	elif command -v wget >/dev/null 2>&1; then
-		printf '%s\n' "$url" | wget -q --no-proxy -O "$sbc" -i - ||
+		printf '%s\n' "$url" | wget -q --max-redirect=0 --no-proxy -O "$sbc" -i - ||
 			fail "the download failed; check the link"
 	else
 		fail "curl or wget is needed"
 	fi
+	[ -s "$sbc" ] || fail "the download failed; check the link"
 	chmod +x "$sbc"
 }
 
@@ -157,7 +164,29 @@ main() {
 	link=$(printf '%s' "$link" | tr -d '[:space:]')
 	link=${link%/}
 	case "$link" in
-	https://*/sub/* | http://*/sub/*) ;;
+	https://*/sub/*)
+		authority=${link#https://}
+		authority=${authority%%/*}
+		case "$authority" in
+		"" | *@*) fail "that is not a subscription link" ;;
+		esac
+		;;
+	http://*/sub/*)
+		authority=${link#http://}
+		authority=${authority%%/*}
+		case "$authority" in
+		127.0.0.1 | localhost | "[::1]") ;;
+		127.0.0.1:* | localhost:* | "[::1]":*)
+			port=${authority#127.0.0.1:}
+			port=${port#localhost:}
+			port=${port#"[::1]":}
+			case "$port" in
+			"" | *[!0-9]*) fail "that is not a subscription link" ;;
+			esac
+			;;
+		*) fail "that is not a subscription link" ;;
+		esac
+		;;
 	*) fail "that is not a subscription link" ;;
 	esac
 

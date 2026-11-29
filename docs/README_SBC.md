@@ -88,15 +88,17 @@ sbc tun off
   variables in the current shell, and activates `sbc-tun.service` running as
   system user `sbc-tun` with interface `sbc-tun0`.
 - **Root files and permissions**: `/etc/sbc/tun` (`0750 root:sbc-tun`),
-  `/etc/sbc/tun/config.json` (`0640 root:sbc-tun`), `/var/lib/sbc-tun`
+  `/etc/sbc/tun/config.json` (`0640 root:sbc-tun`), `/etc/sbc/tun-control/owner`
+  (`0640 root:root`), `/etc/sbc/tun-control/lock` (`0600`), `/var/lib/sbc-tun`
   (`0700 sbc-tun:sbc-tun`), `/usr/local/lib/sbc-tun` (`0755`), and runtime
   marker `/run/sbc-tun/active` (which also gates `sbc.service` via
   `ConditionPathExists=!/run/sbc-tun/active`).
 - **Rollback**: If verification (`systemctl is-active`, `sbc-tun0` present,
   Clash API ready, selection check, proxy delay check on non-direct routes)
   fails during `sbc tun on`, `sbc refresh`, or `sbc upgrade`, root restores the
-  previous TUN state (or stops cleanly if TUN was off) and removes its temporary
-  `.backup` directory before returning.
+  previous TUN state (or removes failed candidate files if TUN was not installed)
+  and removes its temporary `.backup` directory before returning. If rollback
+  itself fails, `.backup` is retained on disk for manual recovery.
 - **IPv6 policy**: Linux TUN returns empty `NOERROR` responses for `AAAA`
   queries and rejects direct public IPv6 traffic so dual-stack hosts do not leak
   outside the tunnel.
@@ -133,10 +135,11 @@ Human-readable output uses a 5-column table: `Target / source`, `First response`
 - `sbc-config-refresh`: runs `sbc _maintenance refresh`.
 - `sbc-upgrade`: runs `sbc _maintenance upgrade`.
 
-Concurrent mutating commands serialize on `~/.config/sbc/.lock` (`flock`).
-Upgrades stage candidate binaries and config into a temporary directory, verify
-them, swap atomically with in-command rollback on failure, and clean up all
-temporary staging files before exiting.
+Concurrent mutating commands serialize on `~/.config/sbc.operation.lock`
+(`flock`). Upgrades stage candidate binaries and config into a temporary
+directory, verify them, swap atomically with in-command rollback on failure,
+and clean up temporary staging files when healthy (preserving `.upgrade-*` if
+recovery itself fails).
 
 ## Terminal output
 
@@ -160,17 +163,29 @@ requiring no patched or Nerd Fonts. Non-TTY output, `TERM=dumb`, `NO_COLOR`, and
 | `~/.config/sbc/tun.json`          | Active Linux TUN API port and secret (`0600`)   |
 | `~/.config/sbc/maintenance.json`  | Maintenance schedules and recent attempt status |
 | `~/.config/sbc/language`          | Saved CLI language override                     |
-| `~/.config/sbc/.lock`             | Single-process operation lock                   |
+| `~/.config/sbc.operation.lock`    | Single-process operation lock                   |
+| `~/.config/sbc.engine.lock`       | Running mixed-mode `sing-box` engine lock       |
 | `~/.local/share/sbc/cli/sbc`      | Installed `sbc` binary                          |
 | `~/.local/share/sbc/bin/sing-box` | Installed `sing-box` binary                     |
 | `~/.local/share/sbc/rules/`       | Cached `.srs` rule sets                         |
 
 ### Cleaning leftover files from retired features
 
-If upgrading a host that used retired browser-privacy, region-matching, or
-transactional TUN artifacts, remove obsolete files once:
+Complete the `sbc` upgrade first: run `sbc upgrade`, confirm the new build with
+`sbc version`, and either re-apply (`sbc refresh` / `sbc tun on`) or stop
+(`sbc tun off`) Linux TUN so `sbc-tun.service` uses the current unit definition.
+Afterward, remove any remaining obsolete files once:
 
 ```sh
-rm -rf ~/.config/sbc/region* ~/.config/sbc/diagnostic-targets.json ~/.local/share/sbc/upgrade-recovery.json ~/.local/share/sbc/.upgrade-*
+rm -rf ~/.config/sbc/region* ~/.config/sbc/diagnostic-targets.json ~/.local/share/sbc/upgrade-recovery.json
 sudo rm -rf /etc/opt/chrome/policies/managed/sbc-*.json /etc/sbc/tun.prev-* /usr/local/lib/sbc-tun.prev-* /etc/sbc/tun-control/transaction.json /etc/sbc/tun-control/recover-sbc /etc/sbc/tun-control/blocked
 ```
+
+`sbc` removes its `~/.local/share/sbc/.upgrade-*` staging directories
+automatically after a healthy upgrade or rollback, and retains them only when
+rollback itself fails. Inspect any leftover `.upgrade-*` directory before
+removing it manually while no `sbc` command is running.
+
+On Linux desktops that used region matching, inspect host timezone, locale, and
+GNOME settings with `timedatectl`, `localectl`, and `gsettings` if you want to
+restore custom values manually.

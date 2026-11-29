@@ -225,8 +225,9 @@ var zh = map[string]string{
 	"sbc: the Docker daemon points at this proxy without its password, so image pulls through it fail. 'sbc docker off' takes the daemon off the proxy, and 'sbc install --auth off' drops the password.": "sbc: Docker 守护进程指向这个代理，但没有它的密码，所以经代理拉取镜像会失败。'sbc docker off' 让守护进程不再使用代理，'sbc install --auth off' 可以去掉密码。",
 
 	// The portal, the release and the config.
-	"the portal does not know this link; it may have been replaced":                      "门户不认识这个链接，它可能已被换新",
-	"the portal answered %s: %s":                                                         "门户返回 %s：%s",
+	"the portal does not know this link; it may have been replaced": "门户不认识这个链接，它可能已被换新",
+	"the portal answered %s":                                                             "门户返回 %s",
+	"refusing redirect from subscription link":                                           "拒绝来自订阅链接的重定向",
 	"the release has no %s":                                                              "发布中没有 %s",
 	"read the sing-box archive: %w":                                                      "读取 sing-box 压缩包失败：%w",
 	"the sing-box archive holds no sing-box binary":                                      "sing-box 压缩包中没有 sing-box 程序",
@@ -277,6 +278,10 @@ var zh = map[string]string{
 	"the Linux TUN staging paths are incomplete":                                                               "Linux TUN 暂存路径不完整",
 	"systemd could not reload the TUN unit":                                                                    "systemd 无法重新加载 TUN 单元",
 	"the TUN service did not start":                                                                            "TUN 服务未启动",
+	"the TUN service did not stop":                                                                             "TUN 服务未停止",
+	"staged TUN file must be a regular file":                                                                   "暂存的 TUN 文件必须是普通文件",
+	"the TUN owner manifest is not a regular file":                                                             "TUN 所有者清单不是普通文件",
+	"unresolved TUN backup files exist; restore or remove .backup paths before retrying":                       "存在未处理的 TUN 备份文件；请先恢复或清理 .backup 路径后再重试",
 	"the TUN service failed verification: %w":                                                                  "TUN 服务验证失败：%w",
 	"Linux TUN removal must run as root":                                                                       "停止 Linux TUN 必须以 root 运行",
 	"could not create the sbc-tun service account":                                                             "无法创建 sbc-tun 服务账户",

@@ -9,6 +9,7 @@ from pathlib import Path
 from sing_box_manager.release import artifacts
 from sing_box_manager.release.manifest import (
     MANIFEST_FILENAME,
+    MANIFEST_VERSION,
     RELEASE_DIR_PREFIX,
     Manifest,
     ManifestError,
@@ -46,18 +47,28 @@ def collect_garbage(
         return GcResult(dry_run=dry_run, notes=(f"No releases at {releases_root}.",))
 
     candidates = _release_dirs(releases_root)
-    retained, removable = _partition(
-        candidates, keep=keep, active=_active_name(settings)
-    )
+    active = _active_name(settings)
+    if active is not None and not any(path.name == active for path in candidates):
+        raise GarbageCollectionError(
+            f"Active release {active} is missing from {releases_root}; "
+            "refusing to collect."
+        )
+    retained, removable = _partition(candidates, keep=keep, active=active)
 
     manifests = _read_manifests(retained)
     referenced_payloads = {
         digest for manifest in manifests for digest in manifest.payload_digests
     }
     referenced_versions = {manifest.upstream_version for manifest in manifests}
+    keep_legacy_prefixes = any(
+        manifest.manifest_version < MANIFEST_VERSION for manifest in manifests
+    )
 
     store = Store(releases_root / STORE_DIR_NAME)
-    store_candidates = store.unreferenced_payloads(referenced_payloads)
+    store_candidates = store.unreferenced_payloads(
+        referenced_payloads,
+        keep_legacy_prefixes=keep_legacy_prefixes,
+    )
     upstream_candidates = store.unreferenced_upstream(referenced_versions)
 
     reclaimed = sum(
@@ -71,7 +82,13 @@ def collect_garbage(
             f"{path.parent.name}/{path.name}" for path in upstream_candidates
         ]
     else:
-        removed_entries = [path.name for path in store.gc(referenced_payloads)]
+        removed_entries = [
+            path.name
+            for path in store.gc(
+                referenced_payloads,
+                keep_legacy_prefixes=keep_legacy_prefixes,
+            )
+        ]
         removed_upstream = [
             f"{path.parent.name}/{path.name}"
             for path in store.prune_upstream(referenced_versions)
@@ -96,12 +113,14 @@ def _resolve_local_path(path: Path) -> Path:
 def _active_name(settings: Settings) -> str | None:
     """The release the portal is serving right now, which is never collectable."""
     info_path = artifacts.resolve_release_info_path(settings)
-    if not info_path.is_file():
+    if not info_path.exists() and not info_path.is_symlink():
         return None
     try:
         return artifacts.read_release_info(info_path).release_dir_name
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        raise GarbageCollectionError(
+            f"Cannot read active release pointer {info_path}; refusing to collect."
+        ) from exc
 
 
 def _release_dirs(releases_root: Path) -> list[Path]:

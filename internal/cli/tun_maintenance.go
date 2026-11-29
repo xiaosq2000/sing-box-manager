@@ -67,19 +67,28 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 	if err != nil {
 		return fail(env, err)
 	}
-	port, err := singbox.FreePort(0)
-	if err != nil {
+	if err := cand.Preflight(); err != nil {
 		return fail(env, err)
 	}
-	secret, err := tun.RandomSecret()
-	if err != nil {
-		return fail(env, err)
+	var port int
+	var secret string
+	if currentState, stateErr := tun.ReadState(layout); stateErr == nil && currentState.APIPort > 0 && currentState.APISecret != "" {
+		port, secret = currentState.APIPort, currentState.APISecret
+	} else {
+		port, err = singbox.FreePort(0)
+		if err != nil {
+			return fail(env, err)
+		}
+		secret, err = tun.RandomSecret()
+		if err != nil {
+			return fail(env, err)
+		}
 	}
 	cacheNonce, err := tun.RandomSecret()
 	if err != nil {
 		return fail(env, err)
 	}
-	root := tun.DefaultPaths()
+	root := tunPaths(env)
 	staged, cleanup, err := tun.Prepare(cand.Layout, cand.Envelope.ConfigTun, tun.Local{
 		APIPort:   port,
 		APISecret: secret,
@@ -103,6 +112,25 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 	if cand.Upgraded.SBC != "" {
 		controller = cand.Layout.SBC()
 	}
+	inboundTag, ipv6Policy := tun.DiagnosticMetadata(cand.Envelope.ConfigTun)
+	stagedState, err := tun.StageState(layout, tun.State{
+		APIPort:    port,
+		APISecret:  secret,
+		Interface:  tun.InterfaceName,
+		InboundTag: inboundTag,
+		IPv6Policy: ipv6Policy,
+		Since:      time.Now().UTC().Format(time.RFC3339),
+		SourceHash: sourceHash,
+	})
+	if err != nil {
+		return fail(env, err)
+	}
+	committedState := false
+	defer func() {
+		if !committedState {
+			_ = os.Remove(stagedState)
+		}
+	}()
 	args := []string{
 		"_tun-apply",
 		"--config", staged.Config,
@@ -116,19 +144,11 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 	if err := env.Sudo(controller, args); err != nil {
 		return fail(env, err)
 	}
-	if err := cand.Apply(layout, nil, nil); err != nil {
+	if err := os.Rename(stagedState, tun.StatePath(layout)); err != nil {
 		return fail(env, err)
 	}
-	inboundTag, ipv6Policy := tun.DiagnosticMetadata(cand.Envelope.ConfigTun)
-	if err := tun.WriteState(layout, tun.State{
-		APIPort:    port,
-		APISecret:  secret,
-		Interface:  tun.InterfaceName,
-		InboundTag: inboundTag,
-		IPv6Policy: ipv6Policy,
-		Since:      time.Now().UTC().Format(time.RFC3339),
-		SourceHash: sourceHash,
-	}); err != nil {
+	committedState = true
+	if err := cand.Apply(layout, nil, nil); err != nil {
 		return fail(env, err)
 	}
 	if err := saveTunUpdateHint(layout, cand.Pending.Any()); err != nil {

@@ -116,6 +116,36 @@ curl --noproxy '*' --resolve www.baidu.com:443:198.18.0.10 -fsS --max-time 3 htt
 [ "$(dig +short +time=2 +tries=1 dns-path.fixture.test A)" = 198.18.0.99 ]
 absent curl --noproxy '*' --resolve ai.fixture.test:443:198.18.0.20 -fsS --max-time 3 https://ai.fixture.test/control
 step "stage the client and enable Linux TUN"
+portal_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["portal"])' "$ASSETS/ports.json")
+python3 - "$portal_port" >"$HOME/portal-relay.log" 2>&1 <<'PY' &
+import socket, socketserver, sys, threading
+port = int(sys.argv[1])
+def pump(src, dst):
+    try:
+        while chunk := src.recv(65536):
+            dst.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try: dst.shutdown(socket.SHUT_WR)
+        except OSError: pass
+class Relay(socketserver.BaseRequestHandler):
+    def handle(self):
+        with socket.create_connection(("10.0.2.100", port), timeout=15) as up:
+            t = threading.Thread(target=pump, args=(self.request, up), daemon=True)
+            t.start()
+            pump(up, self.request)
+            t.join(timeout=5)
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+Server(("127.0.0.1", port), Relay).serve_forever()
+PY
+background+=("$!")
+for _ in $(seq 30); do
+	if python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$portal_port" 2>/dev/null; then break; fi
+	sleep 0.2
+done
 install -d -m 700 "$HOME/.local/bin" "$XDG_CONFIG_HOME/sbc" "$XDG_DATA_HOME/sbc/bin" "$XDG_DATA_HOME/sbc/rules" "$XDG_DATA_HOME/sbc/cli"
 install -m 755 "$ASSETS/sbc" "$XDG_DATA_HOME/sbc/cli/sbc"
 ln -s "$XDG_DATA_HOME/sbc/cli/sbc" "$HOME/.local/bin/sbc"

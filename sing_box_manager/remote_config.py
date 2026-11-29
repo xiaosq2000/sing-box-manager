@@ -12,9 +12,20 @@ import yaml
 
 
 def _load_mapping(path: Path) -> dict[str, object]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = (
+            f" (line {mark.line + 1}, column {mark.column + 1})"
+            if mark is not None
+            else ""
+        )
+        raise ValueError(f"Invalid YAML syntax in {path.name}{location}") from None
+    if data is None:
+        return {}
     if not isinstance(data, dict):
-        raise ValueError(f"Runtime config must be a mapping: {path}")
+        raise ValueError(f"Runtime config must be a mapping: {path.name}")
     return cast("dict[str, object]", data)
 
 

@@ -593,14 +593,30 @@ def resolve_settings_path(path: Path | str) -> Path:
     return candidate if candidate.is_absolute() else PROJECT_ROOT / candidate
 
 
+def _load_yaml_mapping(path: Path) -> dict[str, object]:
+    try:
+        parsed = yaml.safe_load(load_config_text(path))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = (
+            f" (line {mark.line + 1}, column {mark.column + 1})"
+            if mark is not None
+            else ""
+        )
+        raise ValueError(f"Invalid YAML syntax in {path.name}{location}") from None
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected a YAML mapping in {path.name}")
+    return parsed
+
+
 def load_settings(path: Path | str) -> Settings:
     resolved = resolve_settings_path(path)
-    return Settings.from_dict(
-        yaml.safe_load(load_config_text(resolved)) or {}, config_path=resolved
-    )
+    return Settings.from_dict(_load_yaml_mapping(resolved), config_path=resolved)
 
 
 def load_runtime_inventory(path: Path) -> Settings:
-    config = Settings.model_validate(yaml.safe_load(load_config_text(path)) or {})
+    config = Settings.model_validate(_load_yaml_mapping(path))
     _ = config.deployment
     return config

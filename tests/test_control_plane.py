@@ -223,7 +223,23 @@ def test_deployment_provisions_migrates_starts_checks_and_syncs_node(monkeypatch
         for command in commands
         if "--action " in command
     ]
-    assert actions == ["check", "migrate", "collect-static", "health", "sync-node"]
+    assert actions == ["check", "collect-static", "migrate", "health", "sync-node"]
+    collect_idx = next(
+        i
+        for i, event in enumerate(events)
+        if event[0] == "command" and "--action collect-static" in event[1]
+    )
+    unit_idx = next(
+        i
+        for i, event in enumerate(events)
+        if event[0] == "unit" and event[1] == "sing-box-manager-control-plane.service"
+    )
+    migrate_idx = next(
+        i
+        for i, event in enumerate(events)
+        if event[0] == "command" and "--action migrate" in event[1]
+    )
+    assert collect_idx < unit_idx < migrate_idx
     units = [event[1] for event in events if event[0] == "unit"]
     assert units == [
         "sing-box-manager-control-plane.service",
@@ -337,7 +353,15 @@ def test_failed_migration_never_starts_control_plane(monkeypatch):
             "/opt/sing-box-manager",
             Settings(),
         )
-    assert not any(event[0] == "unit" for event in events)
+    commands = [event[1] for event in events if event[0] == "command"]
+    assert not any("systemctl restart" in cmd for cmd in commands)
+    assert not any("systemctl enable" in cmd for cmd in commands)
+    assert not any("--action health" in cmd for cmd in commands)
+    assert not any(
+        event[0] == "unit"
+        and event[1] in {deployment.SYNC_SERVICE_NAME, deployment.SYNC_PATH_NAME}
+        for event in events
+    )
 
 
 def test_dry_run_marks_every_mutating_step(monkeypatch):

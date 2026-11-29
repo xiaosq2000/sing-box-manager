@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,11 +40,30 @@ type Link struct {
 	token string
 }
 
-// ParseLink accepts https://host/sub/<token>, with or without a trailing slash.
+func isAllowedLinkURL(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ParseLink accepts https://host/sub/<token> (or http:// on loopback for local
+// fixtures), with or without a trailing slash.
 func ParseLink(text string) (Link, error) {
 	text = strings.TrimPrefix(strings.TrimSpace(text), "\ufeff")
 	parsed, err := url.Parse(strings.TrimSpace(text))
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+	if err != nil || !isAllowedLinkURL(parsed) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return Link{}, i18n.New("that is not a subscription link")
 	}
 	match := linkPath.FindStringSubmatch(parsed.Path)
@@ -129,18 +149,56 @@ type RefreshResult struct {
 	Envelope      *Envelope
 }
 
+func clearUninstallSentinels(layout paths.Layout) error {
+	for _, dir := range []string{layout.Config, layout.Data} {
+		if dir == "" {
+			continue
+		}
+		matches, err := filepath.Glob(filepath.Join(dir, ".sbc-uninstall-*"))
+		if err != nil {
+			return err
+		}
+		for _, match := range matches {
+			if err := os.Remove(match); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Install downloads what the link's release lists, checks each file against
-// the signed manifest, and writes a checked config.
+// the signed manifest in a temporary staging directory, and publishes the
+// checked files atomically so a failed reinstall never damages live files.
 func (i *Installer) Install(link Link) (*Result, error) {
+	if err := clearUninstallSentinels(i.Layout); err != nil {
+		return nil, err
+	}
 	manifest, err := i.manifest(link)
 	if err != nil {
 		return nil, err
 	}
-	platform := i.OS + "-" + i.Arch
-	if err := i.installSingBox(link, manifest, platform); err != nil {
+	if err := os.MkdirAll(i.Layout.Data, 0o700); err != nil {
 		return nil, err
 	}
-	if err := i.installRules(link, manifest); err != nil {
+	stage, err := os.MkdirTemp(i.Layout.Data, ".install-")
+	if err != nil {
+		return nil, err
+	}
+	staged := *i
+	staged.Layout = paths.Layout{
+		Config: filepath.Join(stage, "config"),
+		Data:   filepath.Join(stage, "data"),
+		Exe:    i.Layout.Exe,
+	}
+	cand := &Candidate{Layout: staged.Layout, stage: stage, files: map[string]string{}}
+	defer cand.Close()
+
+	platform := i.OS + "-" + i.Arch
+	if err := staged.installSingBox(link, manifest, platform); err != nil {
+		return nil, err
+	}
+	if err := staged.installRules(link, manifest); err != nil {
 		return nil, err
 	}
 	envelope, usage, err := i.fetchConfig(link, manifest.SingBox)
@@ -156,19 +214,47 @@ func (i *Installer) Install(link Link) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := paths.WriteFile(i.Layout.ConfigFile(), patched, 0o600); err != nil {
+	if err := paths.WriteFile(staged.Layout.ConfigFile(), patched, 0o600); err != nil {
 		return nil, err
 	}
-	if err := singbox.Check(i.Layout.SingBox(), i.Layout.Data, i.Layout.ConfigFile()); err != nil {
+	if err := singbox.Check(staged.Layout.SingBox(), staged.Layout.Data, staged.Layout.ConfigFile()); err != nil {
 		return nil, err
 	}
-	if err := paths.WriteFile(i.Layout.SingBoxVersion(), []byte(manifest.SingBox+"\n"), 0o644); err != nil {
+	if err := paths.WriteFile(staged.Layout.SingBoxVersion(), []byte(manifest.SingBox+"\n"), 0o644); err != nil {
 		return nil, err
 	}
-	if err := paths.WriteFile(i.Layout.Link(), []byte(link.String()+"\n"), 0o600); err != nil {
+	if err := paths.WriteFile(staged.Layout.Link(), []byte(link.String()+"\n"), 0o600); err != nil {
 		return nil, err
 	}
-	os.Remove(i.Layout.ETag())
+	cand.files[i.Layout.ConfigFile()] = staged.Layout.ConfigFile()
+	cand.files[i.Layout.SingBoxVersion()] = staged.Layout.SingBoxVersion()
+	cand.files[i.Layout.Link()] = staged.Layout.Link()
+	for _, pair := range [][2]string{
+		{staged.Layout.Bin(), i.Layout.Bin()},
+		{filepath.Join(staged.Layout.Data, "rules"), filepath.Join(i.Layout.Data, "rules")},
+	} {
+		if err = filepath.WalkDir(pair[0], func(p string, entry os.DirEntry, walkErr error) error {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			rel, relErr := filepath.Rel(pair[0], p)
+			if relErr == nil {
+				cand.files[filepath.Join(pair[1], rel)] = p
+			}
+			return relErr
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := cand.Apply(i.Layout, nil, nil); err != nil {
+		return nil, err
+	}
 	i.saveUsage(usage)
 	return &Result{SingBox: manifest.SingBox, SBC: manifest.SBC, ListenPort: local.ListenPort, Auth: local.Username != "", Envelope: envelope}, nil
 }
@@ -244,7 +330,7 @@ func (i *Installer) fetch(link Link, rawURL string) ([]byte, http.Header, error)
 		return nil, nil, i18n.New("the portal does not know this link; it may have been replaced")
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, nil, i18n.Errorf("the portal answered %s: %s", response.Status, strings.TrimSpace(string(body)))
+		return nil, nil, i18n.Errorf("the portal answered %s", response.Status)
 	}
 	return body, response.Header, nil
 }
@@ -438,11 +524,27 @@ func (i *Installer) fetchEnvelope(link Link, singBoxVersion string) (*Envelope, 
 }
 
 // NewClient returns the HTTP client sbc uses. It ignores proxy variables, since
-// the proxy they name may be the one being installed.
+// the proxy they name may be the one being installed, strips Referer headers on
+// redirects, and refuses cross-origin or scheme-changing redirects.
 func NewClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	return &http.Client{Transport: transport, Timeout: 2 * time.Minute}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   2 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			req.Header.Del("Referer")
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) == 0 || !isAllowedLinkURL(req.URL) ||
+				req.URL.Scheme != via[0].URL.Scheme ||
+				!strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				return i18n.New("refusing redirect from subscription link")
+			}
+			return nil
+		},
+	}
 }
 
 // ReadLink returns the saved subscription link.
@@ -548,7 +650,7 @@ func (i *Installer) Refresh(link Link, restart func() error, ready func() error)
 	case http.StatusNotFound:
 		return RefreshResult{}, i18n.New("the portal does not know this link; it may have been replaced")
 	default:
-		return RefreshResult{}, i18n.Errorf("the portal answered %s: %s", response.Status, strings.TrimSpace(string(body)))
+		return RefreshResult{}, i18n.Errorf("the portal answered %s", response.Status)
 	}
 	var envelope Envelope
 	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Version != 1 {

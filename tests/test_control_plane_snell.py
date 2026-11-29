@@ -107,7 +107,7 @@ with patch.object(account_services, 'request_node_sync'):
     account_services.backfill_snell_credentials(runtime)
 credential = Credential.objects.get(account=account, protocol='snell')
 original = list(account.credentials.values())
-token = subscription_token(runtime.web.subscription_secret, account.username, 0)
+token = subscription_token(runtime.web.subscription_secret, account.username, account.subscription_counter)
 for os_name in ('linux', 'darwin', 'windows'):
     response = client.get(f'/sub/{token}?format=sbc&os={os_name}&sing-box=1.14.3')
     assert response.status_code == 200, response.content

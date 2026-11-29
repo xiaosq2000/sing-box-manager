@@ -25,6 +25,7 @@ published while retaining the server's existing session secret.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -154,6 +155,8 @@ def deploy_release(
     options: DeployOptions = DeployOptions(),
 ) -> None:
     """Deploy the active release, and the code that serves it, to a remote host."""
+    if options.bootstrap and options.skip_code:
+        raise DeploymentError("--bootstrap cannot be combined with --skip-code.")
     normalized_hostname = _normalize_hostname(hostname)
     normalized_protocols = _normalize_protocols(protocols)
     protocol_description = ", ".join(normalized_protocols) or "all packaged inbounds"
@@ -168,6 +171,7 @@ def deploy_release(
     _require_local_artifacts(
         release_dir=release_dir,
         store_dir=store_dir,
+        protocols=normalized_protocols,
     )
     inventory = (
         _load_deploy_inventory(settings)
@@ -204,7 +208,7 @@ def deploy_release(
         )
 
         print("Checking remote host...")
-        remote = _preflight(remote, options)
+        remote = _preflight(remote, options, normalized_protocols)
 
         if options.skip_code:
             print("Skipping code sync (--skip-code).")
@@ -270,27 +274,13 @@ def deploy_release(
         print("Locking down the deployed tree...")
         _lock_down_remote_tree(remote, options)
 
-        _install_services(
+        _apply_and_verify_remote(
             remote,
             normalized_protocols,
-            options,
-        )
-
-        print("Publishing generated portal metadata...")
-        _publish_metadata(remote, options)
-
-        _sync_remote_config(remote, settings, inventory, options)
-
-        _install_managed_units(
-            normalized_hostname,
-            normalized_remote_root,
             settings,
+            inventory,
             options,
         )
-
-        _install_nginx_log_redaction(normalized_hostname, options)
-
-        _verify_services(remote, settings, options)
         _publish_deployment_info(remote, options, release_info)
 
         print(
@@ -338,6 +328,7 @@ def _require_local_artifacts(
     *,
     release_dir: Path,
     store_dir: Path,
+    protocols: Sequence[str] = (),
 ) -> None:
     _require_directory(
         release_dir,
@@ -355,9 +346,35 @@ def _require_local_artifacts(
         store_dir / PAYLOAD_DIR_NAME,
         f"Payload store not found: {store_dir}. Run `sbm release` first.",
     )
+    server_config = release_dir / SERVER_DIR_NAME / "config.json"
+    if protocols and server_config.is_file():
+        try:
+            payload = json.loads(server_config.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DeploymentError(
+                f"Server package config is unreadable: {server_config}"
+            ) from exc
+        inbounds = payload.get("inbounds") if isinstance(payload, dict) else None
+        if isinstance(inbounds, list):
+            available = {
+                entry.get("type")
+                for entry in inbounds
+                if isinstance(entry, dict) and isinstance(entry.get("type"), str)
+            }
+            missing = [p for p in protocols if p not in available]
+            if missing:
+                raise DeploymentError(
+                    "Selected --protocol not present in the packaged bootstrap config: "
+                    f"{', '.join(missing)}. Enable user-backed protocols via Django Admin "
+                    "and `control-plane sync-node` after bootstrap."
+                )
 
 
-def _preflight(remote: _Remote, options: DeployOptions) -> _Remote:
+def _preflight(
+    remote: _Remote,
+    options: DeployOptions,
+    protocols: Sequence[str] = (),
+) -> _Remote:
     """Check the remote can be deployed to, and resolve its rsync binary.
 
     Bootstrapping a fresh host is the one case where the pixi environment is
@@ -394,8 +411,23 @@ def _preflight(remote: _Remote, options: DeployOptions) -> _Remote:
             "(deploy once with --bootstrap), plus sudo and systemctl."
         )
 
-    checks.append(f"mkdir -p {' '.join(shlex.quote(path) for path in required_dirs)}")
     _run_remote_command(remote.hostname, " && ".join(checks), failure)
+    if protocols and not options.bootstrap:
+        _run_remote_command(
+            remote.hostname,
+            "! test -f /usr/local/etc/sing-box/config.json",
+            (
+                "--protocol only applies to initial sing-box installation; "
+                "existing hosts keep their DB-synced node configuration. "
+                "Manage enabled protocols in Django Admin."
+            ),
+        )
+    _run_remote_command(
+        remote.hostname,
+        f"mkdir -p {' '.join(shlex.quote(path) for path in required_dirs)}",
+        f"Failed to prepare release directories on {remote.hostname}.",
+        dry_run=options.dry_run,
+    )
 
     if options.bootstrap:
         # No `--rsync-path`: the managed binary does not exist yet.
@@ -669,7 +701,7 @@ def node_install_command(
     )
     preserve_cmd = (
         f"bash {current_installer} --package-dir {shlex.quote(server_dir)} "
-        f"--preserve-config{flags}"
+        "--preserve-config"
     )
     initial_cmd = f"cd {shlex.quote(server_dir)} && ./server-install.sh{flags}"
     return (
@@ -682,15 +714,65 @@ def node_install_command(
     )
 
 
+def _apply_and_verify_remote(
+    remote: _Remote,
+    protocols: Sequence[str],
+    settings: Settings,
+    inventory: RuntimeInventory | None,
+    options: DeployOptions,
+) -> None:
+    """Pause watcher, install services, publish config, and verify before advancing."""
+    node_sync_paused = False
+    try:
+        if not options.skip_code:
+            from sing_box_manager.control_plane.deployment import pause_node_sync
+
+            node_sync_paused = not options.dry_run
+            pause_node_sync(remote.hostname, dry_run=options.dry_run)
+
+        _install_services(remote, protocols, options)
+        _sync_remote_config(remote, settings, inventory, options)
+        _install_managed_units(remote.hostname, remote.root, settings, options)
+        _install_nginx_log_redaction(remote.hostname, options)
+        _verify_services(remote, settings, options)
+        print("Publishing generated portal metadata...")
+        _publish_metadata(remote, options)
+    except BaseException as exc:
+        if node_sync_paused:
+            recovery_error = _resume_node_sync_best_effort(remote.hostname)
+            if recovery_error is not None and isinstance(exc, DeploymentError):
+                raise DeploymentError(f"{exc} (Warning: {recovery_error})") from exc
+        raise
+
+
+def _resume_node_sync_best_effort(hostname: str) -> DeploymentError | None:
+    """Re-enable the node-sync watcher and reconcile DB state after a failed deploy."""
+    from sing_box_manager.control_plane.deployment import (
+        SYNC_PATH_NAME,
+        SYNC_SERVICE_NAME,
+    )
+
+    try:
+        _run_remote_command(
+            hostname,
+            (
+                f"if sudo systemctl cat {SYNC_PATH_NAME} >/dev/null 2>&1; then "
+                f"sudo systemctl enable --now {SYNC_PATH_NAME}; fi && "
+                f"if sudo systemctl cat {SYNC_SERVICE_NAME} >/dev/null 2>&1; then "
+                f"sudo systemctl start {SYNC_SERVICE_NAME}; fi"
+            ),
+            f"Failed to re-enable and reconcile {SYNC_PATH_NAME} on {hostname}.",
+        )
+    except DeploymentError as exc:
+        return exc
+    return None
+
+
 def _install_services(
     remote: _Remote,
     protocols: Sequence[str],
     options: DeployOptions,
 ) -> None:
-    if not options.skip_code:
-        from sing_box_manager.control_plane.deployment import pause_node_sync
-
-        pause_node_sync(remote.hostname, dry_run=options.dry_run)
     service_name = "sing-box.service"
     print("Installing single sing-box node service...")
     _run_remote_command(
@@ -732,16 +814,24 @@ def _lock_down_remote_tree(remote: _Remote, options: DeployOptions) -> None:
     Bytecode caches are deleted rather than re-owned. The code sync excludes
     them, so one the service account wrote while it owned the tree would outlive
     the sync and be imported by root.
+
+    The pre-existing `node-sync.trigger` file is the one file the portal must
+    overwrite in place, so its ownership is restored immediately after lockdown
+    (needed especially for `--skip-code` deploys that skip control-plane setup).
     """
     root = shlex.quote(remote.root)
     package = shlex.quote(os.fspath(Path(remote.root) / "sing_box_manager"))
+    trigger = shlex.quote(os.fspath(Path(remote.generated_dir) / "node-sync.trigger"))
     _run_remote_command(
         remote.hostname,
         (
             f"sudo find {package} -name __pycache__ -type d -prune "
             "-exec rm -rf {} + && "
             f"sudo chown -R root:{SERVICE_USER} {root} && "
-            f"sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root}"
+            f"sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root} && "
+            f"if [ -f {trigger} ] && [ ! -L {trigger} ]; then "
+            f"sudo chown {SERVICE_USER}:{SERVICE_USER} {trigger} && "
+            f"sudo chmod 0600 {trigger}; fi"
         ),
         f"Failed to lock down the deployed tree on {remote.hostname}.",
         dry_run=options.dry_run,

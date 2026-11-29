@@ -85,12 +85,44 @@ func TestOperationLockAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unlock()
-	unlock = nil
+	// Removing layout.Config must succeed while the sibling operation lock is held.
+	if err := os.MkdirAll(l.Config, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.RemoveAll(l.Config); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(l.Config, ".lock")); !os.IsNotExist(err) {
-		t.Fatal("lock stayed after config removal")
+	if _, err := os.Stat(l.Config + ".operation.lock"); err != nil {
+		t.Fatalf("sibling operation lock missing: %v", err)
 	}
+	unlock()
+	unlock = nil
+}
+
+func TestHoldEngineLockPreventsConcurrentEngine(t *testing.T) {
+	l := paths.Layout{Config: filepath.Join(t.TempDir(), "config")}
+	release, err := HoldEngineLock(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if other, err := holdEngineLock(l, 20*time.Millisecond); !errors.Is(err, ErrBusy) {
+		if other != nil {
+			other()
+		}
+		t.Fatalf("second engine lock: %v", err)
+	}
+	if _, err := os.Stat(l.Config + ".engine.lock"); err != nil {
+		t.Fatalf("engine lock path missing: %v", err)
+	}
+	// Release shortly after contention starts to verify bounded retry succeeds.
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		release()
+	}()
+	reacquired, err := HoldEngineLock(l)
+	if err != nil {
+		t.Fatalf("bounded retry after transient probe: %v", err)
+	}
+	reacquired()
 }
