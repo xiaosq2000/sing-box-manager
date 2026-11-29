@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"os"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -12,15 +13,16 @@ var (
 	unlock = kernel.NewProc("UnlockFileEx")
 )
 
-func lockFile(path string, shared bool) (*Lease, error) {
+func lockFileInheritable(path string) (func(), error) {
+	return lockFile(path)
+}
+
+func lockFile(path string) (func(), error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	flags := uintptr(3) // FAIL_IMMEDIATELY | EXCLUSIVE_LOCK
-	if shared {
-		flags = 1
-	}
+	const flags = uintptr(3) // LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK
 	overlapped := new(syscall.Overlapped)
 	ok, _, callErr := lock.Call(file.Fd(), flags, 0, 1, 0, uintptr(unsafe.Pointer(overlapped)))
 	if ok == 0 {
@@ -30,13 +32,11 @@ func lockFile(path string, shared bool) (*Lease, error) {
 		}
 		return nil, callErr
 	}
-	return &Lease{file: file, release: func() { unlock.Call(file.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(overlapped))); file.Close() }}, nil
-}
-
-// Windows keeps the lease in its existing wrapper, not in the child process.
-func (l *Lease) KeepAcrossExec() error {
-	if !l.engine || l.release == nil {
-		return syscall.EINVAL
-	}
-	return nil
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_, _, _ = unlock.Call(file.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(overlapped)))
+			_ = file.Close()
+		})
+	}, nil
 }

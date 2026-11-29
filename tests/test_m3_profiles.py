@@ -7,24 +7,25 @@ from pathlib import Path
 import pytest
 
 from sing_box_manager import connection_stats, traffic_stats
-from sing_box_manager.desktop_config import build_desktop_config, build_mobile_config
-from sing_box_manager.proto import sing_box_api_pb2 as pb
-from sing_box_manager.release.platforms import (
-    MIXED_PROFILE,
-    ROUTE_STRATEGIES,
+from sing_box_manager.desktop_config import (
+    UserProtocols,
+    build_desktop_config,
+    build_mobile_config,
 )
-from sing_box_manager.release.profiles import build_client_profile, build_server_config
-from sing_box_manager.release.renderers import apply_desktop_route_strategy
+from sing_box_manager.proto import sing_box_api_pb2 as pb
+from sing_box_manager.release.profiles import ServerRoster, build_server_config
 from sing_box_manager.release.validation import check_config
 from sing_box_manager.settings import (
+    Hysteria2User,
+    NaiveUser,
     Settings,
-    SnellInventory,
+    SnellConfig,
     TrafficStatsSettings,
+    TrojanUser,
     load_settings,
 )
-from sing_box_manager.subscription import user_protocols
 from tests.fetch_sing_box import EXAMPLE_INVENTORY, TEST_BINARY
-from tests.snell_fixtures import with_snell
+from tests.snell_fixtures import SNELL_USERS, with_snell
 from tests.traffic_fixtures import NOW, new, update, usage_rows
 
 GOLDENS = Path(__file__).parent / "fixtures/profiles"
@@ -32,28 +33,60 @@ GOLDENS = Path(__file__).parent / "fixtures/profiles"
 
 def profile_inventory() -> Settings:
     inventory = load_settings(EXAMPLE_INVENTORY)
-    # Keep a pre-Snell inventory for legacy compatibility checks. The public
-    # example configures Snell infrastructure but has no Snell account users.
+    # Keep a pre-Snell inventory for legacy compatibility checks.
     inventory.deployment.snell_port = None
-    inventory.snell = SnellInventory()
+    inventory.snell = SnellConfig()
     inventory.default_protocol = "trojan"
-    # Expand the example so one fixture user exercises every legacy protocol.
-    # Disabled users must not leak in.
-    inventory.hysteria2.users[0].username = "alice"
-    for protocol in ("trojan", "hysteria2", "naive"):
-        section = getattr(inventory, protocol)
-        section.users.append(
-            section.users[0].model_copy(
-                update={"username": "disabled-user", "enabled": False}
-            )
-        )
     inventory.deployment.direct_domain_suffixes = ["portal.example.net"]
     return inventory
 
 
+def profile_roster(*, include_snell: bool = False) -> ServerRoster:
+    """In-memory roster matching the profile goldens, including disabled users."""
+    return ServerRoster(
+        trojan=(
+            TrojanUser(username="alice", password="change-me"),
+            TrojanUser(username="disabled-user", password="change-me", enabled=False),
+        ),
+        hysteria2=(
+            Hysteria2User(username="alice", password="change-me"),
+            Hysteria2User(
+                username="disabled-user", password="change-me", enabled=False
+            ),
+        ),
+        naive=(
+            NaiveUser(username="alice", password="change-me"),
+            NaiveUser(username="disabled-user", password="change-me", enabled=False),
+        ),
+        snell=SNELL_USERS if include_snell else (),
+    )
+
+
+def roster_user_protocols(
+    inventory: Settings, roster: ServerRoster, username: str
+) -> UserProtocols:
+    """Project one user's enabled credentials from an in-memory ServerRoster."""
+
+    def _find(users):
+        return next(
+            (user for user in users if user.username == username and user.enabled),
+            None,
+        )
+
+    return UserProtocols(
+        trojan=_find(roster.trojan),
+        hysteria2=_find(roster.hysteria2),
+        naive=_find(roster.naive),
+        hysteria2_settings=inventory.hysteria2,
+        snell=_find(roster.snell) if inventory.snell.psk else None,
+        snell_settings=inventory.snell,
+    )
+
+
 def golden_profiles() -> dict[str, dict]:
     inventory = profile_inventory()
-    protocols = user_protocols(inventory, "alice")
+    roster = profile_roster()
+    protocols = roster_user_protocols(inventory, roster, "alice")
     configs = {
         f"desktop-{os_name}": build_desktop_config(
             inventory.deployment,
@@ -67,21 +100,14 @@ def golden_profiles() -> dict[str, dict]:
     configs["mobile"] = build_mobile_config(
         inventory.deployment, protocols, default_protocol="trojan"
     )
-    for protocol in ("trojan", "hysteria2", "naive"):
-        for route in ROUTE_STRATEGIES:
-            base = build_client_profile(
-                inventory.deployment, protocols, protocol, MIXED_PROFILE
-            )
-            configs[f"mixed-{protocol}-{route}"] = apply_desktop_route_strategy(
-                base, route, os_name="linux"
-            )
     for enabled in (False, True):
         configs[f"server-stats-{str(enabled).lower()}"] = build_server_config(
-            inventory, TrafficStatsSettings(enabled=enabled)
+            inventory, roster, TrafficStatsSettings(enabled=enabled)
         )
     # Keep the legacy goldens too: optional Snell must not change old profiles.
     inventory = with_snell(inventory)
-    protocols = user_protocols(inventory, "alice")
+    snell_roster = profile_roster(include_snell=True)
+    protocols = roster_user_protocols(inventory, snell_roster, "alice")
     for os_name in ("linux", "darwin", "windows"):
         configs[f"desktop-snell-{os_name}"] = build_desktop_config(
             inventory.deployment,
@@ -93,16 +119,9 @@ def golden_profiles() -> dict[str, dict]:
     configs["mobile-snell"] = build_mobile_config(
         inventory.deployment, protocols, default_protocol="snell"
     )
-    for route in ROUTE_STRATEGIES:
-        config = build_client_profile(
-            inventory.deployment, protocols, "snell", MIXED_PROFILE
-        )
-        configs[f"mixed-snell-{route}"] = apply_desktop_route_strategy(
-            config, route, os_name="linux"
-        )
     for enabled in (False, True):
         configs[f"server-snell-stats-{str(enabled).lower()}"] = build_server_config(
-            inventory, TrafficStatsSettings(enabled=enabled)
+            inventory, snell_roster, TrafficStatsSettings(enabled=enabled)
         )
     return configs
 
@@ -112,10 +131,16 @@ def test_profile_matches_golden_output(name: str) -> None:
     assert golden_profiles()[name] == json.loads((GOLDENS / f"{name}.json").read_text())
 
 
+def test_golden_profiles_cover_every_fixture_file() -> None:
+    assert set(golden_profiles()) == {path.stem for path in GOLDENS.glob("*.json")}
+
+
 def test_server_keeps_wire_credentials_and_qualifies_only_auth_labels() -> None:
     inventory = profile_inventory()
     original = inventory.model_dump()
-    config = build_server_config(inventory, TrafficStatsSettings(enabled=True))
+    config = build_server_config(
+        inventory, profile_roster(), TrafficStatsSettings(enabled=True)
+    )
     assert inventory.model_dump() == original
     assert [entry["tag"] for entry in config["inbounds"]] == [
         "trojan",
@@ -155,6 +180,7 @@ def test_server_keeps_wire_credentials_and_qualifies_only_auth_labels() -> None:
 def test_server_uses_one_configured_api_pair_only_when_enabled(enabled: bool) -> None:
     config = build_server_config(
         profile_inventory(),
+        profile_roster(),
         TrafficStatsSettings(
             enabled=enabled,
             api_listen="127.0.0.1:19180",
@@ -184,7 +210,7 @@ def test_validation_never_changes_the_rendered_config_and_checks_features(
 ) -> None:
     if not TEST_BINARY.exists():
         pytest.skip("Run pixi run fetch-sing-box")
-    config = build_server_config(profile_inventory())
+    config = build_server_config(profile_inventory(), profile_roster())
     original = json.dumps(config, sort_keys=True)
     check_config(TEST_BINARY, config, label="fixture", server=True)
     assert json.dumps(config, sort_keys=True) == original

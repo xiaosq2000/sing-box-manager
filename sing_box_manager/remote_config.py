@@ -12,27 +12,38 @@ import yaml
 
 
 def _load_mapping(path: Path) -> dict[str, object]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = (
+            f" (line {mark.line + 1}, column {mark.column + 1})"
+            if mark is not None
+            else ""
+        )
+        raise ValueError(f"Invalid YAML syntax in {path.name}{location}") from None
+    if data is None:
+        return {}
     if not isinstance(data, dict):
-        raise ValueError(f"Runtime config must be a mapping: {path}")
+        raise ValueError(f"Runtime config must be a mapping: {path.name}")
     return cast("dict[str, object]", data)
 
 
 # Deploy generates these on the server when the inventory has none, and
-# replacing one would sign users out or revoke their subscription links.
-PRESERVED_WEB_SECRETS = ("session_secret", "subscription_secret")
-PRESERVED_SECRETS = [("web", name) for name in PRESERVED_WEB_SECRETS] + [
+# replacing one would sign operators out or revoke subscription links.
+PRESERVED_SECRETS = (
+    ("web", "subscription_secret"),
     ("control_plane", "secret_key"),
-]
+)
 
 
 def _secret(config: dict[str, object], section: str, name: str) -> str | None:
-    web = config.get(section)
-    if not isinstance(web, dict):
+    block = config.get(section)
+    if not isinstance(block, dict):
         return None
 
-    web_data = cast("dict[str, object]", web)
-    secret = web_data.get(name)
+    block_data = cast("dict[str, object]", block)
+    secret = block_data.get(name)
     if not isinstance(secret, str) or not secret.strip():
         return None
     return secret
@@ -45,8 +56,7 @@ def publish_runtime_config(
 ) -> None:
     """Validate and atomically publish ``staged_path`` as ``target_path``.
 
-    A deploy may generate secrets that exist only on the server. Preserve them
-    across later deploys so browser sessions, installer machine tokens and
+    Preserves server-generated secrets across deploys so sessions and
     subscription links remain valid.
     """
     incoming = _load_mapping(staged_path)
@@ -58,12 +68,12 @@ def publish_runtime_config(
             existing_secret = _secret(current, section, name)
             if existing_secret is None:
                 continue
-            incoming_web = incoming.get(section)
-            if section == "control_plane" and incoming_web is None:
-                incoming_web = incoming[section] = {"enabled": False}
-            if not isinstance(incoming_web, dict):
+            incoming_section = incoming.get(section)
+            if incoming_section is None:
+                incoming_section = incoming[section] = {}
+            if not isinstance(incoming_section, dict):
                 raise ValueError(f"Runtime config {section} setting must be a mapping")
-            cast("dict[str, object]", incoming_web)[name] = existing_secret
+            cast("dict[str, object]", incoming_section)[name] = existing_secret
         reference_path = target_path
 
     reference_stat = reference_path.stat()

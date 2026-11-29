@@ -112,8 +112,6 @@ func testLifecycle(t *testing.T, engine string) {
 	expectPage(t, proxy, site.URL)
 	if runtime.GOOS == "windows" {
 		checkWindowsSwitches(t, layout)
-	} else if runtime.GOOS == "linux" {
-		checkUnixWebRTC(t, layout)
 	}
 	pid := singBoxPID(t, layout.SingBox())
 
@@ -183,8 +181,6 @@ func testLifecycle(t *testing.T, engine string) {
 	expectServiceGone(t)
 	if runtime.GOOS == "windows" {
 		checkWindowsSettingsRemoved(t, layout)
-	} else if runtime.GOOS == "linux" {
-		checkUnixWebRTCRemoved(t)
 	}
 	for _, path := range []string{layout.Config, layout.Data} {
 		for try := 0; ; try++ {

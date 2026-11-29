@@ -16,4 +16,4 @@ func execProcess(binary string, args []string, _ io.Writer, _ string) error {
 
 // deleteWhenExited is for Windows, where a running program cannot delete
 // itself. Unix removes the directory outright.
-func deleteWhenExited(string) error { return nil }
+func deleteWhenExited(string, string) error { return nil }

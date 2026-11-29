@@ -53,8 +53,6 @@ type Manager interface {
 	Active() bool
 	// Schedule changes background tasks without restarting the proxy.
 	Schedule(maintenance.Settings) error
-	// RetireRefresh removes the old task after the new schedules are recorded.
-	RetireRefresh() error
 	// Remove stops and deletes everything Install wrote.
 	Remove() error
 }
@@ -124,16 +122,14 @@ type Systemd struct {
 }
 
 const (
-	proxyUnit    = "sbc.service"
-	refreshUnit  = "sbc-refresh.service"
-	refreshTimer = "sbc-refresh.timer"
+	proxyUnit = "sbc.service"
 )
 
 // Units returns the unit files by name.
 func (s *Systemd) Units() map[string]string {
 	sbc := strconv.Quote(s.SBC)
 	return map[string]string{
-		proxyUnit: "[Unit]\nDescription=sing-box proxy (sbc)\nConditionPathExists=!/run/sbc-tun/active\nConditionPathExists=!/etc/sbc/tun-control/blocked\n\n" +
+		proxyUnit: "[Unit]\nDescription=sing-box proxy (sbc)\nConditionPathExists=!/run/sbc-tun/active\n\n" +
 			"After=network-online.target\n\n" +
 			"[Service]\nExecStart=" + sbc + " run\nRestart=on-failure\nRestartSec=5s\n\n" +
 			"[Install]\nWantedBy=default.target\n",
@@ -170,9 +166,6 @@ func (s *Systemd) Remove() error {
 	if err := s.removeSchedules(); err != nil {
 		return err
 	}
-	if err := s.RetireRefresh(); err != nil {
-		return err
-	}
 	for name := range s.Units() {
 		if err := os.Remove(filepath.Join(s.Dir, name)); err != nil && !os.IsNotExist(err) {
 			return err
@@ -192,8 +185,7 @@ type Launchd struct {
 }
 
 const (
-	proxyLabel   = "io.sbc.proxy"
-	refreshLabel = "io.sbc.refresh"
+	proxyLabel = "io.sbc.proxy"
 )
 
 func plist(label string, arguments []string, extra string) string {
@@ -260,9 +252,6 @@ func (l *Launchd) Active() bool {
 
 func (l *Launchd) Remove() error {
 	if err := l.removeSchedules(); err != nil {
-		return err
-	}
-	if err := l.retireRefresh(true); err != nil {
 		return err
 	}
 	for name := range l.Plists() {

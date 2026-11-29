@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -49,7 +48,7 @@ func TestCommandHelpNeverInvokesActions(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range [][]string{{"privacy", "browser", "--help"}, {"privacy", "browser", "webrtc", "--help"}, {"privacy", "browser", "language", "--help"}, {"privacy", "browser", "geolocation", "--help"}, {"refresh", "auto", "--help"}, {"upgrade", "interval", "--help"}, {"uninstall", "--yes", "--help"}, {"ip", "--dual-stack", "--help"}, {"install", "--auth", "on", "--help"}, {"docker", "on", "--yes", "--help"}} {
+	for _, args := range [][]string{{"refresh", "auto", "--help"}, {"upgrade", "interval", "--help"}, {"uninstall", "--yes", "--help"}, {"ip", "--dual-stack", "--help"}, {"install", "--auth", "on", "--help"}, {"docker", "on", "--yes", "--help"}} {
 		if code := Run(env, args); code != 0 {
 			t.Fatalf("%v: code %d", args, code)
 		}
@@ -64,10 +63,7 @@ func TestCLIValidationRejectsInputBeforeActions(t *testing.T) {
 		{"start", "--bogus"}, {"stop", "extra"}, {"restart", "extra"}, {"run", "extra"},
 		{"ip", "extra"}, {"ip", "--dual-stack=maybe"}, {"ip", "--dual-stack", "extra"}, {"upgrade", "extra"}, {"refresh", "extra"},
 		{"refresh", "auto", "maybe"}, {"upgrade", "auto", "on", "extra"}, {"refresh", "interval", "0s"}, {"upgrade", "interval", "1h", "extra"}, {"version", "extra"},
-		{"env", "maybe"}, {"lang", "fr"}, {"lang", "en", "extra"}, {"desktop", "on", "extra"}, {"privacy", "browser", "maybe"}, {"privacy", "browser", "on", "extra"},
-		{"privacy", "browser", "language", "on", "extra"}, {"privacy", "browser", "language", "maybe"},
-		{"privacy", "browser", "geolocation", "on", "extra"}, {"privacy", "browser", "geolocation", "maybe"}, {"privacy", "browser", "geolocation", "--bogus"},
-		{"privacy", "browser", "webrtc", "on", "extra"}, {"privacy", "browser", "webrtc", "--bogus"},
+		{"env", "maybe"}, {"lang", "fr"}, {"lang", "en", "extra"}, {"desktop", "on", "extra"},
 		{"docker", "on", "off"}, {"docker", "--bogus"}, {"uninstall", "--yes", "extra"},
 		{"link", "set", "extra"}, {"link", "show"}, {"init", "fish"},
 		{"completion"}, {"completion", "fish"}, {"help", "bogus"}, {"help", "status", "extra"},
@@ -115,22 +111,9 @@ func TestCommandHelpAndParserErrorsAreChinese(t *testing.T) {
 	}
 }
 
-func TestCommandLegacyFlagSyntaxAndSpeedSizes(t *testing.T) {
+func TestCommandSpeedSizes(t *testing.T) {
 	h := newHarness(t)
 	exit := 0
-	root := newCommand(h.env, &exit)
-	cmd, _, _ := root.Find([]string{"install"})
-	args := normalizeArgs(root, []string{"install", "-shell=zsh", "-no-rc", "-auth", "on"})
-	if err := cmd.ParseFlags(args[1:]); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.ValidateArgs(cmd.Flags().Args()); err != nil {
-		t.Fatal(err)
-	}
-	valueArgs := normalizeArgs(root, []string{"install", "--protocol", "-shell"})
-	if !slices.Equal(valueArgs, []string{"install", "--protocol", "-shell"}) {
-		t.Fatalf("rewrote a dash-prefixed flag value: %v", valueArgs)
-	}
 	for _, size := range []string{"5", "99MB", "20mb"} {
 		root := newCommand(h.env, &exit)
 		cmd, _, err := root.Find([]string{"speed", "download"})

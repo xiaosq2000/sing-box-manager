@@ -45,7 +45,7 @@ func TestMaintenancePolicyQueriesAndIndependentChanges(t *testing.T) {
 		t.Fatalf("saved settings: %+v %v", s, err)
 	}
 	for _, call := range h.svc.calls {
-		if call != "schedule" && call != "retire-refresh" {
+		if call != "schedule" {
 			t.Fatalf("policy performed %s", call)
 		}
 	}
@@ -76,17 +76,8 @@ func TestMaintenanceScheduleFailurePreservesExplicitOptOut(t *testing.T) {
 	}
 }
 
-func TestMaintenanceMigratesOnceAndReinstallPreservesPolicies(t *testing.T) {
+func TestMaintenanceReinstallPreservesPolicies(t *testing.T) {
 	h := newHarness(t)
-	if code := Run(h.env, []string{"update"}); code != 0 {
-		t.Fatalf("migration: %d %s", code, h.errOut)
-	}
-	if !h.svc.plan.Refresh.Enabled || !h.svc.plan.Upgrade.Enabled {
-		t.Fatal("old install did not receive both defaults")
-	}
-	if code := Run(h.env, []string{"update"}); code != 1 {
-		t.Fatal("legacy command remains an action alias")
-	}
 	if code := Run(h.env, []string{"upgrade", "auto", "off"}); code != 0 {
 		t.Fatal(h.errOut)
 	}
@@ -100,39 +91,6 @@ func TestMaintenanceMigratesOnceAndReinstallPreservesPolicies(t *testing.T) {
 	}
 	if h.svc.plan.Upgrade.Enabled || !h.svc.plan.Refresh.Enabled {
 		t.Fatal("reinstall reset policies")
-	}
-}
-
-func TestMaintenanceStartupRequiresPermissionAndPreservesSavedSettings(t *testing.T) {
-	h := newHarness(t)
-	unlock, err := maintenance.Lock(h.layout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if engine, err := prepareStartup(h.env, h.layout); err == nil {
-		engine.Close()
-		t.Fatal("startup bypassed the operation lock")
-	}
-	if len(h.svc.calls) != 0 {
-		t.Fatal("proxy startup changed schedules during an upgrade")
-	}
-	unlock()
-	engine, err := prepareStartup(h.env, h.layout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	engine.Close()
-	if !h.svc.plan.Refresh.Enabled || !h.svc.plan.Upgrade.Enabled {
-		t.Fatal("startup did not migrate")
-	}
-	calls := len(h.svc.calls)
-	engine, err = prepareStartup(h.env, h.layout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	engine.Close()
-	if len(h.svc.calls) != calls {
-		t.Fatal("startup reinstalled schedules")
 	}
 }
 
@@ -250,20 +208,14 @@ func TestManualMaintenanceContinuesWhenSchedulingFails(t *testing.T) {
 
 func TestManualMaintenanceStillRejectsInvalidState(t *testing.T) {
 	for _, action := range []string{"refresh", "upgrade", "start", "restart"} {
-		for _, state := range []string{"settings", "recovery"} {
-			t.Run(action+"/"+state, func(t *testing.T) {
-				h := newHarness(t)
-				h.svc.scheduleErr = errors.New("fixture scheduler unavailable")
-				file := maintenance.File(h.layout)
-				if state == "recovery" {
-					file = install.RecoveryFile(h.layout)
-				}
-				paths.WriteFile(file, []byte("invalid fixture"), 0o600)
-				if code := Run(h.env, []string{action}); code != 1 || len(h.svc.calls) != 0 {
-					t.Fatalf("unsafe continuation: %d %v %s", code, h.svc.calls, h.errOut)
-				}
-			})
-		}
+		t.Run(action, func(t *testing.T) {
+			h := newHarness(t)
+			h.svc.scheduleErr = errors.New("fixture scheduler unavailable")
+			paths.WriteFile(maintenance.File(h.layout), []byte("invalid fixture"), 0o600)
+			if code := Run(h.env, []string{action}); code != 1 || len(h.svc.calls) != 0 {
+				t.Fatalf("unsafe continuation: %d %v %s", code, h.svc.calls, h.errOut)
+			}
+		})
 	}
 }
 

@@ -218,32 +218,6 @@ func TestWindowsStatusReadsManualEnvironmentChanges(t *testing.T) {
 	}
 }
 
-func TestWindowsPrivacyBrowserDoesNotToggleProxy(t *testing.T) {
-	h, _ := windowsHarness(t)
-	desk := h.useDesktop()
-	desk.state, desk.port = desktop.On, 2080
-	if err := os.Remove(h.layout.ConfigFile()); err != nil {
-		t.Fatal(err)
-	}
-	if code := Run(h.env, []string{"privacy", "browser", "off"}); code != 1 {
-		t.Fatalf("code %d", code)
-	}
-	if len(desk.privacyCalls) != 0 || len(desk.calls) != 0 {
-		t.Fatalf("privacy command changed browser or proxy state: %+v", desk)
-	}
-}
-
-func TestWindowsUninstallSkipsWebRTCCleanup(t *testing.T) {
-	h, _ := windowsHarness(t)
-	h.env.Privacy = func() (desktop.BrowserPrivacy, error) {
-		t.Fatal("Windows uninstall inspected browser settings")
-		return nil, nil
-	}
-	if code := Run(h.env, []string{"uninstall", "--yes"}); code != 0 {
-		t.Fatal(h.errOut)
-	}
-}
-
 func TestWindowsUninstallKeepsServiceWhenDesktopCannotBeRead(t *testing.T) {
 	h, r := windowsHarness(t)
 	Run(h.env, []string{"on"})

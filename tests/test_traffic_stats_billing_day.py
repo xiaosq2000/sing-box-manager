@@ -455,11 +455,17 @@ def test_collect_records_under_the_derived_billing_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A collection on the 2nd belongs to the cycle that opened on the 3rd."""
-    from tests.test_traffic_stats import _write_inventory
+    from sing_box_manager.release.profiles import ServerRoster
+    from sing_box_manager.settings import TrojanUser
 
-    inventory_path = tmp_path / "runtime.yaml"
-    _write_inventory(inventory_path)
-    settings = _settings(tmp_path, configured=True, inventory_path=inventory_path)
+    settings = _settings(tmp_path, configured=True)
+    monkeypatch.setattr(
+        traffic_stats,
+        "_load_roster",
+        lambda _: ServerRoster(
+            trojan=(TrojanUser(username="alice", password="secret"),)
+        ),
+    )
 
     _stub_fetch(
         monkeypatch,

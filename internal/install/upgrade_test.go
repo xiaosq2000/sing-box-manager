@@ -2,7 +2,6 @@ package install
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,7 +13,7 @@ import (
 )
 
 func TestUpgradeFailureKeepsTheWorkingInstallation(t *testing.T) {
-	for _, phase := range []string{"download", "validation", "restart", "readiness", "recovery"} {
+	for _, phase := range []string{"download", "validation", "restart", "readiness"} {
 		t.Run(phase, func(t *testing.T) {
 			p, i, l := installed(t)
 			if err := paths.WriteFile(l.SBC(), []byte("previous sbc"), 0o755); err != nil {
@@ -22,7 +21,6 @@ func TestUpgradeFailureKeepsTheWorkingInstallation(t *testing.T) {
 			}
 			os.WriteFile(l.SBCVersion(), []byte("previous\n"), 0o600)
 			os.WriteFile(l.SingBoxVersion(), []byte("1.14.1\n"), 0o600)
-			// Make the candidate engine and library differ from their backups.
 			os.WriteFile(l.SingBox(), []byte("previous engine"), 0o755)
 			os.WriteFile(filepath.Join(l.Bin(), "libcronet.so"), []byte("previous library"), 0o755)
 			before := map[string][]byte{}
@@ -49,7 +47,7 @@ func TestUpgradeFailureKeepsTheWorkingInstallation(t *testing.T) {
 			}
 			ready := func() error {
 				checks++
-				if phase == "recovery" || (phase == "readiness" && checks == 1) {
+				if phase == "readiness" && checks == 1 {
 					return errors.New("not ready")
 				}
 				return nil
@@ -71,18 +69,14 @@ func TestUpgradeFailureKeepsTheWorkingInstallation(t *testing.T) {
 				t.Fatalf("restart and rollback count: %d", restarts)
 			}
 			stages, _ := filepath.Glob(filepath.Join(l.Data, ".upgrade-*"))
-			if phase == "recovery" {
-				if len(stages) != 1 {
-					t.Fatalf("missing recovery files: %v", stages)
-				}
-			} else if len(stages) != 0 {
+			if len(stages) != 0 {
 				t.Fatalf("temporary stages remain: %v", stages)
 			}
 		})
 	}
 }
 
-func TestUpgradeWriteFailureRetainsRecoveryWithoutRestarting(t *testing.T) {
+func TestUpgradeWriteFailureRollsBackWithoutRestarting(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("requires unprivileged POSIX file permissions")
 	}
@@ -107,15 +101,6 @@ func TestUpgradeWriteFailureRetainsRecoveryWithoutRestarting(t *testing.T) {
 	if after, _ := os.ReadFile(l.SBC()); string(after) != "previous client" {
 		t.Fatal("failed write changed the client")
 	}
-	if _, err := os.Stat(RecoveryFile(l)); err != nil {
-		t.Fatal("lost pending recovery")
-	}
-	if err = os.Chmod(l.Config, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if recovered, err := i.Recover(nil, nil); err != nil || !recovered {
-		t.Fatalf("recovery after repair: %t %v", recovered, err)
-	}
 }
 
 func TestUpgradeRejectsAnUnusableSignedClient(t *testing.T) {
@@ -136,42 +121,8 @@ func TestUpgradeRejectsAnUnusableSignedClient(t *testing.T) {
 	}
 }
 
-func TestFailedFileRecoveryDoesNotRestartWithMixedFiles(t *testing.T) {
-	p, i, l := installed(t)
-	if err := paths.WriteFile(l.SBC(), []byte("previous client"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(l.SingBoxVersion(), []byte("1.14.1\n"), 0o600)
-	restarts := 0
-	restart := func() error {
-		restarts++
-		data, err := os.ReadFile(RecoveryFile(l))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var record upgradeRecovery
-		if err = json.Unmarshal(data, &record); err != nil {
-			t.Fatal(err)
-		}
-		if err = os.Remove(record.Files[l.SBC()]); err != nil {
-			t.Fatal(err)
-		}
-		return errors.New("fixture restart failure")
-	}
-	if _, err := i.Upgrade(link(t, p), "previous", restart, nil); err == nil || !strings.Contains(err.Error(), "recovery failed") {
-		t.Fatalf("recovery failure: %v", err)
-	}
-	if restarts != 1 {
-		t.Fatalf("restarted after incomplete file recovery: %d", restarts)
-	}
-	if _, err := os.Stat(RecoveryFile(l)); err != nil {
-		t.Fatal("lost recovery record")
-	}
-}
-
 func TestClientOnlyUpgradeChecksStagedConfigWithInstalledEngine(t *testing.T) {
 	p, i, l := installed(t)
-	// A mapped or unreadable retired binary must not be copied into staging.
 	retired := filepath.Join(l.Bin(), "sing-box.old-fixture")
 	if err := os.Mkdir(retired, 0o000); err != nil {
 		t.Fatal(err)

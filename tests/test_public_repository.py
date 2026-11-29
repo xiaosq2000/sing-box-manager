@@ -115,19 +115,23 @@ def test_document_fingerprint_exception_is_exact_and_path_scoped() -> None:
         assert not re.fullmatch(value_pattern, value)
 
 
-@pytest.mark.parametrize("workflow", ["ci.yml", "sbc.yml"])
-def test_stacked_pr_workflows_keep_read_only_hosted_checks(workflow: str) -> None:
+@pytest.mark.parametrize(
+    ("workflow", "expected_triggers"),
+    [
+        ("ci.yml", {"push", "pull_request"}),
+        ("sbc.yml", {"push", "pull_request", "workflow_dispatch"}),
+    ],
+)
+def test_workflows_keep_read_only_hosted_checks(
+    workflow: str, expected_triggers: set[str]
+) -> None:
     # BaseLoader preserves the Actions 'on' key instead of YAML 1.1 booleans.
     config = yaml.load(
         (ROOT / ".github/workflows" / workflow).read_text(), Loader=yaml.BaseLoader
     )
-    assert set(config["on"]) == {"push", "pull_request"}
+    assert set(config["on"]) == expected_triggers
     assert config["on"]["push"]["branches"] == ["main"]
-    assert config["on"]["pull_request"]["branches"] == [
-        "main",
-        "feat/m1b-tun-core",
-        "feat/m1b-tun-maintenance",
-    ]
+    assert config["on"]["pull_request"]["branches"] == ["main"]
     assert config["permissions"] == {"contents": "read"}
     for job in config["jobs"].values():
         runner = job["runs-on"]
@@ -160,10 +164,29 @@ def test_public_index_contains_no_operational_files() -> None:
         "control-plane.dump",
     ],
 )
-def test_operational_files_are_gitignored(path: str) -> None:
-    result = subprocess.run(
-        ["git", "check-ignore", "--no-index", path], cwd=ROOT, capture_output=True
-    )
+def test_operational_files_are_gitignored(path: str, tmp_path: Path) -> None:
+    target = path
+    head = Path(path).parts[0]
+    if (ROOT / head).is_symlink():
+        # git check-ignore refuses paths crossing a symlinked directory such as
+        # the workstation's releases -> /data/... link; verify the ignore rule
+        # in an isolated repo using the same .gitignore files.
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        for ignore in (ROOT / ".gitignore", ROOT / "config" / ".gitignore"):
+            dest = tmp_path / ignore.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(ignore.read_bytes())
+        result = subprocess.run(
+            ["git", "check-ignore", "--no-index", target],
+            cwd=tmp_path,
+            capture_output=True,
+        )
+    else:
+        result = subprocess.run(
+            ["git", "check-ignore", "--no-index", target],
+            cwd=ROOT,
+            capture_output=True,
+        )
     assert result.returncode == 0
 
 

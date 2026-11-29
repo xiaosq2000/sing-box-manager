@@ -19,7 +19,6 @@ import (
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/region"
 	"github.com/xiaosq2000/sing-box-manager/internal/service"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tun"
@@ -140,8 +139,6 @@ type fakeService struct {
 	calls       []string
 	plan        maintenance.Settings
 	scheduleErr error
-	layout      paths.Layout
-	engine      *maintenance.Lease
 }
 
 func (f *fakeService) Schedule(plan maintenance.Settings) error {
@@ -149,18 +146,13 @@ func (f *fakeService) Schedule(plan maintenance.Settings) error {
 	f.calls = append(f.calls, "schedule")
 	return f.scheduleErr
 }
-func (f *fakeService) RetireRefresh() error { f.calls = append(f.calls, "retire-refresh"); return nil }
-func (f *fakeService) Install() error       { f.calls = append(f.calls, "install"); return nil }
+func (f *fakeService) Install() error { f.calls = append(f.calls, "install"); return nil }
 func (f *fakeService) Start() error {
 	f.calls = append(f.calls, "start")
-	var err error
-	f.engine, err = maintenance.LockEngine(f.layout)
-	if err == nil {
-		f.active = true
-	}
-	return err
+	f.active = true
+	return nil
 }
-func (f *fakeService) Stop() error    { f.engine.Close(); f.active = false; return nil }
+func (f *fakeService) Stop() error    { f.active = false; return nil }
 func (f *fakeService) Restart() error { f.calls = append(f.calls, "restart"); return nil }
 func (f *fakeService) Active() bool   { return f.active }
 func (f *fakeService) Remove() error  { f.calls = append(f.calls, "remove"); return f.Stop() }
@@ -184,8 +176,6 @@ func newHarness(t *testing.T) *harness {
 		svc:    &fakeService{active: true},
 		layout: paths.Layout{Config: filepath.Join(root, "config"), Data: filepath.Join(root, "data")},
 	}
-	h.svc.layout = h.layout
-	t.Cleanup(func() { h.svc.engine.Close() })
 	server := httptest.NewServer(h.api)
 	t.Cleanup(server.Close)
 	address, _ := url.Parse(server.URL)
@@ -206,9 +196,7 @@ func newHarness(t *testing.T) *harness {
 	os.MkdirAll(home, 0o755)
 	h.env.Home = func() (string, error) { return home, nil }
 	// Fixtures must not read operator state or request real sudo.
-	system := newSystemCLIFixture(t)
-	h.env.SystemRegion = func() region.SystemPaths { return system.paths }
-	h.env.TunCapture = func() tun.CaptureState { return tun.CaptureState{Status: "off", Phase: "off"} }
+	h.env.TunActive = func() bool { return false }
 	h.env.Getenv = func(string) string { return "" }
 	p := tun.DefaultPaths()
 	p.ConfigDir = filepath.Join(root, "etc", "sbc", "tun")
@@ -218,9 +206,6 @@ func newHarness(t *testing.T) *harness {
 		t.Errorf("unexpected privileged fixture operation: %s", args[0])
 		return errors.New("fixture rejected sudo")
 	}
-	isolateBrowserLanguage(t, &h.env, h.layout)
-	isolateBrowserGeolocation(t, &h.env, h.layout)
-	h.env.Privacy = func() (desktop.BrowserPrivacy, error) { return &fakeDesktop{}, nil }
 	h.env.Desktop = func() (desktop.Desktop, error) { return nil, desktop.ErrUnsupported }
 	h.env.Docker = func() (*docker.Daemon, error) { return nil, docker.ErrUnsupported }
 	return h
@@ -244,14 +229,9 @@ func (h *harness) writeLocal(t *testing.T, change func(*singbox.Local)) {
 
 // fakeDesktop keeps one proxy setting, as GNOME or macOS would.
 type fakeDesktop struct {
-	state             desktop.State
-	port              int
-	calls             []string
-	privacyCalls      []bool
-	privacyCleanups   int
-	privacyErr        error
-	privacyOptedOut   bool
-	remainingPolicies []string
+	state desktop.State
+	port  int
+	calls []string
 }
 
 func (f *fakeDesktop) Name() string { return "GNOME" }
@@ -275,29 +255,9 @@ func (f *fakeDesktop) Off() error {
 	return nil
 }
 
-func (f *fakeDesktop) SetWebRTC(enabled bool) error {
-	f.privacyCalls = append(f.privacyCalls, enabled)
-	f.privacyOptedOut = !enabled
-	return f.privacyErr
-}
-
-func (f *fakeDesktop) CleanupWebRTC() error {
-	f.privacyCleanups++
-	return f.privacyErr
-}
-
-func (f *fakeDesktop) RemainingWebRTC() ([]string, error) {
-	return f.remainingPolicies, nil
-}
-
-func (f *fakeDesktop) WebRTCOptedOut() (bool, error) {
-	return f.privacyOptedOut, f.privacyErr
-}
-
 func (h *harness) useDesktop() *fakeDesktop {
 	desk := &fakeDesktop{}
 	h.env.Desktop = func() (desktop.Desktop, error) { return desk, nil }
-	h.env.Privacy = func() (desktop.BrowserPrivacy, error) { return desk, nil }
 	return desk
 }
 
@@ -390,7 +350,7 @@ func TestInstallServiceCopiesSbcAndStartsIt(t *testing.T) {
 	if err != nil || string(copied) != "sbc binary" {
 		t.Fatalf("copy: %q, %v", copied, err)
 	}
-	if strings.Join(h.svc.calls, ",") != "install,schedule,retire-refresh,start" {
+	if strings.Join(h.svc.calls, ",") != "install,schedule,restart" {
 		t.Errorf("a reinstall over a running service: calls %v", h.svc.calls)
 	}
 
@@ -399,7 +359,7 @@ func TestInstallServiceCopiesSbcAndStartsIt(t *testing.T) {
 	if err := installService(h.env, h.layout); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(h.svc.calls, ",") != "install,schedule,retire-refresh,start" {
+	if strings.Join(h.svc.calls, ",") != "install,schedule,start" {
 		t.Errorf("a first install: calls %v", h.svc.calls)
 	}
 }
@@ -467,7 +427,7 @@ func TestStartStopAndRestartControlTheService(t *testing.T) {
 			t.Fatalf("%s: %s", action, h.errOut)
 		}
 	}
-	if strings.Join(h.svc.calls, ",") != "schedule,retire-refresh,start,start" || !h.svc.active {
+	if strings.Join(h.svc.calls, ",") != "schedule,start,restart" || !h.svc.active {
 		t.Errorf("calls %v, active %v", h.svc.calls, h.svc.active)
 	}
 }

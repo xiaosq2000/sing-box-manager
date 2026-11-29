@@ -43,7 +43,6 @@ NGINX_REDACTED_LOG_FORMAT = "sbm_redacted"
 # A subscription link's path is its credential. This is the combined format
 # with the token replaced, so the access log records /sub/[token].
 NGINX_LOG_CONFIG = f"""# Managed by sing-box-manager deploy.
-limit_req_zone $binary_remote_addr zone=sbm_auth:1m rate=5r/m;
 map $request_uri $sbm_loggable_request_uri {{
     "~^/sub/[^/?]+(?<sbm_after_token>.*)$" "/sub/[token]$sbm_after_token";
     default $request_uri;
@@ -354,14 +353,13 @@ def _ship_config(
 
 
 def _derive_remote_config(settings: Settings, inventory: RuntimeInventory) -> str:
-    """Generate the remote's unified config from local settings and inventory."""
+    """Generate the remote's runtime config from local settings."""
     config: dict[str, object] = {
         "sing_box_version": settings.sing_box_version,
         "default_protocol": settings.default_protocol,
         "web": {
-            # A deploy creates the server's secrets when the inventory has none.
-            # Later deploys keep whatever the server holds; see remote_config.
-            "session_secret": settings.web.session_secret or secrets.token_hex(32),
+            # A deploy creates the server's secret when unset; later deploys
+            # keep whatever the server holds (see remote_config).
             "subscription_secret": (
                 settings.web.subscription_secret or secrets.token_hex(32)
             ),
@@ -373,39 +371,26 @@ def _derive_remote_config(settings: Settings, inventory: RuntimeInventory) -> st
         },
         "control_plane": {
             **settings.control_plane.model_dump(mode="json", exclude_none=True),
-            **(
-                {
-                    "secret_key": settings.control_plane.secret_key
-                    or secrets.token_hex(32)
-                }
-                if settings.control_plane.enabled
-                else {}
-            ),
+            "secret_key": settings.control_plane.secret_key or secrets.token_hex(32),
         },
         "traffic_stats": _remote_traffic_stats(settings.traffic_stats),
         "client_upgrade": {
             "policy": settings.client_upgrade.policy,
             "message": settings.client_upgrade.message,
         },
+        "config_root": str(settings.config_root),
     }
-    if settings.control_plane.authoritative:
-        inventory = inventory.without_accounts()
     inventory_data = inventory.model_dump(
         mode="json",
         include={
             "deployment_data",
-            "web_portal_data",
-            "trojan_data",
             "hysteria2_data",
-            "naive_data",
             "snell",
             "vps_info",
         },
         exclude_none=True,
     )
     config.update(inventory_data)
-    if settings.control_plane.enabled:
-        config["config_root"] = str(settings.config_root)
     return yaml.dump(config, default_flow_style=False, sort_keys=False)
 
 

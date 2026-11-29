@@ -53,20 +53,6 @@ func (s *Systemd) Schedule(plan maintenance.Settings) error {
 	}
 	return nil
 }
-func (s *Systemd) RetireRefresh() error {
-	if _, err := os.Stat(filepath.Join(s.Dir, refreshTimer)); os.IsNotExist(err) {
-		return nil
-	}
-	if err := s.systemctl("disable", "--now", refreshTimer); err != nil {
-		return err
-	}
-	for _, name := range []string{refreshTimer, refreshUnit} {
-		if err := removeFile(filepath.Join(s.Dir, name)); err != nil {
-			return err
-		}
-	}
-	return s.systemctl("daemon-reload")
-}
 func (s *Systemd) removeSchedules() error {
 	for _, action := range actions {
 		name := taskName(action)
@@ -113,32 +99,6 @@ func (l *Launchd) unload(label string) error {
 	}
 	return nil
 }
-func (l *Launchd) RetireRefresh() error { return l.retireRefresh(false) }
-func (l *Launchd) retireRefresh(force bool) error {
-	// bootout can terminate the old job that called this migration. Remove its
-	// definition first so the next login cannot load it again.
-	if err := removeFile(filepath.Join(l.Dir, refreshLabel+".plist")); err != nil {
-		return err
-	}
-	if !force && l.Read != nil {
-		output, err := l.Read("launchctl", "print", l.domain()+"/"+refreshLabel)
-		if err != nil {
-			return nil
-		}
-		for _, line := range strings.Split(output, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 3 && fields[0] == "pid" && fields[1] == "=" {
-				pid, err := strconv.Atoi(fields[2])
-				// An old refresh may be waiting for this new proxy wrapper to
-				// start. Let it finish. Its next invocation retires its own job.
-				if err != nil || (pid > 0 && pid != os.Getpid()) {
-					return nil
-				}
-			}
-		}
-	}
-	return l.unload(refreshLabel)
-}
 func (l *Launchd) removeSchedules() error {
 	for _, action := range actions {
 		label := taskLabel(action)
@@ -176,14 +136,6 @@ func (t *Tasks) Schedule(plan maintenance.Settings) error {
 		return fmt.Errorf("S4U: %v; InteractiveToken: %w", s4uErr, err)
 	}
 	return nil
-}
-func (t *Tasks) RetireRefresh() error {
-	if t.registered(refreshTask) {
-		if err := t.schtasks("/Delete", "/TN", refreshTask, "/F"); err != nil {
-			return err
-		}
-	}
-	return removeFile(filepath.Join(t.Dir, refreshTask+".xml"))
 }
 func removeFile(path string) error {
 	err := os.Remove(path)

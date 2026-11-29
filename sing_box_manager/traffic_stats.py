@@ -24,13 +24,9 @@ from sing_box_manager.release.digest_cache import (
     sha256_for_text,
     write_cached_digest,
 )
-from sing_box_manager.release.profiles import counter_username
+from sing_box_manager.release.profiles import ServerRoster, counter_username
 from sing_box_manager.runtime_env import load_local_env
-from sing_box_manager.settings import (
-    PROJECT_ROOT,
-    RuntimeInventory,
-    load_runtime_inventory,
-)
+from sing_box_manager.settings import PROJECT_ROOT
 from sing_box_manager.traffic_models import (
     DEFAULT_BILLING_DAY,
     NO_DOMAIN_KEY,
@@ -143,12 +139,12 @@ def open_store(database_path: Path) -> _TrafficStatsStore:
 
 
 def _build_service_targets(
-    settings: Settings, inventory: RuntimeInventory
+    settings: Settings, roster: ServerRoster
 ) -> tuple[_ServiceTarget, ...]:
     targets = []
     for protocol in TRAFFIC_PROTOCOLS:
         users = tuple(
-            user.username for user in getattr(inventory, protocol).users if user.enabled
+            user.username for user in getattr(roster, protocol) if user.enabled
         )
         if users:
             targets.append(
@@ -157,27 +153,23 @@ def _build_service_targets(
     return tuple(targets)
 
 
-def _load_inventory(settings: Settings) -> RuntimeInventory:
+def _load_roster(settings: Settings) -> ServerRoster:
     load_local_env()
-    if settings.control_plane.authoritative:
-        import django
+    import django
 
-        try:
-            os.environ["SBM_CONFIG"] = str(settings.require_config_path())
-            os.environ["DJANGO_SETTINGS_MODULE"] = (
-                "sing_box_manager.control_plane.django_settings"
-            )
-            django.setup()
-            from sing_box_manager.control_plane.node_sync import (
-                _build_inventory_as_db_user,
-            )
+    try:
+        os.environ["SBM_CONFIG"] = str(settings.require_config_path())
+        os.environ["DJANGO_SETTINGS_MODULE"] = (
+            "sing_box_manager.control_plane.django_settings"
+        )
+        django.setup()
+        from sing_box_manager.control_plane.node_sync import _build_roster_as_db_user
 
-            return _build_inventory_as_db_user(settings)
-        except Exception as exc:
-            raise TrafficStatsError(
-                "Cannot load PostgreSQL traffic accounts. Check the control-plane database."
-            ) from exc
-    return load_runtime_inventory(_resolve_project_path(settings.require_config_path()))
+        return _build_roster_as_db_user(settings)
+    except Exception as exc:
+        raise TrafficStatsError(
+            "Cannot load PostgreSQL traffic accounts. Check the control-plane database."
+        ) from exc
 
 
 def _add_proto_field(
@@ -470,8 +462,8 @@ def collect_traffic_stats(
     if not settings.traffic_stats.enabled:
         raise TrafficStatsError("traffic_stats is disabled in config")
 
-    inventory = _load_inventory(settings)
-    targets = _build_service_targets(settings, inventory)
+    roster = _load_roster(settings)
+    targets = _build_service_targets(settings, roster)
     database_path = resolve_database_path(settings)
     usage_date = local_date(settings.traffic_stats.timezone, now)
     collected_at = _utc_now(now)

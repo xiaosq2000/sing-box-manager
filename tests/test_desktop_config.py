@@ -13,6 +13,21 @@ from pathlib import Path
 
 import pytest
 
+from sing_box_manager.desktop_config import (
+    AI_TAGS,
+    CHINA_DOMAIN_TAGS,
+    CHINA_IP_TAG,
+    DIRECT_SYSTEM_TAG,
+    DIRECT_TAG,
+    GFWLIST_TAG,
+    LINUX_TUN_ADDRESSES,
+    LINUX_TUN_INTERFACE,
+    UserProtocols,
+    build_desktop_config,
+    build_linux_tun_config,
+)
+from sing_box_manager.release.platforms import ROUTE_ALIASES, ROUTE_STRATEGIES
+from sing_box_manager.release.renderers import ADGUARD_RULE_SET_TAG, system_dns_server
 from sing_box_manager.settings import (
     DeploymentConfig,
     Hysteria2Inventory,
@@ -21,19 +36,6 @@ from sing_box_manager.settings import (
     TlsConfig,
     TrojanUser,
 )
-from sing_box_manager.desktop_config import (
-    DIRECT_SYSTEM_TAG,
-    DIRECT_TAG,
-    LINUX_TUN_ADDRESSES,
-    LINUX_TUN_INTERFACE,
-    UserProtocols,
-    build_desktop_config,
-    build_linux_tun_config,
-)
-from sing_box_manager.release import renderers
-from sing_box_manager.release.platforms import ROUTE_ALIASES, ROUTE_STRATEGIES
-from tests.test_sing_box_114 import binary as binary
-from tests.test_sing_box_114 import deployment as deployment
 from tests.test_sing_box_114 import (
     _connect,
     _port,
@@ -45,12 +47,12 @@ from tests.test_sing_box_114 import (
     routing_fixtures,
     use_routing_fixtures,
 )
+from tests.test_sing_box_114 import binary as binary
+from tests.test_sing_box_114 import deployment as deployment
 
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ("trojan", "hysteria2", "naive")
-HYSTERIA2 = Hysteria2Inventory(
-    obfs_password="fixture-obfs", users=[], up_mbps=50, down_mbps=200
-)
+HYSTERIA2 = Hysteria2Inventory(obfs_password="fixture-obfs", up_mbps=50, down_mbps=200)
 ALL_PROTOCOLS = UserProtocols(
     trojan=TrojanUser(username="alice", password="trojan-secret"),
     hysteria2=Hysteria2User(username="alice", password="hysteria2-secret"),
@@ -73,29 +75,6 @@ DEPLOYMENT = DeploymentConfig(
         certificate_path="/fixture/cert.pem",
     ),
 )
-
-
-def _single_route_config(protocol: str, route: str, os_name: str) -> dict:
-    from sing_box_manager.release.profiles import client_base_config
-
-    template = client_base_config(protocol)
-    if protocol == "trojan":
-        base = renderers.render_trojan_client_config(
-            template, DEPLOYMENT, ALL_PROTOCOLS.trojan, set_system_proxy=False
-        )
-    elif protocol == "hysteria2":
-        base = renderers.render_hysteria2_client_config(
-            template,
-            DEPLOYMENT,
-            HYSTERIA2,
-            ALL_PROTOCOLS.hysteria2,
-            set_system_proxy=False,
-        )
-    else:
-        base = renderers.render_naive_client_config(
-            template, DEPLOYMENT, ALL_PROTOCOLS.naive, set_system_proxy=False
-        )
-    return renderers.apply_desktop_route_strategy(base, route, os_name=os_name)
 
 
 def _mode_view(rules: list[dict], mode: str, target: str) -> tuple[list[dict], str]:
@@ -154,13 +133,25 @@ def _by_tag(entries: list[dict]) -> dict[str, dict]:
 
 
 @pytest.mark.parametrize("os_name", ["linux", "darwin", "windows"])
-@pytest.mark.parametrize("route", ROUTE_STRATEGIES)
+@pytest.mark.parametrize(
+    ("route", "expected_final", "expected_dns_final"),
+    [
+        ("direct", "direct via system", "system"),
+        ("ai-only", "direct via system", "system"),
+        ("gfw-proxy", "direct via aliyun", "aliyun"),
+        ("china-direct", "proxy", "google"),
+        ("global", "proxy", "google"),
+    ],
+)
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-def test_each_mode_matches_the_single_route_config(
-    protocol: str, route: str, os_name: str
+def test_each_mode_view_enforces_expected_route_and_dns_policy(
+    protocol: str,
+    route: str,
+    expected_final: str,
+    expected_dns_final: str,
+    os_name: str,
 ) -> None:
-    old = _single_route_config(protocol, route, os_name)
-    new = build_desktop_config(
+    config = build_desktop_config(
         DEPLOYMENT,
         ALL_PROTOCOLS,
         os_name=os_name,
@@ -168,40 +159,72 @@ def test_each_mode_matches_the_single_route_config(
         default_route="china",
     )
 
-    # The old configs carry Direct and Global mode rules that never match,
-    # because they enable no Clash API.
-    old_rules = [
-        rule for rule in old["route"]["rules"] if rule.get("clash_mode") is None
+    resolvers = _resolvers(config)
+    rules, final = _mode_view(config["route"]["rules"], route, "outbound")
+    resolved_rules = _with_resolver(rules, resolvers)
+    actual_final = f"direct via {resolvers[final]}" if final in resolvers else final
+    assert actual_final == expected_final
+    assert {"ip_is_private": True, "outbound": "direct"} in resolved_rules
+    assert any(rule.get("action") == "hijack-dns" for rule in resolved_rules)
+    assert any(
+        rule.get("action") == "reject"
+        and rule.get("rule_set") == [ADGUARD_RULE_SET_TAG]
+        for rule in resolved_rules
+    )
+    ai_rule = next(rule for rule in resolved_rules if rule.get("rule_set") == AI_TAGS)
+    assert ai_rule["outbound"] == (
+        "direct via system" if route == "direct" else "proxy"
+    )
+    if route == "china-direct":
+        assert {"rule_set": [GFWLIST_TAG], "outbound": "proxy"} in resolved_rules
+        assert {
+            "rule_set": CHINA_DOMAIN_TAGS,
+            "outbound": "direct via aliyun",
+        } in resolved_rules
+        assert {
+            "rule_set": [CHINA_IP_TAG],
+            "outbound": "direct via aliyun",
+        } in resolved_rules
+    elif route == "gfw-proxy":
+        assert {"rule_set": [GFWLIST_TAG], "outbound": "proxy"} in resolved_rules
+        assert not any(
+            rule.get("rule_set") == CHINA_DOMAIN_TAGS for rule in resolved_rules
+        )
+
+    dns_rules, dns_final = _mode_view(config["dns"]["rules"], route, "server")
+    assert dns_final == expected_dns_final
+    if route == "direct":
+        assert dns_rules == []
+    else:
+        assert {"rule_set": AI_TAGS, "server": "google"} in dns_rules
+    servers = _by_tag(config["dns"]["servers"])
+    assert servers["system"] == system_dns_server(os_name)
+    assert servers["aliyun"] == {
+        "type": "udp",
+        "tag": "aliyun",
+        "server": "223.5.5.5",
+    }
+    assert servers["google"] == {
+        "type": "tls",
+        "tag": "google",
+        "server": "8.8.8.8",
+        "detour": "proxy",
+    }
+
+    assert config["outbounds"][0]["default"] == protocol
+    assert protocol in _by_tag(config["outbounds"])
+    assert config["inbounds"] == [
+        {
+            "type": "mixed",
+            "tag": "mixed",
+            "listen": "127.0.0.1",
+            "listen_port": 1080,
+            "set_system_proxy": False,
+        }
     ]
-    new_rules, new_final = _mode_view(new["route"]["rules"], route, "outbound")
-    assert _with_resolver(new_rules, _resolvers(new)) == _with_resolver(
-        old_rules, _resolvers(old)
-    )
-    assert _with_resolver([{"outbound": new_final}], _resolvers(new)) == (
-        _with_resolver([{"outbound": old["route"]["final"]}], _resolvers(old))
-    )
-
-    new_dns_rules, new_dns_final = _mode_view(new["dns"]["rules"], route, "server")
-    assert new_dns_rules == old["dns"]["rules"]
-    assert new_dns_final == old["dns"]["final"]
-    new_servers = _by_tag(new["dns"]["servers"])
-    for tag, server in _by_tag(old["dns"]["servers"]).items():
-        assert new_servers[tag] == server
-
-    new_rule_sets = _by_tag(new["route"]["rule_set"])
-    for tag, rule_set in _by_tag(old["route"]["rule_set"]).items():
-        assert new_rule_sets[tag] == rule_set
-
-    old_proxy = {k: v for k, v in old["outbounds"][0].items() if k != "tag"}
-    new_proxy = _by_tag(new["outbounds"])[protocol]
-    assert {k: v for k, v in new_proxy.items() if k != "tag"} == old_proxy
-    assert {k: v for k, v in new["inbounds"][0].items() if k != "tag"} == (
-        old["inbounds"][0]
-    )
-    for key in ("log", "http_clients"):
-        assert new[key] == old[key]
-    assert new["route"]["default_http_client"] == old["route"]["default_http_client"]
-    assert new["dns"]["optimistic"] == old["dns"]["optimistic"]
+    assert config["http_clients"] == [{"tag": "rule-downloads", "detour": "proxy"}]
+    assert config["route"]["default_http_client"] == "rule-downloads"
+    assert config["dns"]["optimistic"] is False
 
 
 def test_selector_holds_the_enabled_protocols_in_order() -> None:
@@ -399,7 +422,7 @@ def _fixture_config(deployment: DeploymentConfig, route: str = "china") -> dict:
             trojan=TrojanUser(username="alice", password="fixture"),
             hysteria2=Hysteria2User(username="alice", password="fixture"),
             naive=NaiveUser(username="alice", password="fixture"),
-            hysteria2_settings=Hysteria2Inventory(obfs_password="fixture", users=[]),
+            hysteria2_settings=Hysteria2Inventory(obfs_password="fixture"),
         ),
         os_name="linux",
         default_protocol="trojan",

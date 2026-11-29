@@ -1,4 +1,4 @@
-"""Tests for runtime inventory and auth snapshot loading."""
+"""Tests for runtime infrastructure configuration loading and validation."""
 
 import os
 import subprocess
@@ -10,16 +10,10 @@ from pydantic import ValidationError
 from sing_box_manager import runtime_env, settings
 from sing_box_manager.settings import (
     DeploymentConfig,
-    Hysteria2Inventory,
-    Hysteria2User,
+    Hysteria2Config,
+    ProtocolUser,
     TlsConfig,
     load_runtime_inventory,
-)
-
-VALID_PASSWORD_HASH = (
-    "$argon2id$v=19$m=65536,t=3,p=4$"
-    "c29tZXNhbHQxMjM0NTY$"
-    "c29tZWhhc2h2YWx1ZXNvbWVoaXN0b3J5"
 )
 
 DEFAULT_TLS_BLOCK = (
@@ -29,25 +23,9 @@ DEFAULT_TLS_BLOCK = (
     "    certificate_path: /etc/letsencrypt/live/vpn.example.com/fullchain.pem\n"
 )
 
-SELF_SIGNED_TLS_BLOCK = (
-    "  tls:\n"
-    "    enabled: true\n"
-    "    server_name: vpn.example.com\n"
-    "    key_path: /etc/ssl/self-signed.key\n"
-    "    certificate_path: /etc/ssl/self-signed.crt\n"
-    "    self_signed_cert: true\n"
-)
 
-
-def _write_inventory(
-    path: Path,
-    web_portal_users: str,
-    trojan_users: str,
-    hysteria2_users: str,
-    tls_block: str = DEFAULT_TLS_BLOCK,
-    naive_users: str = "    - username: naive-user\n      password: naive-secret\n      enabled: true\n",
-) -> None:
-    path.write_text(
+def _inventory_yaml(tls_block: str = DEFAULT_TLS_BLOCK) -> str:
+    return (
         "deployment:\n"
         "  host: vpn.example.com\n"
         "  ip: 203.0.113.10\n"
@@ -55,38 +33,19 @@ def _write_inventory(
         "  hysteria2_port: 4443\n"
         "  naive_port: 9443\n"
         f"{tls_block}"
-        "web_portal:\n"
-        "  users:\n"
-        f"{web_portal_users}"
-        "trojan:\n"
-        "  users:\n"
-        f"{trojan_users}"
         "hysteria2:\n"
         "  obfs_password: hy2-obfs-secret\n"
-        "  users:\n"
-        f"{hysteria2_users}"
-        "naive:\n"
-        "  users:\n"
-        f"{naive_users}",
-        encoding="utf-8",
     )
+
+
+def _write_inventory(path: Path, tls_block: str = DEFAULT_TLS_BLOCK) -> None:
+    path.write_text(_inventory_yaml(tls_block), encoding="utf-8")
 
 
 class TestLoadRuntimeInventory:
     def test_loads_plaintext_yaml_inventory(self, tmp_path: Path):
         inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-        )
+        _write_inventory(inventory_file)
 
         inventory = load_runtime_inventory(inventory_file)
 
@@ -105,13 +64,7 @@ class TestLoadRuntimeInventory:
             inventory.deployment.tls.certificate_path
             == "/etc/letsencrypt/live/vpn.example.com/fullchain.pem"
         )
-        assert inventory.deployment.tls.self_signed_cert is False
-        assert inventory.web_portal.users[0].username == "alice"
-        assert inventory.web_portal.users[0].password_hash == VALID_PASSWORD_HASH
-        assert inventory.trojan.users[0].password == "trojan-secret"
-        assert inventory.hysteria2.users[0].password == "hysteria2-secret"
         assert inventory.hysteria2.obfs_password == "hy2-obfs-secret"
-        assert inventory.naive.users[0].password == "naive-secret"
 
     def test_loads_sops_inventory_via_decrypt_command(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -129,36 +82,7 @@ class TestLoadRuntimeInventory:
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=0,
-                stdout=(
-                    "deployment:\n"
-                    "  host: vpn.example.com\n"
-                    "  ip: 203.0.113.10\n"
-                    "  trojan_port: 8443\n"
-                    "  hysteria2_port: 4443\n"
-                    "  naive_port: 9443\n"
-                    f"{DEFAULT_TLS_BLOCK}"
-                    "web_portal:\n"
-                    "  users:\n"
-                    "    - username: alice\n"
-                    f"      password_hash: {VALID_PASSWORD_HASH}\n"
-                    "      enabled: true\n"
-                    "trojan:\n"
-                    "  users:\n"
-                    "    - username: alice\n"
-                    "      password: trojan-secret\n"
-                    "      enabled: true\n"
-                    "hysteria2:\n"
-                    "  obfs_password: hy2-obfs-secret\n"
-                    "  users:\n"
-                    "    - username: bob\n"
-                    "      password: hysteria2-secret\n"
-                    "      enabled: true\n"
-                    "naive:\n"
-                    "  users:\n"
-                    "    - username: alice\n"
-                    "      password: naive-secret\n"
-                    "      enabled: true\n"
-                ),
+                stdout=_inventory_yaml(),
             )
 
         monkeypatch.setattr(settings.subprocess, "run", fake_run)
@@ -166,8 +90,7 @@ class TestLoadRuntimeInventory:
         inventory = load_runtime_inventory(inventory_file)
 
         assert calls == [["sops", "--decrypt", str(inventory_file)]]
-        assert inventory.web_portal.users[0].username == "alice"
-        assert inventory.hysteria2.users[0].username == "bob"
+        assert inventory.hysteria2.obfs_password == "hy2-obfs-secret"
         assert inventory.deployment.tls.server_name == "vpn.example.com"
         assert (
             inventory.deployment.tls.key_path
@@ -200,148 +123,19 @@ class TestLoadRuntimeInventory:
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=0,
-                stdout=(
-                    "deployment:\n"
-                    "  host: vpn.example.com\n"
-                    "  ip: 203.0.113.10\n"
-                    "  trojan_port: 8443\n"
-                    "  hysteria2_port: 4443\n"
-                    "  naive_port: 9443\n"
-                    f"{DEFAULT_TLS_BLOCK}"
-                    "web_portal:\n"
-                    "  users:\n"
-                    "    - username: alice\n"
-                    f"      password_hash: {VALID_PASSWORD_HASH}\n"
-                    "      enabled: true\n"
-                    "trojan:\n"
-                    "  users:\n"
-                    "    - username: alice\n"
-                    "      password: trojan-secret\n"
-                    "      enabled: true\n"
-                    "hysteria2:\n"
-                    "  obfs_password: hy2-obfs-secret\n"
-                    "  users:\n"
-                    "    - username: bob\n"
-                    "      password: hysteria2-secret\n"
-                    "      enabled: true\n"
-                    "naive:\n"
-                    "  users:\n"
-                    "    - username: alice\n"
-                    "      password: naive-secret\n"
-                    "      enabled: true\n"
-                ),
+                stdout=_inventory_yaml(),
             )
 
         monkeypatch.setattr(settings.subprocess, "run", fake_run)
 
         inventory = load_runtime_inventory(inventory_file)
 
-        assert inventory.web_portal.users[0].username == "alice"
-        assert inventory.hysteria2.users[0].username == "bob"
+        assert inventory.deployment.host == "vpn.example.com"
+        assert inventory.hysteria2.obfs_password == "hy2-obfs-secret"
 
-    def test_rejects_duplicate_usernames_within_each_section(self, tmp_path: Path):
-        inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n"
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: false\n",
-            "    - username: trojan-user\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: hysteria2-user\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-        )
-
-        with pytest.raises(ValidationError, match="Duplicate username"):
-            load_runtime_inventory(inventory_file)
-
-    def test_allows_same_username_across_different_sections(self, tmp_path: Path):
-        inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-            naive_users="    - username: alice\n"
-            "      password: naive-secret\n"
-            "      enabled: true\n",
-        )
-
-        inventory = load_runtime_inventory(inventory_file)
-
-        assert inventory.web_portal.users[0].username == "alice"
-        assert inventory.trojan.users[0].username == "alice"
-        assert inventory.hysteria2.users[0].username == "alice"
-        assert inventory.naive.users[0].username == "alice"
-
-    def test_rejects_invalid_username(self, tmp_path: Path):
-        inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: ../evil\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-        )
-
+    def test_rejects_invalid_protocol_username(self):
         with pytest.raises(ValidationError, match="username"):
-            load_runtime_inventory(inventory_file)
-
-    def test_rejects_invalid_password_hash(self, tmp_path: Path):
-        inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: alice\n"
-            "      password_hash: not-an-argon2id-hash\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-        )
-
-        with pytest.raises(ValidationError, match="password_hash"):
-            load_runtime_inventory(inventory_file)
-
-    def test_loads_self_signed_cert_flag_with_existing_tls_paths(self, tmp_path: Path):
-        inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-            tls_block=SELF_SIGNED_TLS_BLOCK,
-        )
-
-        inventory = load_runtime_inventory(inventory_file)
-
-        assert inventory.deployment.tls.self_signed_cert is True
-        assert inventory.deployment.tls.key_path == "/etc/ssl/self-signed.key"
-        assert inventory.deployment.tls.certificate_path == "/etc/ssl/self-signed.crt"
+            ProtocolUser(username="../evil", password="secret")
 
     def test_rejects_unknown_inventory_keys(self, tmp_path: Path):
         inventory_file = tmp_path / "runtime.yaml"
@@ -357,73 +151,18 @@ class TestLoadRuntimeInventory:
             "    server_name: vpn.example.com\n"
             "    cert_path: /etc/ssl/fullchain.pem\n"
             "    key_path: /etc/ssl/privkey.pem\n"
-            "web_portal:\n"
-            "  users:\n"
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n"
-            "trojan:\n"
-            "  users:\n"
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n"
             "hysteria2:\n"
-            "  obfs_password: hy2-obfs-secret\n"
-            "  users:\n"
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n"
-            "naive:\n"
-            "  users:\n"
-            "    - username: alice\n"
-            "      password: naive-secret\n"
-            "      enabled: true\n",
+            "  obfs_password: hy2-obfs-secret\n",
             encoding="utf-8",
         )
 
         with pytest.raises(ValidationError, match="cert_path|key_path"):
             load_runtime_inventory(inventory_file)
 
-    def test_requires_tls_server_name_when_self_signed_cert_is_true(
-        self, tmp_path: Path
-    ):
-        inventory_file = tmp_path / "runtime.yaml"
-        _write_inventory(
-            inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
-            tls_block=(
-                "  tls:\n"
-                "    enabled: true\n"
-                "    key_path: /etc/ssl/privkey.pem\n"
-                "    certificate_path: /etc/ssl/fullchain.pem\n"
-                "    self_signed_cert: true\n"
-            ),
-        )
-
-        with pytest.raises(ValidationError, match="server_name"):
-            load_runtime_inventory(inventory_file)
-
     def test_rejects_mismatched_ca_signed_tls_server_name(self, tmp_path: Path):
         inventory_file = tmp_path / "runtime.yaml"
         _write_inventory(
             inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
             tls_block=(
                 "  tls:\n"
                 "    enabled: true\n"
@@ -436,21 +175,10 @@ class TestLoadRuntimeInventory:
         with pytest.raises(ValidationError, match="must match deployment.host"):
             load_runtime_inventory(inventory_file)
 
-    def test_requires_tls_key_path_when_enabled_for_ca_signed_cert(
-        self, tmp_path: Path
-    ):
+    def test_requires_tls_key_path_when_enabled(self, tmp_path: Path):
         inventory_file = tmp_path / "runtime.yaml"
         _write_inventory(
             inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
             tls_block=(
                 "  tls:\n"
                 "    enabled: true\n"
@@ -461,21 +189,10 @@ class TestLoadRuntimeInventory:
         with pytest.raises(ValidationError, match="key_path"):
             load_runtime_inventory(inventory_file)
 
-    def test_requires_tls_certificate_path_when_enabled_for_ca_signed_cert(
-        self, tmp_path: Path
-    ):
+    def test_requires_tls_certificate_path_when_enabled(self, tmp_path: Path):
         inventory_file = tmp_path / "runtime.yaml"
         _write_inventory(
             inventory_file,
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n",
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n",
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n",
             tls_block=(
                 "  tls:\n    enabled: true\n    key_path: /etc/ssl/privkey.pem\n"
             ),
@@ -484,7 +201,7 @@ class TestLoadRuntimeInventory:
         with pytest.raises(ValidationError, match="certificate_path"):
             load_runtime_inventory(inventory_file)
 
-    def test_requires_host_ip_and_both_protocol_ports(self, tmp_path: Path):
+    def test_requires_host_ip_and_protocol_ports(self, tmp_path: Path):
         inventory_file = tmp_path / "runtime.yaml"
         inventory_file.write_text(
             "deployment:\n"
@@ -494,27 +211,8 @@ class TestLoadRuntimeInventory:
             "    enabled: true\n"
             "    key_path: /etc/ssl/privkey.pem\n"
             "    certificate_path: /etc/ssl/fullchain.pem\n"
-            "web_portal:\n"
-            "  users:\n"
-            "    - username: alice\n"
-            f"      password_hash: {VALID_PASSWORD_HASH}\n"
-            "      enabled: true\n"
-            "trojan:\n"
-            "  users:\n"
-            "    - username: alice\n"
-            "      password: trojan-secret\n"
-            "      enabled: true\n"
             "hysteria2:\n"
-            "  obfs_password: hy2-obfs-secret\n"
-            "  users:\n"
-            "    - username: bob\n"
-            "      password: hysteria2-secret\n"
-            "      enabled: true\n"
-            "naive:\n"
-            "  users:\n"
-            "    - username: alice\n"
-            "      password: naive-secret\n"
-            "      enabled: true\n",
+            "  obfs_password: hy2-obfs-secret\n",
             encoding="utf-8",
         )
 
@@ -523,6 +221,47 @@ class TestLoadRuntimeInventory:
             match="trojan_port|hysteria2_port|naive_port",
         ):
             load_runtime_inventory(inventory_file)
+
+    def test_requires_deployment_and_hysteria2_together(self, tmp_path: Path):
+        deployment_only = tmp_path / "deployment-only.yaml"
+        deployment_only.write_text(
+            "deployment:\n"
+            "  host: vpn.example.com\n"
+            "  ip: 203.0.113.10\n"
+            "  trojan_port: 8443\n"
+            "  hysteria2_port: 4443\n"
+            "  naive_port: 9443\n"
+            f"{DEFAULT_TLS_BLOCK}",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError, match="deployment and hysteria2"):
+            load_runtime_inventory(deployment_only)
+
+        hysteria2_only = tmp_path / "hysteria2-only.yaml"
+        hysteria2_only.write_text(
+            "hysteria2:\n  obfs_password: hy2-obfs-secret\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError, match="deployment and hysteria2"):
+            load_runtime_inventory(hysteria2_only)
+
+    def test_yaml_syntax_error_redacts_decrypted_secrets(self, tmp_path: Path):
+        broken = tmp_path / "broken.yaml"
+        secret_value = "super-secret-obfs-token-do-not-leak"
+        broken.write_text(
+            f"sing_box_version: 1.14.3\nhysteria2:\n  obfs_password: {secret_value}\n  bad: [unterminated\n",
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match=r"Invalid YAML syntax in broken\.yaml") as exc_info:
+            load_runtime_inventory(broken)
+        assert secret_value not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+
+        with pytest.raises(ValueError, match=r"Invalid YAML syntax in broken\.yaml") as settings_exc:
+            settings.load_settings(broken)
+        assert secret_value not in str(settings_exc.value)
+        assert settings_exc.value.__cause__ is None
 
 
 def _deployment(**overrides):
@@ -538,13 +277,10 @@ def _deployment(**overrides):
     return DeploymentConfig(**params)
 
 
-def _hysteria2_inventory(**overrides):
-    params = {
-        "obfs_password": "hy2-obfs-secret",
-        "users": [Hysteria2User(username="bob", password="bob-secret", enabled=True)],
-    }
+def _hysteria2_config(**overrides):
+    params = {"obfs_password": "hy2-obfs-secret"}
     params.update(overrides)
-    return Hysteria2Inventory(**params)
+    return Hysteria2Config(**params)
 
 
 class TestHysteria2PortRange:
@@ -573,17 +309,17 @@ class TestHysteria2PortRange:
 
 class TestHysteria2Bandwidth:
     def test_defaults_to_none(self):
-        inventory = _hysteria2_inventory()
-        assert inventory.up_mbps is None
-        assert inventory.down_mbps is None
+        config = _hysteria2_config()
+        assert config.up_mbps is None
+        assert config.down_mbps is None
 
     def test_accepts_positive_values(self):
-        inventory = _hysteria2_inventory(up_mbps=50, down_mbps=200)
-        assert inventory.up_mbps == 50
-        assert inventory.down_mbps == 200
+        config = _hysteria2_config(up_mbps=50, down_mbps=200)
+        assert config.up_mbps == 50
+        assert config.down_mbps == 200
 
     @pytest.mark.parametrize("field", ["up_mbps", "down_mbps"])
     @pytest.mark.parametrize("value", [0, -1])
     def test_rejects_non_positive_values(self, field, value):
         with pytest.raises(ValidationError):
-            _hysteria2_inventory(**{field: value})
+            _hysteria2_config(**{field: value})

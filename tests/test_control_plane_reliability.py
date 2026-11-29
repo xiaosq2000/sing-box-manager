@@ -54,19 +54,13 @@ def runtime_config(postgres, tmp_path):
     path, _, env = config(postgres, tmp_path, database)
     example = yaml.safe_load((ROOT / "config/inventory/example.yaml").read_text())
     settings = yaml.safe_load(path.read_text())
-    for name in ("deployment", "web_portal", "trojan", "hysteria2", "naive"):
+    for name in ("deployment", "hysteria2"):
         settings[name] = example[name]
-    # This fixture tests inventories without Snell infrastructure.
+    # This fixture tests deployments without Snell infrastructure.
     settings["deployment"].pop("snell_port", None)
-    settings["web_portal"]["users"] = example["web_portal"]["users"][:1]
-    for name in ("trojan", "hysteria2", "naive"):
-        settings[name]["users"] = [
-            {"username": "alice", "password": f"fixture-{name}-secret", "enabled": True}
-        ]
     settings["releases_root"] = str(tmp_path / "releases")
     settings["web"] = {
         "subscription_secret": "synthetic-subscription-secret-" + "2" * 24,
-        "subscription_database_path": str(tmp_path / "counters.sqlite3"),
     }
     path.write_text(yaml.safe_dump(settings))
     return path, env
@@ -95,16 +89,22 @@ from sing_box_manager.control_plane import (
     node_sync,
     projections,
 )
-from sing_box_manager.control_plane.admin import AccountAdmin
+from sing_box_manager.control_plane.admin import AccountAdmin, CredentialInline
 from sing_box_manager.control_plane.models import Account, Credential
 from sing_box_manager.release.profiles import build_server_config
 from sing_box_manager.subscription import subscription_token
 runtime = django_settings.runtime
-account_services.import_inventory(runtime)
-account = Account.objects.get(username=runtime.web_portal.users[0].username)
+account = Account.objects.create(username='alice')
+for _protocol in ('trojan', 'hysteria2', 'naive'):
+    Credential.objects.create(account=account, protocol=_protocol, secret=f'fixture-{_protocol}-secret')
 client = Client(HTTP_HOST='127.0.0.1')
 def roster():
-    return {i['type']: i['users'] for i in build_server_config(projections.build_inventory_from_db(runtime))['inbounds']}
+    return {
+        i['type']: i['users']
+        for i in build_server_config(
+            runtime, projections.build_server_roster_from_db(runtime)
+        )['inbounds']
+    }
 """
 
 
@@ -131,44 +131,8 @@ account.save()
 assert roster()['trojan'] == []
 assert roster()['hysteria2'] == original['hysteria2']
 assert client.get(f'/sub/{token}').status_code == 200
-account.portal_enabled = False
-account.save()
-assert client.get(f'/sub/{token}').status_code == 404
-assert roster()['hysteria2'] == original['hysteria2']
 """,
     )
-
-
-def test_import_refuses_authoritative_mode_before_any_side_effect(account_runtime):
-    path, env = account_runtime
-    python(
-        env,
-        SETUP
-        + """
-account.enabled = False
-account.subscription_counter = 5
-account.save()
-Credential.objects.filter(account=account).update(secret='fixture-admin-edited-secret')
-Account.objects.create(username='db_only', portal_password_hash=account.portal_password_hash)
-before = list(Account.objects.values()), list(Credential.objects.values())
-runtime.control_plane.authoritative = True
-with patch.object(account_services, 'read_legacy_reset_counters', side_effect=AssertionError('must not read SQLite')):
-    try:
-        account_services.import_inventory(runtime)
-    except account_services.ControlPlaneError as error:
-        assert 'authoritative' in str(error)
-    else:
-        raise AssertionError('authoritative import was accepted')
-assert before == (list(Account.objects.values()), list(Credential.objects.values()))
-""",
-    )
-    cfg = yaml.safe_load(path.read_text())
-    cfg["control_plane"]["authoritative"] = True
-    path.write_text(yaml.safe_dump(cfg))
-    for action in ("import", "import-inventory"):
-        result = cli(path, env, action)
-        assert result.returncode != 0
-        assert "authoritative" in result.stderr
 
 
 def test_admin_sync_waits_for_commit_and_reports_trigger_failure(account_runtime):
@@ -178,19 +142,18 @@ def test_admin_sync_waits_for_commit_and_reports_trigger_failure(account_runtime
         SETUP
         + """
 from sing_box_manager.control_plane import admin as account_admin
-runtime.control_plane.authoritative = True
 model_admin = AccountAdmin(Account, admin.site)
 model_admin.message_user = Mock()
 request = RequestFactory().post('/admin/control_plane/account/')
 with patch.object(account_admin, 'request_node_sync') as sync:
     with transaction.atomic():
-        model_admin._maybe_trigger_node_sync(request)
+        model_admin._trigger_node_sync(request)
         sync.assert_not_called()
     sync.assert_called_once_with(runtime)
     sync.reset_mock()
     try:
         with transaction.atomic():
-            model_admin._maybe_trigger_node_sync(request)
+            model_admin._trigger_node_sync(request)
             raise ValueError('fixture rollback')
     except ValueError:
         pass
@@ -199,7 +162,7 @@ with patch.object(account_admin, 'request_node_sync', side_effect=PermissionErro
     with transaction.atomic():
         account.enabled = False
         account.save()
-        model_admin._maybe_trigger_node_sync(request)
+        model_admin._trigger_node_sync(request)
 account.refresh_from_db()
 assert not account.enabled
 assert 'sync' in model_admin.message_user.call_args.args[1].lower()
@@ -216,11 +179,11 @@ def test_admin_account_lifecycle_and_link_reset(account_runtime):
         + """
 from sing_box_manager.control_plane.models import User
 from sing_box_manager.control_plane import admin as account_admin
-runtime.control_plane.authoritative = True
+assert CredentialInline.max_num == 4
 operator = User.objects.create_superuser('fixture_operator', password='fixture-password')
 client.force_login(operator)
 data = {
-    'username': 'new_user', 'enabled': 'on', 'portal_enabled': 'on',
+    'username': 'new_user', 'enabled': 'on',
     'subscription_counter': '0', 'credentials-TOTAL_FORMS': '0',
     'credentials-INITIAL_FORMS': '0', 'credentials-MAX_NUM_FORMS': '4',
     'credentials-MIN_NUM_FORMS': '0', '_save': 'Save',
@@ -230,25 +193,26 @@ with patch.object(account_admin, 'request_node_sync') as sync:
     assert response.status_code == 302, response.content.decode()
     sync.assert_called_once()
 new = Account.objects.get(username='new_user')
-assert new.portal_password_hash == ''
 assert new.credentials.count() == 4
+assert set(new.credentials.values_list('protocol', flat=True)) == {'trojan', 'hysteria2', 'naive', 'snell'}
 assert len({c.secret for c in new.credentials.all()}) == 4
 before = list(new.credentials.values('protocol', 'secret', 'enabled'))
-token = subscription_token(runtime.web.subscription_secret, new.username, 0)
+initial_counter = new.subscription_counter
+assert initial_counter > 0
+token = subscription_token(runtime.web.subscription_secret, new.username, initial_counter)
 assert client.get(f'/sub/{token}').status_code == 200
 response = client.post('/admin/control_plane/account/', {
     'action': 'reset_subscription_links', '_selected_action': [str(new.pk)]
 })
 assert response.status_code == 302
 new.refresh_from_db()
-assert new.subscription_counter == 1
+assert new.subscription_counter == initial_counter + 1
 assert client.get(f'/sub/{token}').status_code == 404
-fresh = subscription_token(runtime.web.subscription_secret, new.username, 1)
+fresh = subscription_token(runtime.web.subscription_secret, new.username, initial_counter + 1)
 assert client.get(f'/sub/{fresh}').status_code == 200
 assert before == list(new.credentials.values('protocol', 'secret', 'enabled'))
 # Removing every credential must not silently generate replacements on edit.
 data.update({'username': new.username, 'subscription_counter': '0',
-             'portal_password_hash': new.portal_password_hash,
              'credentials-TOTAL_FORMS': '4', 'credentials-INITIAL_FORMS': '4'})
 for index, credential in enumerate(new.credentials.all()):
     data.update({f'credentials-{index}-id': str(credential.pk),
@@ -262,7 +226,7 @@ with patch.object(account_admin, 'request_node_sync') as sync:
     sync.assert_called_once()
 assert new.credentials.count() == 0
 new.refresh_from_db()
-assert new.subscription_counter == 1, 'admin edit restored a revoked subscription'
+assert new.subscription_counter == initial_counter + 1, 'admin edit restored a revoked subscription'
 with patch.object(account_admin, 'request_node_sync') as sync:
     response = client.post(f'/admin/control_plane/account/{new.pk}/delete/', {'post': 'yes'})
     assert response.status_code == 302
@@ -283,7 +247,7 @@ def test_node_sync_failure_preserves_config_and_recovers_service(unit_runtime, f
         + f"\nfailure = {failure!r}\n"
         + """
 import subprocess
-patch.object(node_sync, '_build_inventory_as_db_user', return_value=runtime).start()
+patch.object(node_sync, '_build_roster_as_db_user', return_value=None).start()
 patch.object(node_sync, 'build_server_config', return_value={'inbounds': [{'tag': 'trojan'}]}).start()
 node = runtime.config_root / 'node' / 'config.json'
 node.parent.mkdir(parents=True)
@@ -353,14 +317,14 @@ django.setup()
 from sing_box_manager.control_plane import django_settings, node_sync
 node, ready, queried = map(Path, sys.argv[1:])
 real_lock = fcntl.flock
-real_read = node_sync._build_inventory_as_db_user
+real_read = node_sync._build_roster_as_db_user
 def lock(fd, flags):
     ready.touch()
     real_lock(fd, flags)
 def read(runtime):
     queried.touch()
     return real_read(runtime)
-with patch.object(fcntl, 'flock', side_effect=lock), patch.object(node_sync, '_build_inventory_as_db_user', side_effect=read):
+with patch.object(fcntl, 'flock', side_effect=lock), patch.object(node_sync, '_build_roster_as_db_user', side_effect=read):
     node_sync.sync_node_config(django_settings.runtime, config_path=node, binary_path=node.parent / 'missing', restart_service=False)
 """
 with (node.parent / '.sync.lock').open('w') as lock:
@@ -403,9 +367,9 @@ with patch.object(node_sync.os, 'geteuid', return_value=0), \\
      patch.object(node_sync.os, 'seteuid', side_effect=lambda uid: calls.append(('uid', uid))), \\
      patch.object(node_sync.os, 'setegid', side_effect=lambda gid: calls.append(('gid', gid))), \\
      patch.object(connections, 'close_all'), \\
-     patch.object(node_sync, 'build_inventory_from_db', side_effect=RuntimeError('fixture database failure')):
+     patch.object(node_sync, 'build_server_roster_from_db', side_effect=RuntimeError('fixture database failure')):
     try:
-        node_sync._build_inventory_as_db_user(runtime)
+        node_sync._build_roster_as_db_user(runtime)
     except RuntimeError:
         pass
     else:
@@ -440,7 +404,7 @@ def run(command, **kwargs):
     calls.append(command[1])
     code = int(command[1] == 'is-active' and not active and 'restart' not in calls)
     return subprocess.CompletedProcess(command, code, '', '')
-with patch.object(node_sync, '_build_inventory_as_db_user', return_value=runtime), \
+with patch.object(node_sync, '_build_roster_as_db_user', return_value=None), \
      patch.object(node_sync, 'build_server_config', return_value=expected), \
      patch.object(node_sync.subprocess, 'run', side_effect=run), patch.object(node_sync.time, 'sleep'):
     node_sync.sync_node_config(runtime, config_path=node, binary_path=binary)
@@ -453,7 +417,7 @@ assert not list(node.parent.glob('.config-*.json.tmp'))
     )
 
 
-def test_authoritative_traffic_collection_uses_database_accounts(account_runtime):
+def test_traffic_collection_uses_database_accounts(account_runtime):
     _, env = account_runtime
     python(
         env,
@@ -461,12 +425,11 @@ def test_authoritative_traffic_collection_uses_database_accounts(account_runtime
         + """
 from datetime import UTC, datetime
 from sing_box_manager import traffic_stats as stats
-runtime.control_plane.authoritative = True
 runtime.traffic_stats.enabled = True
 runtime.traffic_stats.database_path = runtime.config_root / 'traffic.sqlite3'
 account.enabled = False
 account.save()
-user = Account.objects.create(username='db_only', portal_enabled=False)
+user = Account.objects.create(username='db_only')
 Credential.objects.create(account=user, protocol='trojan', secret='fixture-secret')
 Credential.objects.create(account=user, protocol='naive', secret='fixture-secret', enabled=False)
 seen = []
@@ -475,7 +438,6 @@ def query(target):
     return stats._ServiceSnapshot(100, {'db_only': stats.UserTrafficCounters(100, 200)})
 now = datetime(2026, 4, 1, tzinfo=UTC)
 with patch.object(stats, 'load_local_env'), \
-     patch.object(stats, 'load_runtime_inventory', side_effect=AssertionError('must not load YAML users')), \
      patch.object(stats, '_refresh_billing_day', return_value=1), \
      patch.object(stats, '_query_service_snapshot', side_effect=query):
     result = stats.collect_traffic_stats(runtime, now=now)
@@ -484,8 +446,8 @@ with patch.object(stats, 'load_local_env'), \
     user.enabled = False
     user.save()
     assert stats.collect_traffic_stats(runtime, now=now).successful_services == ()
-    # A database failure must not silently use the obsolete YAML roster.
-    with patch.object(node_sync, 'build_inventory_from_db', side_effect=RuntimeError('fixture-backend-secret')):
+    # A database failure must fail safely without leaking backend details.
+    with patch.object(node_sync, 'build_server_roster_from_db', side_effect=RuntimeError('fixture-backend-secret')):
         try:
             stats.collect_traffic_stats(runtime, now=now)
         except stats.TrafficStatsError as error:
@@ -505,17 +467,18 @@ from unittest.mock import patch
 from sing_box_manager.settings import load_settings
 from sing_box_manager import traffic_stats as stats
 runtime = load_settings(os.environ['SBM_CONFIG'])
-runtime.control_plane.authoritative = True
 assert 'django' not in sys.modules
 with patch.object(stats, 'load_local_env'):
-    inventory = stats._load_inventory(runtime)
-assert 'db_only' in {user.username for user in inventory.trojan.users}
-assert not any(user.enabled for user in inventory.trojan.users)
+    loaded_roster = stats._load_roster(runtime)
+assert 'db_only' in {user.username for user in loaded_roster.trojan}
+assert not any(user.enabled for user in loaded_roster.trojan)
 """,
     )
 
 
-def test_migration_preserves_independent_legacy_access(runtime_config):
+def test_migration_0001_to_0006_preserves_accounts_and_removes_legacy_portal_fields(
+    runtime_config,
+):
     _, env = runtime_config
     python(
         env,
@@ -536,13 +499,57 @@ for name, portal, protocol in [('portal_only', True, False), ('proxy_only', Fals
 executor = MigrationExecutor(connection)
 executor.migrate(executor.loader.graph.leaf_nodes())
 from sing_box_manager.control_plane.models import Account, Credential
-assert Account.objects.get(username='portal_only').portal_enabled
 assert Account.objects.get(username='portal_only').enabled
-assert not Account.objects.get(username='proxy_only').portal_enabled
 assert Account.objects.get(username='proxy_only').enabled
 assert not Account.objects.get(username='disabled').enabled
-assert not Account.objects.get(username='disabled').portal_enabled
-assert set(Account.objects.values_list('subscription_counter', flat=True)) == {7}
+assert Account.objects.get(username='portal_only').subscription_counter == 7
+assert Account.objects.get(username='proxy_only').subscription_counter == 8
+assert Account.objects.get(username='disabled').subscription_counter == 8
 assert set(Credential.objects.values_list('secret', flat=True)) == {'fixture-secret'}
+with connection.cursor() as cursor:
+    columns = {
+        col.name
+        for col in connection.introspection.get_table_description(
+            cursor, 'control_plane_account'
+        )
+    }
+assert {'portal_enabled', 'is_portal_admin', 'portal_password_hash'}.isdisjoint(columns)
+""",
+    )
+
+
+def test_deleted_and_recreated_username_rejects_previous_subscription_token(
+    account_runtime,
+):
+    _, env = account_runtime
+    python(
+        env,
+        SETUP
+        + """
+old_counter = account.subscription_counter
+assert old_counter > 0
+old_token = subscription_token(runtime.web.subscription_secret, account.username, old_counter)
+assert client.get(f'/sub/{old_token}').status_code == 200
+account.delete()
+recreated = Account.objects.create(username='alice')
+Credential.objects.create(account=recreated, protocol='trojan', secret='fixture-new-secret')
+assert recreated.subscription_counter > 0
+assert recreated.subscription_counter != old_counter
+assert client.get(f'/sub/{old_token}').status_code == 404
+new_token = subscription_token(runtime.web.subscription_secret, recreated.username, recreated.subscription_counter)
+assert client.get(f'/sub/{new_token}').status_code == 200
+# Existing usernames are read-only in Admin and ORM renames rotate subscription_counter.
+model_admin = AccountAdmin(Account, admin.site)
+req = RequestFactory().get('/admin/control_plane/account/')
+assert 'username' not in model_admin.get_readonly_fields(req, None)
+assert 'username' in model_admin.get_readonly_fields(req, recreated)
+migrated = Account.objects.create(username='bob', subscription_counter=0)
+Credential.objects.create(account=migrated, protocol='trojan', secret='fixture-bob-secret')
+revoked_carol_token = subscription_token(runtime.web.subscription_secret, 'carol', 0)
+migrated.username = 'carol'
+migrated.save()
+migrated.refresh_from_db()
+assert migrated.subscription_counter > 0
+assert client.get(f'/sub/{revoked_carol_token}').status_code == 404
 """,
     )

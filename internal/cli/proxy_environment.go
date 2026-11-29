@@ -16,8 +16,7 @@ func shellProxyState(env Env, layout paths.Layout) shell.ProxyState {
 		state.Known = shell.Values(local.ListenPort, local.Username, local.Password)
 	}
 	if env.OS == "linux" && env.TunPaths != nil {
-		p := env.TunPaths()
-		state.ControlDir, state.Active, state.ConfigDir = p.ControlDir(), p.Active, p.ConfigDir
+		state.Active = env.TunPaths().Active
 	}
 	return state
 }

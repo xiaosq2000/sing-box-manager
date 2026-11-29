@@ -35,8 +35,7 @@ type Tasks struct {
 }
 
 const (
-	proxyTask   = "sbc-proxy"
-	refreshTask = "sbc-refresh"
+	proxyTask = "sbc-proxy"
 	// s4u is Task Scheduler's "run whether user is logged on or not" without
 	// a stored password. interactive is its fallback, "run only when user is
 	// logged on".
@@ -214,7 +213,7 @@ func (t *Tasks) Active() bool {
 }
 
 func (t *Tasks) Remove() error {
-	for _, task := range []string{proxyTask, refreshTask, "sbc-config-refresh", "sbc-upgrade"} {
+	for _, task := range []string{proxyTask, "sbc-config-refresh", "sbc-upgrade"} {
 		_ = t.schtasks("/End", "/TN", task)
 		if task == proxyTask {
 			// sing-box must be gone before uninstall deletes its program.

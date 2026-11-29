@@ -4,10 +4,13 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -93,9 +96,25 @@ func execProcess(binary string, args []string, output io.Writer, pidFile string)
 }
 
 // deleteWhenExited removes dir once this process, which runs from it, has
-// exited, as Windows refuses to delete a running program.
-func deleteWhenExited(dir string) error {
-	script := "Start-Sleep -Seconds 3; Remove-Item -LiteralPath '" + strings.ReplaceAll(dir, "'", "''") + "' -Recurse -Force"
+// exited, as Windows refuses to delete a running program. The detached cleanup
+// acquires the sibling operation lock before checking the sentinel so a fresh
+// reinstall cannot race deletion.
+func deleteWhenExited(dir, lockPath string) error {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	sentinel := filepath.Join(dir, ".sbc-uninstall-"+hex.EncodeToString(nonce[:]))
+	if err := os.WriteFile(sentinel, nil, 0o600); err != nil {
+		return err
+	}
+	quote := func(value string) string { return strings.ReplaceAll(value, "'", "''") }
+	script := "Start-Sleep -Seconds 3; " +
+		"$lock = $null; " +
+		"try { " +
+		"$lock = [IO.File]::Open('" + quote(lockPath) + "', [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); " +
+		"if (Test-Path -LiteralPath '" + quote(sentinel) + "') { Remove-Item -LiteralPath '" + quote(dir) + "' -Recurse -Force } " +
+		"} catch {} finally { if ($null -ne $lock) { $lock.Dispose() } }"
 	command := powershell.Command(context.Background(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
 	return command.Start()

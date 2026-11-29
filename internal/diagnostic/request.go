@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Sample separates an HTTP observation from proof about its route.
+// Sample records one HTTP check or bounded download measurement.
 type Sample struct {
 	Transport       string   `json:"transport"`
 	Issue           string   `json:"issue,omitempty"`
@@ -26,34 +26,26 @@ type Sample struct {
 	TransferMS      *float64 `json:"transfer_ms"`
 	MbitPerSecond   *float64 `json:"mbit_per_second"`
 	StopReason      string   `json:"stop_reason,omitempty"`
-	Capture         Evidence `json:"capture"`
-	Socket          int      `json:"-"`
 	Body            []byte   `json:"-"`
 }
 
-// Requester uses a new transport for each request. Roots is for system-trust
-// substitutes in isolated fixtures, not a public TLS-bypass setting.
+// Requester uses a fresh transport per request and never inherits env proxies.
 type Requester struct {
-	Proxy    *url.URL
-	Observer *Observer
-	Roots    *x509.CertPool
+	Proxy      *url.URL
+	Roots      *x509.CertPool
+	BeforeDial func() error
 }
 
 func number(value float64) *float64 { return &value }
 
 func (r Requester) Fetch(parent context.Context, page string, bytes int64, download bool) Sample {
-	result := Sample{Transport: "failed", HTTPOutcome: "not-tested", Capture: Evidence{Path: "unknown"}, Socket: -1}
+	result := Sample{Transport: "failed", HTTPOutcome: "not-tested"}
 	if download {
 		result.StopReason = "failed"
 	}
-	target, err := url.Parse(page)
-	if err != nil {
+	if _, err := url.Parse(page); err != nil {
 		result.Issue = "invalid-target"
 		return result
-	}
-	port := target.Port()
-	if port == "" {
-		port = "443"
 	}
 	limit := 5 * time.Second
 	if download {
@@ -61,25 +53,42 @@ func (r Requester) Fetch(parent context.Context, page string, bytes int64, downl
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
-	var socket atomic.Int32
-	socket.Store(-1)
-	transport := &http.Transport{Proxy: http.ProxyURL(r.Proxy), TLSClientConfig: &tls.Config{RootCAs: r.Roots},
-		DisableKeepAlives: true, DisableCompression: true, TLSHandshakeTimeout: 5 * time.Second, MaxResponseHeaderBytes: 64 << 10,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, address)
-			if err == nil && r.Observer != nil {
-				var index int
-				conn, index = r.Observer.Wrap(conn, target.Hostname(), port)
-				socket.Store(int32(index))
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialContext := dialer.DialContext
+	if r.BeforeDial != nil {
+		before := r.BeforeDial
+		dialContext = func(dctx context.Context, network, address string) (net.Conn, error) {
+			if err := before(); err != nil {
+				return nil, err
 			}
-			return conn, err
-		}}
-	// nil is native access. Never inherit environment proxy variables.
+			conn, err := dialer.DialContext(dctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if err := before(); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		}
+	}
+	transport := &http.Transport{
+		Proxy:                  http.ProxyURL(r.Proxy),
+		TLSClientConfig:        &tls.Config{RootCAs: r.Roots},
+		DisableKeepAlives:      true,
+		DisableCompression:     true,
+		TLSHandshakeTimeout:    5 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+		DialContext:            dialContext,
+	}
 	if r.Proxy == nil {
 		transport.Proxy = nil
 	}
 	defer transport.CloseIdleConnections()
-	web := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	web := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	var clock sync.Mutex
 	start := time.Now()
 	var first time.Time
@@ -103,7 +112,6 @@ func (r Requester) Fetch(parent context.Context, page string, bytes int64, downl
 		result.FirstResponseMS = number(float64(first.Sub(start)) / float64(time.Millisecond))
 	}
 	clock.Unlock()
-	result.Socket = int(socket.Load())
 	if err != nil {
 		result.Issue = classify(err)
 		return result
@@ -218,6 +226,6 @@ func classify(err error) string {
 	}
 }
 
-func (s Sample) Passed(tun bool, download bool) bool {
-	return s.Transport == "responded" && s.Issue == "" && s.HTTPStatus != nil && *s.HTTPStatus >= 200 && *s.HTTPStatus < 300 && (!tun || s.Capture.Verified) && (!download || s.PayloadBytes > 0)
+func (s Sample) Passed(download bool) bool {
+	return s.Transport == "responded" && s.Issue == "" && s.HTTPStatus != nil && *s.HTTPStatus >= 200 && *s.HTTPStatus < 300 && (!download || s.PayloadBytes > 0)
 }

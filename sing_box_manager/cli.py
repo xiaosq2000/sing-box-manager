@@ -86,10 +86,10 @@ class StatsStreamCommand:
 
 @dataclass
 class ControlPlaneCommand:
-    """Manage the Django control plane, account imports, and node config sync."""
+    """Manage the Django control plane and node config sync."""
 
     action: Annotated[Action | None, tyro.conf.Positional] = None
-    """Action to run. Defaults to check. Aliases: createsuperuser, import, sync."""
+    """Action to run. Defaults to check. Aliases: createsuperuser, sync."""
     action_flag: Annotated[Action | None, tyro.conf.arg(name="action")] = None
     """Compatibility form of the positional action. Do not supply both forms."""
     remote: str | None = None

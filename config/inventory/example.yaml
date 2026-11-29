@@ -1,93 +1,45 @@
 sing_box_version: 1.14.3
-# Signs the manifest of sbc downloads. It stays on the build machine; see
+# Signs the manifest of sbc downloads. Stays on the build machine; see
 # docs/SECRET_HANDLING.md for how to generate one.
 # client_signing_key: base64-of-32-random-bytes
-# Omit this field to prefer Snell when configured, or Trojan without Snell.
-# An explicit choice takes precedence over that default.
+# Omit this field to prefer Snell when configured, or Trojan otherwise.
 default_protocol: snell
 upstream_cache_root: .cache/sing-box-manager/upstream
 web:
-  # Signs legacy installer machine tokens. Deployment generates and retains
-  # the server's value when this is unset.
-  session_secret: change-me-with-a-long-random-secret
-  # Keys subscription links. When this is unset, the next deploy generates the
-  # server's value, and later deploys keep it. Without it, `sbm serve` turns
-  # subscription links off.
-  # subscription_secret: change-me-with-another-long-random-secret
-  # Read-only legacy counter source for initial import. Runtime counters use PostgreSQL.
-  # subscription_database_path: /var/lib/sing-box-manager/subscriptions.sqlite3
+  # Keys subscription links. Deploy generates and retains the server's value
+  # when unset; without it, `sbm serve` disables subscription links.
+  # subscription_secret: change-me-with-a-long-random-secret
   allowed_hosts:
     - localhost
     - 127.0.0.1
-# Enable Django/PostgreSQL to serve the portal. Import accounts before making
-# the node authoritative. See docs/CONTROL_PLANE.md for setup and access rules.
-# Deploy generates and retains the Django signing key.
+# Django/PostgreSQL portal and control plane. Deploy generates and retains
+# secret_key on the server when unset.
 control_plane:
-  enabled: false
-  authoritative: false
   port: 47071
   database_name: sbm_control_plane
   database_socket_dir: /var/run/postgresql
   database_port: 5432
-# Unix clients check the public portal metadata at most once per day. "suggested"
-# hints once for each new client build; "required" warns in every new shell until
-# upgraded; "off" disables upgrade notices. The message is reserved for
-# `proxy check update`, not the shell notice. Keep it public and secret-free.
 client_upgrade:
   policy: suggested
   message: ""
 traffic_stats:
   enabled: true
-  # Defaults to /var/lib/sing-box-manager/traffic-stats.sqlite3, which the
-  # systemd units own as their StateDirectory. Leave it unset so usage history
-  # survives wiping and reprovisioning the deploy root. A relative path resolves
-  # against the project root, which is useful when running the portal locally.
+  # Defaults to /var/lib/sing-box-manager/traffic-stats.sqlite3.
   # database_path: data/traffic-stats.sqlite3
   timezone: Asia/Shanghai
-  # How much of the host's bandwidth counter one relayed byte consumes. A byte
-  # crosses the VPS interface twice -- once on the client leg, once on the origin
-  # leg -- so a host billing inbound plus outbound charges double what the
-  # per-user counters record. Use 1 on a host that bills egress only. Raise it
-  # slightly (2.05, 2.1) to absorb protocol overhead once a full cycle of data
-  # shows the real ratio.
   relay_multiplier: 2
-  # The V2Ray stats API: cumulative per-user byte counters, polled every five
-  # minutes. Authoritative for quota.
   api_listen: 127.0.0.1:19080
-  # The sing-box 1.14.0 API service: a per-connection event stream carrying the
-  # destination and username together, which is what the domain breakdown is
-  # built from. Its port must not collide with api_listen.
   connection_api_listen: 127.0.0.1:19090
-  # Bearer token for the API service. Empty disables authentication, which is
-  # acceptable only while the listeners stay on loopback. Set one before moving
-  # any of them off 127.0.0.1.
   # connection_api_secret: change-me
-  # Domains retained per user per day. The rest are folded into a single
-  # __other__ row, so totals still reconcile with the per-user counters.
   domain_top_n: 50
-  # Whether users see their own top domains on the subscription page and usage API.
-  # Django traffic operators can see all domains at /admin/traffic/.
   show_user_domains: false
 deployment:
-  # Direct routing and DNS for these apex domains and their subdomains.
-  # The exact deployment host is included automatically.
   direct_domain_suffixes: []
   host: vpn.example.com
   ip: 8.8.8.8
-  # Optional. The time zone and language clients present while they use this
-  # node. This is a client-facing choice, not the node's own system settings.
-  # timezone is an IANA name; language is BCP 47 with a region. Clients apply
-  # it to one account, or to the whole machine with --system.
-  client_region:
-    timezone: Asia/Shanghai
-    language: zh-CN
   trojan_port: 8443
   hysteria2_port: 58080
-  # Optional: enable Hysteria2 port hopping (sing-box >= 1.11). The client
-  # rotates its destination UDP port across this range for extra resilience
-  # against port-based blocking. REQUIRES a server-side firewall redirect of
-  # the whole range to hysteria2_port -- see docs/VPS_DEPLOYMENT.md. Leave
-  # unset to keep a single fixed port.
+  # Optional Hysteria2 port hopping range (requires VPS firewall redirect).
   # hysteria2_port_range: 20000:50000
   naive_port: 9443
   # Snell v6 TCP listener. Set snell.psk at the same time.
@@ -96,50 +48,14 @@ deployment:
     enabled: true
     key_path: /etc/letsencrypt/live/vpn.example.com/privkey.pem
     certificate_path: /etc/letsencrypt/live/vpn.example.com/fullchain.pem
-    self_signed_cert: false
-# Legacy accounts for initial import. These flags do not grant Django permissions.
-web_portal:
-  users:
-    - username: alice
-      password_hash:
-        "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY$c29tZWhhc2h2\
-        YWx1ZXNvbWVoaXN0b3J5"
-      admin: true
-    - username: bob
-      password_hash:
-        "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY$c29tZWhhc2h2\
-        YWx1ZXNvbWVoaXN0b3J5"
-trojan:
-  users:
-    - username: alice
-      password: change-me
-      enabled: true
 hysteria2:
   obfs_password: change-me-obfs
-  # Optional: set the client's line speed (Mbps) to switch congestion control
-  # from BBR to Hysteria Brutal, which holds throughput on lossy links. Use
-  # ~80-90% of the real line speed; too high causes bufferbloat. Applies to all
-  # generated hysteria2 client configs. Leave unset to use BBR (the default).
+  # Optional bandwidth (Mbps) to switch congestion control from BBR to Brutal.
   # up_mbps: 50
   # down_mbps: 200
-  users:
-    - username: bob
-      password: change-me
-      enabled: true
-naive:
-  users:
-    - username: alice
-      password: change-me
-      enabled: true
-# Replace this example PSK before use. Manage live userkeys in PostgreSQL.
-# See docs/SNELL.md for the explicit, idempotent existing-account backfill.
-# No enabled users means no listener. Old inventories can omit this block and
-# deployment.snell_port together when default_protocol is not explicitly snell.
 snell:
   psk: replace-with-a-random-private-psk
-  users: []
-# Optional: KiwiVM API credentials for the VPS info dashboard widget.
-# Find your VEID and API key in the KiwiVM control panel.
+# Optional: KiwiVM API credentials for the VPS info widget and billing cycle.
 # vps_info:
 #   kiwi_veid: "123456"
 #   kiwi_api_key: "your-api-key-here"

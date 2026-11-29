@@ -27,7 +27,7 @@ from sing_box_manager.release.client_downloads import (
 )
 from sing_box_manager.release.digest_cache import sha256_for_path, write_cached_digest
 from sing_box_manager.release.manifest import MANIFEST_FILENAME, Manifest, Member
-from sing_box_manager.release.platforms import MIXED_PROFILE, Platform
+from sing_box_manager.release.platforms import Platform
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = base64.b64encode(bytes(range(32))).decode()
@@ -100,7 +100,7 @@ def test_build_sbc_embeds_the_version(tmp_path: Path) -> None:
 
 
 def test_manifest_without_client_files_keeps_its_old_id() -> None:
-    manifest = Manifest(upstream_version="1.14.2", prefixes=(), archives=())
+    manifest = Manifest(upstream_version="1.14.2")
     assert "client_members" not in manifest.canonical_json()
     member = Member(
         arcname="manifest.json",
@@ -124,9 +124,6 @@ def test_the_release_signs_every_client_download(
     linux = Platform(
         name="linux-amd64",
         url_filename="sing-box-{version}-linux-amd64.tar.gz",
-        client_profiles=(MIXED_PROFILE,),
-        extras=[],
-        protocol_extras={},
     )
     monkeypatch.setattr(builder_module, "PLATFORMS", [linux])
     archive = tmp_path / "cache" / "sing-box-1.0.0-linux-amd64.tar.gz"
@@ -187,9 +184,7 @@ def test_a_release_names_its_client_build_by_the_client_manifest(
         sha256=hashlib.sha256(client).hexdigest(),
         src="client/manifest.json",
     )
-    manifest = Manifest(
-        upstream_version="1.14.2", prefixes=(), archives=(), client_members=(member,)
-    )
+    manifest = Manifest(upstream_version="1.14.2", client_members=(member,))
     (tmp_path / MANIFEST_FILENAME).write_text(manifest.to_json())
 
     downloads = load_client_downloads(tmp_path)

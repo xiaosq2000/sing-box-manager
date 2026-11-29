@@ -270,11 +270,11 @@ func TestTasksRestartWaitsForTheEndedProcessAndRemoveDeletesBoth(t *testing.T) {
 	}
 
 	r.calls = nil
-	r.fail = map[string]bool{"schtasks.exe /Delete /TN sbc-refresh /F": true, "schtasks.exe /Query /TN sbc-refresh": true}
+	r.fail = map[string]bool{"schtasks.exe /Delete /TN sbc-config-refresh /F": true, "schtasks.exe /Query /TN sbc-config-refresh": true}
 	if err := tasks.Remove(); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"schtasks.exe /Delete /TN sbc-proxy /F", "schtasks.exe /Delete /TN sbc-refresh /F"} {
+	for _, want := range []string{"schtasks.exe /Delete /TN sbc-proxy /F", "schtasks.exe /Delete /TN sbc-config-refresh /F"} {
 		if !strings.Contains(strings.Join(r.calls, "\n"), want) {
 			t.Errorf("calls lack %s:\n%s", want, strings.Join(r.calls, "\n"))
 		}

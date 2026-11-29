@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -15,9 +14,6 @@ import (
 
 // MixedInboundTag names the local proxy inbound in the portal's config.
 const MixedInboundTag = "mixed"
-
-// Candidate publication removes the retired diagnostic route override.
-const retiredDiagnosticTag = "speed-test"
 
 // Local is what this machine adds to the portal's config.
 type Local struct {
@@ -52,7 +48,6 @@ func Patch(config []byte, local Local) ([]byte, error) {
 	if !patched {
 		return nil, i18n.New("the config has no mixed inbound")
 	}
-	removeDiagnosticOverride(root)
 	experimental, _ := root["experimental"].(map[string]any)
 	if experimental == nil {
 		return nil, i18n.New("the config has no experimental section")
@@ -72,66 +67,6 @@ func setUsers(inbound map[string]any, local Local) {
 	} else {
 		delete(inbound, "users")
 	}
-}
-
-func removeDiagnosticOverride(root map[string]any) {
-	inbounds, _ := root["inbounds"].([]any)
-	outbounds, _ := root["outbounds"].([]any)
-	root["inbounds"] = withoutTag(inbounds, retiredDiagnosticTag)
-	if outbounds != nil {
-		root["outbounds"] = withoutTag(outbounds, retiredDiagnosticTag)
-	}
-	route, _ := root["route"].(map[string]any)
-	rules, _ := route["rules"].([]any)
-	if _, ok := route["rules"]; ok {
-		route["rules"] = slices.DeleteFunc(rules, func(item any) bool {
-			rule, ok := item.(map[string]any)
-			return ok && rule["outbound"] == retiredDiagnosticTag
-		})
-	}
-}
-
-// HasDiagnosticOverride forces a complete refresh for a retired diagnostic inlet.
-func HasDiagnosticOverride(config []byte) bool {
-	var root struct {
-		Inbounds []struct {
-			Tag string `json:"tag"`
-		}
-		Outbounds []struct {
-			Tag string `json:"tag"`
-		}
-		Route struct {
-			Rules []struct {
-				Outbound string `json:"outbound"`
-			}
-		}
-	}
-	if json.Unmarshal(config, &root) != nil {
-		return false
-	}
-	for _, inlet := range root.Inbounds {
-		if inlet.Tag == retiredDiagnosticTag {
-			return true
-		}
-	}
-	for _, outbound := range root.Outbounds {
-		if outbound.Tag == retiredDiagnosticTag {
-			return true
-		}
-	}
-	for _, rule := range root.Route.Rules {
-		if rule.Outbound == retiredDiagnosticTag {
-			return true
-		}
-	}
-	return false
-}
-
-func withoutTag(items []any, tag string) []any {
-	return slices.DeleteFunc(items, func(item any) bool {
-		entry, ok := item.(map[string]any)
-		return ok && entry["tag"] == tag
-	})
 }
 
 // ReadLocal returns the local settings a patched config holds.

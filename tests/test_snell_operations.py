@@ -46,10 +46,8 @@ def test_release_validates_snell_for_every_client_without_account_keys(
 
 def test_runtime_publication_keeps_shared_psk_but_not_account_secrets():
     inventory = with_snell(profile_inventory())
-    inventory.control_plane.enabled = True
-    inventory.control_plane.authoritative = True
     data = yaml.safe_load(_derive_remote_config(inventory, inventory))
-    assert data["snell"] == {"psk": inventory.snell.psk, "users": []}
+    assert data["snell"] == {"psk": inventory.snell.psk}
     assert data["deployment"]["snell_port"] == 10443
     assert "synthetic-snell-alice" not in str(data)
     assert "client_signing_key" not in data

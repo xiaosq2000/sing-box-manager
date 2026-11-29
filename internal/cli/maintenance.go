@@ -3,16 +3,17 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
-	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
+	"github.com/xiaosq2000/sing-box-manager/internal/service"
 )
 
 func withOperation(env Env, run func(Env) int) int {
@@ -25,39 +26,62 @@ func withOperation(env Env, run func(Env) int) int {
 		return fail(env, err)
 	}
 	defer unlock()
-	guard, err := newStartupGuard(env, layout)
+	return run(env)
+}
+
+func startManaged(env Env, layout paths.Layout, manager service.Manager, restart bool) error {
+	if !restart && manager.Active() {
+		return nil
+	}
+	if restart && manager.Active() {
+		if err := manager.Restart(); err != nil {
+			return err
+		}
+	} else {
+		if err := env.CheckVacant(layout); err != nil {
+			return err
+		}
+		if err := manager.Start(); err != nil {
+			return err
+		}
+	}
+	client, _, err := localAPI(layout)
 	if err != nil {
-		return fail(env, err)
+		return err
 	}
-	defer guard.close()
-	return run(guard.scope(env))
+	return client.WaitReady(10 * time.Second)
 }
 
-func (g *startupGuard) scope(env Env) Env {
-	env.startup = g
-	factory := env.Installer
-	env.Installer = func(layout paths.Layout, log io.Writer) *install.Installer {
-		installer := *factory(layout, log)
-		installer.BeforeRestore = g.beforeRestore
-		return &installer
+func stopManaged(manager service.Manager) error {
+	if !manager.Active() {
+		return nil
 	}
-	return env
+	if err := manager.Stop(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for manager.Active() {
+		if time.Now().After(deadline) {
+			return maintenance.ErrBusy
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return nil
 }
 
-func withRecovery(env Env, run func(Env) int) int {
-	return withOperation(env, func(env Env) int {
-		layout, err := env.Layout()
-		if err != nil {
-			return fail(env, err)
-		}
-		if err = recoverMaintenance(env, layout); err != nil {
-			return fail(env, err)
-		}
-		if err = env.startup.settle(); err != nil {
-			return fail(env, err)
-		}
-		return run(env)
-	})
+func controllerVacant(layout paths.Layout) error {
+	if _, err := os.Stat(layout.ConfigFile()); os.IsNotExist(err) {
+		return nil
+	}
+	_, local, err := localAPI(layout)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(local.APIPort)))
+	if err != nil {
+		return i18n.New("The local API port is occupied. Stop the other proxy before starting sing-box.")
+	}
+	return listener.Close()
 }
 
 // schedulingError separates native scheduler failures from invalid settings and
@@ -90,14 +114,7 @@ func ensureMaintenance(env Env, layout paths.Layout, force bool) error {
 		return schedulingError{err}
 	}
 	settings.Scheduled = true
-	if err = settings.Save(layout); err != nil {
-		return err
-	}
-	// Retirement is last: an old launchd refresh may terminate itself here.
-	if err = manager.RetireRefresh(); err != nil {
-		return schedulingError{err}
-	}
-	return nil
+	return settings.Save(layout)
 }
 
 func maintenanceCommands(parent *cobra.Command, env Env, exit *int, action string) {
@@ -177,8 +194,6 @@ func runMaintenance(env Env, action string, background bool) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	// Concurrent refresh and upgrade schedules can wake together. Wait for the
-	// other operation rather than starving the same task every launchd interval.
 	deadline := time.Now().Add(10 * time.Minute)
 	var unlock func()
 	for {
@@ -200,17 +215,8 @@ func runMaintenance(env Env, action string, background bool) int {
 	if background && !p.Enabled {
 		return 0
 	}
-	targetTun, err := tunMaintenanceTarget(env, layout)
-	if err != nil {
-		return fail(env, err)
-	}
-	if targetTun {
+	if env.OS == "linux" && tunActive(env) {
 		if !background {
-			guard, err := tunMaintenanceGuard(env, layout)
-			if err != nil {
-				return fail(env, err)
-			}
-			defer guard.close()
 			if err = tryMaintenanceSchedule(env, layout); err != nil {
 				return fail(env, err)
 			}
@@ -223,18 +229,6 @@ func runMaintenance(env Env, action string, background bool) int {
 			return runTunMaintenance(env, layout, action, background)
 		})
 	}
-	guard, err := newStartupGuard(env, layout)
-	if err != nil {
-		return fail(env, err)
-	}
-	defer guard.close()
-	env = guard.scope(env)
-	if err := recoverMaintenance(env, layout); err != nil {
-		return fail(env, err)
-	}
-	if err = guard.settle(); err != nil {
-		return fail(env, err)
-	}
 	if _, err = os.Stat(layout.ConfigFile()); err != nil {
 		return fail(env, i18n.New("sbc is not installed; run 'sbc install'"))
 	}
@@ -246,7 +240,6 @@ func runMaintenance(env Env, action string, background bool) int {
 		if err != nil {
 			return fail(env, err)
 		}
-		p = settings.Policy(action)
 	}
 	return maintenanceAttempt(env, layout, settings, action, func() int {
 		if action == "refresh" {
@@ -299,90 +292,6 @@ func printMaintenance(env Env, settings maintenance.Settings) {
 	}
 }
 
-// initializeMaintenance runs only with operation, shared permission, and engine
-// leases held by prepareStartup. An authorized restart skips this setup.
-func initializeMaintenance(env Env, layout paths.Layout) error {
-	if _, err := os.Stat(layout.ConfigFile()); err != nil {
-		if _, pending := os.Stat(install.RecoveryFile(layout)); os.IsNotExist(pending) {
-			return nil
-		}
-	}
-	if _, err := os.Stat(install.RecoveryFile(layout)); !os.IsNotExist(err) {
-		if _, err := env.Installer(layout, env.Stdout).Recover(nil, nil); err != nil {
-			return err
-		}
-	}
-	if _, err := os.Stat(layout.SBCVersion()); os.IsNotExist(err) {
-		if err := paths.WriteFile(layout.SBCVersion(), []byte(env.Version+"\n"), 0o600); err != nil {
-			return err
-		}
-	}
-	return tryMaintenanceSchedule(env, layout)
-}
-
-// Old scheduled tasks may be the first new executable invocation on a stopped
-// installation. This migration entry is hidden and never acts as a refresh alias.
-func runLegacyUpdate(env Env) int {
-	layout, err := env.Layout()
-	if err != nil {
-		return fail(env, err)
-	}
-	settings, err := maintenance.Load(layout)
-	if err != nil {
-		return fail(env, err)
-	}
-	if !settings.Scheduled {
-		return withOperation(env, func(env Env) int {
-			if _, err := os.Stat(layout.ConfigFile()); err != nil {
-				return fail(env, i18n.New("sbc is not installed; run 'sbc install'"))
-			}
-			if err := ensureMaintenance(env, layout, true); err != nil {
-				return fail(env, err)
-			}
-			fmt.Fprintln(env.Stdout, i18n.T("Background tasks migrated. Use 'sbc refresh' to refresh configuration."))
-			return 0
-		})
-	}
-	return withOperation(env, func(env Env) int {
-		manager, err := env.Service(layout.SBC())
-		if err != nil {
-			return fail(env, err)
-		}
-		if err = manager.RetireRefresh(); err != nil {
-			return fail(env, err)
-		}
-		return fail(env, i18n.New("'sbc update' is retired. Use 'sbc refresh' or 'sbc upgrade'"))
-	})
-}
-
-// Older updater processes can write their stale hint after the new proxy starts.
-// Suppress that hint using installed versions, including during shell initialization.
-func discardStaleUpgradeHint(layout paths.Layout, version string) {
-	if _, err := os.Stat(layout.UpgradeHint()); err != nil {
-		return
-	}
-	unlock, err := maintenance.Lock(layout)
-	if err != nil {
-		return
-	}
-	defer unlock()
-	if _, err := os.Stat(install.RecoveryFile(layout)); !os.IsNotExist(err) {
-		return
-	}
-	data, err := os.ReadFile(layout.UpgradeHint())
-	if err != nil {
-		return
-	}
-	parts := strings.SplitN(strings.TrimSuffix(string(data), "\n"), " ", 2)
-	if len(parts) != 2 {
-		return
-	}
-	core, _ := os.ReadFile(layout.SingBoxVersion())
-	if (parts[0] == "" || parts[0] == installedSBCVersion(layout, version)) && (parts[1] == "" || parts[1] == strings.TrimSpace(string(core))) {
-		_ = os.Remove(layout.UpgradeHint())
-	}
-}
-
 func maintenanceHooks(env Env, layout paths.Layout) (func() error, func() error, error) {
 	manager, err := env.Service(layout.SBC())
 	if err != nil {
@@ -395,39 +304,8 @@ func maintenanceHooks(env Env, layout paths.Layout) (func() error, func() error,
 		}
 		return startManaged(env, layout, manager, true)
 	}
-	// startManaged retains its permission grant until readiness completes.
 	ready := func() error { return nil }
 	return restart, ready, nil
-}
-
-func recoverMaintenance(env Env, layout paths.Layout) error {
-	if _, err := os.Stat(install.RecoveryFile(layout)); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	installer := env.Installer(layout, env.Stdout)
-	recovery, err := installer.PendingTunUpdate()
-	if err != nil {
-		return err
-	}
-	if recovery != nil {
-		return i18n.New("A TUN update needs explicit recovery. Run 'sbc refresh' at the machine's own console.")
-	}
-	restart, ready, err := maintenanceHooks(env, layout)
-	if err != nil {
-		return err
-	}
-	manager, err := env.Service(layout.SBC())
-	if err != nil {
-		return err
-	}
-	installer.BeforeRestore = func() error { return env.startup.stop(manager) }
-	_, err = installer.Recover(restart, ready)
-	if err == nil {
-		fmt.Fprintln(env.Stdout, i18n.T("Recovered the previous binaries and configuration after an interrupted upgrade."))
-	}
-	return err
 }
 
 func installedSBCVersion(layout paths.Layout, fallback string) string {

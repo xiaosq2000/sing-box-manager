@@ -17,6 +17,7 @@ from time import perf_counter
 from typing import Any, TypeVar, cast
 
 from sing_box_manager.desktop_config import (
+    RULE_SET_URLS,
     UserProtocols,
     build_desktop_config,
     build_linux_tun_config,
@@ -51,25 +52,14 @@ from sing_box_manager.release.manifest import (
     Member,
 )
 from sing_box_manager.release.models import ReleasePlan, ReleaseResult
-from sing_box_manager.release.platforms import (
-    PLATFORMS,
-    ROUTE_STRATEGIES,
-    Platform,
-)
-from sing_box_manager.release.profiles import (
-    build_server_config,
-    client_base_config,
-)
-from sing_box_manager.release.renderers import (
-    apply_desktop_route_strategy,
-)
+from sing_box_manager.release.platforms import PLATFORMS, Platform
+from sing_box_manager.release.profiles import build_server_config
 from sing_box_manager.release.rule_sets import desktop_rule_sets, prepare_rule_snapshots
 from sing_box_manager.release.store import STORE_DIR_NAME, Store
 from sing_box_manager.release.ui import PlainReleaseReporter, ReleaseReporter
 from sing_box_manager.release.validation import check_config
 from sing_box_manager.runtime_env import load_local_env
 from sing_box_manager.settings import (
-    SUPPORTED_PROTOCOLS,
     Hysteria2User,
     NaiveUser,
     RuntimeInventory,
@@ -729,19 +719,23 @@ class ReleaseBuilder:
     def _prepare_rule_sets(self) -> int:
         if self._settings.client_signing_key is None:
             return 0
-        protocols = SUPPORTED_PROTOCOLS
-        configs = (
-            apply_desktop_route_strategy(
-                client_base_config(protocol),
-                strategy,
-                # Only the rule sets are read back here, and those are the same
-                # on every platform.
-                os_name="linux",
-            )
-            for protocol in protocols
-            for strategy in ROUTE_STRATEGIES
+        rules = desktop_rule_sets(
+            [
+                {
+                    "route": {
+                        "rule_set": [
+                            {
+                                "type": "remote",
+                                "tag": tag,
+                                "format": "binary",
+                                "url": url,
+                            }
+                            for tag, url in RULE_SET_URLS.items()
+                        ]
+                    }
+                }
+            ]
         )
-        rules = desktop_rule_sets(configs)
         linux = next(
             platform for platform in PLATFORMS if platform.name == "linux-amd64"
         )
@@ -917,9 +911,9 @@ class ReleaseBuilder:
                 server_dir, self._custom_server_binary_path, "sing-box"
             )
 
-        if self._settings.control_plane.authoritative:
-            inventory = inventory.without_accounts()
-        rendered = build_server_config(inventory, self._settings.traffic_stats)
+        rendered = build_server_config(
+            inventory, traffic_stats=self._settings.traffic_stats
+        )
         self._check_config(rendered, "server/config.json", server=True)
         if self._custom_server_binary_path is not None:
             # The payload store and the server package now hold the binary.
@@ -977,8 +971,6 @@ class ReleaseBuilder:
         """
         manifest = Manifest(
             upstream_version=self._settings.sing_box_version,
-            prefixes=(),
-            archives=(),
             server_members=server_members,
             payload_digests=tuple(sorted(self._payload_digests)),
             client_members=client_members,

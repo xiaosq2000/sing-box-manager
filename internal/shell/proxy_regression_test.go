@@ -53,19 +53,17 @@ printf '%s|%s\n' "$http_proxy" "${https_proxy-unset}"`)
 func TestAllexportNeverExportsPrivateStateOrFunctions(t *testing.T) {
 	for _, name := range shells(t) {
 		s := newSetup(t, name)
-		state := ProxyState{Known: Values(4321, "sbc", "synthetic-private-value"), ControlDir: filepath.Join(s.dir, "tun-control"), ConfigDir: filepath.Join(s.dir, "tun"), Active: filepath.Join(s.dir, "run", "active")}
-		os.MkdirAll(state.ControlDir, 0o755)
-		journal := filepath.Join(state.ControlDir, "transaction.json")
-		off := `{"id":"","phase":"off","deadline":"0001-01-01T00:00:00Z"}` + "\n"
-		os.WriteFile(journal, []byte(off), 0o644)
+		active := filepath.Join(s.dir, "run", "active")
+		os.MkdirAll(filepath.Dir(active), 0o755)
+		state := ProxyState{Known: Values(4321, "sbc", "synthetic-private-value"), Active: active}
 		os.WriteFile(s.env, []byte(EnvOn(4321, "sbc", "synthetic-private-value")), 0o600)
 		s.useProxyState(t, name, state)
 		output := s.run(t, name, `
-export _sbc_seen_http_proxy=previously-exported _sbc_record=previously-exported
+export _sbc_seen_http_proxy=previously-exported
 set -a
 . `+Quote(s.init)+`
 case $- in *a*) ;; *) exit 21 ;; esac
-printf '%s' `+Quote(strings.ReplaceAll(off, `"off"`, `"active"`))+` > `+Quote(journal)+`
+: > `+Quote(active)+`
 _sbc_apply
 case $- in *a*) ;; *) exit 22 ;; esac
 CHECK_ALLEXPORT=preserved
@@ -83,25 +81,21 @@ case $- in *a*) exit 23 ;; esac`)
 	}
 }
 
-func TestHookResumesMixedAfterAConfirmedTunStop(t *testing.T) {
+func TestHookResumesMixedAfterTunActiveMarkerIsRemoved(t *testing.T) {
 	for _, name := range shells(t) {
 		s := newSetup(t, name)
-		state := ProxyState{Known: Values(4321, "", ""), ControlDir: filepath.Join(s.dir, "tun-control"), ConfigDir: filepath.Join(s.dir, "tun"), Active: filepath.Join(s.dir, "run", "active")}
-		os.MkdirAll(state.ControlDir, 0o755)
-		os.MkdirAll(state.ConfigDir, 0o750)
-		journal := filepath.Join(state.ControlDir, "transaction.json")
-		off := `{"id":"0123456789abcdef0123456789abcdef","phase":"off","deadline":"2026-10-22T00:00:00.123Z","committed":true}` + "\n"
-		active := strings.ReplaceAll(off, `"off"`, `"active"`)
-		os.WriteFile(journal, []byte(active), 0o644)
-		state.BlockedRecord = strings.TrimSuffix(active, "\n")
+		active := filepath.Join(s.dir, "run", "active")
+		os.MkdirAll(filepath.Dir(active), 0o755)
+		os.WriteFile(active, nil, 0o644)
+		state := ProxyState{Known: Values(4321, "", ""), Active: active}
 		os.WriteFile(s.env, []byte(EnvOn(4321, "", "")), 0o600)
 		s.useProxyState(t, name, state)
 		output := s.run(t, name, `printf 'tun:%s\n' "${http_proxy-unset}"
-printf '%s' `+Quote(off)+` > `+Quote(journal)+`
+rm `+Quote(active)+`
 _sbc_apply
 printf 'mixed:%s\n' "$http_proxy"`)
 		if output != "tun:unset\nmixed:http://127.0.0.1:4321\n" {
-			t.Fatalf("%s: hook did not follow confirmed shutdown", name)
+			t.Fatalf("%s: hook did not follow TUN stop", name)
 		}
 	}
 }

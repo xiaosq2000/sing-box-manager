@@ -23,6 +23,7 @@ from sing_box_manager.provision import (
 )
 from sing_box_manager.settings import (
     ClientUpgradeSettings,
+    ControlPlaneSettings,
     RuntimeInventory,
     Settings,
     TrafficStatsSettings,
@@ -52,26 +53,10 @@ def _inventory_data() -> dict:
                 "enabled": True,
                 "key_path": "/etc/letsencrypt/live/vpn.example.com/privkey.pem",
                 "certificate_path": "/etc/letsencrypt/live/vpn.example.com/fullchain.pem",
-                "self_signed_cert": False,
             },
-        },
-        "web_portal": {
-            "users": [
-                {
-                    "username": "alice",
-                    "password_hash": "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY$c29tZWhhc2h2YWx1ZXNvbWVoaXN0b3J5",
-                }
-            ]
-        },
-        "trojan": {
-            "users": [{"username": "alice", "password": "change-me", "enabled": True}]
         },
         "hysteria2": {
             "obfs_password": "change-me-obfs",
-            "users": [{"username": "alice", "password": "change-me", "enabled": True}],
-        },
-        "naive": {
-            "users": [{"username": "alice", "password": "change-me", "enabled": True}]
         },
     }
 
@@ -143,33 +128,39 @@ class TestDeriveRemoteConfig:
         config = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
         assert "inventory_path" not in config
 
-    def test_generates_a_session_secret(self):
+    def test_generates_a_subscription_secret_and_control_plane_secret_key(self):
         config = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
-        secret = config["web"]["session_secret"]
-        assert len(secret) == 64
-        assert all(c in "0123456789abcdef" for c in secret)
+        sub_secret = config["web"]["subscription_secret"]
+        cp_secret = config["control_plane"]["secret_key"]
+        assert "session_secret" not in config["web"]
+        assert len(sub_secret) == 64
+        assert all(c in "0123456789abcdef" for c in sub_secret)
+        assert len(cp_secret) == 64
+        assert all(c in "0123456789abcdef" for c in cp_secret)
+        assert sub_secret != cp_secret
 
-    def test_uses_the_configured_session_secret(self):
+    def test_generated_secrets_differ_between_calls(self):
+        a = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
+        b = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
+        assert a["web"]["subscription_secret"] != b["web"]["subscription_secret"]
+        assert a["control_plane"]["secret_key"] != b["control_plane"]["secret_key"]
+
+    def test_uses_the_configured_control_plane_secret_key(self):
+        configured = "s" * 50
         settings = Settings(
             sing_box_version="1.13.15",
-            web=WebSettings(session_secret="configured-secret"),
+            control_plane=ControlPlaneSettings(secret_key=configured),
         )
 
         config = yaml.safe_load(_derive_remote_config(settings, _inventory()))
 
-        assert config["web"]["session_secret"] == "configured-secret"
+        assert config["control_plane"]["secret_key"] == configured
 
-    def test_session_secrets_differ_between_calls(self):
-        a = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
-        b = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
-        assert a["web"]["session_secret"] != b["web"]["session_secret"]
-
-    def test_generates_a_separate_subscription_secret(self):
+    def test_always_emits_config_root_and_omits_removed_control_plane_flags(self):
         config = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
-        secret = config["web"]["subscription_secret"]
-        assert len(secret) == 64
-        assert all(c in "0123456789abcdef" for c in secret)
-        assert secret != config["web"]["session_secret"]
+        assert config["config_root"] == "config"
+        assert "enabled" not in config["control_plane"]
+        assert "authoritative" not in config["control_plane"]
 
     def test_the_client_signing_key_never_reaches_the_server(self):
         settings = Settings(sing_box_version="1.13.15", client_signing_key="SECRET-KEY")
@@ -246,10 +237,14 @@ class TestDeriveRemoteConfig:
             "message": "Routing format changed",
         }
 
-    def test_includes_inventory_data(self):
+    def test_includes_inventory_data_without_yaml_accounts(self):
         config = yaml.safe_load(_derive_remote_config(_settings(), _inventory()))
         assert config["deployment"]["host"] == "vpn.example.com"
-        assert config["trojan"]["users"][0]["username"] == "alice"
+        assert config["hysteria2"]["obfs_password"] == "change-me-obfs"
+        assert "users" not in config["hysteria2"]
+        assert "web_portal" not in config
+        assert "trojan" not in config
+        assert "naive" not in config
 
     def test_includes_vps_info_credentials(self):
         data = _inventory_data()
@@ -685,25 +680,20 @@ class TestInstallManagedUnits:
 
 
 @pytest.mark.parametrize(
-    "filename,render",
-    [
-
-        ("sing-box-manager-traffic-stats.service", _traffic_stats_service_unit),
-        ("sing-box-manager-traffic-stream.service", _traffic_stats_stream_unit),
-    ],
+    "render",
+    [_traffic_stats_service_unit, _traffic_stats_stream_unit],
 )
-def test_example_and_generated_units_select_the_same_runtime_config(filename, render):
+def test_generated_units_select_runtime_config(render):
     import shlex
 
-    example = Path(__file__).parent.parent / "docs" / "examples" / "systemd" / filename
-    for unit in (example.read_text(), render("/opt/sing-box-manager")):
-        command = next(
-            line.removeprefix("ExecStart=")
-            for line in unit.splitlines()
-            if line.startswith("ExecStart=")
-        )
-        args = shlex.split(command)
-        assert args[args.index("--config") + 1] == "config/inventory/runtime.yaml"
+    unit = render("/opt/sing-box-manager")
+    command = next(
+        line.removeprefix("ExecStart=")
+        for line in unit.splitlines()
+        if line.startswith("ExecStart=")
+    )
+    args = shlex.split(command)
+    assert args[args.index("--config") + 1] == "config/inventory/runtime.yaml"
 
 
 def _run_ssh_allow(tmp_path: Path, *, sshd_output: str | None, connection: str | None):
@@ -850,6 +840,7 @@ def test_nginx_redaction_adds_the_log_to_each_server_block_once(tmp_path):
         if line.strip().startswith("server_name "):
             assert lines[index + 1] == log_line
     assert conf.read_text() == NGINX_LOG_CONFIG
+    assert "sbm_auth" not in NGINX_LOG_CONFIG
     assert (
         calls.read_text().splitlines()
         == [

@@ -69,8 +69,8 @@ func cleanCells(cells []string) []string {
 	return result
 }
 
-// DiagnosticCellStyler applies semantic colors to the 7-column diagnostic table
-// (Target/source, First response, Responses, HTTP, Capture, Path, Exit IP/rate/category).
+// DiagnosticCellStyler applies semantic colors to the 5-column diagnostic table
+// (Target/source, First response, Responses, HTTP, Exit IP/rate/category).
 func DiagnosticCellStyler(_ int, col int, value string, th Theme) lipgloss.Style {
 	if !th.Styled() {
 		return th.Base
@@ -106,21 +106,7 @@ func DiagnosticCellStyler(_ int, col int, value string, th Theme) lipgloss.Style
 		default:
 			return th.Danger
 		}
-	case 4: // Capture
-		switch trimmed {
-		case "verified", "已验证":
-			return th.Success
-		case "unverified", "未验证":
-			return th.Warning
-		default:
-			return th.Muted
-		}
-	case 5: // Path
-		if trimmed == "-" || trimmed == "unknown" || trimmed == "未知" {
-			return th.Muted
-		}
-		return th.Base
-	case 6: // Exit IP / rate / category
+	case 4: // Exit IP / rate / category
 		if trimmed == "-" || trimmed == "unknown" || trimmed == "未知" {
 			return th.Muted
 		}

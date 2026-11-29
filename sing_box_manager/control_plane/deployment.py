@@ -28,28 +28,18 @@ NGINX_BEGIN_MARKER = "    # BEGIN sbm-control-plane"
 NGINX_END_MARKER = "    # END sbm-control-plane"
 
 
-def control_plane_nginx_block(port: int) -> str:
+def control_plane_nginx_block() -> str:
     return (
         f"{NGINX_BEGIN_MARKER}\n"
         "    location = /admin { return 404; }\n"
         "    location ^~ /admin/ { return 404; }\n"
         "    location = /health/ { return 404; }\n"
-        "    location ~ ^/(api/(sub|token)|auth)$ {\n"
-        "        limit_req zone=sbm_auth burst=5 nodelay;\n"
-        "        limit_req_status 429;\n"
-        f"        proxy_pass http://127.0.0.1:{port};\n"
-        "        proxy_http_version 1.1;\n"
-        "        proxy_set_header Host $host;\n"
-        "        proxy_set_header X-Real-IP $remote_addr;\n"
-        "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
-        "        proxy_set_header X-Forwarded-Proto $scheme;\n"
-        "    }\n"
         f"{NGINX_END_MARKER}"
     )
 
 
-def update_nginx_site_text(content: str, port: int | None) -> str:
-    """Route the whole portal to Django, or fail closed when it is disabled."""
+def update_nginx_site_text(content: str, port: int) -> str:
+    """Route public portal traffic to Django while hiding /admin/ and /health/."""
     cleaned = re.sub(
         r"[ \t]*# BEGIN sbm-control-plane\n.*?# END sbm-control-plane\n\n?",
         "",
@@ -59,37 +49,33 @@ def update_nginx_site_text(content: str, port: int | None) -> str:
     pattern = r"    location / \{[^{}]*\}"
     if len(re.findall(pattern, cleaned)) != 1:
         raise ValueError("nginx site must have one 'location / {' block")
-    if port is None:
-        block = "    location / { return 503; }"
-    else:
-        block = (
-            control_plane_nginx_block(port)
-            + "\n\n"
-            + (
-                "    location / {\n"
-                f"        proxy_pass http://127.0.0.1:{port};\n"
-                "        proxy_http_version 1.1;\n"
-                "        proxy_set_header Host $host;\n"
-                "        proxy_set_header X-Real-IP $remote_addr;\n"
-                "        proxy_set_header X-Forwarded-For $remote_addr;\n"
-                "        proxy_set_header X-Forwarded-Proto $scheme;\n"
-                "    }"
-            )
+    block = (
+        control_plane_nginx_block()
+        + "\n\n"
+        + (
+            "    location / {\n"
+            f"        proxy_pass http://127.0.0.1:{port};\n"
+            "        proxy_http_version 1.1;\n"
+            "        proxy_set_header Host $host;\n"
+            "        proxy_set_header X-Real-IP $remote_addr;\n"
+            "        proxy_set_header X-Forwarded-For $remote_addr;\n"
+            "        proxy_set_header X-Forwarded-Proto $scheme;\n"
+            "    }"
         )
+    )
     return re.sub(pattern, lambda _: block, cleaned)
 
 
 def nginx_route_script(
-    remote_root: str, site_path: str = NGINX_SITE_PATH, port: int | None = None
+    remote_root: str, site_path: str = NGINX_SITE_PATH, port: int = 47071
 ) -> str:
     python = shlex.quote(str(Path(remote_root) / REMOTE_PIXI_PYTHON_RELATIVE_PATH))
     site = shlex.quote(site_path)
-    port_arg = "None" if port is None else str(int(port))
     py_code = (
         "import sys; from pathlib import Path; "
         "from sing_box_manager.control_plane.deployment import update_nginx_site_text; "
         "p = Path(sys.argv[1]); "
-        f"p.write_text(update_nginx_site_text(p.read_text(), {port_arg}))"
+        f"p.write_text(update_nginx_site_text(p.read_text(), {int(port)}))"
     )
     return (
         f"[ -f {site} ] || {{ echo 'missing nginx site {site_path}' >&2; exit 1; }}\n"
@@ -108,8 +94,10 @@ def nginx_route_script(
     )
 
 
-def service_unit(remote_root: str) -> str:
-    generated_dir = shlex.quote(str(Path(remote_root) / "config/generated"))
+def service_unit(
+    remote_root: str, *, generated_root: Path = Path("config/generated")
+) -> str:
+    generated_dir = shlex.quote(str(Path(remote_root) / generated_root))
     return _sbm_unit(
         description="Subscriptions and private service administration",
         after="network-online.target postgresql.service",
@@ -151,8 +139,10 @@ def sync_service_unit(remote_root: str) -> str:
     )
 
 
-def sync_path_unit(remote_root: str) -> str:
-    trigger = Path(remote_root) / "config/generated/node-sync.trigger"
+def sync_path_unit(
+    remote_root: str, *, generated_root: Path = Path("config/generated")
+) -> str:
+    trigger = Path(remote_root) / generated_root / "node-sync.trigger"
     return (
         "[Unit]\n"
         "Description=Watch for control-plane node sync requests\n"
@@ -250,25 +240,6 @@ def deploy(
     hostname: str, remote_root: str, settings: Settings, *, dry_run: bool = False
 ) -> None:
     control = settings.control_plane
-    if not control.authoritative:
-        pause_node_sync(hostname, dry_run=dry_run)
-    if not control.enabled:
-        _ssh(
-            hostname,
-            f"sudo sh -c {shlex.quote(nginx_route_script(remote_root))}",
-            "Failed to disable public portal routes. Check nginx on the server.",
-            dry_run=dry_run,
-        )
-        _ssh(
-            hostname,
-            f"if sudo systemctl cat {SERVICE_NAME} >/dev/null 2>&1; then "
-            f"sudo systemctl disable --now {SERVICE_NAME}; fi",
-            "Failed to disable the control-plane service. The database is retained.",
-            dry_run=dry_run,
-        )
-        _disable_legacy_portal(hostname, dry_run=dry_run)
-        return
-
     static_root = validate_deployment(remote_root, settings)
     _require_ubuntu_debian(hostname)
     install_wrapper(hostname, remote_root, dry_run=dry_run)
@@ -282,7 +253,9 @@ def deploy(
         "Failed to provision PostgreSQL for the control plane.",
         dry_run=dry_run,
     )
-    sql_path = str(Path(remote_root) / "config/generated/control-plane-provision.sql")
+    sql_path = str(
+        Path(remote_root) / settings.generated_root / "control-plane-provision.sql"
+    )
     _ssh_write(
         hostname,
         sql_path,
@@ -313,20 +286,18 @@ def deploy(
         "Failed to prepare the dedicated control-plane database. Existing data was not replaced.",
         dry_run=dry_run,
     )
-    for action in ("check", "migrate"):
-        _ssh(
-            hostname,
-            management_command(remote_root, action),
-            f"Control-plane {action} failed.",
-            dry_run=dry_run,
-        )
+    _ssh(
+        hostname,
+        management_command(remote_root, "check"),
+        "Control-plane check failed.",
+        dry_run=dry_run,
+    )
     _ssh(
         hostname,
         management_command(remote_root, "collect-static", service_user=False),
         "Failed to collect control-plane static files.",
         dry_run=dry_run,
     )
-    # Service accounts read these assets but never write executable browser code.
     static = shlex.quote(str(static_root))
     _ssh(
         hostname,
@@ -335,7 +306,18 @@ def deploy(
         "Failed to protect control-plane static files.",
         dry_run=dry_run,
     )
-    _install_unit(hostname, service_unit(remote_root), SERVICE_NAME, dry_run=dry_run)
+    _install_unit(
+        hostname,
+        service_unit(remote_root, generated_root=settings.generated_root),
+        SERVICE_NAME,
+        dry_run=dry_run,
+    )
+    _ssh(
+        hostname,
+        management_command(remote_root, "migrate"),
+        "Control-plane migrate failed.",
+        dry_run=dry_run,
+    )
     _ssh(
         hostname,
         f"sudo systemctl daemon-reload && sudo systemctl enable {SERVICE_NAME} && "
@@ -350,50 +332,37 @@ def deploy(
         "Control-plane readiness check failed. Deployment metadata was not advanced.",
         dry_run=dry_run,
     )
-    if control.authoritative:
-        _install_unit(
-            hostname,
-            sync_service_unit(remote_root),
-            SYNC_SERVICE_NAME,
-            dry_run=dry_run,
-        )
-        _install_unit(
-            hostname,
-            sync_path_unit(remote_root),
-            SYNC_PATH_NAME,
-            dry_run=dry_run,
-        )
-        trigger = shlex.quote(
-            str(Path(remote_root) / "config/generated/node-sync.trigger")
-        )
-        _ssh(
-            hostname,
-            f"sudo install -o {SERVICE_USER} -g {SERVICE_USER} -m 0600 /dev/null {trigger} && "
-            f"sudo systemctl daemon-reload && sudo systemctl enable --now {SYNC_PATH_NAME}",
-            "Failed to enable the control-plane node sync watcher.",
-            dry_run=dry_run,
-        )
-        _ssh(
-            hostname,
-            management_command(remote_root, "sync-node", service_user=False),
-            "Failed to sync sing-box node config from PostgreSQL.",
-            dry_run=dry_run,
-        )
+    _install_unit(
+        hostname,
+        sync_service_unit(remote_root),
+        SYNC_SERVICE_NAME,
+        dry_run=dry_run,
+    )
+    _install_unit(
+        hostname,
+        sync_path_unit(remote_root, generated_root=settings.generated_root),
+        SYNC_PATH_NAME,
+        dry_run=dry_run,
+    )
+    trigger = shlex.quote(
+        str(Path(remote_root) / settings.generated_root / "node-sync.trigger")
+    )
+    _ssh(
+        hostname,
+        f"sudo install -o {SERVICE_USER} -g {SERVICE_USER} -m 0600 /dev/null {trigger} && "
+        f"sudo systemctl daemon-reload && sudo systemctl enable --now {SYNC_PATH_NAME}",
+        "Failed to enable the control-plane node sync watcher.",
+        dry_run=dry_run,
+    )
+    _ssh(
+        hostname,
+        management_command(remote_root, "sync-node", service_user=False),
+        "Failed to sync sing-box node config from PostgreSQL.",
+        dry_run=dry_run,
+    )
     _ssh(
         hostname,
         f"sudo sh -c {shlex.quote(nginx_route_script(remote_root, NGINX_SITE_PATH, control.port))}",
         "Failed to switch nginx portal routes. Check nginx on the server.",
-        dry_run=dry_run,
-    )
-    # Disable the retired service only after Django is healthy and Nginx switched.
-    _disable_legacy_portal(hostname, dry_run=dry_run)
-
-
-def _disable_legacy_portal(hostname: str, *, dry_run: bool) -> None:
-    _ssh(
-        hostname,
-        "if sudo systemctl cat sing-box-manager-web.service >/dev/null 2>&1; then "
-        "sudo systemctl disable --now sing-box-manager-web.service; fi",
-        "Failed to disable the retired web service.",
         dry_run=dry_run,
     )

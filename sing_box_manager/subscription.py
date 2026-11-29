@@ -1,4 +1,4 @@
-"""Stable subscription tokens, serialization, and legacy counter import."""
+"""Stable subscription tokens, serialization, and log redaction."""
 
 from __future__ import annotations
 
@@ -8,12 +8,8 @@ import hmac
 import json
 import logging
 import re
-import sqlite3
-from contextlib import closing
-from pathlib import Path
 
-from sing_box_manager.desktop_config import UserProtocols
-from sing_box_manager.settings import SUPPORTED_PROTOCOLS, RuntimeInventory
+from sing_box_manager.settings import SUPPORTED_PROTOCOLS
 
 ENVELOPE_VERSION = 1
 DEFAULT_ROUTE = "china-direct"
@@ -45,39 +41,6 @@ def minimum_sing_box_version(pinned: str) -> str:
     if parsed is None:
         raise ValueError(f"Unsupported sing-box version: {pinned}")
     return f"{parsed[0]}.{parsed[1]}.0"
-
-
-def read_legacy_reset_counters(path: Path) -> dict[str, int]:
-    """Read old SQLite counters for initial import. Never create or write the file."""
-    if not path.exists():
-        return {}
-    with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    ) as connection:
-        if not connection.execute(
-            "SELECT name FROM sqlite_master WHERE name = 'reset_counters'"
-        ).fetchone():
-            return {}
-        return dict(connection.execute("SELECT username, counter FROM reset_counters"))
-
-
-def user_protocols(inventory: RuntimeInventory, username: str) -> UserProtocols:
-    """Project a user's credentials during initial import and parity checks."""
-
-    def enabled(users):
-        return next(
-            (user for user in users if user.username == username and user.enabled),
-            None,
-        )
-
-    return UserProtocols(
-        trojan=enabled(inventory.trojan.users),
-        hysteria2=enabled(inventory.hysteria2.users),
-        naive=enabled(inventory.naive.users),
-        hysteria2_settings=inventory.hysteria2,
-        snell=enabled(inventory.snell.users),
-        snell_settings=inventory.snell,
-    )
 
 
 def encode_envelope(envelope: dict) -> tuple[bytes, str]:

@@ -12,30 +12,24 @@ import (
 	"github.com/xiaosq2000/sing-box-manager/internal/service"
 	"github.com/xiaosq2000/sing-box-manager/internal/shell"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
-	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
 
-func TestEnvRefusesUncertainCaptureBeforeConfigAccess(t *testing.T) {
-	for _, state := range []tun.CaptureState{
-		{Status: "active", Phase: "active"}, {Status: "dirty", Phase: "pending"},
-		{Status: "dirty", Phase: "dirty"}, {Status: "off", Phase: "active"}, {},
-	} {
-		for _, args := range [][]string{nil, {"on"}} {
-			var out, errOut bytes.Buffer
-			env := Env{OS: "linux", Stdout: &out, Stderr: &errOut,
-				TunCapture: func() tun.CaptureState { return state },
-				Layout: func() (paths.Layout, error) {
-					t.Error("refused exports accessed configuration")
-					return paths.Layout{}, errors.New("not allowed")
-				},
-			}
-			if runEnv(env, args) != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "unavailable") {
-				t.Fatalf("unsafe export guard: stdout=%q stderr=%q", out.String(), errOut.String())
-			}
-			out.Reset()
-			if runEnv(env, []string{"off"}) != 0 || !strings.HasPrefix(out.String(), "unset ") {
-				t.Fatal("explicit cleanup became unavailable")
-			}
+func TestEnvRefusesActiveTUNBeforeConfigAccess(t *testing.T) {
+	for _, args := range [][]string{nil, {"on"}} {
+		var out, errOut bytes.Buffer
+		env := Env{OS: "linux", Stdout: &out, Stderr: &errOut,
+			TunActive: func() bool { return true },
+			Layout: func() (paths.Layout, error) {
+				t.Error("refused exports accessed configuration")
+				return paths.Layout{}, errors.New("not allowed")
+			},
+		}
+		if runEnv(env, args) != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "unavailable") {
+			t.Fatalf("unsafe export guard: stdout=%q stderr=%q", out.String(), errOut.String())
+		}
+		out.Reset()
+		if runEnv(env, []string{"off"}) != 0 || !strings.HasPrefix(out.String(), "unset ") {
+			t.Fatal("explicit cleanup became unavailable")
 		}
 	}
 }
@@ -86,7 +80,7 @@ func TestMigrationWarnsBeforeStoppingMixedAndNeverPrintsValues(t *testing.T) {
 
 func TestStatusDiagnosesOnlyItsInheritedEnvironment(t *testing.T) {
 	h := newHarness(t)
-	h.env.TunCapture = func() tun.CaptureState { return tun.CaptureState{Status: "dirty", Phase: "pending"} }
+	h.env.TunActive = func() bool { return true }
 	h.env.Getenv = func(name string) string {
 		if name == "http_proxy" {
 			return "http://127.0.0.1:2080"
@@ -96,8 +90,8 @@ func TestStatusDiagnosesOnlyItsInheritedEnvironment(t *testing.T) {
 		}
 		return ""
 	}
-	if runStatus(h.env) != 1 || !strings.Contains(h.out.String(), "tun:      dirty") {
-		t.Fatal("environment warning changed dirty capture status")
+	if runStatus(h.env) != 1 || !strings.Contains(h.out.String(), "tun:      active") {
+		t.Fatalf("environment warning changed active TUN status: %q", h.out.String())
 	}
 	if !strings.Contains(h.errOut.String(), "http_proxy") || !strings.Contains(h.errOut.String(), "HTTPS_PROXY") || strings.Contains(h.errOut.String(), "synthetic-secret") {
 		t.Fatal("incorrect or unredacted environment warning")

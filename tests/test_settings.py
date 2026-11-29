@@ -3,77 +3,14 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from sing_box_manager.settings import (
     DEFAULT_TRAFFIC_STATS_DATABASE_PATH,
-    ClientRegionConfig,
-    DeploymentConfig,
     Settings,
-    TlsConfig,
     WebSettings,
+    split_listen_address,
 )
-
-
-def test_client_region_normalizes_and_accepts_iana_timezones() -> None:
-    region = ClientRegionConfig(
-        timezone=" Asia/Shanghai ",
-        language=" zh-cn ",
-    )
-
-    assert region.timezone == "Asia/Shanghai"
-    assert region.language == "zh-CN"
-
-
-def test_client_region_accepts_numeric_regions() -> None:
-    region = ClientRegionConfig(timezone="Etc/UTC", language="es-419")
-
-    assert region.language == "es-419"
-
-
-def test_deployment_client_region_is_optional() -> None:
-    deployment = DeploymentConfig(
-        host="vpn.example.com",
-        ip="203.0.113.10",
-        trojan_port=8443,
-        hysteria2_port=4443,
-        naive_port=9443,
-        tls=TlsConfig(
-            enabled=True,
-            key_path="/etc/ssl/private.key",
-            certificate_path="/etc/ssl/certificate.pem",
-        ),
-    )
-
-    assert deployment.client_region is None
-
-
-@pytest.mark.parametrize(
-    "timezone",
-    [
-        "",
-        "/etc/passwd",
-        "../etc/passwd",
-        "Asia/../UTC",
-        "Asia/./Shanghai",
-        "posix/UTC",
-        "right/UTC",
-        "localtime",
-        "Mars/Olympus",
-        "Asia\\Shanghai",
-    ],
-)
-def test_client_region_rejects_unsafe_or_unknown_timezones(timezone: str) -> None:
-    with pytest.raises(ValueError, match=r"client_region\.timezone"):
-        ClientRegionConfig(timezone=timezone, language="zh-CN")
-
-
-@pytest.mark.parametrize(
-    "language",
-    ["zh", "zh-Hans", "zh_CN", "en-USA", "../etc/passwd", ""],
-)
-def test_client_region_requires_a_bcp47_language_with_region(language: str) -> None:
-    with pytest.raises(ValueError, match=r"client_region\.language"):
-        ClientRegionConfig(timezone="Asia/Shanghai", language=language)
 
 
 def test_traffic_stats_database_defaults_outside_the_deploy_root() -> None:
@@ -102,9 +39,7 @@ def test_settings_from_dict_parses_traffic_stats_block() -> None:
                 "database_path": "data/monthly-traffic.sqlite3",
                 "timezone": "Asia/Shanghai",
                 "relay_multiplier": 2.1,
-                "trojan_api_listen": "127.0.0.1:29080",
-                "hysteria2_api_listen": "127.0.0.1:29081",
-                "naive_api_listen": "127.0.0.1:29082",
+                "api_listen": "127.0.0.1:29080",
             },
         }
     )
@@ -114,7 +49,16 @@ def test_settings_from_dict_parses_traffic_stats_block() -> None:
     assert settings.traffic_stats.timezone == "Asia/Shanghai"
     assert settings.traffic_stats.relay_multiplier == 2.1
     assert settings.traffic_stats.api_listen == "127.0.0.1:29080"
-    assert "trojan_api_listen" not in settings.traffic_stats.model_dump()
+
+
+def test_settings_from_dict_rejects_legacy_per_protocol_api_keys() -> None:
+    with pytest.raises(ValidationError, match="trojan_api_listen"):
+        Settings.from_dict(
+            {
+                "sing_box_version": "1.14.0",
+                "traffic_stats": {"trojan_api_listen": "127.0.0.1:29080"},
+            }
+        )
 
 
 def test_settings_from_dict_parses_connection_api_block() -> None:
@@ -123,9 +67,7 @@ def test_settings_from_dict_parses_connection_api_block() -> None:
             "sing_box_version": "1.14.0",
             "traffic_stats": {
                 "enabled": True,
-                "trojan_connection_api_listen": "127.0.0.1:29090",
-                "hysteria2_connection_api_listen": "127.0.0.1:29091",
-                "naive_connection_api_listen": "127.0.0.1:29092",
+                "connection_api_listen": "127.0.0.1:29090",
                 "connection_api_secret": "  s3cr3t  ",
                 "domain_top_n": 25,
                 "show_user_domains": True,
@@ -161,6 +103,33 @@ def test_connection_api_secret_defaults_to_empty() -> None:
     assert stats.connection_api_listen.startswith("127.0.0.1:")
 
 
+def test_traffic_stats_rejects_colliding_and_exposed_listeners() -> None:
+    with pytest.raises(ValidationError, match="listeners must differ"):
+        Settings.from_dict(
+            {
+                "sing_box_version": "1.14.0",
+                "traffic_stats": {
+                    "api_listen": "127.0.0.1:19080",
+                    "connection_api_listen": "127.0.0.1:19080",
+                },
+            }
+        )
+    with pytest.raises(ValidationError, match="must be on loopback"):
+        Settings.from_dict(
+            {
+                "sing_box_version": "1.14.0",
+                "traffic_stats": {"api_listen": "0.0.0.0:19080"},
+            }
+        )
+    with pytest.raises(ValidationError, match="required off loopback"):
+        Settings.from_dict(
+            {
+                "sing_box_version": "1.14.0",
+                "traffic_stats": {"connection_api_listen": "0.0.0.0:19090"},
+            }
+        )
+
+
 @pytest.mark.parametrize("value", [0, -1, True, "10", 2.5])
 def test_settings_from_dict_rejects_invalid_domain_top_n(value: object) -> None:
     with pytest.raises(ValueError, match="traffic_stats.domain_top_n"):
@@ -177,7 +146,7 @@ def test_settings_from_dict_rejects_invalid_connection_api_listen() -> None:
         Settings.from_dict(
             {
                 "sing_box_version": "1.14.0",
-                "traffic_stats": {"trojan_connection_api_listen": "127.0.0.1"},
+                "traffic_stats": {"connection_api_listen": "127.0.0.1"},
             }
         )
 
@@ -188,8 +157,6 @@ def test_split_listen_address_drops_the_ipv6_brackets() -> None:
     sing-box's `listen` field wants a bare address, so carrying them through
     would render a services block the binary rejects.
     """
-    from sing_box_manager.settings import split_listen_address
-
     assert split_listen_address("[::1]:19090") == ("::1", 19090)
     assert split_listen_address("127.0.0.1:19090") == ("127.0.0.1", 19090)
 
@@ -309,11 +276,6 @@ def test_require_config_path_rejects_missing_path() -> None:
         settings.require_config_path()
 
 
-def test_session_secret_is_unset_unless_configured() -> None:
-    assert WebSettings.from_dict({}).session_secret is None
-    assert WebSettings.from_dict({"session_secret": " kept "}).session_secret == "kept"
-
-
 def test_subscription_secret_is_unset_unless_configured() -> None:
     assert WebSettings.from_dict({}).subscription_secret is None
     web = WebSettings.from_dict({"subscription_secret": " kept "})
@@ -322,12 +284,23 @@ def test_subscription_secret_is_unset_unless_configured() -> None:
         WebSettings.from_dict({"subscription_secret": "  "})
 
 
-def test_subscription_counters_live_in_the_state_directory_by_default() -> None:
-    assert WebSettings.from_dict({}).subscription_database_path == Path(
-        "/var/lib/sing-box-manager/subscriptions.sqlite3"
-    )
-    web = WebSettings.from_dict({"subscription_database_path": "/tmp/subs.db"})
-    assert web.subscription_database_path == Path("/tmp/subs.db")
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"web": {"session_secret": "old"}},
+        {"web": {"port": 8000}},
+        {"web": {"host": "127.0.0.1"}},
+        {"web": {"subscription_database_path": "/tmp/subs.db"}},
+        {"control_plane": {"enabled": True}},
+        {"control_plane": {"authoritative": False}},
+        {"web_portal": {"users": []}},
+        {"trojan": {"users": []}},
+        {"naive": {"users": []}},
+    ],
+)
+def test_settings_rejects_removed_legacy_fields(payload: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Settings.from_dict({"sing_box_version": "1.14.3", **payload})
 
 
 def test_client_signing_key_is_a_top_level_setting() -> None:

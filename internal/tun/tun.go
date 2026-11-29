@@ -4,6 +4,7 @@
 package tun
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
@@ -30,44 +32,42 @@ const (
 	ServiceGroup = "sbc-tun"
 	// ActivePath exists while the TUN service owns packet capture.
 	ActivePath = "/run/sbc-tun/active"
-	// ProbePrefix names the disposable systemd-run units the capability
-	// probe creates.
-	ProbePrefix = "sbc-tun-probe"
 )
 
 // Paths names the root-owned files the service uses. Tests replace them with a
 // temporary tree.
 type Paths struct {
-	BinaryDir  string
-	Binary     string
-	ConfigDir  string
-	Config     string
-	Cache      string
-	RulesDir   string
-	StateDir   string
-	Owner      string
-	BinaryHash string
-	Unit       string
-	Active     string
+	BinaryDir string
+	Binary    string
+	ConfigDir string
+	Config    string
+	Cache     string
+	RulesDir  string
+	StateDir  string
+	Owner     string
+	Unit      string
+	Active    string
+	Lock      string
 }
 
-// DefaultPaths returns the paths from the Linux TUN design.
+// DefaultPaths returns the paths for the root-owned Linux TUN service.
 func DefaultPaths() Paths {
 	state := "/var/lib/sbc-tun"
 	config := "/etc/sbc/tun"
+	control := "/etc/sbc/tun-control"
 	binary := "/usr/local/lib/sbc-tun"
 	return Paths{
-		BinaryDir:  binary,
-		Binary:     filepath.Join(binary, "sing-box"),
-		ConfigDir:  config,
-		Config:     filepath.Join(config, "config.json"),
-		Cache:      filepath.Join(state, "cache.db"),
-		RulesDir:   filepath.Join(config, "rules"),
-		StateDir:   state,
-		Owner:      filepath.Join(state, "owner"),
-		BinaryHash: filepath.Join(state, "sing-box.sha256"),
-		Unit:       filepath.Join("/etc/systemd/system", ServiceName),
-		Active:     ActivePath,
+		BinaryDir: binary,
+		Binary:    filepath.Join(binary, "sing-box"),
+		ConfigDir: config,
+		Config:    filepath.Join(config, "config.json"),
+		Cache:     filepath.Join(state, "cache.db"),
+		RulesDir:  filepath.Join(config, "rules"),
+		StateDir:  state,
+		Owner:     filepath.Join(control, "owner"),
+		Unit:      filepath.Join("/etc/systemd/system", ServiceName),
+		Active:    ActivePath,
+		Lock:      filepath.Join(control, "lock"),
 	}
 }
 
@@ -97,8 +97,6 @@ func SystemHost() Host {
 }
 
 // Check refuses a host where root-owned TUN capture is unsafe or impossible.
-// It is deliberately non-destructive; the capability probe runs as root
-// before the service is published.
 func Check(host Host) error {
 	if host.GOOS != "linux" {
 		return i18n.New("Linux TUN is available only on native Linux")
@@ -137,7 +135,7 @@ func Check(host Host) error {
 	if !exists(host, "/dev/net/tun") {
 		return i18n.New("Linux TUN needs /dev/net/tun")
 	}
-	for _, name := range []string{"ip", "useradd", "userdel", "nft", "systemd-run", "systemctl"} {
+	for _, name := range []string{"ip", "useradd", "systemctl"} {
 		if _, err := host.LookPath(name); err != nil {
 			return i18n.Errorf("Linux TUN needs %s, which was not found", name)
 		}
@@ -164,8 +162,7 @@ func exists(host Host, name string) bool {
 	return err == nil
 }
 
-// sbinLookPath finds an administrative tool. A desktop user's PATH often
-// omits /usr/sbin, so a missing PATH entry must not look like a missing tool.
+// sbinLookPath finds an administrative tool even when /usr/sbin is not on PATH.
 func sbinLookPath(name string) (string, error) {
 	if path, err := exec.LookPath(name); err == nil {
 		return path, nil
@@ -180,26 +177,34 @@ func sbinLookPath(name string) (string, error) {
 	return "", exec.ErrNotFound
 }
 
-// Active blocks mixed mode for active, pending and unconfirmed TUN state.
-func Active() bool { return Status() != "off" }
+// Active reports whether the Linux TUN service is active.
+func Active() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if ActiveAt(DefaultPaths().Active) {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", ServiceName).Run() == nil
+}
 
-// ActiveAt reports whether a marker exists. Tests use a temporary path.
+// ActiveAt reports whether the marker path exists.
 func ActiveAt(path string) bool {
-	_, err := os.Stat(path)
+	_, err := os.Lstat(path)
 	return !os.IsNotExist(err)
 }
 
 // State is the owner's copy of the TUN API address. It is a credential and
 // must be mode 0600.
 type State struct {
-	APIPort     int    `json:"api_port"`
-	APISecret   string `json:"api_secret"`
-	Interface   string `json:"interface"`
-	Since       string `json:"since,omitempty"`
-	Transaction string `json:"transaction,omitempty"`
-	InboundTag  string `json:"inbound_tag,omitempty"`
-	IPv6Policy  string `json:"ipv6_policy,omitempty"`
-	// SourceHash identifies the applied config and local rule contents.
+	APIPort    int    `json:"api_port"`
+	APISecret  string `json:"api_secret"`
+	Interface  string `json:"interface"`
+	Since      string `json:"since,omitempty"`
+	InboundTag string `json:"inbound_tag,omitempty"`
+	IPv6Policy string `json:"ipv6_policy,omitempty"`
 	SourceHash string `json:"source_hash,omitempty"`
 }
 
@@ -208,13 +213,28 @@ func StatePath(layout paths.Layout) string {
 	return layout.TunState()
 }
 
-// WriteState writes the owner's TUN state with the credential-protected mode.
+// WriteState writes the owner's TUN state with mode 0600.
 func WriteState(layout paths.Layout, state State) error {
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeDurable(StatePath(layout), append(data, '\n'), 0o600)
+	return paths.WriteFile(StatePath(layout), append(data, '\n'), 0o600)
+}
+
+// StageState writes the owner's TUN state to a sibling staging file (mode 0600)
+// so callers verify disk writability before switching the root TUN service and
+// then commit atomically with os.Rename.
+func StageState(layout paths.Layout, state State) (string, error) {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	staged := StatePath(layout) + ".next"
+	if err := paths.WriteFile(staged, append(data, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return staged, nil
 }
 
 // ReadState reads the owner's TUN state.
@@ -261,16 +281,61 @@ func ReadOwner(path string) (Owner, error) {
 	return owner, nil
 }
 
-// WriteOwner writes the root owner manifest. The caller sets its ownership.
+// WriteOwner writes the root owner manifest atomically, refusing symlinks or
+// non-regular targets. The caller sets its ownership.
 func WriteOwner(path string, owner Owner) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return i18n.New("the TUN owner manifest is not a regular file")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	data, err := json.Marshal(owner)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o640)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o640); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
-// RandomSecret returns a new API secret.
+// CleanRetiredControl removes control files left by older transactional sbc
+// versions under the root TUN control directory.
+func CleanRetiredControl(p Paths) error {
+	if p.Lock == "" {
+		p = DefaultPaths()
+	}
+	dir := filepath.Dir(p.Lock)
+	for _, name := range []string{"transaction.json", "recover-sbc", "blocked"} {
+		if err := removeIfPresent(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RandomSecret returns a 16-byte hex secret.
 func RandomSecret() (string, error) {
 	data := make([]byte, 16)
 	if _, err := rand.Read(data); err != nil {

@@ -86,7 +86,7 @@ func patchSelection(root map[string]any, s Selection, cacheID string) error {
 	return nil
 }
 
-func checkSelection(config string, s Selection, transaction string) error {
+func checkSelection(config string, s Selection) error {
 	if s.empty() {
 		return nil
 	}
@@ -101,7 +101,8 @@ func checkSelection(config string, s Selection, transaction string) error {
 	experimental, _ := root["experimental"].(map[string]any)
 	clash, _ := experimental["clash_api"].(map[string]any)
 	cache, _ := experimental["cache_file"].(map[string]any)
-	if cache["enabled"] != true || cache["cache_id"] != "sbc-tun-"+transaction || routes.Canonical(fmt.Sprint(clash["default_mode"])) != routes.Canonical(s.Mode) {
+	cacheID, _ := cache["cache_id"].(string)
+	if cache["enabled"] != true || cacheID == "" || routes.Canonical(fmt.Sprint(clash["default_mode"])) != routes.Canonical(s.Mode) {
 		return i18n.New("the TUN candidate does not preserve the requested startup selection")
 	}
 	outbounds, _ := root["outbounds"].([]any)
@@ -111,7 +112,7 @@ func checkSelection(config string, s Selection, transaction string) error {
 			return i18n.New("the TUN candidate does not preserve the requested startup protocol")
 		}
 	}
-	return patchSelection(root, s, "sbc-tun-"+transaction)
+	return patchSelection(root, s, cacheID)
 }
 
 func verifySelection(paths Paths, s Selection) error {

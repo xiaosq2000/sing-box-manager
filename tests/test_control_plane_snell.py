@@ -5,14 +5,23 @@ import pytest
 from tests.test_control_plane_integration import python
 from tests.test_control_plane_reliability import (
     SETUP,
-    account_runtime,
-    postgres,
-    runtime_config,
 )
+from tests.test_control_plane_reliability import (
+    account_runtime as account_runtime_fixture,
+)
+from tests.test_control_plane_reliability import (
+    postgres as postgres_fixture,
+)
+from tests.test_control_plane_reliability import (
+    runtime_config as runtime_config_fixture,
+)
+
+postgres = postgres_fixture
+runtime_config = runtime_config_fixture
+account_runtime = account_runtime_fixture
 
 CONFIGURE = """
 from sing_box_manager.settings import Settings
-runtime.control_plane.authoritative = True
 data = runtime.model_dump()
 data.pop('default_protocol')
 data['deployment']['snell_port'] = 10443
@@ -39,19 +48,18 @@ call_command('makemigrations', 'control_plane', check=True, dry_run=True, verbos
 import contextlib, io
 inactive = Account.objects.create(username='inactive', enabled=False, subscription_counter=7)
 db_only = Account.objects.create(username='database_only')
-portal_off = Account.objects.create(username='portal_off', portal_enabled=False)
 existing = Account.objects.create(username='existing')
 Credential.objects.create(account=existing, protocol='snell', secret='synthetic-retained-key', enabled=False)
 accounts_before = list(Account.objects.values())
 credentials_before = list(Credential.objects.values())
 with patch.object(account_services, 'request_node_sync') as trigger:
     preview = account_services.backfill_snell_credentials(runtime, dry_run=True)
-    assert preview == {'accounts': 5, 'existing': 1, 'missing': 4}, preview
+    assert preview == {'accounts': 4, 'existing': 1, 'missing': 3}, preview
     assert list(Account.objects.values()) == accounts_before
     assert list(Credential.objects.values()) == credentials_before
     trigger.assert_not_called()
     result = account_services.backfill_snell_credentials(runtime)
-    assert result == {'accounts': 5, 'existing': 1, 'created': 4}, result
+    assert result == {'accounts': 4, 'existing': 1, 'created': 3}, result
     trigger.assert_called_once_with(runtime)
     trigger.reset_mock()
     keys = list(Credential.objects.values())
@@ -61,13 +69,13 @@ with patch.object(account_services, 'request_node_sync') as trigger:
 assert list(Account.objects.values()) == accounts_before
 assert all(Credential.objects.filter(**row).exists() for row in credentials_before)
 assert not Credential.objects.get(account=existing, protocol='snell').enabled
-assert len(set(Credential.objects.filter(protocol='snell').values_list('secret', flat=True))) == 5
-projected = projections.build_inventory_from_db(runtime)
-active = {user.username for user in projected.snell.users if user.enabled}
-assert active == {'alice', 'database_only', 'portal_off'}, active
+assert len(set(Credential.objects.filter(protocol='snell').values_list('secret', flat=True))) == 4
+projected = projections.build_server_roster_from_db(runtime)
+active = {user.username for user in projected.snell if user.enabled}
+assert active == {'alice', 'database_only'}, active
 assert projections.account_protocols(inactive, runtime).snell is None
 assert projections.account_protocols(existing, runtime).snell is None
-assert projections.account_protocols(portal_off, runtime).snell is not None
+assert projections.account_protocols(db_only, runtime).snell is not None
 # Duplicate keys cannot be stored, even through a direct ORM write.
 try:
     with transaction.atomic():
@@ -86,7 +94,7 @@ assert 'alice' not in output.getvalue()
     )
 
 
-def test_snell_subscriptions_respect_protocol_account_and_portal_switches(
+def test_snell_subscriptions_respect_protocol_and_account_switches(
     account_runtime,
 ):
     _, env = account_runtime
@@ -99,7 +107,7 @@ with patch.object(account_services, 'request_node_sync'):
     account_services.backfill_snell_credentials(runtime)
 credential = Credential.objects.get(account=account, protocol='snell')
 original = list(account.credentials.values())
-token = subscription_token(runtime.web.subscription_secret, account.username, 0)
+token = subscription_token(runtime.web.subscription_secret, account.username, account.subscription_counter)
 for os_name in ('linux', 'darwin', 'windows'):
     response = client.get(f'/sub/{token}?format=sbc&os={os_name}&sing-box=1.14.3')
     assert response.status_code == 200, response.content
@@ -182,7 +190,7 @@ from sing_box_manager.control_plane.runner import ControlPlaneError
 new = Account.objects.create(username='new_user')
 assert account_services.ensure_default_credentials(new) == ['trojan', 'hysteria2', 'naive', 'snell']
 assert projections.account_protocols(new, runtime).snell is None
-assert projections.build_inventory_from_db(runtime).snell.users == []
+assert projections.build_server_roster_from_db(runtime).snell == ()
 assert 'snell' not in roster()
 try:
     account_services.backfill_snell_credentials(runtime)

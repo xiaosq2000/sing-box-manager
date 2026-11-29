@@ -16,15 +16,13 @@ import (
 	"time"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/api"
-	"github.com/xiaosq2000/sing-box-manager/internal/browserlanguage"
 	"github.com/xiaosq2000/sing-box-manager/internal/desktop"
+	"github.com/xiaosq2000/sing-box-manager/internal/diagnostic"
 	"github.com/xiaosq2000/sing-box-manager/internal/docker"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
-	"github.com/xiaosq2000/sing-box-manager/internal/probe"
-	"github.com/xiaosq2000/sing-box-manager/internal/region"
 	"github.com/xiaosq2000/sing-box-manager/internal/routes"
 	"github.com/xiaosq2000/sing-box-manager/internal/service"
 	"github.com/xiaosq2000/sing-box-manager/internal/shell"
@@ -41,15 +39,13 @@ type Env struct {
 	Windows *winsettings.Environment
 	Version string
 	// OS is the platform sbc runs on, as runtime.GOOS names it.
-	OS             string
-	Stdin          io.Reader
-	Stdout         io.Writer
-	Stderr         io.Writer
-	Layout         func() (paths.Layout, error)
-	CheckVacant    func(paths.Layout) error
-	startup        *startupGuard
-	outputState    *humanOutput
-	startupTimeout time.Duration
+	OS          string
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Layout      func() (paths.Layout, error)
+	CheckVacant func(paths.Layout) error
+	outputState *humanOutput
 	// Exec replaces the process with another program. On Windows it runs the
 	// program as a child instead, writing its output to the writer and its
 	// process id to pidFile.
@@ -64,29 +60,18 @@ type Env struct {
 	Home func() (string, error)
 	// Desktop returns the proxy settings of the desktop this session runs in.
 	Desktop func() (desktop.Desktop, error)
-	// Privacy manages browser settings without a desktop session.
-	Privacy func() (desktop.BrowserPrivacy, error)
-	// BrowserGeolocation manages the independent Chrome location policy.
-	BrowserGeolocation func(paths.Layout) (*desktop.ChromeGeolocation, error)
-	// BrowserLanguage manages Chrome profiles independently of system locales.
-	BrowserLanguage func(paths.Layout) (*browserlanguage.Manager, error)
-	// Region manages the user-scoped time zone and language choice.
-	Region func(layout paths.Layout) *region.Manager
-	// SystemRegion names the fixed system locations for system-scope region
-	// settings. Tests replace it with a temporary tree.
-	SystemRegion func() region.SystemPaths
 	// Docker returns the Docker daemon's proxy drop-in.
 	Docker func() (*docker.Daemon, error)
 	// Context and DiagnosticRoots let isolated fixtures supply cancellation and trust.
 	Context         context.Context
 	DiagnosticRoots *x509.CertPool
 	// Sites are the exit-IP and explicit download endpoints.
-	Sites probe.Sites
+	Sites diagnostic.Sites
 	// TunHost reads the Linux TUN environment checks.
 	TunHost func() tun.Host
-	// TunCapture reads public root transaction metadata. Tests replace it.
-	TunCapture func() tun.CaptureState
-	// TunPaths names public capture metadata for shell integration.
+	// TunActive reports whether Linux TUN capture is active. Tests replace it.
+	TunActive func() bool
+	// TunPaths names the active marker path for shell integration.
 	TunPaths func() tun.Paths
 	// Getenv supplies the current command's inherited environment, not other processes.
 	Getenv func(string) string
@@ -124,15 +109,10 @@ func DefaultEnv(version string, stdin io.Reader, stdout, stderr io.Writer) Env {
 		Desktop: func() (desktop.Desktop, error) {
 			return desktop.New(runtime.GOOS, os.Getenv, desktop.Exec)
 		},
-		Privacy: func() (desktop.BrowserPrivacy, error) { return desktop.NewBrowserPrivacy(runtime.GOOS, desktop.Exec) },
-		Region: func(layout paths.Layout) *region.Manager {
-			return region.New(layout, os.Getenv)
-		},
-		SystemRegion: region.DefaultSystemPaths,
 		Docker: func() (*docker.Daemon, error) {
 			return docker.New(runtime.GOOS, docker.Exec)
 		},
-		Sites:    probe.DefaultSites,
+		Sites:    diagnostic.DefaultSites,
 		TunHost:  tun.SystemHost,
 		TunPaths: tun.DefaultPaths,
 		Getenv:   os.Getenv,
@@ -200,7 +180,6 @@ func runInstall(env Env, options installOptions) int {
 		return fail(env, err)
 	}
 	fmt.Fprintf(env.Stdout, i18n.T("Installed sing-box %s. The proxy listens on 127.0.0.1:%d.\n"), result.SingBox, result.ListenPort)
-	storeInstallRegion(env, layout, result.Envelope)
 	if result.Auth {
 		fmt.Fprintln(env.Stdout, i18n.T("The proxy asks for a password, so other accounts here cannot use it. Shells get it from sbc, and 'sbc env' prints it for scripts."))
 	}
@@ -347,15 +326,10 @@ func runStatusPanel(env Env) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	capture := tunCapture(env)
-	if !captureOff(capture) {
+	if tunActive(env) {
 		warnProxyEnvironment(env, layout)
-		if !activeTunGeneration(capture) {
-			printStatusLine(env, i18n.T("tun:      dirty. Capture state is unconfirmed. Run 'sbc tun off'")+"\n")
-			return 1
-		}
 		printStatusLine(env, fmt.Sprintf(i18n.T("tun:      active (%s)\n"), tun.InterfaceName))
-		client, stateErr := activeTunAPI(layout, capture)
+		client, stateErr := activeTunAPI(layout)
 		if stateErr != nil {
 			return fail(env, stateErr)
 		}
@@ -409,7 +383,6 @@ func runStatusPanel(env Env) int {
 			printStatusLine(env, fmt.Sprintf(i18n.T("docker:   %s\n"), state))
 		}
 	}
-	printRegionSummary(env, layout)
 	if usage, at, ok := install.ReadUsage(layout); ok {
 		printStatusLine(env, fmt.Sprintf(i18n.T("traffic:  %s up, %s down this billing cycle, as of %s\n"),
 			formatBytes(usage.Upload), formatBytes(usage.Download), at.Format("2006-01-02 15:04")))
@@ -419,7 +392,6 @@ func runStatusPanel(env Env) int {
 	} else {
 		fmt.Fprintln(env.Stderr, err)
 	}
-	discardStaleUpgradeHint(layout, env.Version)
 	if hint, err := os.ReadFile(layout.UpgradeHint()); err == nil {
 		printStatusLine(env, fmt.Sprintf(i18n.T("upgrade:  %s is available; run 'sbc upgrade'\n"), tui.SafeText(strings.TrimSpace(string(hint)))))
 	}
@@ -527,10 +499,6 @@ func runSwitch(env Env, args []string, what string) int {
 }
 
 func runRefresh(env Env) int {
-	return refresh(env, false)
-}
-
-func refresh(env Env, dropRegionWhenMissing bool) int {
 	layout, err := env.Layout()
 	if err != nil {
 		return fail(env, err)
@@ -553,7 +521,6 @@ func refresh(env Env, dropRegionWhenMissing bool) int {
 	} else {
 		fmt.Fprintln(env.Stdout, i18n.T("The config is up to date."))
 	}
-	refreshRegion(env, layout, result.Envelope, dropRegionWhenMissing)
 	// The hint is a courtesy, so a failed check does not fail the refresh.
 	if available, _, err := installer.CheckUpgrade(link, installedSBCVersion(layout, env.Version)); err == nil {
 		if available.Any() {
@@ -581,14 +548,8 @@ func runUninstall(env Env, yes bool) int {
 			return fail(env, i18n.New("the Docker daemon uses the proxy; run 'sbc docker off' first, which restarts Docker"))
 		}
 	}
-	regionManager := regionFor(env, layout)
-	systemRegion := env.OS == "linux" && region.SystemStateExists(systemRegionPaths(env))
 	if !yes {
-		message := i18n.T("Stop sing-box and remove sbc, its config and its subscription link? [y/N] ")
-		if systemRegion {
-			message = i18n.T("Stop sing-box, restore the system time zone and language, and remove sbc, its config and its subscription link? [y/N] ")
-		}
-		fmt.Fprint(env.Stderr, message)
+		fmt.Fprint(env.Stderr, i18n.T("Stop sing-box and remove sbc, its config and its subscription link? [y/N] "))
 		answer, _ := bufio.NewReader(env.Stdin).ReadString('\n')
 		answer = strings.TrimPrefix(strings.TrimSpace(answer), "\ufeff")
 		if strings.ToLower(strings.TrimSpace(answer)) != "y" {
@@ -610,56 +571,6 @@ func runUninstall(env Env, yes bool) int {
 			return fail(env, err)
 		}
 		disableDesktop = err == nil && state == desktop.On
-	}
-	if env.OS == "linux" {
-		language, err := browserLanguageFor(env, layout)
-		if err != nil {
-			return fail(env, err)
-		}
-		languageResult, err := language.Disable()
-		reportPreservedLanguages(env, languageResult)
-		if err != nil {
-			return fail(env, i18n.Errorf("Chrome language cleanup failed. sbc is still installed. Exit Chrome and retry 'sbc privacy browser language off' or uninstall: %w", err))
-		}
-		privacy, err := env.Privacy()
-		if err != nil {
-			return fail(env, err)
-		}
-		if err := privacy.CleanupWebRTC(); err != nil {
-			return fail(env, i18n.Errorf("Chrome WebRTC cleanup failed; sbc is still installed. Retry 'sbc privacy browser webrtc off' or uninstall: %w", err))
-		}
-		if err := reportRemainingWebRTC(env, privacy); err != nil {
-			return fail(env, err)
-		}
-		geolocation, err := browserGeolocationFor(env, layout)
-		if err != nil {
-			return fail(env, err)
-		}
-		if err := geolocation.Cleanup(); err != nil {
-			return fail(env, i18n.Errorf("Chrome geolocation cleanup failed. sbc is still installed. Retry 'sbc privacy browser geolocation off' or uninstall: %w", err))
-		}
-		if code := reportRemainingGeolocation(env, geolocation); code != 0 {
-			return code
-		}
-		if systemRegion {
-			if env.Sudo == nil {
-				return fail(env, i18n.New("sudo is not available in this environment"))
-			}
-			self, err := env.Self()
-			if err != nil {
-				return fail(env, err)
-			}
-			if err := env.Sudo(self, []string{"_region-system-off"}); err != nil {
-				return fail(env, i18n.Errorf("system region cleanup failed; sbc is still installed. Retry 'sbc privacy region off --system' or uninstall: %w", err))
-			}
-		}
-		result, err := regionManager.Remove()
-		if err != nil {
-			return fail(env, i18n.Errorf("region cleanup failed; sbc is still installed. Retry 'sbc privacy region off' or uninstall: %w", err))
-		}
-		if result.ManagerWarning != nil {
-			fmt.Fprintf(env.Stderr, "sbc: %v\n", result.ManagerWarning)
-		}
 	}
 	if disableDesktop {
 		if err := desk.Off(); err != nil {
@@ -688,11 +599,6 @@ func runUninstall(env Env, yes bool) int {
 			}
 		}
 	}
-	if env.startup != nil {
-		if err := env.startup.waitEngine(false); err != nil {
-			return fail(env, err)
-		}
-	}
 	dirs := []string{layout.Config}
 	if layout.Data != layout.Config {
 		dirs = append(dirs, layout.Data)
@@ -704,7 +610,7 @@ func runUninstall(env Env, yes bool) int {
 			if self, selfErr := env.Self(); env.OS != "windows" || selfErr != nil || !within(self, dir) {
 				return fail(env, err)
 			}
-			if err := deleteWhenExited(dir); err != nil {
+			if err := deleteWhenExited(dir, layout.Config+".operation.lock"); err != nil {
 				return fail(env, err)
 			}
 		}
@@ -727,14 +633,14 @@ func runSingBox(env Env) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	engine, err := prepareStartup(env, layout)
-	if err != nil {
-		return fail(env, err)
-	}
-	defer engine.Close()
 	if err := env.CheckVacant(layout); err != nil {
 		return fail(env, err)
 	}
+	releaseEngine, err := maintenance.HoldEngineLock(layout)
+	if err != nil {
+		return fail(env, err)
+	}
+	defer releaseEngine()
 	binary := layout.SingBox()
 	args := []string{binary, "run", "-D", layout.Data, "-c", layout.ConfigFile()}
 	output := env.Stdout
@@ -757,9 +663,6 @@ func runSingBox(env Env) int {
 			defer log.Close()
 			output = log
 		}
-	}
-	if err := engine.KeepAcrossExec(); err != nil {
-		return fail(env, err)
 	}
 	if err := env.Exec(binary, args, output, layout.PIDFile()); err != nil {
 		return fail(env, i18n.Errorf("start sing-box: %w; run 'sbc install' first", err))

@@ -1,23 +1,18 @@
-"""Helpers for resolving user-facing release artifacts."""
+"""Helpers for resolving release and deployment metadata."""
 
 from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast
 
 from sing_box_manager.release.digest_cache import is_sha256_hex
-from sing_box_manager.release.platforms import PLATFORMS
 from sing_box_manager.settings import Settings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-PLATFORM_PACKAGE_EXTENSIONS = {
-    platform.name: platform.package_ext for platform in PLATFORMS
-}
 RELEASE_INFO_FILENAME = "release-info.json"
 DEPLOYMENT_INFO_FILENAME = "deployment-info.json"
 
@@ -32,9 +27,6 @@ class ReleaseInfo:
     date: str
     upstream_version: str
     deployment_host: str | None = None
-    # The content hash the release directory is named after. The commit sha
-    # beside it is provenance only -- what built this -- and no longer decides
-    # what may be deployed.
     release_id: str | None = None
     client_build_id: str | None = None
 
@@ -248,95 +240,3 @@ def _git_stdout(command: list[str], *, project_root: Path) -> str:
         cwd=project_root,
     )
     return completed.stdout.strip()
-
-
-def is_user_archive(filename: str, username: str) -> bool:
-    """Return whether a filename is a valid top-level user archive name."""
-    if any(token in filename for token in ("..", "/", "\\")):
-        return False
-
-    if filename.endswith("-server.tar.gz"):
-        return False
-
-    return any(
-        filename.endswith(f"-{username}-{platform_name}{package_ext}")
-        for platform_name, package_ext in PLATFORM_PACKAGE_EXTENSIONS.items()
-    )
-
-
-def resolve_user_archive_owner(
-    filename: str,
-    usernames: Iterable[str],
-) -> str | None:
-    """Resolve the owning username for an archive using the known username set."""
-    matches: list[str] = [
-        username for username in usernames if is_user_archive(filename, username)
-    ]
-    if not matches:
-        return None
-
-    longest_match = matches[0]
-    for match in matches[1:]:
-        if len(match) > len(longest_match):
-            longest_match = match
-
-    return longest_match
-
-
-def list_user_archives(
-    release_dir: Path,
-    username: str,
-    known_usernames: Iterable[str] | None = None,
-) -> list[Path]:
-    """List direct child archives belonging to a user."""
-    return sorted(
-        [
-            path
-            for path in release_dir.iterdir()
-            if path.is_file()
-            and (
-                resolve_user_archive_owner(path.name, known_usernames) == username
-                if known_usernames is not None
-                else is_user_archive(path.name, username)
-            )
-        ]
-    )
-
-
-def resolve_user_archive(
-    release_dir: Path,
-    username: str,
-    filename: str,
-    known_usernames: Iterable[str] | None = None,
-) -> Path | None:
-    """Resolve a specific user archive if it is safe and exists."""
-    if known_usernames is not None:
-        if resolve_user_archive_owner(filename, known_usernames) != username:
-            return None
-    elif not is_user_archive(filename, username):
-        return None
-
-    candidate = release_dir / filename
-    if not candidate.is_file():
-        return None
-
-    return candidate
-
-
-def resolve_user_archive_for_platform(
-    release_dir: Path,
-    username: str,
-    platform: str,
-    known_usernames: Iterable[str] | None = None,
-) -> Path | None:
-    """Resolve a specific user archive by exact platform name."""
-    package_ext = PLATFORM_PACKAGE_EXTENSIONS.get(platform)
-    if package_ext is None:
-        return None
-
-    expected_suffix = f"-{platform}{package_ext}"
-    for path in list_user_archives(release_dir, username, known_usernames):
-        if path.name.endswith(expected_suffix):
-            return path
-
-    return None

@@ -1,7 +1,6 @@
 # Maps each document to the source paths that may require a review.
-# Keep the mappings aligned with the context table in AGENTS.md.
-# Run `pixi run docstale check`, and stamp each document you review; agent
-# hooks report documents that go stale during a session.
+# Keep mappings narrow and aligned with the context table in AGENTS.md.
+# Run `pixi run docstale check`, then `pixi run docstale stamp <document>`.
 
 [sets]
 cli = [
@@ -10,413 +9,82 @@ cli = [
   "pixi.toml",
   "pyproject.toml",
 ]
-counter-export = [
-  "node-agent/internal/accounting/store.go",
-  "node-agent/internal/accounting/export_state.go",
-  "node-agent/internal/accounting/export_state_test.go",
-  "node-agent/internal/exporter/",
-  "tests/node_counter_export/",
-  "tests/test_node_counter_export.py",
-  "tests/test_control_plane_integration.py",
-  "sing_box_manager/control_plane/traffic_ingest.py",
-  "sing_box_manager/control_plane/traffic_contract.py",
-  "sing_box_manager/control_plane/models.py",
-  "sing_box_manager/control_plane/migrations/",
-  "sing_box_manager/control_plane/database.py",
-  "sing_box_manager/control_plane/django_settings.py",
-  "sing_box_manager/control_plane/runner.py",
-  "sing_box_manager/cli.py",
-  "sing_box_manager/__main__.py",
-  ".github/workflows/node-agent.yml",
-  "tests/test_ci_workflows.py",
-]
-harness = [
-  "docstale.toml",
-  ".claude/agents/",
-  ".claude/settings.json",
-  ".codex/hooks.json",
-  ".github/workflows/",
-  ".pi/",
-  "scripts/dev/",
-  ".gitleaks.toml",
-  ".prettierignore",
-  ".gitignore",
-  "config/.gitignore",
-  "tests/test_public_repository.py",
-  "tests/test_ci_workflows.py",
-  "tests/test_shell_compat.py",
-  "tests/test_powershell_compat.py",
-  "tests/test_sing_box_114.py",
-  "tests/test_tun_vm.py",
-  "tests/test_tun_lifecycle.py",
-]
-node-traffic = [
-  "sing_box_manager/control_plane/traffic_contract.py",
-  "node-agent/internal/traffic/",
-  "tests/test_node_traffic_contract.py",
-  "tests/fixtures/node-traffic-v1.json",
-  ".github/workflows/node-agent.yml",
-]
-sbc = [
-  "go.mod",
-  "go.sum",
-  "cmd/sbc/",
-  "internal/cli/",
-  "internal/shell/",
-  "internal/i18n/",
-  "internal/install/",
-  "internal/paths/",
-  "internal/maintenance/",
-  "internal/routes/",
-  "internal/api/",
-  "internal/probe/",
-  "internal/diagnostic/",
-  "internal/singbox/",
-  "internal/region/",
-  "internal/tun/",
-  "internal/service/",
-  "internal/browserlanguage/",
-  "internal/browserprivacy/",
-  "internal/desktop/",
-  "internal/tui/",
-]
-traffic = ["sing_box_manager/traffic_*.py", "sing_box_manager/connection_*.py"]
-traffic-ingest = [
-  "sing_box_manager/control_plane/models.py",
-  "sing_box_manager/control_plane/migrations/0007_traffic_snapshot.py",
-  "sing_box_manager/control_plane/traffic_ingest.py",
-  "tests/test_control_plane_node_registry.py",
-  "tests/test_control_plane_traffic_ingest.py",
-]
-unix-installer = [
-  "sing_box_manager/web/client/install.sh",
-  "tests/test_install_sh.py",
-  "tests/fixtures/legacy-unix/",
-]
-
 control-plane = [
   "sing_box_manager/control_plane/",
   "sing_box_manager/web/",
   "sing_box_manager/subscription.py",
-  "sing_box_manager/cli.py",
   "sing_box_manager/settings.py",
+]
+deploy = [
   "sing_box_manager/deploy.py",
   "sing_box_manager/provision.py",
   "sing_box_manager/remote_config.py",
-  "pixi.toml",
-  "scripts/dev/test-control-plane-native.py",
-  "tests/test_control_plane*.py",
-  "tests/test_routes.py",
-  "tests/test_mobile_import.py",
-  "tests/test_auth.py",
-  "tests/test_vps_info.py",
-]
-
-[documents]
-"docs/README_MOBILE.md" = [
-  "@control-plane",
-  "sing_box_manager/desktop_config.py",
-  "tests/test_mobile_config.py",
-  "sing_box_manager/release/profiles.py",
-  "sing_box_manager/release/renderers.py",
-]
-"docs/SNELL.md" = [
-  "@control-plane",
-  "@traffic",
-  "@sbc",
-  "config/inventory/example.yaml",
-  "sing_box_manager/desktop_config.py",
-  "sing_box_manager/release/",
-  "scripts/server-install.sh",
-  "tests/snell_fixtures.py",
-  "tests/test_default_protocol.py",
-  "tests/test_snell*.py",
-  "tests/test_server_egress.py",
-  "tests/test_m3_runtime.py",
-  "internal/e2e/snell_test.go",
-  "internal/e2e/e2e_test.go",
-]
-
-"docs/CONTROL_PLANE.md" = [
-  "@control-plane",
-  "@traffic-ingest",
-  "@counter-export",
-  ".github/workflows/ci.yml",
-  "scripts/server-install.sh",
-  "tests/test_server_install.py",
-  "tests/test_deploy.py",
-  "tests/test_remote_config.py",
-  "sing_box_manager/traffic_stats.py",
-]
-
-"README.md" = [
-  "@cli",
-  "@control-plane",
-  "@sbc",
-  "sing_box_manager/settings.py",
-  "sing_box_manager/release/",
-]
-
-"AGENTS.md" = [
-  "@cli",
-  "@harness",
-  "@sbc",
-  "@control-plane",
-  "@node-traffic",
-  "@traffic-ingest",
-  "@counter-export",
-]
-
-"CONTRIBUTING.md" = ["@cli", "@harness", "@sbc", ".pre-commit-config.yaml"]
-
-"SECURITY.md" = ["@harness", ".sops.example.yaml"]
-
-"docs/DEVELOPMENT.md" = [
-  "node-agent/",
-  "@node-traffic",
-  "@traffic-ingest",
-  "@counter-export",
-  "tests/node_g0/",
-  "tests/test_node_g0*.py",
-  "tests/test_node_g2_counter_parity.py",
-  "tests/fixtures/node-g2-counter-parity.json",
-  "tests/test_node_accounting_calendar.py",
-  "tests/fixtures/node-accounting-calendar.json",
-  "@cli",
-  "@control-plane",
-  "@harness",
-  "@traffic",
-  "tests/test_traffic_*.py",
-  "tests/test_connection*.py",
-  "tests/test_desktop_config.py",
-  "tests/test_mobile_config.py",
-  "tests/test_route_rename.py",
-  "tests/test_m3_profiles.py",
-  "tests/test_m3_runtime.py",
-  "tests/snell_fixtures.py",
-  "tests/test_default_protocol.py",
-  "tests/test_snell*.py",
-  "tests/test_server_egress.py",
-  "tests/test_server_install.py",
-  "tests/test_inventory.py",
-  "tests/test_release*.py",
-  "tests/test_client_downloads.py",
-  "@unix-installer",
-  "tests/fetch_sing_box.py",
-  "@sbc",
-  "cmd/",
-  "internal/",
-]
-
-"docs/SECRET_HANDLING.md" = [
-  "@control-plane",
-  "@traffic-ingest",
-  "@counter-export",
-  "internal/shell/",
-  "internal/cli/proxy_environment*.go",
-  "internal/cli/shellcmds.go",
-  "internal/tun/",
-  "internal/cli/tun.go",
-  "internal/cli/tun_maintenance.go",
-  "internal/cli/runtime_api.go",
-  "internal/install/",
-  "internal/probe/",
-  "internal/cli/checks.go",
-  "internal/cli/diagnostic*.go",
-  "internal/tui/",
-  "internal/diagnostic/",
-  "internal/api/",
-  "sing_box_manager/models.py",
-  "sing_box_manager/settings.py",
-  "config/inventory/",
-  "sing_box_manager/release/profiles.py",
-  "sing_box_manager/release/renderers.py",
-  "sing_box_manager/desktop_config.py",
-  ".sops.example.yaml",
-  "config/.gitignore",
-]
-
-"docs/RELEASE_AND_PORTAL.md" = [
-  "internal/browserlanguage/",
-  "internal/cli/browser_language.go",
-  "@traffic",
-  "@control-plane",
-  "sing_box_manager/release/",
-  "sing_box_manager/desktop_config.py",
-  "sing_box_manager/subscription.py",
-  "sing_box_manager/web/",
-  "sing_box_manager/kiwivm.py",
-  "sing_box_manager/proto/",
-]
-
-"docs/*_DEPLOYMENT.md" = [
-  "@control-plane",
-  "sing_box_manager/deploy.py",
   "sing_box_manager/ssh.py",
-  "sing_box_manager/provision.py",
-  "sing_box_manager/remote_config.py",
-  "sing_box_manager/runtime_env.py",
   "scripts/server-install.sh",
   "scripts/server-uninstall.sh",
-  "scripts/*.service",
-  "docs/examples/",
+  "scripts/sing-box.service",
 ]
-
-"docs/CLIENT_DIAGNOSTICS.md" = [
-  "@sbc",
-  "internal/e2e/e2e_test.go",
-  "sing_box_manager/web/client/install.ps1",
-  "scripts/dev/test-install-ps1.ps1",
-  "sing_box_manager/desktop_config.py",
-  "scripts/dev/test-tun-vm.sh",
-  "scripts/dev/tun-vm/",
-  "tests/test_tun_vm.py",
-  "tests/test_tun_lifecycle.py",
-  "tests/test_desktop_config.py",
+harness = [
+  "docstale.toml",
+  ".github/workflows/",
+  "scripts/dev/",
+  ".gitleaks.toml",
+  ".pre-commit-config.yaml",
+  ".gitignore",
+  "config/.gitignore",
 ]
-
-"docs/TUI_REFACTOR_PLAN.md" = ["@sbc", "docs/DEVELOPMENT.md"]
-
-"docs/README_SBC.md" = [
-  "@sbc",
-  "@unix-installer",
-  "scripts/dev/tun-vm/",
-  "tests/test_tun_lifecycle.py",
-  "internal/install/",
-  "internal/paths/",
-  "internal/service/",
-  "sing_box_manager/desktop_config.py",
-  "sing_box_manager/release/platforms.py",
-  "sing_box_manager/release/renderers.py",
-]
-
-"docs/TUN_ENV_MIGRATION.md" = [
-  "internal/shell/",
-  "internal/cli/shellcmds.go",
-  "internal/cli/proxy_environment*.go",
-  "internal/cli/tun.go",
-  "internal/cli/cli.go",
-  "internal/cli/runtime_api.go",
-  "internal/cli/commands_test.go",
-  "internal/cli/tun_test.go",
-  "internal/cli/runtime_api_test.go",
-  "internal/install/install.go",
-  "internal/tun/verify.go",
-  "internal/i18n/",
-  "scripts/dev/tun-vm/",
-  "tests/test_tun_lifecycle.py",
-]
-
-"docs/README_WIN.md" = [
+sbc = [
+  "go.mod",
+  "cmd/sbc/",
   "internal/cli/",
-  "internal/tui/",
   "internal/diagnostic/",
-  "internal/probe/",
-  "internal/api/",
-  "internal/maintenance/",
   "internal/install/",
-  "internal/routes/",
-  "internal/desktop/",
+  "internal/maintenance/",
+  "internal/service/",
+  "internal/shell/",
+  "internal/tui/",
+  "internal/tun/",
+  "sing_box_manager/web/client/install.sh",
+]
+traffic = ["sing_box_manager/traffic_*.py", "sing_box_manager/connection_*.py"]
+
+[documents]
+"AGENTS.md" = ["@cli", "@harness", "internal/tui/"]
+"CONTRIBUTING.md" = ["@harness", "tests/test_public_repository.py"]
+"README.md" = ["@cli", "sing_box_manager/settings.py"]
+"SECURITY.md" = [
+  ".gitleaks.toml",
+  ".sops.example.yaml",
+  "scripts/dev/check-public-tree.py",
+  "scripts/dev/check-secrets.sh",
+]
+"docs/DEVELOPMENT.md" = ["@cli", "@harness", "internal/tui/", "internal/i18n/"]
+"docs/OPERATIONS.md" = [
+  "@control-plane",
+  "@deploy",
+  "@traffic",
+  "config/inventory/example.yaml",
+  "sing_box_manager/release/",
+]
+"docs/README_MOBILE.md" = [
+  "sing_box_manager/desktop_config.py",
+  "sing_box_manager/release/profiles.py",
+  "sing_box_manager/release/renderers.py",
+  "sing_box_manager/subscription.py",
+]
+"docs/README_SBC.md" = ["@sbc", "sing_box_manager/desktop_config.py"]
+"docs/README_WIN.md" = [
   "internal/winsettings/",
   "internal/powershell/",
-  "internal/paths/",
-  "internal/service/",
+  "internal/service/tasks.go",
   "sing_box_manager/web/client/install.ps1",
 ]
-
-"docs/NODE_ACCEPTANCE.md" = [
-  "node-agent/",
-  "@node-traffic",
-  "@traffic-ingest",
-  "@counter-export",
-  "scripts/dev/node-g0/",
-  "scripts/dev/tun-vm/select-accel.py",
-  "tests/node_g0/",
-  "tests/test_node_g0*.py",
-  "tests/test_node_g2_counter_parity.py",
-  "tests/fixtures/node-g2-counter-parity.json",
-  "tests/test_node_accounting_calendar.py",
-  "tests/fixtures/node-accounting-calendar.json",
-  "sing_box_manager/control_plane/migrations/",
-  "sing_box_manager/control_plane/models.py",
-  "tests/test_control_plane_node_registry.py",
-  ".github/workflows/node-agent.yml",
-  ".github/workflows/ci.yml",
-  "pixi.toml",
-  "pixi.lock",
-]
-
-"docs/NODE_TRAFFIC_PROTOCOL.md" = [
-  "@node-traffic",
-  "@traffic-ingest",
-  "@counter-export",
-]
-
-"docs/MULTI_NODE_SPEC.md" = [
-  "node-agent/",
-  "@node-traffic",
-  "@traffic-ingest",
-  "@counter-export",
-  "scripts/dev/node-g0/",
-  "tests/node_g0/",
-  "tests/test_node_g0*.py",
-  "tests/test_node_g2_counter_parity.py",
-  "tests/fixtures/node-g2-counter-parity.json",
-  "tests/test_node_accounting_calendar.py",
-  "tests/fixtures/node-accounting-calendar.json",
-  "@cli",
-  "@control-plane",
-  "sing_box_manager/proto/",
-  "tests/test_proto_stubs.py",
-  "tests/test_provision.py",
-  "tests/test_ssh.py",
-  "tests/test_m3_runtime.py",
-  "tests/test_server_egress.py",
-  "@traffic",
-  "@sbc",
-  "@unix-installer",
-  "sing_box_manager/ssh.py",
-  "sing_box_manager/release/",
-  "sing_box_manager/desktop_config.py",
-  "scripts/server-install.sh",
-  "scripts/sing-box.service",
-  "scripts/dev/test-control-plane-native.py",
-  "scripts/dev/test-tun-vm.sh",
-  "tests/test_control_plane*.py",
-  "tests/test_traffic_*.py",
-  "tests/test_connection*.py",
-  "tests/test_desktop_config.py",
-  "tests/test_mobile_config.py",
-  "tests/test_server_install.py",
-  "tests/test_deploy.py",
-  "internal/e2e/",
-]
-
-"docs/REFACTOR_SPEC.md" = [
-  "@unix-installer",
-  ".github/workflows/sbc.yml",
-  "scripts/dev/test-tun-vm.sh",
-  "scripts/dev/tun-vm/",
-  "tests/test_tun_vm.py",
-  "tests/test_tun_lifecycle.py",
-  "@control-plane",
-  "scripts/lib/ui.sh",
-  "sing_box_manager/release/",
+"docs/SECRET_HANDLING.md" = [
+  "config/inventory/example.yaml",
+  ".sops.example.yaml",
+  ".gitleaks.toml",
+  "internal/trust/",
   "sing_box_manager/settings.py",
-  "sing_box_manager/desktop_config.py",
-  "sing_box_manager/deploy.py",
-  "sing_box_manager/provision.py",
-  "scripts/server-install.sh",
-  "scripts/sing-box.service",
-  "cmd/",
-  "internal/",
-]
-
-"docs/WEBRTC.md" = [
-  "internal/browserlanguage/",
-  "internal/browserprivacy/",
-  "internal/desktop/",
-  "internal/cli/",
-  "internal/paths/",
-  "internal/e2e/",
+  "scripts/dev/check-public-tree.py",
+  "scripts/dev/check-secrets.sh",
 ]

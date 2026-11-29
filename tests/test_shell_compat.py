@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,15 @@ def test_translated_scripts_define_the_hook(relative_path: str):
     )
 
 
-def test_ui_library_defines_a_default_hook():
-    text = (ROOT / "scripts/lib/ui.sh").read_text(encoding="utf-8")
-    assert "_translate_zh() {" in text
+def test_ui_library_falls_back_when_no_translation_hook_is_defined():
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{ROOT / "scripts/lib/ui.sh"}" && SBC_LANG=zh _t "plain text"',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == "plain text\n"

@@ -15,10 +15,13 @@ from sing_box_manager.desktop_config import (
 )
 from sing_box_manager.release.platforms import ROUTE_STRATEGIES
 from sing_box_manager.release.profiles import build_server_config
-from sing_box_manager.subscription import user_protocols
 from tests.snell_fixtures import with_snell
 from tests.test_desktop_config import _api, _enable_api, _proxy_through
-from tests.test_m3_profiles import profile_inventory
+from tests.test_m3_profiles import (
+    profile_inventory,
+    profile_roster,
+    roster_user_protocols,
+)
 from tests.test_m3_runtime import _destination
 from tests.test_sing_box_114 import (
     _connect,
@@ -32,12 +35,18 @@ from tests.test_sing_box_114 import (
 from tests.test_sing_box_114 import binary as binary
 
 
+def _snell_protocols(inventory, username):
+    return roster_user_protocols(
+        inventory, profile_roster(include_snell=True), username
+    )
+
+
 @contextmanager
 def snell_node(binary, tmp_path, *, client_routing=False, udp_origin=False):
     inventory = with_snell(profile_inventory())
     inventory.deployment.ip = "127.0.0.1"
     inventory.deployment.snell_port = _port()
-    server = build_server_config(inventory)
+    server = build_server_config(inventory, profile_roster(include_snell=True))
     server["inbounds"] = [
         dict(i, listen="127.0.0.1") for i in server["inbounds"] if i["type"] == "snell"
     ]
@@ -55,7 +64,7 @@ def snell_node(binary, tmp_path, *, client_routing=False, udp_origin=False):
 @pytest.mark.parametrize("user", ["alice", "bob"])
 def test_each_user_authenticates_with_its_own_key(tmp_path, binary, user):
     with snell_node(binary, tmp_path) as (inventory, origin):
-        protocols = user_protocols(inventory, user)
+        protocols = _snell_protocols(inventory, user)
         outbound = snell_outbound(
             inventory.deployment, protocols.snell, protocols.snell_settings
         )
@@ -78,7 +87,7 @@ def test_each_user_authenticates_with_its_own_key(tmp_path, binary, user):
 )
 def test_shared_psk_does_not_bypass_user_authentication(tmp_path, binary, invalid):
     with snell_node(binary, tmp_path) as (inventory, origin):
-        protocols = user_protocols(inventory, "alice")
+        protocols = _snell_protocols(inventory, "alice")
         outbound = snell_outbound(
             inventory.deployment, protocols.snell, protocols.snell_settings
         )
@@ -120,7 +129,7 @@ def test_five_modes_with_real_snell_and_no_direct_fallback(
         deployment = inventory.deployment.model_copy(
             update={"direct_domain_suffixes": ["portal.fixture.invalid"]}
         )
-        protocols = user_protocols(inventory, "alice")
+        protocols = _snell_protocols(inventory, "alice")
         if mobile:
             config = build_mobile_config(
                 deployment, protocols, default_protocol="snell"
@@ -170,7 +179,7 @@ def test_real_snell_selector_switch_and_restart_persistence(tmp_path, binary):
     ):
         config = build_desktop_config(
             inventory.deployment,
-            user_protocols(inventory, "alice"),
+            _snell_protocols(inventory, "alice"),
             os_name="linux",
             default_protocol="trojan",
             default_route="global",
@@ -210,7 +219,7 @@ def test_new_snell_default_preserves_cached_protocol_and_route(
     tmp_path, binary, mobile, selected
 ):
     inventory = with_snell(profile_inventory())
-    protocols = user_protocols(inventory, "alice")
+    protocols = _snell_protocols(inventory, "alice")
     if mobile:
         config = build_mobile_config(
             inventory.deployment, protocols, default_protocol="trojan"
@@ -272,7 +281,7 @@ def test_snell_udp_over_tcp_with_each_user(tmp_path, binary, username):
         ),
         _server(_UDPEcho, udp=True) as echo,
     ):
-        protocols = user_protocols(inventory, username)
+        protocols = _snell_protocols(inventory, username)
         outbound = snell_outbound(
             inventory.deployment, protocols.snell, protocols.snell_settings
         )

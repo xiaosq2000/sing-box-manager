@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 
 import httpx
@@ -129,27 +128,6 @@ def test_failures_never_carry_the_api_key(
     logged = _logged_failure(caplog, lambda: kiwivm.fetch_service_info("v", SECRET_KEY))
 
     assert "KiwiVmError" in logged
-    assert SECRET_KEY not in logged
-
-
-def test_async_failures_never_carry_the_api_key(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    original = httpx.AsyncClient
-
-    def factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(lambda _: httpx.Response(403))
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", factory)
-
-    logged = _logged_failure(
-        caplog,
-        lambda: asyncio.run(kiwivm.fetch_service_info_async("v", SECRET_KEY)),
-    )
-
-    assert "HTTP 403" in logged
     assert SECRET_KEY not in logged
 
 

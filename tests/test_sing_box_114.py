@@ -23,17 +23,20 @@ from pathlib import Path
 
 import pytest
 
-from sing_box_manager.desktop_config import UserProtocols, build_mobile_config
-from sing_box_manager.release import renderers
+from sing_box_manager.desktop_config import (
+    UserProtocols,
+    build_desktop_config,
+    build_mobile_config,
+)
+from sing_box_manager.release.profiles import ServerRoster, build_server_config
 from sing_box_manager.settings import (
     DeploymentConfig,
     Hysteria2Inventory,
     Hysteria2User,
-    NaiveInventory,
     NaiveUser,
+    RuntimeInventory,
     TlsConfig,
     TrafficStatsSettings,
-    TrojanInventory,
     TrojanUser,
 )
 from tests.fetch_sing_box import TEST_BINARY, pinned_version
@@ -110,19 +113,32 @@ def deployment(tmp_path_factory: pytest.TempPathFactory) -> DeploymentConfig:
     )
 
 
-def render_client(protocol: str, profile: str, deployment: DeploymentConfig) -> dict:
-    from sing_box_manager.release.platforms import MIXED_PROFILE
-    from sing_box_manager.release.profiles import build_client_profile
-
-    protocols = UserProtocols(
+def _fixture_protocols() -> UserProtocols:
+    return UserProtocols(
         trojan=TrojanUser(username="alice", password="fixture"),
         hysteria2=Hysteria2User(username="alice", password="fixture"),
         naive=NaiveUser(username="alice", password="fixture"),
-        hysteria2_settings=Hysteria2Inventory(obfs_password="fixture-obfs", users=[]),
+        hysteria2_settings=Hysteria2Inventory(obfs_password="fixture-obfs"),
     )
-    if profile:
+
+
+def render_client(
+    protocol: str,
+    profile: str,
+    deployment: DeploymentConfig,
+    *,
+    os_name: str = "linux",
+) -> dict:
+    protocols = _fixture_protocols()
+    if profile == "-tun":
         return build_mobile_config(deployment, protocols, default_protocol=protocol)
-    return build_client_profile(deployment, protocols, protocol, MIXED_PROFILE)
+    return build_desktop_config(
+        deployment,
+        protocols,
+        os_name=os_name,
+        default_protocol=protocol,
+        default_route=profile or "china-direct",
+    )
 
 
 @pytest.mark.parametrize("protocol", ["trojan", "hysteria2", "naive"])
@@ -140,13 +156,7 @@ def test_rendered_clients_accept_v114(
     profile: str,
     os_name: str,
 ) -> None:
-    config = render_client(
-        protocol, profile if profile.startswith("-") else "", deployment
-    )
-    if not profile.startswith("-"):
-        config = renderers.apply_desktop_route_strategy(
-            config, profile, os_name=os_name
-        )
+    config = render_client(protocol, profile, deployment, os_name=os_name)
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     result = subprocess.run(
@@ -591,18 +601,25 @@ def test_cold_start_uses_bundled_rules_when_updates_fail(
     deployment = deployment.model_copy(
         update={"direct_domain_suffixes": ["portal.fixture.invalid"]}
     )
-    config = renderers.apply_desktop_route_strategy(
-        render_client("trojan", "", deployment), strategy, os_name="linux"
+    config = build_desktop_config(
+        deployment,
+        _fixture_protocols(),
+        os_name="linux",
+        default_protocol="trojan",
+        default_route=strategy,
     )
     with routing_fixtures() as fixtures:
-        config["outbounds"][0] = {
-            "type": "socks",
-            "tag": "proxy",
-            "server": "127.0.0.1",
-            "server_port": fixtures.proxy.server_address[1]
-            if proxy_available
-            else _port(),
-        }
+        proxy_port = fixtures.proxy.server_address[1] if proxy_available else _port()
+        for outbound in config["outbounds"]:
+            if outbound["tag"] in {"trojan", "hysteria2", "naive"}:
+                tag = outbound["tag"]
+                outbound.clear()
+                outbound.update(
+                    type="socks",
+                    tag=tag,
+                    server="127.0.0.1",
+                    server_port=proxy_port,
+                )
         use_routing_fixtures(config, tmp_path, binary, fixtures)
         assert not list(tmp_path.glob("*.db"))
         with _running(binary, tmp_path, config):
@@ -633,8 +650,12 @@ def test_dns_cache_survives_restart_and_respects_expiry(
     binary: Path,
     deployment: DeploymentConfig,
 ) -> None:
-    base = renderers.apply_desktop_route_strategy(
-        render_client("trojan", "", deployment), "global", os_name="linux"
+    base = build_desktop_config(
+        deployment,
+        _fixture_protocols(),
+        os_name="linux",
+        default_protocol="trojan",
+        default_route="global",
     )
     with _server(_DNSHandler, udp=True) as upstream:
         upstream.answer = "192.0.2.10"
@@ -694,9 +715,6 @@ def test_single_server_config_accepts_v114(
     stats_enabled: bool,
     naive_roster: str,
 ) -> None:
-    from sing_box_manager.release.profiles import build_server_config
-    from sing_box_manager.settings import RuntimeInventory, WebPortalInventory
-
     server_binary = os.environ.get("SBM_TEST_SING_BOX_SERVER")
     if stats_enabled and not server_binary:
         if os.environ.get("SBM_REQUIRE_SING_BOX"):
@@ -707,29 +725,26 @@ def test_single_server_config_accepts_v114(
     selected_binary = server_binary if stats_enabled else str(binary)
     inventory = RuntimeInventory(
         deployment=deployment,
-        web_portal=WebPortalInventory(users=[]),
-        trojan=TrojanInventory(
-            users=[TrojanUser(username="alice", password="fixture")]
-        ),
-        hysteria2=Hysteria2Inventory(
-            obfs_password="fixture-obfs",
-            users=[Hysteria2User(username="alice", password="fixture")]
-            if naive_roster == "enabled"
-            else [],
-        ),
-        naive=NaiveInventory(
-            users=[]
-            if naive_roster == "empty"
-            else [
-                NaiveUser(
-                    username="alice",
-                    password="fixture",
-                    enabled=naive_roster == "enabled",
-                )
-            ]
+        hysteria2=Hysteria2Inventory(obfs_password="fixture-obfs"),
+    )
+    roster = ServerRoster(
+        trojan=(TrojanUser(username="alice", password="fixture"),),
+        hysteria2=(Hysteria2User(username="alice", password="fixture"),)
+        if naive_roster == "enabled"
+        else (),
+        naive=()
+        if naive_roster == "empty"
+        else (
+            NaiveUser(
+                username="alice",
+                password="fixture",
+                enabled=naive_roster == "enabled",
+            ),
         ),
     )
-    config = build_server_config(inventory, TrafficStatsSettings(enabled=stats_enabled))
+    config = build_server_config(
+        inventory, roster, TrafficStatsSettings(enabled=stats_enabled)
+    )
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     result = subprocess.run(

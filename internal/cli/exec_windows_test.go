@@ -12,9 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
-	"github.com/xiaosq2000/sing-box-manager/internal/paths"
 )
 
 func TestWindowsEngineJobHelper(t *testing.T) {
@@ -25,12 +22,6 @@ func TestWindowsEngineJobHelper(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 	case "wrapper":
-		layout := paths.Layout{Config: os.Getenv("SBC_JOB_CONFIG")}
-		engine, err := maintenance.LockEngine(layout)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer engine.Close()
 		os.Setenv("SBC_JOB_HELPER", "engine")
 		if err := execProcess(os.Args[0], []string{os.Args[0], "-test.run=^TestWindowsEngineJobHelper$"}, os.Stdout, os.Getenv("SBC_JOB_PID")); err != nil {
 			t.Fatal(err)
@@ -40,10 +31,9 @@ func TestWindowsEngineJobHelper(t *testing.T) {
 
 func TestWindowsEngineJobStopsChildWhenWrapperDies(t *testing.T) {
 	root := t.TempDir()
-	layout := paths.Layout{Config: filepath.Join(root, "config")}
 	pidFile := filepath.Join(root, "child.pid")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestWindowsEngineJobHelper$")
-	cmd.Env = append(os.Environ(), "SBC_JOB_HELPER=wrapper", "SBC_JOB_CONFIG="+layout.Config, "SBC_JOB_PID="+pidFile)
+	cmd.Env = append(os.Environ(), "SBC_JOB_HELPER=wrapper", "SBC_JOB_PID="+pidFile)
 	output, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -69,9 +59,6 @@ func TestWindowsEngineJobStopsChildWhenWrapperDies(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { child.Kill(); child.Release() })
-	if busy, err := maintenance.EngineBusy(layout); err != nil || !busy {
-		t.Fatalf("wrapper lost engine lease: %t %v", busy, err)
-	}
 	cmd.Process.Kill()
 	cmd.Wait()
 	exited := make(chan error, 1)
@@ -83,8 +70,5 @@ func TestWindowsEngineJobStopsChildWhenWrapperDies(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("wrapper left an orphan engine")
-	}
-	if busy, err := maintenance.EngineBusy(layout); err != nil || busy {
-		t.Fatalf("exit retained engine lease: %t %v", busy, err)
 	}
 }

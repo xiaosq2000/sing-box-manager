@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,7 +14,6 @@ import (
 	"testing"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/maintenance"
-	"github.com/xiaosq2000/sing-box-manager/internal/paths"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
@@ -22,7 +22,7 @@ type runtimeFixture struct {
 	h            *harness
 	api          *fakeAPI
 	server       *httptest.Server
-	capture      tun.CaptureState
+	active       bool
 	state        tun.State
 	mixed        atomic.Int32
 	lock         sync.Mutex
@@ -33,8 +33,9 @@ type runtimeFixture struct {
 func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	t.Helper()
 	f := &runtimeFixture{
-		h: newHarness(t), api: &fakeAPI{mode: "gfw", protocol: "naive"},
-		capture: tun.CaptureState{Status: "active", Phase: "active", Transaction: strings.Repeat("a", 32)},
+		h:      newHarness(t),
+		api:    &fakeAPI{mode: "gfw", protocol: "naive"},
+		active: true,
 	}
 	mixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mixed.Add(1)
@@ -66,7 +67,7 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	if err := tun.WriteState(f.h.layout, f.state); err != nil {
 		t.Fatal(err)
 	}
-	f.h.env.TunCapture = func() tun.CaptureState { return f.capture }
+	f.h.env.TunActive = func() bool { return f.active }
 	return f
 }
 
@@ -163,32 +164,6 @@ func TestTUNSelectionNeedsNoMixedConfiguration(t *testing.T) {
 	}
 }
 
-func TestTUNSelectionRefusesUncommittedAndUnknownCapture(t *testing.T) {
-	for _, capture := range []tun.CaptureState{
-		{Status: "dirty", Phase: "pending"}, {Status: "dirty", Phase: "dirty"},
-		{Status: "active", Phase: "pending", Transaction: strings.Repeat("a", 32)},
-		{Status: "active", Phase: "active"}, {Status: "unknown"},
-		{Status: "off", Phase: "pending"}, {Status: "off", Phase: "active"}, {Status: "off", Phase: "dirty"},
-	} {
-		t.Run(capture.Status+"-"+capture.Phase, func(t *testing.T) {
-			f := newRuntimeFixture(t)
-			f.capture = capture
-			for _, command := range [][]string{{"route"}, {"route", "global"}, {"protocol"}, {"protocol", "trojan"}, {"status"}} {
-				if code := Run(f.h.env, command); code != 1 {
-					t.Fatalf("unsafe state accepted: %v", command)
-				}
-			}
-			if strings.Contains(f.h.out.String(), "tun:      active") {
-				t.Fatal("status reported an unsafe generation as active")
-			}
-			if len(f.requests()) != 0 {
-				t.Fatal("unsafe capture called the API")
-			}
-			f.untouched(t)
-		})
-	}
-}
-
 func TestTUNSelectionNeverFallsBackForBadOwnerStateOrAPI(t *testing.T) {
 	for _, broken := range []string{"missing", "malformed", "zero-port", "negative-port", "large-port", "empty-secret", "wrong-interface", "wrong-secret", "stopped-api"} {
 		t.Run(broken, func(t *testing.T) {
@@ -226,7 +201,6 @@ func TestTUNSelectionNeverFallsBackForBadOwnerStateOrAPI(t *testing.T) {
 			if !f.selected("gfw", "naive") {
 				t.Fatal("failed command changed selection")
 			}
-			// The empty credential is invalid, not a printable secret.
 			if f.state.APISecret == "" {
 				f.state.APISecret = "tun-runtime-fixture-secret"
 			}
@@ -253,7 +227,7 @@ func TestTUNMutationFailureDoesNotFallBackOrRestart(t *testing.T) {
 
 func TestOffCaptureIgnoresStaleTUNState(t *testing.T) {
 	f := newRuntimeFixture(t)
-	f.capture = tun.CaptureState{Status: "off", Phase: "off"}
+	f.active = false
 	if code := Run(f.h.env, []string{"route"}); code != 0 || !strings.Contains(f.h.out.String(), "china-direct (current)") {
 		t.Fatalf("off did not preserve the mixed path: %s%s", f.h.out, f.h.errOut)
 	}
@@ -264,7 +238,6 @@ func TestOffCaptureIgnoresStaleTUNState(t *testing.T) {
 
 func TestOfflineRouteListDoesNotQueryEitherRuntime(t *testing.T) {
 	f := newRuntimeFixture(t)
-	f.capture = tun.CaptureState{Status: "dirty", Phase: "pending"}
 	config := []byte(`{"experimental":{"clash_api":{"default_mode":"china-direct"}}}`)
 	if err := os.WriteFile(f.h.layout.ConfigFile(), config, 0o600); err != nil {
 		t.Fatal(err)
@@ -299,38 +272,54 @@ func TestTUNMutationsKeepTheOperationLock(t *testing.T) {
 	f.untouched(t)
 }
 
-func TestTUNUnsafeDiagnosticsRefuseBeforeAnyNetworkOrConfigAccess(t *testing.T) {
-	for _, capture := range []tun.CaptureState{
-		{Status: "dirty", Phase: "pending"}, {Status: "dirty", Phase: "dirty"},
-		{Status: "off", Phase: "pending"}, {Status: "off", Phase: "active"}, {Status: "unknown"},
-	} {
-		for _, command := range [][]string{{"ip"}, {"ip", "--dual-stack"}, {"speed", "download"}, {"check", "https://fixture.test/"}} {
-			t.Run(capture.Status+"-"+capture.Phase+"-"+strings.Join(command, "-"), func(t *testing.T) {
-				f := newRuntimeFixture(t)
-				f.capture = capture
-				f.h.env.Layout = func() (paths.Layout, error) {
-					t.Fatal("unsafe diagnostic inspected config")
-					return paths.Layout{}, nil
-				}
-				if code := Run(f.h.env, command); code != 1 || !strings.Contains(f.h.errOut.String(), "TUN state is unsafe") {
-					t.Fatalf("code %d: %s", code, f.h.errOut)
-				}
-				if len(f.requests()) != 0 {
-					t.Fatal("refused diagnostic called the TUN API")
-				}
-				f.untouched(t)
-			})
-		}
+func TestTUNBadOwnerStateRefusesDiagnostics(t *testing.T) {
+	for _, command := range [][]string{{"ip"}, {"ip", "--dual-stack"}, {"speed", "download"}, {"check", "https://fixture.test/"}} {
+		t.Run(strings.Join(command, "-"), func(t *testing.T) {
+			f := newRuntimeFixture(t)
+			os.Remove(f.h.layout.TunState())
+			if code := Run(f.h.env, command); code != 1 || !strings.Contains(f.h.errOut.String(), "TUN state is unsafe") {
+				t.Fatalf("code %d: %s", code, f.h.errOut)
+			}
+			if len(f.requests()) != 0 {
+				t.Fatal("refused diagnostic called the TUN API")
+			}
+			f.untouched(t)
+		})
 	}
 }
 
-func TestTUNDiagnosticsRequireGenerationBoundOwnerState(t *testing.T) {
+func TestTUNDropMidDiagnosticInvalidatesContext(t *testing.T) {
 	f := newRuntimeFixture(t)
-	if code := Run(f.h.env, []string{"ip"}); code != 1 || !strings.Contains(f.h.errOut.String(), "generation-bound") {
-		t.Fatalf("code %d: %s", code, f.h.errOut)
+	var active atomic.Bool
+	active.Store(true)
+	f.h.env.TunActive = active.Load
+	var detailsHits atomic.Int32
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		active.Store(false)
+		w.Write([]byte("203.0.113.7\n"))
+	}))
+	defer site.Close()
+	details := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		detailsHits.Add(1)
+		w.Write([]byte(`{"success":true,"ip":"203.0.113.7"}`))
+	}))
+	defer details.Close()
+	f.h.env.Sites.IPify4 = site.URL
+	f.h.env.Sites.IdentMe4 = site.URL
+	f.h.env.Sites.IPDetails = details.URL
+
+	code := Run(f.h.env, []string{"ip", "--json"})
+	if code != 1 {
+		t.Fatalf("expected exit 1 when TUN drops mid-diagnostic, got %d: %s", code, f.h.out.String())
 	}
-	if len(f.requests()) != 0 {
-		t.Fatal("invalid generation called the API")
+	if detailsHits.Load() != 0 {
+		t.Fatalf("expected IP details dial to be blocked after TUN drop, got %d hits", detailsHits.Load())
 	}
-	f.untouched(t)
+	var report diagnosticReport
+	if err := json.Unmarshal(f.h.out.Bytes(), &report); err != nil {
+		t.Fatalf("invalid json: %v (%s)", err, f.h.out.String())
+	}
+	if report.ContextValid || report.Issue != "unsafe-runtime" {
+		t.Fatalf("report = %+v, want context_valid=false issue=unsafe-runtime", report)
+	}
 }
