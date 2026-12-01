@@ -340,6 +340,7 @@ func runStatusPanel(env Env) int {
 			return 1
 		}
 		printStatusLine(env, fmt.Sprintf(i18n.T("route:    %s\nprotocol: %s\n"), tui.SafeText(route), tui.SafeText(protocol)))
+		printTunBrutalStatus(env, layout)
 		printStatusLine(env, i18n.T("capture:  TUN; run 'sbc tun off' to stop it")+"\n")
 		if _, err := os.Stat(layout.TunUpdateHint()); err == nil {
 			printStatusLine(env, i18n.T("update:   TUN updates are available; run 'sbc refresh' or 'sbc upgrade'")+"\n")
@@ -402,6 +403,7 @@ func runStatusPanel(env Env) int {
 	}
 	protocol, _, _ := client.Selected(api.ProxySelector)
 	printStatusLine(env, fmt.Sprintf(i18n.T("route:    %s\nprotocol: %s\n"), tui.SafeText(mode), tui.SafeText(protocol)))
+	printMixedBrutalStatus(env, layout)
 	return 0
 }
 

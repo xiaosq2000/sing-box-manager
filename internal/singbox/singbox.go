@@ -4,16 +4,231 @@ package singbox
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
+	"github.com/xiaosq2000/sing-box-manager/internal/paths"
 )
 
 // MixedInboundTag names the local proxy inbound in the portal's config.
 const MixedInboundTag = "mixed"
+
+// MaxBandwidthMbps caps local Hysteria2 Brutal bandwidth overrides.
+const MaxBandwidthMbps = 10000
+
+// Hysteria2Bandwidth describes Hysteria2 Brutal bandwidth limits (Mbps).
+// Local overrides require both directions; subscription configs may set either
+// direction independently.
+type Hysteria2Bandwidth struct {
+	UpMbps   int `json:"up_mbps,omitempty"`
+	DownMbps int `json:"down_mbps,omitempty"`
+}
+
+// Active reports whether both upload and download limits are set.
+func (b Hysteria2Bandwidth) Active() bool {
+	return b.UpMbps > 0 && b.DownMbps > 0
+}
+
+// Any reports whether at least one bandwidth direction is set.
+func (b Hysteria2Bandwidth) Any() bool {
+	return b.UpMbps > 0 || b.DownMbps > 0
+}
+
+// Validate checks that upload and download limits are positive integers within
+// MaxBandwidthMbps.
+func (b Hysteria2Bandwidth) Validate() error {
+	if b.UpMbps < 1 || b.UpMbps > MaxBandwidthMbps || b.DownMbps < 1 || b.DownMbps > MaxBandwidthMbps {
+		return i18n.Errorf("bandwidth limits must be integers between 1 and %d Mbps", MaxBandwidthMbps)
+	}
+	return nil
+}
+
+// Hysteria2Override persists a machine-local Brutal bandwidth override together
+// with the subscription's original bandwidth values so clearing the override
+// restores subscription settings immediately.
+type Hysteria2Override struct {
+	UpMbps               int `json:"up_mbps"`
+	DownMbps             int `json:"down_mbps"`
+	SubscriptionUpMbps   int `json:"subscription_up_mbps,omitempty"`
+	SubscriptionDownMbps int `json:"subscription_down_mbps,omitempty"`
+}
+
+// Bandwidth returns the local override bandwidth limits.
+func (o Hysteria2Override) Bandwidth() Hysteria2Bandwidth {
+	return Hysteria2Bandwidth{UpMbps: o.UpMbps, DownMbps: o.DownMbps}
+}
+
+// Subscription returns the subscription's saved baseline bandwidth limits.
+func (o Hysteria2Override) Subscription() Hysteria2Bandwidth {
+	return Hysteria2Bandwidth{UpMbps: o.SubscriptionUpMbps, DownMbps: o.SubscriptionDownMbps}
+}
+
+// Validate checks override bounds and ensures saved subscription baselines are
+// non-negative without imposing the local CLI cap on portal values.
+func (o Hysteria2Override) Validate() error {
+	if err := o.Bandwidth().Validate(); err != nil {
+		return err
+	}
+	if o.SubscriptionUpMbps < 0 || o.SubscriptionDownMbps < 0 {
+		return i18n.Errorf("bandwidth limits must be integers between 1 and %d Mbps", MaxBandwidthMbps)
+	}
+	return nil
+}
+
+// LoadHysteria2Override reads a saved local Brutal override. A missing file
+// returns active=false without an error.
+func LoadHysteria2Override(path string) (Hysteria2Override, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Hysteria2Override{}, false, nil
+		}
+		return Hysteria2Override{}, false, err
+	}
+	var override Hysteria2Override
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&override); err != nil {
+		return Hysteria2Override{}, false, i18n.Errorf("invalid hysteria2 bandwidth setting: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return Hysteria2Override{}, false, i18n.New("invalid hysteria2 bandwidth setting: trailing data")
+	}
+	if err := override.Validate(); err != nil {
+		return Hysteria2Override{}, false, err
+	}
+	return override, true, nil
+}
+
+// SaveHysteria2Override validates and writes a local Brutal override atomically
+// with mode 0600.
+func SaveHysteria2Override(path string, override Hysteria2Override) error {
+	if err := override.Validate(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(override, "", "  ")
+	if err != nil {
+		return err
+	}
+	return paths.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+// LoadHysteria2Bandwidth reads only the local override bandwidth values.
+func LoadHysteria2Bandwidth(path string) (Hysteria2Bandwidth, bool, error) {
+	override, ok, err := LoadHysteria2Override(path)
+	if err != nil || !ok {
+		return Hysteria2Bandwidth{}, ok, err
+	}
+	return override.Bandwidth(), true, nil
+}
+
+// SaveHysteria2Bandwidth saves a local override with an empty subscription baseline.
+func SaveHysteria2Bandwidth(path string, bw Hysteria2Bandwidth) error {
+	return SaveHysteria2Override(path, Hysteria2Override{UpMbps: bw.UpMbps, DownMbps: bw.DownMbps})
+}
+
+// targetHysteria2Outbound returns the managed hysteria2 outbound map (preferring
+// tag "hysteria2", else the first outbound with type "hysteria2").
+func targetHysteria2Outbound(outbounds []any) map[string]any {
+	var first map[string]any
+	for _, item := range outbounds {
+		outbound, ok := item.(map[string]any)
+		if !ok || outbound["type"] != "hysteria2" {
+			continue
+		}
+		if outbound["tag"] == "hysteria2" {
+			return outbound
+		}
+		if first == nil {
+			first = outbound
+		}
+	}
+	return first
+}
+
+// ApplyHysteria2Bandwidth sets up_mbps and down_mbps on the managed hysteria2
+// outbound in root when bw is active, and reports whether one was found.
+func ApplyHysteria2Bandwidth(root map[string]any, bw Hysteria2Bandwidth) bool {
+	outbounds, _ := root["outbounds"].([]any)
+	outbound := targetHysteria2Outbound(outbounds)
+	if outbound == nil {
+		return false
+	}
+	if bw.Active() {
+		outbound["up_mbps"] = bw.UpMbps
+		outbound["down_mbps"] = bw.DownMbps
+	}
+	return true
+}
+
+// SetHysteria2Bandwidth writes each positive direction in bw and removes each
+// zero direction on the managed hysteria2 outbound in config.
+func SetHysteria2Bandwidth(config []byte, bw Hysteria2Bandwidth) ([]byte, bool, error) {
+	var root map[string]any
+	if err := json.Unmarshal(config, &root); err != nil {
+		return nil, false, i18n.Errorf("read the config: %w", err)
+	}
+	outbounds, _ := root["outbounds"].([]any)
+	outbound := targetHysteria2Outbound(outbounds)
+	if outbound == nil {
+		out, err := json.MarshalIndent(root, "", "  ")
+		return out, false, err
+	}
+	if bw.UpMbps > 0 {
+		outbound["up_mbps"] = bw.UpMbps
+	} else {
+		delete(outbound, "up_mbps")
+	}
+	if bw.DownMbps > 0 {
+		outbound["down_mbps"] = bw.DownMbps
+	} else {
+		delete(outbound, "down_mbps")
+	}
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+// ReadHysteria2Bandwidth returns the effective up_mbps and down_mbps configured
+// on the managed hysteria2 outbound in config, and reports whether one exists.
+func ReadHysteria2Bandwidth(config []byte) (Hysteria2Bandwidth, bool, error) {
+	var root struct {
+		Outbounds []struct {
+			Type     string `json:"type"`
+			Tag      string `json:"tag"`
+			UpMbps   int    `json:"up_mbps"`
+			DownMbps int    `json:"down_mbps"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(config, &root); err != nil {
+		return Hysteria2Bandwidth{}, false, i18n.Errorf("read the config: %w", err)
+	}
+	var first *Hysteria2Bandwidth
+	for _, outbound := range root.Outbounds {
+		if outbound.Type != "hysteria2" {
+			continue
+		}
+		bw := Hysteria2Bandwidth{UpMbps: outbound.UpMbps, DownMbps: outbound.DownMbps}
+		if outbound.Tag == "hysteria2" {
+			return bw, true, nil
+		}
+		if first == nil {
+			first = &bw
+		}
+	}
+	if first != nil {
+		return *first, true, nil
+	}
+	return Hysteria2Bandwidth{}, false, nil
+}
 
 // Local is what this machine adds to the portal's config.
 type Local struct {
@@ -26,6 +241,10 @@ type Local struct {
 	// other accounts on a shared machine cannot use it.
 	Username string
 	Password string
+	// Hysteria2, when Active, overrides up_mbps and down_mbps on hysteria2
+	// outbounds so this machine uses Hysteria Brutal without altering the
+	// shared portal subscription.
+	Hysteria2 Hysteria2Bandwidth
 }
 
 // Patch returns the portal's config with the local settings applied.
@@ -58,6 +277,12 @@ func Patch(config []byte, local Local) ([]byte, error) {
 	}
 	api["external_controller"] = net.JoinHostPort("127.0.0.1", strconv.Itoa(local.APIPort))
 	api["secret"] = local.APISecret
+	if local.Hysteria2.Active() {
+		if err := local.Hysteria2.Validate(); err != nil {
+			return nil, err
+		}
+		ApplyHysteria2Bandwidth(root, local.Hysteria2)
+	}
 	return json.MarshalIndent(root, "", "  ")
 }
 

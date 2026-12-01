@@ -93,6 +93,10 @@ func (l Layout) DesktopFile() string { return filepath.Join(l.Config, "desktop")
 // selection from SBC_LANG and the locale.
 func (l Layout) LanguageFile() string { return filepath.Join(l.Config, "language") }
 
+// Hysteria2File holds the machine-local Hysteria2 Brutal bandwidth override.
+// Its absence means the subscription's Hysteria2 settings are used as-is.
+func (l Layout) Hysteria2File() string { return filepath.Join(l.Config, "hysteria2.json") }
+
 // UpgradeHint exists while a newer sbc or sing-box is available.
 func (l Layout) UpgradeHint() string { return filepath.Join(l.Config, "upgrade-available") }
 

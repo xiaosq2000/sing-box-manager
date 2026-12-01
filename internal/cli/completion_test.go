@@ -59,6 +59,7 @@ func TestCompletionFixedChoicesAndFlagsNeedNoInstallation(t *testing.T) {
 		{[]string{"refresh", "interval", ""}, nil},
 		{[]string{"init", "z"}, []string{"zsh"}},
 		{[]string{"link", ""}, []string{"set"}},
+		{[]string{"brutal", ""}, []string{"off"}},
 		{[]string{"completion", "p"}, []string{"powershell"}},
 		{[]string{"install", "--shell", ""}, []string{"bash", "zsh"}},
 		{[]string{"install", "--auth=o"}, []string{"on", "off"}},

@@ -1,6 +1,6 @@
 # Sing-box Client (`sbc`) for Linux and macOS
 
-Checked on 2026-11-29.
+Checked on 2026-12-01.
 
 `sbc` is a standalone Go CLI (built with `CGO_ENABLED=0`) that installs and
 manages `sing-box` on Linux (`amd64`, `arm64`) and macOS (`amd64`, `arm64`). For
@@ -38,6 +38,7 @@ Install flags: `--shell bash|zsh`, `--no-rc`, `--auth on|off`, `--route <name>`,
 | `sbc status`                           | Show service/TUN status, proxy address, route, protocol, maintenance, traffic        |
 | `sbc route [name]` / `--list`          | Show, interactively pick, or switch routing strategy without restart                 |
 | `sbc protocol [name]`                  | Show, interactively pick, or switch outbound protocol without restart                |
+| `sbc brutal [--up N --down N \| off]`  | Show, set, or clear local Hysteria2 Brutal bandwidth limits (Mbps)                   |
 | `sbc port [number]`                    | Show or change the local mixed proxy listen port                                     |
 | `sbc ip [--dual-stack] [--json]`       | Observe exit IPs and ASN/location estimates through the active route                 |
 | `sbc check [URL...]`                   | Check websites (`--preset default\|china\|global\|ai`, `--all`, `--samples 1..5`)    |
@@ -155,19 +156,20 @@ requiring no patched or Nerd Fonts. Non-TTY output, `TERM=dumb`, `NO_COLOR`, and
 
 ## Local file locations
 
-| Path                              | Contents                                        |
-| --------------------------------- | ----------------------------------------------- |
-| `~/.config/sbc/config.json`       | Local `sing-box` config (`0600`)                |
-| `~/.config/sbc/subscription`      | Subscription URL (`0600`)                       |
-| `~/.config/sbc/env.sh`            | Active mixed-mode shell exports (`0600`)        |
-| `~/.config/sbc/tun.json`          | Active Linux TUN API port and secret (`0600`)   |
-| `~/.config/sbc/maintenance.json`  | Maintenance schedules and recent attempt status |
-| `~/.config/sbc/language`          | Saved CLI language override                     |
-| `~/.config/sbc.operation.lock`    | Single-process operation lock                   |
-| `~/.config/sbc.engine.lock`       | Running mixed-mode `sing-box` engine lock       |
-| `~/.local/share/sbc/cli/sbc`      | Installed `sbc` binary                          |
-| `~/.local/share/sbc/bin/sing-box` | Installed `sing-box` binary                     |
-| `~/.local/share/sbc/rules/`       | Cached `.srs` rule sets                         |
+| Path                              | Contents                                           |
+| --------------------------------- | -------------------------------------------------- |
+| `~/.config/sbc/config.json`       | Local `sing-box` config (`0600`)                   |
+| `~/.config/sbc/subscription`      | Subscription URL (`0600`)                          |
+| `~/.config/sbc/env.sh`            | Active mixed-mode shell exports (`0600`)           |
+| `~/.config/sbc/tun.json`          | Active Linux TUN API port and secret (`0600`)      |
+| `~/.config/sbc/maintenance.json`  | Maintenance schedules and recent attempt status    |
+| `~/.config/sbc/language`          | Saved CLI language override                        |
+| `~/.config/sbc/hysteria2.json`    | Local Hysteria2 Brutal bandwidth override (`0600`) |
+| `~/.config/sbc.operation.lock`    | Single-process operation lock                      |
+| `~/.config/sbc.engine.lock`       | Running mixed-mode `sing-box` engine lock          |
+| `~/.local/share/sbc/cli/sbc`      | Installed `sbc` binary                             |
+| `~/.local/share/sbc/bin/sing-box` | Installed `sing-box` binary                        |
+| `~/.local/share/sbc/rules/`       | Cached `.srs` rule sets                            |
 
 ### Cleaning leftover files from retired features
 

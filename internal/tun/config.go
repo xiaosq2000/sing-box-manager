@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
+	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 )
 
 // Local is what the owner adds to the portal's TUN config.
@@ -19,6 +20,9 @@ type Local struct {
 	// Selection and CacheID are set together for a maintenance generation.
 	Selection Selection
 	CacheID   string
+	// Hysteria2, when Active, overrides up_mbps and down_mbps on hysteria2
+	// outbounds so TUN keeps the machine-local Brutal limits.
+	Hysteria2 singbox.Hysteria2Bandwidth
 }
 
 // Patch adds the local API, cache path and absolute rule snapshot paths. The
@@ -50,6 +54,12 @@ func Patch(config []byte, local Local) ([]byte, []string, error) {
 	cache["path"] = local.CachePath
 	if err := patchSelection(root, local.Selection, local.CacheID); err != nil {
 		return nil, nil, err
+	}
+	if local.Hysteria2.Active() {
+		if err := local.Hysteria2.Validate(); err != nil {
+			return nil, nil, err
+		}
+		singbox.ApplyHysteria2Bandwidth(root, local.Hysteria2)
 	}
 
 	route, _ := root["route"].(map[string]any)

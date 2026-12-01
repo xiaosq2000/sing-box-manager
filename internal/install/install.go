@@ -229,6 +229,9 @@ func (i *Installer) Install(link Link) (*Result, error) {
 	cand.files[i.Layout.ConfigFile()] = staged.Layout.ConfigFile()
 	cand.files[i.Layout.SingBoxVersion()] = staged.Layout.SingBoxVersion()
 	cand.files[i.Layout.Link()] = staged.Layout.Link()
+	if err := stageSyncedHysteria2Override(i.Layout, staged.Layout, config, cand); err != nil {
+		return nil, err
+	}
 	for _, pair := range [][2]string{
 		{staged.Layout.Bin(), i.Layout.Bin()},
 		{filepath.Join(staged.Layout.Data, "rules"), filepath.Join(i.Layout.Data, "rules")},
@@ -291,6 +294,11 @@ func (i *Installer) local() (singbox.Local, error) {
 		if local.Password, err = randomHex(16); err != nil {
 			return local, err
 		}
+	}
+	if bw, ok, err := singbox.LoadHysteria2Bandwidth(i.Layout.Hysteria2File()); err != nil {
+		return local, err
+	} else if ok {
+		local.Hysteria2 = bw
 	}
 	return local, nil
 }
@@ -618,6 +626,11 @@ func (i *Installer) Refresh(link Link, restart func() error, ready func() error)
 	if err != nil {
 		return RefreshResult{}, err
 	}
+	if bw, ok, err := singbox.LoadHysteria2Bandwidth(i.Layout.Hysteria2File()); err != nil {
+		return RefreshResult{}, err
+	} else if ok {
+		local.Hysteria2 = bw
+	}
 	version, err := os.ReadFile(i.Layout.SingBoxVersion())
 	if err != nil {
 		return RefreshResult{}, i18n.New("the installed sing-box version is unknown; run 'sbc install'")
@@ -662,15 +675,71 @@ func (i *Installer) Refresh(link Link, restart func() error, ready func() error)
 	}
 	etag := response.Header.Get("ETag")
 	if bytes.Equal(patched, current) {
+		if _, err := syncHysteria2SubscriptionBaseline(i.Layout.Hysteria2File(), envelope.Config); err != nil {
+			return RefreshResult{}, err
+		}
 		return RefreshResult{Envelope: &envelope}, paths.WriteFile(i.Layout.ETag(), []byte(etag+"\n"), 0o600)
 	}
-	if err := ApplyConfig(i.Layout, current, patched, restart, ready); err != nil {
-		if errors.Is(err, ErrConfigRollback) {
-			return RefreshResult{}, i18n.New("sing-box did not start with the new config, so the previous one is back")
-		}
+	rollbackOverride, err := syncHysteria2SubscriptionBaseline(i.Layout.Hysteria2File(), envelope.Config)
+	if err != nil {
 		return RefreshResult{}, err
 	}
+	if err := ApplyConfig(i.Layout, current, patched, restart, ready); err != nil {
+		restoreErr := rollbackOverride()
+		if errors.Is(err, ErrConfigRollback) {
+			err = i18n.New("sing-box did not start with the new config, so the previous one is back")
+		}
+		return RefreshResult{}, errors.Join(err, restoreErr)
+	}
 	return RefreshResult{ConfigChanged: true, Envelope: &envelope}, paths.WriteFile(i.Layout.ETag(), []byte(etag+"\n"), 0o600)
+}
+
+func syncHysteria2SubscriptionBaseline(path string, portalConfig []byte) (func() error, error) {
+	noop := func() error { return nil }
+	override, ok, err := singbox.LoadHysteria2Override(path)
+	if err != nil || !ok {
+		return noop, err
+	}
+	subBW, _, err := singbox.ReadHysteria2Bandwidth(portalConfig)
+	if err != nil {
+		return noop, err
+	}
+	if override.Subscription() == subBW {
+		return noop, nil
+	}
+	prev, err := os.ReadFile(path)
+	if err != nil {
+		return noop, err
+	}
+	override.SubscriptionUpMbps = subBW.UpMbps
+	override.SubscriptionDownMbps = subBW.DownMbps
+	if err := singbox.SaveHysteria2Override(path, override); err != nil {
+		return noop, err
+	}
+	return func() error {
+		return paths.WriteFile(path, prev, 0o600)
+	}, nil
+}
+
+func stageSyncedHysteria2Override(live, staged paths.Layout, portalConfig []byte, cand *Candidate) error {
+	override, ok, err := singbox.LoadHysteria2Override(live.Hysteria2File())
+	if err != nil || !ok {
+		return err
+	}
+	subBW, _, err := singbox.ReadHysteria2Bandwidth(portalConfig)
+	if err != nil {
+		return err
+	}
+	if override.Subscription() == subBW {
+		return nil
+	}
+	override.SubscriptionUpMbps = subBW.UpMbps
+	override.SubscriptionDownMbps = subBW.DownMbps
+	if err := singbox.SaveHysteria2Override(staged.Hysteria2File(), override); err != nil {
+		return err
+	}
+	cand.files[live.Hysteria2File()] = staged.Hysteria2File()
+	return nil
 }
 
 // Available reports what the release offers that this machine lacks.

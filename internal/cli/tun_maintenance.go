@@ -88,6 +88,10 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 	if err != nil {
 		return fail(env, err)
 	}
+	hysteria2, hysteria2OK, err := singbox.LoadHysteria2Bandwidth(layout.Hysteria2File())
+	if err != nil {
+		return fail(env, err)
+	}
 	root := tunPaths(env)
 	staged, cleanup, err := tun.Prepare(cand.Layout, cand.Envelope.ConfigTun, tun.Local{
 		APIPort:   port,
@@ -96,6 +100,7 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 		RulesDir:  root.RulesDir,
 		Selection: selection,
 		CacheID:   "sbc-tun-" + cacheNonce,
+		Hysteria2: hysteria2,
 	})
 	if err != nil {
 		return fail(env, err)
@@ -112,6 +117,10 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 	if cand.Upgraded.SBC != "" {
 		controller = cand.Layout.SBC()
 	}
+	_, tunHasHy2, err := singbox.ReadHysteria2Bandwidth(cand.Envelope.ConfigTun)
+	if err != nil {
+		return fail(env, err)
+	}
 	inboundTag, ipv6Policy := tun.DiagnosticMetadata(cand.Envelope.ConfigTun)
 	stagedState, err := tun.StageState(layout, tun.State{
 		APIPort:    port,
@@ -121,6 +130,7 @@ func runTunMaintenance(env Env, layout paths.Layout, action string, background b
 		IPv6Policy: ipv6Policy,
 		Since:      time.Now().UTC().Format(time.RFC3339),
 		SourceHash: sourceHash,
+		Hysteria2:  hysteria2Ptr(hysteria2, hysteria2OK && tunHasHy2),
 	})
 	if err != nil {
 		return fail(env, err)

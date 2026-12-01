@@ -78,6 +78,11 @@ func (i *Installer) StageCandidate(link Link, sbcVersion string, upgrade bool, c
 	if err != nil {
 		return nil, err
 	}
+	if bw, ok, err := singbox.LoadHysteria2Bandwidth(i.Layout.Hysteria2File()); err != nil {
+		return nil, err
+	} else if ok {
+		local.Hysteria2 = bw
+	}
 	checkBinary := i.Layout.SingBox()
 	if cand.Upgraded.SingBox != "" {
 		if err = candidate.installSingBox(link, manifest, i.OS+"-"+i.Arch); err != nil {
@@ -127,6 +132,9 @@ func (i *Installer) StageCandidate(link Link, sbcVersion string, upgrade bool, c
 	cand.Envelope = envelope
 	cand.RestartNeeded = cand.Upgraded.SingBox != "" || !bytes.Equal(current, patched) || (i.OS == "windows" && cand.Upgraded.SBC != "")
 	cand.files[i.Layout.ConfigFile()] = candidate.Layout.ConfigFile()
+	if err = stageSyncedHysteria2Override(i.Layout, candidate.Layout, envelope.Config, cand); err != nil {
+		return nil, err
+	}
 	for _, pair := range [][2]string{{candidate.Layout.Bin(), i.Layout.Bin()}, {filepath.Join(candidate.Layout.Data, "rules"), filepath.Join(i.Layout.Data, "rules")}} {
 		if pair[0] == candidate.Layout.Bin() && cand.Upgraded.SingBox == "" {
 			continue

@@ -19,6 +19,7 @@ import (
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
+	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 )
 
 const (
@@ -199,13 +200,14 @@ func ActiveAt(path string) bool {
 // State is the owner's copy of the TUN API address. It is a credential and
 // must be mode 0600.
 type State struct {
-	APIPort    int    `json:"api_port"`
-	APISecret  string `json:"api_secret"`
-	Interface  string `json:"interface"`
-	Since      string `json:"since,omitempty"`
-	InboundTag string `json:"inbound_tag,omitempty"`
-	IPv6Policy string `json:"ipv6_policy,omitempty"`
-	SourceHash string `json:"source_hash,omitempty"`
+	APIPort    int                         `json:"api_port"`
+	APISecret  string                      `json:"api_secret"`
+	Interface  string                      `json:"interface"`
+	Since      string                      `json:"since,omitempty"`
+	InboundTag string                      `json:"inbound_tag,omitempty"`
+	IPv6Policy string                      `json:"ipv6_policy,omitempty"`
+	SourceHash string                      `json:"source_hash,omitempty"`
+	Hysteria2  *singbox.Hysteria2Bandwidth `json:"hysteria2,omitempty"`
 }
 
 // StatePath is the owner's local TUN state.
