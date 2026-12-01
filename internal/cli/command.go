@@ -13,6 +13,7 @@ import (
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/routes"
 	"github.com/xiaosq2000/sing-box-manager/internal/shell"
+	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 	"github.com/xiaosq2000/sing-box-manager/internal/tui"
 	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
@@ -254,6 +255,41 @@ func newCommand(env Env, exit *int) *cobra.Command {
 		}
 		return withOperation(env, func(env Env) int { return runPort(env, args) })
 	})
+	var brutalUp, brutalDown int
+	brutal := add("brutal [off]", i18n.T("Show or set local Hysteria2 Brutal bandwidth limits (Mbps)"), "proxy", argumentRange(0, 1), func(args []string) int {
+		if len(args) == 0 && brutalUp == 0 && brutalDown == 0 {
+			return runBrutal(env, false, 0, 0)
+		}
+		return withOperation(env, func(env Env) int {
+			return runBrutal(env, len(args) == 1 && args[0] == "off", brutalUp, brutalDown)
+		})
+	})
+	brutal.Flags().IntVar(&brutalUp, "up", 0, i18n.T("Upload bandwidth limit in Mbps"))
+	brutal.Flags().IntVar(&brutalDown, "down", 0, i18n.T("Download bandwidth limit in Mbps"))
+	brutal.ValidArgsFunction = fixedChoices("off")
+	brutal.Args = func(cmd *cobra.Command, args []string) error {
+		if err := argumentRange(0, 1)(cmd, args); err != nil {
+			return err
+		}
+		upSet := cmd.Flags().Changed("up")
+		downSet := cmd.Flags().Changed("down")
+		if len(args) == 1 {
+			if args[0] != "off" {
+				return i18n.Errorf("%s takes %s", cmd.Name(), "off")
+			}
+			if upSet || downSet {
+				return i18n.New("brutal: 'off' cannot be combined with --up or --down")
+			}
+			return nil
+		}
+		if upSet != downSet {
+			return i18n.New("brutal: set both --up and --down (in Mbps)")
+		}
+		if upSet {
+			return (singbox.Hysteria2Bandwidth{UpMbps: brutalUp, DownMbps: brutalDown}).Validate()
+		}
+		return nil
+	}
 	refresh := add("refresh", i18n.T("Refresh the subscription config now"), "proxy", argumentRange(0, 0), func([]string) int { return runMaintenance(env, "refresh", false) })
 	maintenanceCommands(refresh, env, exit, "refresh")
 	worker := add("_maintenance refresh|upgrade", "", "proxy", choiceArgs(1, "refresh", "upgrade"), func(args []string) int { return runMaintenance(env, args[0], true) })

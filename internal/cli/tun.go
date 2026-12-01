@@ -56,12 +56,17 @@ func runTunOn(env Env) int {
 	if err != nil {
 		return fail(env, err)
 	}
+	hysteria2, hysteria2OK, err := singbox.LoadHysteria2Bandwidth(layout.Hysteria2File())
+	if err != nil {
+		return fail(env, err)
+	}
 	rootPaths := tun.DefaultPaths()
 	staged, cleanup, err := tun.Prepare(layout, config, tun.Local{
 		APIPort:   apiPort,
 		APISecret: secret,
 		CachePath: rootPaths.Cache,
 		RulesDir:  rootPaths.RulesDir,
+		Hysteria2: hysteria2,
 	})
 	if err != nil {
 		return fail(env, err)
@@ -83,6 +88,10 @@ func runTunOn(env Env) int {
 	if err != nil {
 		return fail(env, i18n.New("cannot find the current user"))
 	}
+	_, tunHasHy2, err := singbox.ReadHysteria2Bandwidth(config)
+	if err != nil {
+		return fail(env, err)
+	}
 	inboundTag, ipv6Policy := tun.DiagnosticMetadata(config)
 	state := tun.State{
 		InboundTag: inboundTag,
@@ -92,6 +101,7 @@ func runTunOn(env Env) int {
 		Interface:  tun.InterfaceName,
 		Since:      time.Now().UTC().Format(time.RFC3339),
 		SourceHash: sourceHash,
+		Hysteria2:  hysteria2Ptr(hysteria2, hysteria2OK && tunHasHy2),
 	}
 	stagedState, err := tun.StageState(layout, state)
 	if err != nil {

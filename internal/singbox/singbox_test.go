@@ -105,3 +105,63 @@ func TestSingBoxAcceptsAPatchedConfigAndRejectsABrokenOne(t *testing.T) {
 		t.Fatal("accepted broken config")
 	}
 }
+
+func TestHysteria2BandwidthRoundTripAndPatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hysteria2.json")
+	if _, ok, err := LoadHysteria2Bandwidth(path); err != nil || ok {
+		t.Fatalf("missing file: ok=%v err=%v", ok, err)
+	}
+	bw := Hysteria2Bandwidth{UpMbps: 20, DownMbps: 50}
+	if err := SaveHysteria2Bandwidth(path, bw); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := LoadHysteria2Bandwidth(path)
+	if err != nil || !ok || got != bw {
+		t.Fatalf("load: got=%+v ok=%v err=%v", got, ok, err)
+	}
+	if err := (Hysteria2Bandwidth{UpMbps: 0, DownMbps: 50}).Validate(); err == nil {
+		t.Fatal("accepted zero upload limit")
+	}
+	if err := (Hysteria2Bandwidth{UpMbps: 20, DownMbps: MaxBandwidthMbps + 1}).Validate(); err == nil {
+		t.Fatal("accepted oversized download limit")
+	}
+	// Subscription baselines above the local CLI cap remain valid.
+	if err := (Hysteria2Override{UpMbps: 20, DownMbps: 50, SubscriptionDownMbps: 20000}).Validate(); err != nil {
+		t.Fatalf("rejected high subscription baseline: %v", err)
+	}
+
+	raw := []byte(`{"inbounds":[{"type":"mixed","tag":"mixed"}],"outbounds":[{"type":"hysteria2","tag":"hysteria2","server":"1.2.3.4","server_port":58080}],"experimental":{"clash_api":{"default_mode":"china"}}}`)
+	patched, err := Patch(raw, Local{ListenPort: 1080, APIPort: 9091, APISecret: "s3cret", Hysteria2: bw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, found, err := ReadHysteria2Bandwidth(patched)
+	if err != nil || !found || read != bw {
+		t.Fatalf("read after patch: %+v found=%v err=%v", read, found, err)
+	}
+	// Patch without local override preserves existing portal/config limits.
+	reparsed, err := Patch(patched, Local{ListenPort: 1081, APIPort: 9091, APISecret: "s3cret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, found, err = ReadHysteria2Bandwidth(reparsed)
+	if err != nil || !found || read != bw {
+		t.Fatalf("inactive override cleared limits: %+v found=%v err=%v", read, found, err)
+	}
+	stripped, found, err := SetHysteria2Bandwidth(reparsed, Hysteria2Bandwidth{})
+	if err != nil || !found {
+		t.Fatalf("clear: found=%v err=%v", found, err)
+	}
+	read, found, err = ReadHysteria2Bandwidth(stripped)
+	if err != nil || !found || read.Any() {
+		t.Fatalf("clear left bandwidth set: %+v found=%v err=%v", read, found, err)
+	}
+	oneSide, found, err := SetHysteria2Bandwidth(stripped, Hysteria2Bandwidth{DownMbps: 150})
+	if err != nil || !found {
+		t.Fatalf("one-sided set: found=%v err=%v", found, err)
+	}
+	read, found, err = ReadHysteria2Bandwidth(oneSide)
+	if err != nil || !found || read.UpMbps != 0 || read.DownMbps != 150 || !read.Any() || read.Active() {
+		t.Fatalf("one-sided read: %+v found=%v err=%v", read, found, err)
+	}
+}

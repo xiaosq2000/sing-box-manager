@@ -739,3 +739,35 @@ func TestFetchTunReadsTheAdditiveField(t *testing.T) {
 		t.Fatal("expected an error when the portal has no TUN config")
 	}
 }
+
+func TestRefreshPreservesLocalHysteria2BandwidthOverride(t *testing.T) {
+	p := newPortal(t)
+	p.config = `{"inbounds":[{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":1080}],"outbounds":[{"type":"hysteria2","tag":"hysteria2","server":"1.2.3.4","server_port":58080}],"experimental":{"clash_api":{"default_mode":"china"}}}`
+	i, layout := installer(t, p)
+	if _, err := i.Install(link(t, p)); err != nil {
+		t.Fatal(err)
+	}
+	want := singbox.Hysteria2Bandwidth{UpMbps: 20, DownMbps: 50}
+	if err := singbox.SaveHysteria2Bandwidth(layout.Hysteria2File(), want); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a portal config change that adds subscription Brutal defaults;
+	// Refresh keeps the local override active and updates the saved baseline.
+	p.config = `{"inbounds":[{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":1080}],"outbounds":[{"type":"hysteria2","tag":"hysteria2","server":"5.6.7.8","server_port":58080,"up_mbps":50,"down_mbps":200}],"experimental":{"clash_api":{"default_mode":"china"}}}`
+	result, err := i.Refresh(link(t, p), nil, nil)
+	if err != nil || !result.ConfigChanged {
+		t.Fatalf("refresh: changed=%v err=%v", result.ConfigChanged, err)
+	}
+	data, err := os.ReadFile(layout.ConfigFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := singbox.ReadHysteria2Bandwidth(data)
+	if err != nil || !found || got != want {
+		t.Fatalf("hysteria2 after refresh: %+v found=%v err=%v", got, found, err)
+	}
+	saved, ok, err := singbox.LoadHysteria2Override(layout.Hysteria2File())
+	if err != nil || !ok || saved.SubscriptionUpMbps != 50 || saved.SubscriptionDownMbps != 200 {
+		t.Fatalf("subscription baseline not synced: %+v ok=%v err=%v", saved, ok, err)
+	}
+}

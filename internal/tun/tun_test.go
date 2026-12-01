@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
+	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
 )
 
 func TestCheckRefusesUnsafeHosts(t *testing.T) {
@@ -691,5 +692,22 @@ func TestPrepareCopiesTheBinaryAndRuleSnapshots(t *testing.T) {
 	port, secret, err := ReadAPI(staged.Config)
 	if err != nil || port != 63001 || secret != "secret" {
 		t.Fatalf("ReadAPI = %d %q %v", port, secret, err)
+	}
+}
+
+func TestPatchAppliesLocalHysteria2Bandwidth(t *testing.T) {
+	config := []byte(`{"outbounds":[{"type":"hysteria2","tag":"hysteria2","server":"1.2.3.4","server_port":58080}],"experimental":{"clash_api":{},"cache_file":{}},"route":{"rule_set":[]}}`)
+	want := singbox.Hysteria2Bandwidth{UpMbps: 15, DownMbps: 30}
+	patched, _, err := Patch(config, Local{
+		APIPort: 63001, APISecret: "secret",
+		CachePath: "/var/lib/sbc-tun/cache.db", RulesDir: "/etc/sbc/tun/rules",
+		Hysteria2: want,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := singbox.ReadHysteria2Bandwidth(patched)
+	if err != nil || !found || got != want {
+		t.Fatalf("TUN hysteria2 bandwidth = %+v found=%v err=%v", got, found, err)
 	}
 }
