@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiaosq2000/sing-box-manager/internal/desktop"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
 	"github.com/xiaosq2000/sing-box-manager/internal/service"
@@ -121,5 +122,49 @@ func TestMigrationWarningUsesChinese(t *testing.T) {
 	warnMixedMigration(h.env, h.layout)
 	if !strings.Contains(h.errOut.String(), "启动环境") || strings.Contains(h.errOut.String(), "Pi") {
 		t.Fatal("missing generic Chinese migration guidance")
+	}
+}
+
+func TestClearMixedProxyTurnsOffOwnedDesktopWithoutOptInAndWarnsOnForeign(t *testing.T) {
+	h := newHarness(t)
+	desk := h.useDesktop()
+	desk.state, desk.port = desktop.On, 2080
+	var desktopOffBeforeStop bool
+	h.env.Service = func(string) (service.Manager, error) {
+		return migrationService{h.svc, func() {
+			desktopOffBeforeStop = desk.state == desktop.Off
+		}}, nil
+	}
+	if err := clearMixedProxy(h.env, h.layout); err != nil {
+		t.Fatal(err)
+	}
+	if !desktopOffBeforeStop || strings.Join(desk.calls, ",") != "off" {
+		t.Fatalf("owned desktop without opt-in: offBeforeStop=%v calls=%v", desktopOffBeforeStop, desk.calls)
+	}
+	if !strings.Contains(h.out.String(), "The desktop proxy (GNOME) is off.") || strings.Contains(h.errOut.String(), "bypass TUN") {
+		t.Errorf("owned desktop output: stdout=%q stderr=%q", h.out, h.errOut)
+	}
+
+	h2 := newHarness(t)
+	foreign := h2.useDesktop()
+	foreign.state = desktop.Other
+	if err := clearMixedProxy(h2.env, h2.layout); err != nil {
+		t.Fatal(err)
+	}
+	if len(foreign.calls) != 0 || !strings.Contains(h2.errOut.String(), "bypass TUN") {
+		t.Errorf("foreign desktop under TUN: calls=%v stderr=%q", foreign.calls, h2.errOut)
+	}
+}
+
+func TestTunStatusWarnsWhenDesktopProxyIsEnabled(t *testing.T) {
+	for _, state := range []desktop.State{desktop.On, desktop.Other} {
+		h := newHarness(t)
+		h.env.TunActive = func() bool { return true }
+		desk := h.useDesktop()
+		desk.state, desk.port = state, 2080
+		runStatus(h.env)
+		if !strings.Contains(h.out.String(), "tun:      active") || !strings.Contains(h.errOut.String(), "bypass TUN") {
+			t.Errorf("state %v: stdout=%q stderr=%q", state, h.out, h.errOut)
+		}
 	}
 }

@@ -698,7 +698,7 @@ func TestPortMovesTheDesktopAndPointsOutDocker(t *testing.T) {
 
 func TestStatusShowsTheDesktopDockerAndAPassword(t *testing.T) {
 	h := newHarness(t)
-	h.useDesktop()
+	desk := h.useDesktop()
 	h.useDocker(t)
 	h.writeLocal(t, func(local *singbox.Local) { local.Username, local.Password = "sbc", "pw" })
 
@@ -708,6 +708,13 @@ func TestStatusShowsTheDesktopDockerAndAPassword(t *testing.T) {
 		if !strings.Contains(h.out.String(), want) {
 			t.Errorf("missing %q in\n%s", want, h.out)
 		}
+	}
+
+	desk.state, desk.port = desktop.On, 2080
+	h.out.Reset()
+	Run(h.env, []string{"status"})
+	if !strings.Contains(h.out.String(), "desktop:  on, without a password (GNOME)\n") {
+		t.Errorf("passwordless desktop status:\n%s", h.out)
 	}
 }
 
@@ -750,6 +757,58 @@ func TestInstallNotesPointOutTheDesktopAndAStrandedDockerDaemon(t *testing.T) {
 	installNotes(h.env, &install.Result{ListenPort: 2080, Auth: true})
 	if strings.Contains(h.out.String(), "sbc desktop on") || !strings.Contains(h.errOut.String(), "image pulls through it fail") {
 		t.Errorf("with a password: stdout %q, stderr %q", h.out, h.errOut)
+	}
+}
+
+func TestInstallNotesPointOutForeignAndPasswordlessDesktopProxies(t *testing.T) {
+	h := newHarness(t)
+	desk := h.useDesktop()
+	desk.state = desktop.Other
+
+	installNotes(h.env, &install.Result{ListenPort: 2080})
+	if !strings.Contains(h.out.String(), "sbc desktop on") || !strings.Contains(h.out.String(), "system settings") || h.errOut.Len() != 0 {
+		t.Errorf("unix foreign desktop: stdout %q, stderr %q", h.out, h.errOut)
+	}
+
+	h.out.Reset()
+	h.errOut.Reset()
+	h.env.OS = "windows"
+	installNotes(h.env, &install.Result{ListenPort: 2080})
+	if !strings.Contains(h.out.String(), "Proxy settings") || h.errOut.Len() != 0 {
+		t.Errorf("windows foreign desktop: stdout %q, stderr %q", h.out, h.errOut)
+	}
+
+	h.out.Reset()
+	h.errOut.Reset()
+	h.env.OS = "linux"
+	desk.state, desk.port = desktop.On, 2080
+	installNotes(h.env, &install.Result{ListenPort: 2080, Auth: true})
+	if strings.Contains(h.out.String(), "sbc desktop on") || !strings.Contains(h.errOut.String(), "without its password") {
+		t.Errorf("passwordless desktop: stdout %q, stderr %q", h.out, h.errOut)
+	}
+}
+
+func TestOnWarnsOnPasswordlessDesktopAndLeavesForeignDesktopQuiet(t *testing.T) {
+	h := newHarness(t)
+	desk := h.useDesktop()
+	desk.state = desktop.Other
+
+	if code := Run(h.env, []string{"on"}); code != 0 {
+		t.Fatalf("on with foreign desktop: code %d, stderr %q", code, h.errOut)
+	}
+	if h.errOut.Len() != 0 || strings.Contains(h.out.String(), "desktop") || len(desk.calls) != 0 {
+		t.Errorf("foreign desktop without opt-in: stdout %q, stderr %q, calls %v", h.out, h.errOut, desk.calls)
+	}
+
+	h.out.Reset()
+	h.errOut.Reset()
+	h.writeLocal(t, func(local *singbox.Local) { local.Username, local.Password = "sbc", "pw" })
+	desk.state, desk.port = desktop.On, 2080
+	if code := Run(h.env, []string{"on"}); code != 0 {
+		t.Fatalf("on with passwordless desktop: code %d, stderr %q", code, h.errOut)
+	}
+	if !strings.Contains(h.errOut.String(), "without its password") || len(desk.calls) != 0 {
+		t.Errorf("passwordless desktop warning: stderr %q, calls %v", h.errOut, desk.calls)
 	}
 }
 

@@ -92,11 +92,40 @@ func runDesktop(env Env, args []string) int {
 	return 0
 }
 
+func warnPasswordlessDesktop(env Env, deskName string) {
+	fmt.Fprintf(env.Stderr, i18n.T("sbc: the desktop proxy (%s) points at this proxy without its password, so browsers using it fail. 'sbc desktop off' takes the desktop off the proxy, and 'sbc install --auth off' drops the password.\n"), tui.SafeText(deskName))
+}
+
+func warnDesktopUnderTun(env Env, deskName string) {
+	fmt.Fprintf(env.Stderr, i18n.T("sbc: the desktop proxy (%s) is enabled, so browsers using it bypass TUN. Turn it off in system settings to route browsers through TUN.\n"), tui.SafeText(deskName))
+}
+
+func warnActiveDesktopProxyForTun(env Env) {
+	if env.Desktop == nil {
+		return
+	}
+	desk, err := env.Desktop()
+	if err != nil {
+		return
+	}
+	state, err := desk.State(-1)
+	if err == nil && state != desktop.Off {
+		warnDesktopUnderTun(env, desk.Name())
+	}
+}
+
 // switchDesktop points the desktop at the proxy or away from it, after
 // 'sbc desktop on' asked that it follow 'sbc on' and 'sbc off'. A desktop that
 // points at another proxy stays as it is.
 func switchDesktop(env Env, layout paths.Layout, local singbox.Local, on bool) error {
 	if _, err := os.Stat(layout.DesktopFile()); err != nil {
+		if on && local.Username != "" && env.Desktop != nil {
+			if desk, err := env.Desktop(); err == nil {
+				if state, err := desk.State(local.ListenPort); err == nil && state == desktop.On {
+					warnPasswordlessDesktop(env, desk.Name())
+				}
+			}
+		}
 		return nil
 	}
 	desk, err := env.Desktop()

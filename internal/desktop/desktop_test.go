@@ -74,6 +74,7 @@ func TestGNOMEStateTellsOursFromSomeoneElses(t *testing.T) {
 	}{
 		{map[string]string{}, Off},
 		{map[string]string{"org.gnome.system.proxy mode": "'none'"}, Off},
+		{map[string]string{"org.gnome.system.proxy mode": "'auto'"}, Other},
 		{bashClientSettings("1080"), On},
 		{bashClientSettings("3128"), Other},
 	}
@@ -109,6 +110,18 @@ func TestGNOMEOnSwitchesTheModeLastAndOffKeepsTheHosts(t *testing.T) {
 	}
 	if state, _ := gnome.State(2080); state != Off || settings.values["org.gnome.system.proxy.http host"] != "'127.0.0.1'" {
 		t.Errorf("after off: %v, %v", state, settings.values)
+	}
+
+	autoSettings := newGSettings(map[string]string{"org.gnome.system.proxy mode": "'auto'"})
+	autoGNOME := &GNOME{Run: autoSettings.run}
+	if state, err := autoGNOME.State(2080); err != nil || state != Other {
+		t.Fatalf("auto mode: %v, %v", state, err)
+	}
+	if err := autoGNOME.On(2080); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := autoGNOME.State(2080); err != nil || state != On {
+		t.Errorf("after on from auto: %v, %v", state, err)
 	}
 }
 

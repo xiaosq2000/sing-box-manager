@@ -134,8 +134,14 @@ func (g *GNOME) set(schema, key, value string) error {
 
 func (g *GNOME) State(port int) (State, error) {
 	mode, err := g.get(gnomeSchema, "mode")
-	if err != nil || mode != "manual" {
+	if err != nil {
 		return Off, err
+	}
+	if mode == "auto" {
+		return Other, nil
+	}
+	if mode != "manual" {
+		return Off, nil
 	}
 	ours := false
 	for _, scheme := range gnomeCheckSchemes {

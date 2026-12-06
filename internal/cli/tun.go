@@ -9,11 +9,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiaosq2000/sing-box-manager/internal/desktop"
 	"github.com/xiaosq2000/sing-box-manager/internal/docker"
 	"github.com/xiaosq2000/sing-box-manager/internal/i18n"
 	"github.com/xiaosq2000/sing-box-manager/internal/install"
 	"github.com/xiaosq2000/sing-box-manager/internal/paths"
 	"github.com/xiaosq2000/sing-box-manager/internal/singbox"
+	"github.com/xiaosq2000/sing-box-manager/internal/tui"
 	"github.com/xiaosq2000/sing-box-manager/internal/tun"
 )
 
@@ -202,6 +204,28 @@ func runTunOffRoot(env Env) int {
 // clearMixedProxy stops the mixed service and removes the proxy settings sbc owns.
 func clearMixedProxy(env Env, layout paths.Layout) error {
 	warnMixedMigration(env, layout)
+	local, localErr := readLocal(layout)
+	if env.Desktop != nil {
+		if desk, deskErr := env.Desktop(); deskErr == nil {
+			port := -1
+			if localErr == nil {
+				port = local.ListenPort
+			}
+			state, err := desk.State(port)
+			if err != nil {
+				return err
+			}
+			switch state {
+			case desktop.On:
+				if err := desk.Off(); err != nil {
+					return err
+				}
+				fmt.Fprintf(env.Stdout, i18n.T("The desktop proxy (%s) is off.\n"), tui.SafeText(desk.Name()))
+			case desktop.Other:
+				warnDesktopUnderTun(env, desk.Name())
+			}
+		}
+	}
 	if manager, err := env.Service(layout.SBC()); err == nil && manager.Active() {
 		if err := manager.Stop(); err != nil {
 			return i18n.Errorf("stop the mixed service: %w", err)
@@ -210,12 +234,8 @@ func clearMixedProxy(env Env, layout paths.Layout) error {
 	if err := os.Remove(layout.EnvFile()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	local, err := readLocal(layout)
-	if err != nil {
+	if localErr != nil {
 		return nil
-	}
-	if err := switchDesktop(env, layout, local, false); err != nil {
-		return err
 	}
 	daemon, err := env.Docker()
 	if err != nil {

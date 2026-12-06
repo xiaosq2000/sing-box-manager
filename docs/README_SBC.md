@@ -1,6 +1,6 @@
 # Sing-box Client (`sbc`) for Linux and macOS
 
-Checked on 2026-12-01.
+Checked on 2026-12-06.
 
 `sbc` is a standalone Go CLI (built with `CGO_ENABLED=0`) that installs and
 manages `sing-box` on Linux (`amd64`, `arm64`) and macOS (`amd64`, `arm64`). For
@@ -85,9 +85,11 @@ sbc tun off
 ```
 
 - **Isolation**: `sbc tun on` stops the user mixed service, removes `env.sh`,
-  disables opted-in desktop/Docker proxies, warns about inherited proxy
-  variables in the current shell, and activates `sbc-tun.service` running as
-  system user `sbc-tun` with interface `sbc-tun0`.
+  turns off a desktop proxy pointing at `sbc` (even without `sbc desktop on`)
+  and warns if the desktop proxy points elsewhere, disables opted-in Docker
+  proxies, warns about inherited proxy variables in the current shell, and
+  activates `sbc-tun.service` running as system user `sbc-tun` with interface
+  `sbc-tun0`.
 - **Root files and permissions**: `/etc/sbc/tun` (`0750 root:sbc-tun`),
   `/etc/sbc/tun/config.json` (`0640 root:sbc-tun`), `/etc/sbc/tun-control/owner`
   (`0640 root:root`), `/etc/sbc/tun-control/lock` (`0600`), `/var/lib/sbc-tun`

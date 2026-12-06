@@ -217,13 +217,26 @@ func runInstall(env Env, options installOptions) int {
 	return 0
 }
 
-// installNotes points out the desktop, which a new install leaves alone, and
-// a Docker daemon the bash client pointed at a proxy that now asks for a
-// password the daemon does not have.
+// installNotes points out desktop proxy state after install, and a Docker
+// daemon the bash client pointed at a proxy that now asks for a password the
+// daemon does not have.
 func installNotes(env Env, result *install.Result) {
-	if desk, err := env.Desktop(); err == nil && !result.Auth {
-		if state, err := desk.State(result.ListenPort); err == nil && state == desktop.Off {
-			fmt.Fprintln(env.Stdout, i18n.T("To point the desktop at the proxy too: sbc desktop on"))
+	if env.Desktop != nil {
+		if desk, err := env.Desktop(); err == nil {
+			if state, err := desk.State(result.ListenPort); err == nil {
+				switch {
+				case !result.Auth && state == desktop.Off:
+					fmt.Fprintln(env.Stdout, i18n.T("To point the desktop at the proxy too: sbc desktop on"))
+				case !result.Auth && state == desktop.Other:
+					if env.OS == "windows" {
+						fmt.Fprintln(env.Stdout, i18n.T("The desktop proxy (Windows) points at another proxy or PAC, so sbc left it alone. Clear it in Proxy settings if unused, then run 'sbc desktop on' to use sbc."))
+					} else {
+						fmt.Fprintf(env.Stdout, i18n.T("The desktop proxy (%s) points at another proxy, so sbc left it alone. Run 'sbc desktop on' to point it at sbc, or turn it off in system settings.\n"), tui.SafeText(desk.Name()))
+					}
+				case result.Auth && state == desktop.On:
+					warnPasswordlessDesktop(env, desk.Name())
+				}
+			}
 		}
 	}
 	if daemon, err := env.Docker(); err == nil && result.Auth {
@@ -328,6 +341,7 @@ func runStatusPanel(env Env) int {
 	}
 	if tunActive(env) {
 		warnProxyEnvironment(env, layout)
+		warnActiveDesktopProxyForTun(env)
 		printStatusLine(env, fmt.Sprintf(i18n.T("tun:      active (%s)\n"), tun.InterfaceName))
 		client, stateErr := activeTunAPI(layout)
 		if stateErr != nil {
@@ -374,9 +388,15 @@ func runStatusPanel(env Env) int {
 		}
 	}
 	printStatusLine(env, fmt.Sprintf(i18n.T("shells:   %s\n"), shellState))
-	if desk, err := env.Desktop(); err == nil {
-		if state, err := desk.State(local.ListenPort); err == nil {
-			printStatusLine(env, fmt.Sprintf(i18n.T("desktop:  %s (%s)\n"), state, desk.Name()))
+	if env.Desktop != nil {
+		if desk, err := env.Desktop(); err == nil {
+			if state, err := desk.State(local.ListenPort); err == nil {
+				label := state.String()
+				if state == desktop.On && local.Username != "" {
+					label = i18n.T("on, without a password")
+				}
+				printStatusLine(env, fmt.Sprintf(i18n.T("desktop:  %s (%s)\n"), label, tui.SafeText(desk.Name())))
+			}
 		}
 	}
 	if daemon, err := env.Docker(); err == nil {
