@@ -733,8 +733,8 @@ def _apply_and_verify_remote(
         _install_services(remote, protocols, options)
         _sync_remote_config(remote, settings, inventory, options)
         _install_managed_units(remote.hostname, remote.root, settings, options)
-        _install_nginx_log_redaction(remote.hostname, options)
         _verify_services(remote, settings, options)
+        _install_nginx_log_redaction(remote.hostname, options)
         print("Publishing generated portal metadata...")
         _publish_metadata(remote, options)
     except BaseException as exc:

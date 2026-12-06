@@ -662,8 +662,10 @@ def test_every_deploy_redacts_tokens_from_the_nginx_log(
     recorder = _deploy(tmp_path, monkeypatch)
 
     redaction = recorder.index_of("sbm_redacted")
-    assert redaction > recorder.index_of("sing_box_manager.remote_config")
-    assert redaction < recorder.index_of("update_nginx_site_text")
+    assert redaction > recorder.index_of("update_nginx_site_text")
+    assert redaction < recorder.index_of(
+        f"mv -f {REMOTE_ROOT}/config/generated/release-info.json.tmp"
+    )
 
 
 def test_the_server_package_is_installed_from_a_directory_not_a_tarball(
