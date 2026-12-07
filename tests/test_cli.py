@@ -244,3 +244,23 @@ def test_control_plane_help_documents_both_action_forms(monkeypatch, capsys):
     assert "createsuperuser" in output
     assert "sync" in output
     assert "import" not in output
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["control-plane", "check"],
+        ["serve"],
+        ["release"],
+        ["deploy", "--hostname", "vpn.example.com"],
+        ["gc"],
+        ["stats-collect"],
+        ["stats-stream"],
+    ],
+)
+def test_every_subcommand_requires_config_or_env(monkeypatch, capsys, argv):
+    monkeypatch.delenv("SBM_CONFIG", raising=False)
+    with pytest.raises(SystemExit) as error:
+        main(argv)
+    assert error.value.code == 1
+    assert "--config" in capsys.readouterr().err

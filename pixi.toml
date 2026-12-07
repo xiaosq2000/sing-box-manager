@@ -70,6 +70,7 @@ lint = [
   { task = "lint-codespell" },
   { task = "lint-shell" },
   { task = "lint-go" },
+  { task = "lint-public-tree" },
 ]
 
 format-go = { cmd = "git ls-files -z '*.go' | xargs -0 gofmt -w", default-environment = "style" }
@@ -79,8 +80,12 @@ format-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shfmt -w"
 format-toml = { cmd = "git ls-files -z '*.toml' | xargs -0 taplo fmt", default-environment = "style", env = { RUST_LOG = "WARN" } }
 lint-codespell = { cmd = "git ls-files | grep -v '^third_party/' | xargs codespell --config .codespellrc", default-environment = "style" }
 lint-go = { cmd = "go vet ./...", default-environment = "style" }
+lint-public-tree = { cmd = "python scripts/dev/check-public-tree.py --history", default-environment = "style" }
 lint-python = { cmd = "ruff check --fix .", default-environment = "style" }
 lint-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shellcheck", default-environment = "style" }
+
+check-cross = { cmd = "bash -euo pipefail -c 'for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./cmd/sbc; done; GOOS=windows GOARCH=amd64 go vet ./...; GOOS=darwin GOARCH=amd64 go vet ./...; GOOS=windows GOARCH=amd64 go test -c ./internal/cli -o /dev/null; for os in linux darwin windows; do GOOS=$os GOARCH=amd64 go test -tags e2e -c ./internal/e2e -o /dev/null; done'" }
+check-secrets = { cmd = "bash scripts/dev/check-secrets.sh" }
 
 # Run from the workspace root so the generated _pb2_grpc module imports its
 # _pb2 sibling by full package path rather than as a bare top-level module.
@@ -91,6 +96,7 @@ precommit-run = { cmd = "pre-commit run --all-files --show-diff-on-failure" }
 precommit-uninstall = "pre-commit uninstall --hook-type commit-msg --hook-type pre-commit --hook-type pre-push"
 
 test = { cmd = "pytest -q" }
+test-postgres = { cmd = "pytest -q tests/test_control_plane*.py tests/test_routes.py tests/test_deploy.py tests/test_provision.py tests/test_remote_config.py", default-environment = "control-plane-test", env = { SBM_REQUIRE_POSTGRES = "1" } }
 # Downloads the sing-box release the example inventory pins, for tests that
 # run a real binary.
 fetch-sing-box = "python -m tests.fetch_sing_box"
@@ -99,7 +105,6 @@ test-go = { cmd = "go test ./..." }
 typecheck = { cmd = "ty check" }
 
 [feature.dev.pypi-dependencies]
-docstale = { git = "https://github.com/xiaosq2000/docstale.git" }
 grpcio-tools = ">=1.81.1,<2"
 pillow = ">=12,<13"
 pytest-gitignore = ">=1.3, <2"

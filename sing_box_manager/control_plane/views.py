@@ -38,6 +38,7 @@ from sing_box_manager.subscription import (
     minimum_sing_box_version,
     parse_version,
 )
+from sing_box_manager.traffic_models import TrafficStatsError, UserTrafficSummary
 from sing_box_manager.traffic_stats import create_traffic_stats_provider
 
 INSTALL_SCRIPT = (
@@ -94,11 +95,22 @@ def _client_downloads(runtime: Settings) -> ClientDownloads | None:
     return load_client_downloads(release_dir)
 
 
-def _usage_header(runtime: Settings, username: str) -> str | None:
+def _user_traffic_summary(
+    runtime: Settings, username: str
+) -> UserTrafficSummary | None:
     provider = create_traffic_stats_provider(runtime)
     if provider is None:
         return None
-    summary = provider.get_user_summary(username)
+    try:
+        return provider.get_user_summary(username)
+    except (OSError, TrafficStatsError):
+        return None
+
+
+def _usage_header(runtime: Settings, username: str) -> str | None:
+    summary = _user_traffic_summary(runtime, username)
+    if summary is None:
+        return None
     return f"upload={summary.upload_bytes}; download={summary.download_bytes}"
 
 

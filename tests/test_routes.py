@@ -368,3 +368,24 @@ with patch.object(Account.objects, 'filter', side_effect=DatabaseError('fixture-
         assert response.status_code == 500
         assert b'fixture-db-failure' not in response.content
 """)
+
+
+def test_traffic_stats_failure_degrades_subscription_without_500(portal_runtime):
+    python(portal_runtime, SETUP + """
+from sing_box_manager.traffic_models import TrafficStatsError
+corrupt = runtime.traffic_stats.database_path.with_name('corrupt-traffic.sqlite3')
+corrupt.write_bytes(b'not-a-valid-sqlite-file')
+degraded = runtime.model_copy(
+    update={'traffic_stats': runtime.traffic_stats.model_copy(update={'database_path': corrupt})}
+)
+with patch.object(views, '_runtime', return_value=degraded):
+    response = client.get(url, query)
+    assert response.status_code == 200
+failing_provider = Mock()
+failing_provider.get_user_summary.side_effect = TrafficStatsError('fixture-traffic-failure')
+with patch.object(views, 'create_traffic_stats_provider', return_value=failing_provider):
+    response = client.get(url, query)
+    assert response.status_code == 200
+    assert 'subscription-userinfo' not in response
+    assert b'fixture-traffic-failure' not in response.content
+""")

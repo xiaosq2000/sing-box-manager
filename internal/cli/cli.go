@@ -414,7 +414,9 @@ func runStatusPanel(env Env) int {
 		fmt.Fprintln(env.Stderr, err)
 	}
 	if hint, err := os.ReadFile(layout.UpgradeHint()); err == nil {
-		printStatusLine(env, fmt.Sprintf(i18n.T("upgrade:  %s is available; run 'sbc upgrade'\n"), tui.SafeText(strings.TrimSpace(string(hint)))))
+		if label := strings.TrimSpace(tui.SafeText(string(hint))); label != "" {
+			printStatusLine(env, fmt.Sprintf(i18n.T("upgrade:  %s is available; run 'sbc upgrade'\n"), label))
+		}
 	}
 	mode, _, err := client.Modes()
 	if err != nil {

@@ -29,7 +29,7 @@ for tool in go python3 curl openssl qemu-system-x86_64 qemu-img nc; do
 	}
 done
 if [ ! -f "$IMAGE" ]; then
-	echo "Missing cloud image: $IMAGE. See docs/DEVELOPMENT.md for verified image preparation." >&2
+	echo "Missing cloud image: $IMAGE. Run: bash scripts/dev/fetch-tun-image.sh" >&2
 	exit 1
 fi
 if [ ! -x "$BINARY" ]; then

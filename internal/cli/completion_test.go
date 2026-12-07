@@ -234,13 +234,36 @@ func TestCompletionNativeUnixShells(t *testing.T) {
 	binary, env := completionBinary(t)
 	var shells []struct{ name, path string }
 	for _, name := range []string{"bash", "zsh"} {
-		if path, err := exec.LookPath(name); err == nil {
+		// Prefer system shells over toolchain-bundled shells (such as Pixi's zsh)
+		// so native completion checks pass without modifying PATH.
+		path := ""
+		for _, candidate := range []string{"/usr/bin/" + name, "/bin/" + name} {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				path = candidate
+				break
+			}
+		}
+		if path == "" {
+			if found, err := exec.LookPath(name); err == nil {
+				path = found
+			}
+		}
+		if path != "" {
 			shells = append(shells, struct{ name, path string }{name, path})
 		}
 	}
 	if runtime.GOOS == "darwin" {
 		// Test the stock Bash 3.2 even when Homebrew's Bash is first on PATH.
-		shells = append(shells, struct{ name, path string }{"bash", "/bin/bash"})
+		hasBinBash := false
+		for _, entry := range shells {
+			if entry.path == "/bin/bash" {
+				hasBinBash = true
+				break
+			}
+		}
+		if !hasBinBash {
+			shells = append(shells, struct{ name, path string }{"bash", "/bin/bash"})
+		}
 	}
 	for _, entry := range shells {
 		name, path := entry.name, entry.path

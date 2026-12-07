@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -205,5 +206,32 @@ func TestQuoteSurvivesQuotes(t *testing.T) {
 	output, err := exec.Command("sh", "-c", "printf %s "+Quote(`it's "a" $path`)).Output()
 	if err != nil || string(output) != `it's "a" $path` {
 		t.Errorf("got %q, %v", output, err)
+	}
+}
+
+func TestGeneratedInitAvoidsBash4Constructs(t *testing.T) {
+	bash4 := []struct {
+		pattern *regexp.Regexp
+		desc    string
+	}{
+		{regexp.MustCompile(`\b(typeset|declare)\s+-A\b`), "associative arrays"},
+		{regexp.MustCompile(`\b(mapfile|readarray)\b`), "mapfile/readarray"},
+		{regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z_0-9]*(\[[^\]]*\])?(,,?|\^\^?)\}`), "case-modifying expansion"},
+		{regexp.MustCompile(`&>>`), "&>> append redirection"},
+		{regexp.MustCompile(`\bcoproc\b`), "coproc"},
+		{regexp.MustCompile(`\b(local|declare)\s+-n\b`), "namerefs"},
+		{regexp.MustCompile(`\bwait\s+-n\b`), "wait -n"},
+	}
+	state := ProxyState{Known: Values(4321, "sbc", "pw"), Active: "/run/sbc-tun/active"}
+	for _, shellName := range []string{"bash", "zsh"} {
+		code, err := Init(shellName, "/cli", "/env.sh", "/hint", state)
+		if err != nil {
+			t.Fatalf("%s: %v", shellName, err)
+		}
+		for _, check := range bash4 {
+			if check.pattern.MatchString(code) {
+				t.Errorf("%s init uses %s (incompatible with Bash 3.2)", shellName, check.desc)
+			}
+		}
 	}
 }

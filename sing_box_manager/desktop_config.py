@@ -389,7 +389,7 @@ def _hysteria2_outbound(
         "obfs": {"type": "salamander", "password": settings.obfs_password},
     }
     # The client hops across the range; the server firewall redirects it to
-    # the one port it listens on (see docs/VPS_DEPLOYMENT.md).
+    # the one port it listens on.
     if deployment.hysteria2_port_range is not None:
         fields["server_ports"] = [deployment.hysteria2_port_range]
         fields["hop_interval"] = "30s"

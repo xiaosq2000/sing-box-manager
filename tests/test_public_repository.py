@@ -73,9 +73,11 @@ def test_allowlists_are_rule_scoped_and_value_specific() -> None:
     config = tomllib.loads((ROOT / ".gitleaks.toml").read_text())
     assert config["extend"]["useDefault"] is True
     for allowlist in config["allowlists"]:
+        assert len(allowlist["targetRules"]) == 1
         assert allowlist["targetRules"] == ["generic-api-key"]
         assert allowlist["condition"] == "AND"
         assert allowlist["paths"] and allowlist["regexes"]
+        assert all(path.endswith("$") for path in allowlist["paths"])
         assert allowlist["regexTarget"] == "secret"
         assert all(
             regex.startswith("^") and regex.endswith("$")
@@ -246,3 +248,69 @@ def test_policy_checks_deleted_operational_files_in_history(
     monkeypatch.chdir(tmp_path)
     assert "runtime.sops.yaml" in policy.history_paths()
     assert policy.forbidden_path("runtime.sops.yaml")
+
+
+def test_workflow_actions_are_pinned_to_commit_hashes() -> None:
+    pinned = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        config = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        for job_name, job in config["jobs"].items():
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses and not uses.startswith("./"):
+                    assert pinned.fullmatch(uses), (
+                        f"{workflow.name}:{job_name}: action {uses!r} must pin a full 40-char commit SHA"
+                    )
+
+
+def test_go_build_enforces_cgo_disabled() -> None:
+    pixi = tomllib.loads((ROOT / "pixi.toml").read_text())
+    go_env = pixi["feature"]["go"]["activation"]["env"]
+    assert go_env["CGO_ENABLED"] == "0"
+    assert go_env["GOTOOLCHAIN"] == "local"
+
+    sbc_workflow = yaml.load(
+        (ROOT / ".github/workflows/sbc.yml").read_text(), Loader=yaml.BaseLoader
+    )
+    for job_name in ("macos", "e2e"):
+        assert sbc_workflow["jobs"][job_name]["env"]["CGO_ENABLED"] == "0"
+        assert sbc_workflow["jobs"][job_name]["env"]["GOTOOLCHAIN"] == "local"
+
+    client_downloads = (ROOT / "sing_box_manager/release/client_downloads.py").read_text()
+    assert '"CGO_ENABLED": "0"' in client_downloads
+
+
+def test_release_package_never_resets_git_working_tree() -> None:
+    mutating_git = re.compile(
+        r"\bgit\b[^\n]*\b(checkout|reset|restore|clean|stash)\b"
+        r'|\["git"\s*,\s*"(checkout|reset|restore|clean|stash)"'
+    )
+    offenders: list[str] = []
+    for path in sorted((ROOT / "sing_box_manager/release").glob("*.py")):
+        for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+            if mutating_git.search(line):
+                offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}")
+    assert not offenders, (
+        "sbm release must use the working tree as-is without mutating git commands:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_markdown_links_resolve() -> None:
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+    broken: list[str] = []
+    for rel in sorted(policy.tracked_paths()):
+        if not rel.endswith(".md"):
+            continue
+        doc = ROOT / rel
+        if not doc.is_file():
+            continue
+        for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+            for match in link_re.finditer(line):
+                target = match.group(1).strip()
+                if not target or "://" in target or target.startswith("mailto:"):
+                    continue
+                resolved = (doc.parent / target).resolve()
+                if not resolved.exists():
+                    broken.append(f"{rel}:{lineno}: broken link {target!r}")
+    assert not broken, "Broken local markdown links:\n" + "\n".join(broken)

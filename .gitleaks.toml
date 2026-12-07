@@ -14,8 +14,8 @@ regexTarget = "secret"
 regexes = ['''^A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=$''']
 targetRules = ["generic-api-key"]
 
-# These generated documentation fingerprints are public, not API keys.
-# Retain exact older values for reachable history scans.
+# These historical documentation fingerprints are public, not API keys.
+# Retained for reachable history scans after removing docstale.
 [[allowlists]]
 condition = "AND"
 description = "Reviewed public fingerprint for docs/SECRET_HANDLING.md"
