@@ -1034,3 +1034,170 @@ fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_account_show_add_links_qr_and_remote_config() {
+    let dir = env::temp_dir().join(format!("sbm-cli-ergo-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let db_path = dir.join("sbm.db");
+    let trigger_path = dir.join("node-sync.trigger");
+    let cfg_path = dir.join("runtime.yaml");
+    let xdg_dir = dir.join("xdg");
+
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"sing_box_version: 1.14.3
+default_protocol: snell
+database_path: {}
+sync_trigger_path: {}
+web:
+  subscription_secret: cli-ergo-test-secret
+traffic_stats:
+  enabled: true
+  timezone: Asia/Shanghai
+  billing_day: 3
+  relay_multiplier: 2
+  plan_total_bytes: 1181116006400
+deployment:
+  host: vpn.example.com
+  ip: 198.51.100.1
+  snell_port: 10443
+  tls:
+    enabled: false
+snell:
+  psk: test-shared-snell-psk-value
+"#,
+            db_path.display(),
+            trigger_path.display(),
+        ),
+    )
+    .unwrap();
+
+    let sbm_bin = env!("CARGO_BIN_EXE_sbm");
+
+    // 1. `sbm remote <host>` / `sbm remote` / `sbm remote --clear` under isolated XDG_CONFIG_HOME.
+    let set_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_REMOTE")
+        .env_remove("SBM_CONFIG")
+        .env_remove("SBM_LOCAL")
+        .args(["remote", "vps"])
+        .output()
+        .expect("run sbm remote vps");
+    assert!(
+        set_out.status.success(),
+        "sbm remote vps failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+
+    let show_remote = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_REMOTE")
+        .env_remove("SBM_CONFIG")
+        .env_remove("SBM_LOCAL")
+        .args(["remote"])
+        .output()
+        .expect("run sbm remote");
+    assert!(show_remote.status.success());
+    let show_remote_text = String::from_utf8_lossy(&show_remote.stdout);
+    assert!(show_remote_text.contains("vps (via config)"));
+
+    // 2. `sbm --config ... account add alice --show-link --json` stays local despite saved remote.
+    let add_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "account",
+            "add",
+            "alice",
+            "--show-link",
+            "--json",
+        ])
+        .output()
+        .expect("run sbm account add");
+    assert!(
+        add_out.status.success(),
+        "sbm account add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let added: serde_json::Value =
+        serde_json::from_slice(&add_out.stdout).expect("parse account add json");
+    assert_eq!(added["username"], "alice");
+    let sub_url = added["subscription_url"]
+        .as_str()
+        .expect("subscription_url");
+    assert!(sub_url.starts_with("https://vpn.example.com/sub/"));
+    assert_eq!(added["portal_url"], format!("{sub_url}/"));
+    assert!(
+        added["mobile_import_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("sing-box://import-remote-profile?url=")
+    );
+
+    // 3. `sbm --config ... account show alice --json` returns unified status, links, and usage.
+    let show_json = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "account",
+            "show",
+            "alice",
+            "--json",
+        ])
+        .output()
+        .expect("run sbm account show --json");
+    assert!(
+        show_json.status.success(),
+        "sbm account show --json failed: {}",
+        String::from_utf8_lossy(&show_json.stderr)
+    );
+    let shown: serde_json::Value =
+        serde_json::from_slice(&show_json.stdout).expect("parse account show json");
+    assert_eq!(shown["username"], "alice");
+    assert_eq!(shown["enabled"], true);
+    assert_eq!(shown["subscription_url"], sub_url);
+    assert_eq!(shown["usage"]["plan_total_bytes"], 1_181_116_006_400_u64);
+
+    // 4. `sbm --config ... account show alice --qr` with NO_COLOR=1 emits clean UTF-8 QR.
+    let show_qr = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "account",
+            "show",
+            "alice",
+            "--qr",
+        ])
+        .output()
+        .expect("run sbm account show --qr");
+    assert!(
+        show_qr.status.success(),
+        "sbm account show --qr failed: {}",
+        String::from_utf8_lossy(&show_qr.stderr)
+    );
+    let qr_text = String::from_utf8_lossy(&show_qr.stdout);
+    assert!(qr_text.contains("Portal"));
+    assert!(qr_text.contains("Mobile URI"));
+    assert!(qr_text.contains('█'));
+    assert!(!qr_text.contains('\x1b'));
+
+    // 5. `sbm remote --clear` removes saved config cleanly.
+    let clear_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args(["remote", "--clear"])
+        .output()
+        .expect("run sbm remote --clear");
+    assert!(clear_out.status.success());
+    assert!(!xdg_dir.join("sbm/config.toml").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

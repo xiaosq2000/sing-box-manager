@@ -12,6 +12,11 @@ use clap::{Args, Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
 use sbm::config::{DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings};
 use sbm::migrate::{MigrateOptions, check_migration_target_ready, migrate_legacy};
+use sbm::operator::{
+    OPERATOR_LOCAL_GUARD_ENV, default_operator_config_path, filter_forwarded_args,
+    load_default_remote, render_terminal_qr, resolve_effective_remote_with, save_default_remote,
+    validate_remote_host,
+};
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::server::{AppState, build_router};
 use sbm::store::{Store, assert_safe_sqlite_version};
@@ -22,8 +27,8 @@ use sbm::sync::{
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
 use sbm_crypto::subscription_token;
-use sbm_model::{Protocol, SUPPORTED_PROTOCOLS};
-use sbm_ui::{ThemeChoice, Ui, format_bytes, safe_text};
+use sbm_model::{Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links};
+use sbm_ui::{ColorPolicy, ThemeChoice, Ui, format_bytes, safe_text};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -41,6 +46,15 @@ struct Cli {
     /// Path to runtime YAML configuration (falls back to SBM_CONFIG).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Execute operator commands remotely over SSH (`sudo -u sbm /usr/local/bin/sbm`;
+    /// falls back to SBM_REMOTE and ~/.config/sbm/config.toml).
+    #[arg(long, global = true)]
+    remote: Option<String>,
+
+    /// Force local execution even when SBM_REMOTE or ~/.config/sbm/config.toml is configured.
+    #[arg(long, global = true)]
+    local: bool,
 
     /// Print version and exit.
     #[arg(short = 'V', long = "version")]
@@ -76,20 +90,23 @@ enum Commands {
         no_collector: bool,
     },
 
+    /// Show, set, or clear the default SSH remote host (~/.config/sbm/config.toml).
+    Remote {
+        /// SSH host alias to save as default remote (e.g. `vps`).
+        host: Option<String>,
+        /// Remove the saved default remote host.
+        #[arg(long)]
+        clear: bool,
+    },
+
     /// Manage proxy accounts and credentials in sbm.db.
     Account {
-        /// Execute remotely over SSH as `sudo -u sbm /usr/local/bin/sbm`.
-        #[arg(long)]
-        remote: Option<String>,
         #[command(subcommand)]
         action: AccountAction,
     },
 
     /// Query billing-cycle traffic statistics and top domains.
     Traffic {
-        /// Execute remotely over SSH as `sudo -u sbm /usr/local/bin/sbm`.
-        #[arg(long)]
-        remote: Option<String>,
         #[command(subcommand)]
         action: TrafficAction,
     },
@@ -105,9 +122,6 @@ enum Commands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
-        /// Execute remotely over SSH.
-        #[arg(long)]
-        remote: Option<String>,
     },
 
     /// Render, validate (`sing-box check`), atomically install, and reload server config.
@@ -150,12 +164,27 @@ enum AccountAction {
         #[arg(long)]
         json: bool,
     },
+    /// Show full account details (status, protocols, cycle traffic, portal & subscription links).
+    Show {
+        username: String,
+        /// Also render a compact terminal QR code for mobile sing-box import.
+        #[arg(long)]
+        qr: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a new account with random credentials.
     Add {
         username: String,
         /// Comma-separated protocols or "all" (default: all).
         #[arg(long, default_value = "all")]
         protocols: String,
+        /// Print portal, subscription, and mobile import URLs immediately after creation.
+        #[arg(long)]
+        show_link: bool,
+        /// Also render a compact terminal QR code (implies --show-link).
+        #[arg(long)]
+        qr: bool,
         #[arg(long)]
         json: bool,
     },
@@ -180,12 +209,18 @@ enum AccountAction {
     /// Print the current subscription and portal URLs for an account.
     Link {
         username: String,
+        /// Also render a compact terminal QR code for mobile sing-box import.
+        #[arg(long)]
+        qr: bool,
         #[arg(long)]
         json: bool,
     },
     /// Rotate subscription_counter to invalidate leaked links.
     ResetLink {
         username: String,
+        /// Also render a compact terminal QR code for mobile sing-box import.
+        #[arg(long)]
+        qr: bool,
         #[arg(long)]
         json: bool,
     },
@@ -260,12 +295,18 @@ fn parse_protocol_list(spec: &str) -> Result<Vec<Protocol>, String> {
 /// Forward a remote CLI command over SSH as unprivileged `SERVICE_USER` so SQLite
 /// `-wal`/`-shm` sidecars never become root-owned.
 fn forward_over_ssh(remote_host: &str, forwarded_args: &[String]) -> Result<(), String> {
+    let host = validate_remote_host(remote_host)?;
     let mut remote_cmd = vec![
         "sudo".to_string(),
         "-u".to_string(),
         SERVICE_USER.to_string(),
-        "/usr/local/bin/sbm".to_string(),
+        "env".to_string(),
+        format!("{OPERATOR_LOCAL_GUARD_ENV}=1"),
     ];
+    if ColorPolicy::detect() == ColorPolicy::Disabled {
+        remote_cmd.push("NO_COLOR=1".to_string());
+    }
+    remote_cmd.push("/usr/local/bin/sbm".to_string());
     remote_cmd.extend(forwarded_args.iter().cloned());
     let quoted = remote_cmd
         .iter()
@@ -274,9 +315,9 @@ fn forward_over_ssh(remote_host: &str, forwarded_args: &[String]) -> Result<(), 
         .join(" ");
 
     let status = Command::new("ssh")
-        .args([remote_host, &quoted])
+        .args(["--", &host, &quoted])
         .status()
-        .map_err(|err| format!("spawn ssh to {remote_host}: {err}"))?;
+        .map_err(|err| format!("spawn ssh to {host}: {err}"))?;
     if !status.success() {
         return Err(format!("remote sbm exited with status {status}"));
     }
@@ -289,21 +330,46 @@ fn shell_quote(arg: &str) -> String {
 
 fn forward_args_without_remote() -> Vec<String> {
     let raw: Vec<String> = env::args().skip(1).collect();
-    let mut out = Vec::with_capacity(raw.len());
-    let mut idx = 0;
-    while idx < raw.len() {
-        if raw[idx] == "--remote" {
-            idx += 2;
-            continue;
-        }
-        if raw[idx].starts_with("--remote=") {
-            idx += 1;
-            continue;
-        }
-        out.push(raw[idx].clone());
-        idx += 1;
+    filter_forwarded_args(&raw)
+}
+
+struct AccountLinks {
+    portal_url: String,
+    subscription_url: String,
+    mobile_import_uri: String,
+}
+
+fn build_account_links(
+    settings: &ServerSettings,
+    username: &str,
+    subscription_counter: u64,
+) -> Result<AccountLinks, String> {
+    let secret = settings
+        .subscription_secret()
+        .ok_or_else(|| "web.subscription_secret is not configured".to_string())?;
+    let token = subscription_token(&secret, username, subscription_counter);
+    let subscription_url = format!("https://{}/sub/{token}", settings.deployment.host.trim());
+    let portal_url = format!("{subscription_url}/");
+    let mobile = build_mobile_import_links(&subscription_url, username);
+    Ok(AccountLinks {
+        portal_url,
+        subscription_url,
+        mobile_import_uri: mobile.import_uri,
+    })
+}
+
+fn print_links_and_optional_qr(ui: &Ui, links: &AccountLinks, qr: bool) -> Result<(), String> {
+    println!("{}", ui.kv("Portal", &links.portal_url, 14));
+    println!("{}", ui.kv("Subscription", &links.subscription_url, 14));
+    println!("{}", ui.kv("Mobile URI", &links.mobile_import_uri, 14));
+    if qr {
+        let rendered = render_terminal_qr(
+            &links.mobile_import_uri,
+            ColorPolicy::detect() == ColorPolicy::Enabled,
+        )?;
+        println!("\n{rendered}");
     }
-    out
+    Ok(())
 }
 
 fn run_m0_probe() -> Result<(), String> {
@@ -480,9 +546,116 @@ fn run_account_command(
             }
             Ok(())
         }
+        AccountAction::Show { username, qr, json } => {
+            let acc = store
+                .get_account(&username)?
+                .ok_or_else(|| format!("account not found: {username}"))?;
+            let links = if settings.subscription_secret().is_some() {
+                Some(build_account_links(
+                    settings,
+                    &acc.username,
+                    acc.subscription_counter,
+                )?)
+            } else {
+                None
+            };
+            let usage = if settings.traffic_stats.enabled {
+                Some(store.user_usage_v2(&acc.username, settings, Utc::now())?)
+            } else {
+                None
+            };
+
+            if json {
+                let payload = serde_json::json!({
+                    "username": acc.username,
+                    "enabled": acc.enabled,
+                    "protocols": acc.protocols,
+                    "subscription_counter": acc.subscription_counter,
+                    "created_at": acc.created_at,
+                    "updated_at": acc.updated_at,
+                    "portal_url": links.as_ref().map(|l| &l.portal_url),
+                    "subscription_url": links.as_ref().map(|l| &l.subscription_url),
+                    "mobile_import_uri": links.as_ref().map(|l| &l.mobile_import_uri),
+                    "usage": usage,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                let protos = if acc.protocols.is_empty() {
+                    "-".to_string()
+                } else {
+                    acc.protocols
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                println!(
+                    "{}",
+                    ui.header(&format!("Account {}", safe_text(&acc.username)))
+                );
+                println!(
+                    "{}",
+                    ui.kv(
+                        "State",
+                        if acc.enabled { "enabled" } else { "disabled" },
+                        14
+                    )
+                );
+                println!("{}", ui.kv("Protocols", &protos, 14));
+                println!(
+                    "{}",
+                    ui.kv("Counter", &acc.subscription_counter.to_string(), 14)
+                );
+                if let Some(u) = usage {
+                    println!(
+                        "{}",
+                        ui.kv(
+                            "Cycle",
+                            &format!("{} .. {} ({})", u.cycle_start, u.cycle_end, u.timezone),
+                            14,
+                        )
+                    );
+                    let cap_suffix = match (u.plan_total_bytes, u.quota_percent()) {
+                        (Some(cap), Some(pct)) => format!(
+                            " · Billed {} / {} ({pct:.1}%)",
+                            format_bytes(u.billed_bytes()),
+                            format_bytes(cap),
+                        ),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "{}",
+                        ui.kv(
+                            "Usage",
+                            &format!(
+                                "Up {} · Down {} · Total {}{}",
+                                format_bytes(u.upload_bytes),
+                                format_bytes(u.download_bytes),
+                                format_bytes(u.total_bytes),
+                                cap_suffix,
+                            ),
+                            14,
+                        )
+                    );
+                }
+                if let Some(l) = links {
+                    print_links_and_optional_qr(ui, &l, qr)?;
+                } else if qr {
+                    return Err("web.subscription_secret is not configured".to_string());
+                } else {
+                    println!("{}", ui.warn("web.subscription_secret is not configured"));
+                }
+            }
+            Ok(())
+        }
         AccountAction::Add {
             username,
             protocols,
+            show_link,
+            qr,
             json,
         } => {
             let protos = parse_protocol_list(&protocols)?;
@@ -491,10 +664,36 @@ fn run_account_command(
                 &settings.sync_trigger_path,
                 &format!("created account {}", record.username),
             )?;
+            let want_link = show_link || qr;
+            let links = if want_link {
+                Some(build_account_links(
+                    settings,
+                    &record.username,
+                    record.subscription_counter,
+                )?)
+            } else {
+                None
+            };
             if json {
+                let payload = if let Some(l) = links {
+                    serde_json::json!({
+                        "id": record.id,
+                        "username": record.username,
+                        "enabled": record.enabled,
+                        "subscription_counter": record.subscription_counter,
+                        "created_at": record.created_at,
+                        "updated_at": record.updated_at,
+                        "protocols": record.protocols,
+                        "portal_url": l.portal_url,
+                        "subscription_url": l.subscription_url,
+                        "mobile_import_uri": l.mobile_import_uri,
+                    })
+                } else {
+                    serde_json::to_value(&record).map_err(|e| e.to_string())?
+                };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
                 );
             } else {
                 println!(
@@ -505,6 +704,9 @@ fn run_account_command(
                         record.protocols.len()
                     ))
                 );
+                if let Some(l) = links {
+                    print_links_and_optional_qr(ui, &l, qr)?;
+                }
             }
             Ok(())
         }
@@ -571,48 +773,39 @@ fn run_account_command(
             );
             Ok(())
         }
-        AccountAction::Link { username, json } => {
-            let secret = settings
-                .subscription_secret()
-                .ok_or_else(|| "web.subscription_secret is not configured".to_string())?;
+        AccountAction::Link { username, qr, json } => {
             let acc = store
                 .get_account(&username)?
                 .ok_or_else(|| format!("account not found: {username}"))?;
-            let token = subscription_token(&secret, &acc.username, acc.subscription_counter);
-            let sub_url = format!("https://{}/sub/{token}", settings.deployment.host);
-            let portal_url = format!("{sub_url}/");
+            let links = build_account_links(settings, &acc.username, acc.subscription_counter)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "username": acc.username,
-                        "subscription_url": sub_url,
-                        "portal_url": portal_url,
+                        "subscription_url": links.subscription_url,
+                        "portal_url": links.portal_url,
+                        "mobile_import_uri": links.mobile_import_uri,
                     }))
                     .map_err(|e| e.to_string())?
                 );
             } else {
-                println!("{}", ui.kv("Portal", &portal_url, 12));
-                println!("{}", ui.kv("Subscription", &sub_url, 12));
+                print_links_and_optional_qr(ui, &links, qr)?;
             }
             Ok(())
         }
-        AccountAction::ResetLink { username, json } => {
-            let secret = settings
-                .subscription_secret()
-                .ok_or_else(|| "web.subscription_secret is not configured".to_string())?;
+        AccountAction::ResetLink { username, qr, json } => {
             let counter = store.reset_subscription_link(&username)?;
-            let token = subscription_token(&secret, &username, counter);
-            let sub_url = format!("https://{}/sub/{token}", settings.deployment.host);
-            let portal_url = format!("{sub_url}/");
+            let links = build_account_links(settings, &username, counter)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "username": username,
                         "subscription_counter": counter,
-                        "subscription_url": sub_url,
-                        "portal_url": portal_url,
+                        "subscription_url": links.subscription_url,
+                        "portal_url": links.portal_url,
+                        "mobile_import_uri": links.mobile_import_uri,
                     }))
                     .map_err(|e| e.to_string())?
                 );
@@ -621,8 +814,7 @@ fn run_account_command(
                     "{}",
                     ui.ok(&format!("rotated subscription link for {username}"))
                 );
-                println!("{}", ui.kv("Portal", &portal_url, 12));
-                println!("{}", ui.kv("Subscription", &sub_url, 12));
+                print_links_and_optional_qr(ui, &links, qr)?;
             }
             Ok(())
         }
@@ -854,27 +1046,87 @@ fn run() -> Result<(), String> {
             let settings = ServerSettings::load(cli.config.as_deref())?;
             run_serve(settings, host, port, no_collector)
         }
-        Commands::Account { remote, action } => {
-            if let Some(host) = remote {
+        Commands::Remote { host, clear } => {
+            let cfg_path = default_operator_config_path().ok_or_else(|| {
+                "cannot resolve operator config path (HOME/XDG_CONFIG_HOME unset)".to_string()
+            })?;
+            if clear {
+                save_default_remote(&cfg_path, None)?;
+                println!(
+                    "{}",
+                    ui.ok(&format!("cleared default remote ({})", cfg_path.display()))
+                );
+                return Ok(());
+            }
+            if let Some(target) = host {
+                save_default_remote(&cfg_path, Some(&target))?;
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "saved default remote `{}` to {}",
+                        target.trim(),
+                        cfg_path.display()
+                    ))
+                );
+                return Ok(());
+            }
+            let effective = resolve_effective_remote_with(
+                cli.remote.as_deref(),
+                cli.local,
+                cli.config.is_some(),
+                Some(&cfg_path),
+                |k| env::var(k).ok(),
+            )?;
+            let saved = load_default_remote(Some(&cfg_path))?;
+            println!("{}", ui.kv("Config", &cfg_path.display().to_string(), 12));
+            println!(
+                "{}",
+                ui.kv("Saved", saved.as_deref().unwrap_or("(none)"), 12)
+            );
+            let eff_text = match effective {
+                Some((h, src)) => format!("{h} (via {})", src.as_str()),
+                None => "(local)".to_string(),
+            };
+            println!("{}", ui.kv("Effective", &eff_text, 12));
+            Ok(())
+        }
+        Commands::Account { action } => {
+            let op_cfg = default_operator_config_path();
+            if let Some((host, _)) = resolve_effective_remote_with(
+                cli.remote.as_deref(),
+                cli.local,
+                cli.config.is_some(),
+                op_cfg.as_deref(),
+                |k| env::var(k).ok(),
+            )? {
                 return forward_over_ssh(&host, &forward_args_without_remote());
             }
             let settings = ServerSettings::load(cli.config.as_deref())?;
             run_account_command(&settings, action, &ui)
         }
-        Commands::Traffic { remote, action } => {
-            if let Some(host) = remote {
+        Commands::Traffic { action } => {
+            let op_cfg = default_operator_config_path();
+            if let Some((host, _)) = resolve_effective_remote_with(
+                cli.remote.as_deref(),
+                cli.local,
+                cli.config.is_some(),
+                op_cfg.as_deref(),
+                |k| env::var(k).ok(),
+            )? {
                 return forward_over_ssh(&host, &forward_args_without_remote());
             }
             let settings = ServerSettings::load(cli.config.as_deref())?;
             run_traffic_command(&settings, action, &ui)
         }
-        Commands::Live {
-            user,
-            once,
-            json,
-            remote,
-        } => {
-            if let Some(host) = remote {
+        Commands::Live { user, once, json } => {
+            let op_cfg = default_operator_config_path();
+            if let Some((host, _)) = resolve_effective_remote_with(
+                cli.remote.as_deref(),
+                cli.local,
+                cli.config.is_some(),
+                op_cfg.as_deref(),
+                |k| env::var(k).ok(),
+            )? {
                 return forward_over_ssh(&host, &forward_args_without_remote());
             }
             let settings = ServerSettings::load(cli.config.as_deref())?;

@@ -5,6 +5,7 @@
 pub mod collector;
 pub mod config;
 pub mod migrate;
+pub mod operator;
 pub mod proto;
 pub mod server;
 pub mod store;

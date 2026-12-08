@@ -1018,6 +1018,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "prost",
+ "qrcode",
  "rusqlite",
  "sbm-config",
  "sbm-crypto",

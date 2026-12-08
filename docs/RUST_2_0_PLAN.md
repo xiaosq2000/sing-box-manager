@@ -276,14 +276,16 @@ Consolidates PostgreSQL (`accounts`, `credentials`) and `traffic-stats.sqlite3` 
 
 All operator tasks run through `sbm` CLI (universal `--json` on read commands), eliminating operator password stores (`argon2`), sessions, CSRF middleware, remote Admin HTTP APIs, and a bespoke 5-tab operator TUI:
 
-- **Account & sync commands** (run directly on VPS, or from workstation via `--remote <host>`):
+- **Account & sync commands** (run directly on VPS, or from workstation/laptop via global `--remote <host>`, `SBM_REMOTE`, or saved `sbm remote <host>` in `~/.config/sbm/config.toml`):
+  - `sbm remote [<host> | --clear]` (show, persist, or clear the default SSH remote target; `--local` forces local execution)
   - `sbm account list [--json]`
-  - `sbm account add <username> [--protocols all|trojan,hysteria2,naive,snell]`
+  - `sbm account show <username> [--qr] [--json]` (unified view: state, protocols, cycle usage, portal/subscription/mobile import links, and optional terminal QR)
+  - `sbm account add <username> [--protocols all|trojan,hysteria2,naive,snell] [--show-link] [--qr]`
   - `sbm account enable|disable|delete <username>`
   - `sbm account rotate <username> [--protocol <name>]`
-  - `sbm account link <username>` / `sbm account reset-link <username>`
+  - `sbm account link <username> [--qr]` / `sbm account reset-link <username> [--qr]`
   - `sbm sync [--dry-run]`
-  - **SQLite WAL ownership invariant**: Remote DB mutations over SSH always execute via `sudo -u sing-box-manager /usr/local/bin/sbm ...` (never directly as `root`) so `-wal` and `-shm` sidecar files remain strictly owned by `sing-box-manager` and never lock out `sbm serve`, then touch `node-sync.trigger` for `sbm-sync.path`.
+  - **SQLite WAL ownership invariant**: Remote DB mutations over SSH always execute via `sudo -u sbm env SBM_LOCAL=1 /usr/local/bin/sbm ...` (never directly as `root`) so `-wal` and `-shm` sidecar files remain strictly owned by `sbm` and never lock out `sbm serve`, then touch `node-sync.trigger` for `sbm-sync.path`.
 - **Traffic & live inspection commands**:
   - `sbm traffic [summary|user <name>|daily|domains] [--cycle YYYY-MM] [--json]`
   - `sbm traffic report --html <path>` _(optional on-demand local read-only HTML report reusing `sbm-web` SVG components)_
@@ -614,6 +616,7 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 - [ ] Implement SOPS/age inventory decryption and typed YAML config loader (`SBM_CONFIG` / `--config`) in `crates/sbm`.
 - [ ] Implement deterministic `sbm release` (fetching & verifying official upstream `sing-box` archives for client + server, assembling `sbc` binaries via the M0-locked build strategy, Ed25519 manifest signing, content-addressed `releases/` store) and `sbm gc`.
 - [ ] Implement `sbm provision` and atomic `rsync` `sbm deploy` shipping only the static `sbm` binary, `releases/`, and hardened systemd units.
+- [ ] Evaluate and optionally implement local-only read-only operator ergonomics (`sbm traffic report --html <path>` or interactive `sbm` operator view reusing M2.2 `sbm-ui`/`ratatui`, keeping VPS 100% zero-admin) based on Phase 1–2 daily soak feedback.
 - **Verification**: Dry-run and disposable container/VM provisioning and deployment tests.
 
 #### M3.2 — Final End-to-End Acceptance and Phase 3 Cutover (100% Python Removal)
