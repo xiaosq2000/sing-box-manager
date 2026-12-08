@@ -39,7 +39,7 @@ pub const ROUTE_STRATEGIES: [RouteStrategy; 5] = [
 ///
 /// Protocol boundaries must explicitly call [`Secret::expose_secret`] or opt into
 /// [`serialize_wire_secret`] to transmit the underlying value.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct Secret<T>(T);
 

@@ -1,0 +1,1055 @@
+//! Unified SQLite WAL store (`sbm.db`) for accounts, credentials, replay checkpoints,
+//! and traffic statistics.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, NaiveDate, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use sbm_config::{ServerRoster, ServerUserCredential};
+use sbm_crypto::{constant_time_eq, subscription_token};
+use sbm_model::{
+    DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, Hysteria2Endpoint, NaiveEndpoint,
+    NodeProtocols, Protocol, SUPPORTED_PROTOCOLS, Secret, SnellEndpoint, TrojanEndpoint, UsageV2,
+    is_valid_subscription_token, validate_secret_value, validate_username,
+};
+use serde::Serialize;
+
+use crate::config::ServerSettings;
+use crate::time::{billing_cycle_for_date, local_date, trailing_dates};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    subscription_counter INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    protocol TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(account_id, protocol)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_snell_secret
+    ON credentials(secret)
+    WHERE protocol = 'snell';
+
+CREATE TABLE IF NOT EXISTS connection_checkpoints (
+    connection_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    accounted_upload INTEGER NOT NULL,
+    accounted_download INTEGER NOT NULL,
+    closed INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_usage (
+    usage_date TEXT NOT NULL,
+    username TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    upload_bytes INTEGER NOT NULL,
+    download_bytes INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (usage_date, username, protocol)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_usage_user_date
+    ON daily_usage (username, usage_date);
+
+CREATE TABLE IF NOT EXISTS monthly_usage (
+    cycle_month TEXT NOT NULL,
+    username TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    upload_bytes INTEGER NOT NULL,
+    download_bytes INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_month, username, protocol)
+);
+
+CREATE TABLE IF NOT EXISTS daily_domains (
+    usage_date TEXT NOT NULL,
+    username TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    upload_bytes INTEGER NOT NULL,
+    download_bytes INTEGER NOT NULL,
+    connections INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (usage_date, username, protocol, domain)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_domains_user_date
+    ON daily_domains (username, usage_date);
+
+CREATE TABLE IF NOT EXISTS stats_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+/// Stored proxy account metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountRecord {
+    pub id: i64,
+    pub username: String,
+    pub enabled: bool,
+    pub subscription_counter: u64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub protocols: Vec<Protocol>,
+}
+
+/// Stored per-protocol credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRecord {
+    pub protocol: Protocol,
+    pub secret: Secret<String>,
+    pub enabled: bool,
+}
+
+/// Persisted checkpoint for one connection in the `sing-box` replay ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionCheckpoint {
+    pub connection_id: String,
+    pub username: String,
+    pub protocol: String,
+    pub domain: String,
+    pub accounted_upload: u64,
+    pub accounted_download: u64,
+    pub closed: bool,
+}
+
+/// One incremental traffic delta produced by `ConnectionAggregator`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageDelta {
+    pub usage_date: NaiveDate,
+    pub cycle_month: String,
+    pub username: String,
+    pub protocol: String,
+    pub domain: Option<String>,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+/// Atomic batch written by the in-process traffic collector.
+#[derive(Debug, Clone, Default)]
+pub struct TrafficBatch {
+    pub deltas: Vec<UsageDelta>,
+    pub upsert_checkpoints: Vec<ConnectionCheckpoint>,
+    pub remove_checkpoints: Vec<String>,
+    pub record_domains: bool,
+    pub recorded_at: String,
+}
+
+/// Aggregated billing-cycle traffic totals for one user (operator CLI summary).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserCycleTotals {
+    pub username: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub by_protocol: BTreeMap<String, u64>,
+}
+
+/// Generate a cryptographically random positive 48-bit `subscription_counter`.
+pub fn random_subscription_counter() -> Result<u64, String> {
+    let mut buf = [0u8; 8];
+    getrandom::getrandom(&mut buf).map_err(|err| format!("getrandom failed: {err}"))?;
+    let raw = u64::from_le_bytes(buf) & ((1u64 << 48) - 1);
+    Ok(raw + 1)
+}
+
+/// Generate a cryptographically random URL-safe credential secret.
+pub fn random_secret(num_bytes: usize) -> Result<Secret<String>, String> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::getrandom(&mut buf).map_err(|err| format!("getrandom failed: {err}"))?;
+    Ok(Secret::new(URL_SAFE_NO_PAD.encode(buf)))
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Unified SQLite WAL store handle.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open (and initialize if new) the unified SQLite WAL database at `path`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("create DB dir {}: {err}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .map_err(|err| format!("open sqlite {}: {err}", path.display()))?;
+        let store = Self { conn };
+        store.configure_and_migrate(true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(store)
+    }
+
+    /// Open an in-memory SQLite database (for isolated unit/integration tests).
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn =
+            Connection::open_in_memory().map_err(|err| format!("open memory sqlite: {err}"))?;
+        let store = Self { conn };
+        store.configure_and_migrate(false)?;
+        Ok(store)
+    }
+
+    fn configure_and_migrate(&self, enable_wal: bool) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(|err| format!("configure sqlite pragmas: {err}"))?;
+        if enable_wal {
+            let _: String = self
+                .conn
+                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+                .map_err(|err| format!("enable sqlite WAL: {err}"))?;
+        }
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|err| format!("read user_version: {err}"))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!("unsupported sbm.db schema version: {version}"));
+        }
+        if version < SCHEMA_VERSION {
+            self.conn
+                .execute_batch(&format!(
+                    "BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                ))
+                .map_err(|err| format!("initialize sbm.db schema: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Health readiness check (`SELECT 1`).
+    pub fn ping(&self) -> Result<(), String> {
+        let val: i64 = self
+            .conn
+            .query_row("SELECT 1", [], |row| row.get(0))
+            .map_err(|err| format!("sqlite ping failed: {err}"))?;
+        if val == 1 {
+            Ok(())
+        } else {
+            Err("unexpected sqlite ping result".to_string())
+        }
+    }
+
+    /// Create a new account with generated credentials for the specified protocols.
+    pub fn create_account(
+        &mut self,
+        username: &str,
+        protocols: &[Protocol],
+    ) -> Result<AccountRecord, String> {
+        validate_username(username)?;
+        let counter = random_subscription_counter()?;
+        let ts = now_rfc3339();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("begin create_account tx: {err}"))?;
+
+        tx.execute(
+            "INSERT INTO accounts (username, enabled, subscription_counter, created_at, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4)",
+            params![username, counter as i64, &ts, &ts],
+        )
+        .map_err(|err| format!("insert account {username}: {err}"))?;
+        let account_id = tx.last_insert_rowid();
+
+        for &proto in protocols {
+            let secret = random_secret(24)?;
+            tx.execute(
+                "INSERT INTO credentials (account_id, protocol, secret, enabled)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![account_id, proto.as_str(), secret.expose_secret()],
+            )
+            .map_err(|err| format!("insert credential {proto}: {err}"))?;
+        }
+
+        tx.commit()
+            .map_err(|err| format!("commit create_account: {err}"))?;
+        self.get_account(username)?
+            .ok_or_else(|| "created account disappeared".to_string())
+    }
+
+    /// Insert or replace an account with explicit credentials (used by `migrate-legacy` and tests).
+    pub fn import_account(
+        &mut self,
+        username: &str,
+        enabled: bool,
+        subscription_counter: u64,
+        created_at: &str,
+        updated_at: &str,
+        credentials: &[CredentialRecord],
+    ) -> Result<i64, String> {
+        validate_username(username)?;
+        for cred in credentials {
+            validate_secret_value(cred.secret.expose_secret())?;
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("begin import_account tx: {err}"))?;
+        tx.execute(
+            "INSERT INTO accounts (username, enabled, subscription_counter, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(username) DO UPDATE SET
+               enabled = excluded.enabled,
+               subscription_counter = excluded.subscription_counter,
+               updated_at = excluded.updated_at",
+            params![
+                username,
+                i64::from(enabled),
+                subscription_counter as i64,
+                created_at,
+                updated_at
+            ],
+        )
+        .map_err(|err| format!("upsert account {username}: {err}"))?;
+
+        let account_id: i64 = tx
+            .query_row(
+                "SELECT id FROM accounts WHERE username = ?1",
+                params![username],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("query account id {username}: {err}"))?;
+
+        for cred in credentials {
+            tx.execute(
+                "INSERT INTO credentials (account_id, protocol, secret, enabled)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, protocol) DO UPDATE SET
+                   secret = excluded.secret,
+                   enabled = excluded.enabled",
+                params![
+                    account_id,
+                    cred.protocol.as_str(),
+                    cred.secret.expose_secret(),
+                    i64::from(cred.enabled)
+                ],
+            )
+            .map_err(|err| format!("upsert credential {username}/{}: {err}", cred.protocol))?;
+        }
+        tx.commit()
+            .map_err(|err| format!("commit import_account: {err}"))?;
+        Ok(account_id)
+    }
+
+    /// Fetch a single account by username.
+    pub fn get_account(&self, username: &str) -> Result<Option<AccountRecord>, String> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, username, enabled, subscription_counter, created_at, updated_at
+                 FROM accounts WHERE username = ?1",
+                params![username],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| format!("query account {username}: {err}"))?;
+
+        let Some((id, uname, enabled, counter, created_at, updated_at)) = row else {
+            return Ok(None);
+        };
+        let creds = self.account_credentials(id)?;
+        let protocols = creds
+            .into_iter()
+            .filter(|c| enabled && c.enabled)
+            .map(|c| c.protocol)
+            .collect();
+        Ok(Some(AccountRecord {
+            id,
+            username: uname,
+            enabled,
+            subscription_counter: counter,
+            created_at,
+            updated_at,
+            protocols,
+        }))
+    }
+
+    /// List all accounts ordered by ID.
+    pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, username, enabled, subscription_counter, created_at, updated_at
+                 FROM accounts ORDER BY id ASC",
+            )
+            .map_err(|err| format!("prepare list_accounts: {err}"))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|err| format!("query list_accounts: {err}"))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (id, username, enabled, subscription_counter, created_at, updated_at) =
+                item.map_err(|err| format!("read account row: {err}"))?;
+            let creds = self.account_credentials(id)?;
+            let protocols = creds
+                .into_iter()
+                .filter(|c| enabled && c.enabled)
+                .map(|c| c.protocol)
+                .collect();
+            out.push(AccountRecord {
+                id,
+                username,
+                enabled,
+                subscription_counter,
+                created_at,
+                updated_at,
+                protocols,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return all credentials for `account_id` in canonical protocol order.
+    pub fn account_credentials(&self, account_id: i64) -> Result<Vec<CredentialRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT protocol, secret, enabled FROM credentials WHERE account_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(|err| format!("prepare account_credentials: {err}"))?;
+
+        let rows = stmt
+            .query_map(params![account_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })
+            .map_err(|err| format!("query account_credentials: {err}"))?;
+
+        let mut by_proto: HashMap<Protocol, CredentialRecord> = HashMap::new();
+        for item in rows {
+            let (proto_str, secret, enabled) =
+                item.map_err(|err| format!("read credential row: {err}"))?;
+            if let Ok(protocol) = proto_str.parse::<Protocol>() {
+                by_proto.insert(
+                    protocol,
+                    CredentialRecord {
+                        protocol,
+                        secret: Secret::new(secret),
+                        enabled,
+                    },
+                );
+            }
+        }
+        Ok(SUPPORTED_PROTOCOLS
+            .iter()
+            .filter_map(|p| by_proto.remove(p))
+            .collect())
+    }
+
+    /// Enable or disable an account.
+    pub fn set_account_enabled(&self, username: &str, enabled: bool) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE accounts SET enabled = ?1, updated_at = ?2 WHERE username = ?3",
+                params![i64::from(enabled), now_rfc3339(), username],
+            )
+            .map_err(|err| format!("update account {username}: {err}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Delete an account (cascading to credentials).
+    pub fn delete_account(&self, username: &str) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM accounts WHERE username = ?1",
+                params![username],
+            )
+            .map_err(|err| format!("delete account {username}: {err}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Rotate credentials for one protocol or all protocols held by `username`.
+    pub fn rotate_credentials(
+        &mut self,
+        username: &str,
+        protocol: Option<Protocol>,
+    ) -> Result<Vec<Protocol>, String> {
+        let account = self
+            .get_account(username)?
+            .ok_or_else(|| format!("account not found: {username}"))?;
+        let existing = self.account_credentials(account.id)?;
+        let targets: Vec<Protocol> = match protocol {
+            Some(p) => vec![p],
+            None => existing.iter().map(|c| c.protocol).collect(),
+        };
+        if targets.is_empty() {
+            return Err(format!("account {username} has no credentials to rotate"));
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("begin rotate tx: {err}"))?;
+        for &proto in &targets {
+            let new_secret = random_secret(24)?;
+            tx.execute(
+                "INSERT INTO credentials (account_id, protocol, secret, enabled)
+                 VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(account_id, protocol) DO UPDATE SET secret = excluded.secret",
+                params![account.id, proto.as_str(), new_secret.expose_secret()],
+            )
+            .map_err(|err| format!("rotate {username}/{proto}: {err}"))?;
+        }
+        tx.execute(
+            "UPDATE accounts SET updated_at = ?1 WHERE id = ?2",
+            params![now_rfc3339(), account.id],
+        )
+        .map_err(|err| format!("touch account {username}: {err}"))?;
+        tx.commit().map_err(|err| format!("commit rotate: {err}"))?;
+        Ok(targets)
+    }
+
+    /// Rotate `subscription_counter`, immediately invalidating previous subscription links.
+    pub fn reset_subscription_link(&self, username: &str) -> Result<u64, String> {
+        let new_counter = random_subscription_counter()?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE accounts SET subscription_counter = ?1, updated_at = ?2 WHERE username = ?3",
+                params![new_counter as i64, now_rfc3339(), username],
+            )
+            .map_err(|err| format!("reset link for {username}: {err}"))?;
+        if changed == 0 {
+            return Err(format!("account not found: {username}"));
+        }
+        Ok(new_counter)
+    }
+
+    /// Find the enabled account matching `token` in constant time across all enabled accounts.
+    pub fn find_account_by_token(
+        &self,
+        secret: &str,
+        token: &str,
+    ) -> Result<Option<AccountRecord>, String> {
+        if secret.is_empty() || !is_valid_subscription_token(token) {
+            return Ok(None);
+        }
+        let accounts = self.list_accounts()?;
+        let mut matched: Option<AccountRecord> = None;
+        for account in accounts {
+            if !account.enabled {
+                continue;
+            }
+            let expected =
+                subscription_token(secret, &account.username, account.subscription_counter);
+            if constant_time_eq(expected.as_bytes(), token.as_bytes()) {
+                matched = Some(account);
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Project all accounts into a `ServerRoster` for `sbm_config::synthesize_server`.
+    pub fn build_server_roster(&self, snell_enabled: bool) -> Result<ServerRoster, String> {
+        let accounts = self.list_accounts()?;
+        let mut roster = ServerRoster::default();
+        for account in accounts {
+            let creds = self.account_credentials(account.id)?;
+            for cred in creds {
+                let entry = ServerUserCredential {
+                    username: account.username.clone(),
+                    secret: cred.secret,
+                    enabled: account.enabled && cred.enabled,
+                };
+                match cred.protocol {
+                    Protocol::Trojan => roster.trojan.push(entry),
+                    Protocol::Hysteria2 => roster.hysteria2.push(entry),
+                    Protocol::Naive => roster.naive.push(entry),
+                    Protocol::Snell if snell_enabled => roster.snell.push(entry),
+                    Protocol::Snell => {}
+                }
+            }
+        }
+        Ok(roster)
+    }
+
+    /// Project one enabled account's credentials into `NodeProtocols` for `EnvelopeV2`.
+    pub fn build_node_protocols(
+        &self,
+        account: &AccountRecord,
+        settings: &ServerSettings,
+    ) -> Result<NodeProtocols, String> {
+        if !account.enabled {
+            return Ok(NodeProtocols::default());
+        }
+        let creds = self.account_credentials(account.id)?;
+        let mut out = NodeProtocols::default();
+        for cred in creds {
+            if !cred.enabled {
+                continue;
+            }
+            match cred.protocol {
+                Protocol::Trojan => {
+                    out.trojan = Some(TrojanEndpoint {
+                        port: settings.deployment.trojan_port,
+                        password: cred.secret,
+                    });
+                }
+                Protocol::Hysteria2 => {
+                    out.hysteria2 = Some(Hysteria2Endpoint {
+                        port: settings.deployment.hysteria2_port,
+                        port_range: settings.deployment.hysteria2_port_range.clone(),
+                        hop_interval: settings
+                            .deployment
+                            .hysteria2_port_range
+                            .as_ref()
+                            .map(|_| "30s".to_string()),
+                        password: cred.secret,
+                        obfs_type: "salamander".to_string(),
+                        obfs_password: settings.hysteria2.obfs_password.clone(),
+                        up_mbps: settings.hysteria2.up_mbps,
+                        down_mbps: settings.hysteria2.down_mbps,
+                    });
+                }
+                Protocol::Naive => {
+                    out.naive = Some(NaiveEndpoint {
+                        port: settings.deployment.naive_port,
+                        username: account.username.clone(),
+                        password: cred.secret,
+                    });
+                }
+                Protocol::Snell => {
+                    if let (Some(port), Some(psk)) =
+                        (settings.deployment.snell_port, settings.snell.psk.as_ref())
+                        && !psk.expose_secret().is_empty()
+                    {
+                        out.snell = Some(SnellEndpoint {
+                            port,
+                            psk: psk.clone(),
+                            userkey: cred.secret,
+                            version: 6,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load all persisted connection replay checkpoints for `ConnectionAggregator`.
+    pub fn load_checkpoints(&self) -> Result<HashMap<String, ConnectionCheckpoint>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT connection_id, username, protocol, domain, accounted_upload, accounted_download, closed
+                 FROM connection_checkpoints",
+            )
+            .map_err(|err| format!("prepare load_checkpoints: {err}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ConnectionCheckpoint {
+                    connection_id: r.get(0)?,
+                    username: r.get(1)?,
+                    protocol: r.get(2)?,
+                    domain: r.get(3)?,
+                    accounted_upload: r.get::<_, i64>(4)?.max(0) as u64,
+                    accounted_download: r.get::<_, i64>(5)?.max(0) as u64,
+                    closed: r.get::<_, i64>(6)? != 0,
+                })
+            })
+            .map_err(|err| format!("query load_checkpoints: {err}"))?;
+
+        let mut map = HashMap::new();
+        for row in rows {
+            let cp = row.map_err(|err| format!("read checkpoint: {err}"))?;
+            map.insert(cp.connection_id.clone(), cp);
+        }
+        Ok(map)
+    }
+
+    /// Atomically persist one traffic collector batch (usage deltas + replay checkpoints).
+    pub fn apply_traffic_batch(&mut self, batch: &TrafficBatch) -> Result<(), String> {
+        if batch.deltas.is_empty()
+            && batch.upsert_checkpoints.is_empty()
+            && batch.remove_checkpoints.is_empty()
+        {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("begin traffic batch tx: {err}"))?;
+
+        for delta in &batch.deltas {
+            if delta.upload_bytes == 0 && delta.download_bytes == 0 && delta.connections == 0 {
+                continue;
+            }
+            let date_str = delta.usage_date.to_string();
+            tx.execute(
+                "INSERT INTO daily_usage (usage_date, username, protocol, upload_bytes, download_bytes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(usage_date, username, protocol) DO UPDATE SET
+                   upload_bytes = upload_bytes + excluded.upload_bytes,
+                   download_bytes = download_bytes + excluded.download_bytes,
+                   updated_at = excluded.updated_at",
+                params![
+                    &date_str,
+                    &delta.username,
+                    &delta.protocol,
+                    delta.upload_bytes as i64,
+                    delta.download_bytes as i64,
+                    &batch.recorded_at
+                ],
+            )
+            .map_err(|err| format!("upsert daily_usage: {err}"))?;
+
+            tx.execute(
+                "INSERT INTO monthly_usage (cycle_month, username, protocol, upload_bytes, download_bytes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(cycle_month, username, protocol) DO UPDATE SET
+                   upload_bytes = upload_bytes + excluded.upload_bytes,
+                   download_bytes = download_bytes + excluded.download_bytes,
+                   updated_at = excluded.updated_at",
+                params![
+                    &delta.cycle_month,
+                    &delta.username,
+                    &delta.protocol,
+                    delta.upload_bytes as i64,
+                    delta.download_bytes as i64,
+                    &batch.recorded_at
+                ],
+            )
+            .map_err(|err| format!("upsert monthly_usage: {err}"))?;
+
+            if batch.record_domains
+                && let Some(domain) = &delta.domain
+                && !domain.is_empty()
+            {
+                tx.execute(
+                    "INSERT INTO daily_domains (usage_date, username, protocol, domain, upload_bytes, download_bytes, connections, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(usage_date, username, protocol, domain) DO UPDATE SET
+                       upload_bytes = upload_bytes + excluded.upload_bytes,
+                       download_bytes = download_bytes + excluded.download_bytes,
+                       connections = connections + excluded.connections,
+                       updated_at = excluded.updated_at",
+                    params![
+                        &date_str,
+                        &delta.username,
+                        &delta.protocol,
+                        domain,
+                        delta.upload_bytes as i64,
+                        delta.download_bytes as i64,
+                        delta.connections as i64,
+                        &batch.recorded_at
+                    ],
+                )
+                .map_err(|err| format!("upsert daily_domains: {err}"))?;
+            }
+        }
+
+        for cp in &batch.upsert_checkpoints {
+            tx.execute(
+                "INSERT INTO connection_checkpoints
+                    (connection_id, username, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(connection_id) DO UPDATE SET
+                   accounted_upload = excluded.accounted_upload,
+                   accounted_download = excluded.accounted_download,
+                   closed = excluded.closed,
+                   updated_at = excluded.updated_at",
+                params![
+                    &cp.connection_id,
+                    &cp.username,
+                    &cp.protocol,
+                    &cp.domain,
+                    cp.accounted_upload as i64,
+                    cp.accounted_download as i64,
+                    i64::from(cp.closed),
+                    &batch.recorded_at
+                ],
+            )
+            .map_err(|err| format!("upsert checkpoint {}: {err}", cp.connection_id))?;
+        }
+
+        for conn_id in &batch.remove_checkpoints {
+            tx.execute(
+                "DELETE FROM connection_checkpoints WHERE connection_id = ?1",
+                params![conn_id],
+            )
+            .map_err(|err| format!("delete checkpoint {conn_id}: {err}"))?;
+        }
+
+        tx.commit()
+            .map_err(|err| format!("commit traffic batch: {err}"))?;
+        Ok(())
+    }
+
+    /// Compute structured `UsageV2` for `username` in the current billing cycle.
+    pub fn user_usage_v2(
+        &self,
+        username: &str,
+        settings: &ServerSettings,
+        now_utc: DateTime<Utc>,
+    ) -> Result<UsageV2, String> {
+        let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
+        let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
+
+        let (up, down, updated_at): (i64, i64, Option<String>) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(updated_at)
+                 FROM daily_usage
+                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
+                params![username, cycle.start.to_string(), cycle.end.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|err| format!("query user_usage_v2 {username}: {err}"))?;
+
+        let upload_bytes = up.max(0) as u64;
+        let download_bytes = down.max(0) as u64;
+        Ok(UsageV2 {
+            version: ENVELOPE_VERSION,
+            cycle_start: cycle.start.to_string(),
+            cycle_end: cycle.end.to_string(),
+            timezone: settings.traffic_stats.timezone.clone(),
+            upload_bytes,
+            download_bytes,
+            total_bytes: upload_bytes.saturating_add(download_bytes),
+            relay_multiplier: settings.traffic_stats.relay_multiplier,
+            plan_total_bytes: settings.traffic_stats.plan_total_bytes,
+            updated_at: updated_at
+                .unwrap_or_else(|| now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        })
+    }
+
+    /// Return a contiguous 30-day daily traffic series for `username` ending on `today`.
+    pub fn user_daily_series(
+        &self,
+        username: &str,
+        today: NaiveDate,
+        days: usize,
+    ) -> Result<Vec<DailyTrafficPoint>, String> {
+        let dates = trailing_dates(today, days);
+        let Some(first) = dates.first() else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT usage_date, SUM(upload_bytes), SUM(download_bytes)
+                 FROM daily_usage
+                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
+                 GROUP BY usage_date",
+            )
+            .map_err(|err| format!("prepare user_daily_series: {err}"))?;
+        let rows = stmt
+            .query_map(
+                params![username, first.to_string(), today.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
+            )
+            .map_err(|err| format!("query user_daily_series: {err}"))?;
+
+        let mut by_date: HashMap<String, (u64, u64)> = HashMap::new();
+        for item in rows {
+            let (date, up, down) = item.map_err(|err| format!("read daily series row: {err}"))?;
+            by_date.insert(date, (up, down));
+        }
+
+        Ok(dates
+            .into_iter()
+            .map(|d| {
+                let key = d.to_string();
+                let (upload_bytes, download_bytes) = by_date.get(&key).copied().unwrap_or((0, 0));
+                DailyTrafficPoint {
+                    date: key,
+                    upload_bytes,
+                    download_bytes,
+                }
+            })
+            .collect())
+    }
+
+    /// Return top domains for `username` within `[start, end]`.
+    pub fn user_top_domains(
+        &self,
+        username: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+        limit: usize,
+    ) -> Result<Vec<DomainTrafficRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
+                 FROM daily_domains
+                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
+                 GROUP BY domain
+                 ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
+                 LIMIT ?4",
+            )
+            .map_err(|err| format!("prepare user_top_domains: {err}"))?;
+        let rows = stmt
+            .query_map(
+                params![username, start.to_string(), end.to_string(), limit as i64],
+                |r| {
+                    Ok(DomainTrafficRow {
+                        domain: r.get(0)?,
+                        upload_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                        download_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        connections: r.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )
+            .map_err(|err| format!("query user_top_domains: {err}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("read domain row: {err}"))
+    }
+
+    /// Operator summary: per-user traffic ranked by total bytes inside `[start, end]`.
+    pub fn operator_traffic_summary(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<Vec<UserCycleTotals>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT username, protocol, SUM(upload_bytes), SUM(download_bytes)
+                 FROM daily_usage
+                 WHERE usage_date >= ?1 AND usage_date <= ?2
+                 GROUP BY username, protocol",
+            )
+            .map_err(|err| format!("prepare operator_traffic_summary: {err}"))?;
+        let rows = stmt
+            .query_map(params![start.to_string(), end.to_string()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            })
+            .map_err(|err| format!("query operator_traffic_summary: {err}"))?;
+
+        let mut acc: BTreeMap<String, UserCycleTotals> = BTreeMap::new();
+        for item in rows {
+            let (username, protocol, up, down) =
+                item.map_err(|err| format!("read summary row: {err}"))?;
+            let entry = acc
+                .entry(username.clone())
+                .or_insert_with(|| UserCycleTotals {
+                    username,
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    total_bytes: 0,
+                    by_protocol: BTreeMap::new(),
+                });
+            entry.upload_bytes = entry.upload_bytes.saturating_add(up);
+            entry.download_bytes = entry.download_bytes.saturating_add(down);
+            entry.total_bytes = entry.upload_bytes.saturating_add(entry.download_bytes);
+            *entry.by_protocol.entry(protocol).or_insert(0) += up.saturating_add(down);
+        }
+
+        let mut list: Vec<UserCycleTotals> = acc.into_values().collect();
+        list.sort_by(|a, b| {
+            b.total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        Ok(list)
+    }
+
+    /// Operator global top domains across all users within `[start, end]`.
+    pub fn operator_top_domains(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        limit: usize,
+    ) -> Result<Vec<DomainTrafficRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
+                 FROM daily_domains
+                 WHERE usage_date >= ?1 AND usage_date <= ?2
+                 GROUP BY domain
+                 ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
+                 LIMIT ?3",
+            )
+            .map_err(|err| format!("prepare operator_top_domains: {err}"))?;
+        let rows = stmt
+            .query_map(
+                params![start.to_string(), end.to_string(), limit as i64],
+                |r| {
+                    Ok(DomainTrafficRow {
+                        domain: r.get(0)?,
+                        upload_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                        download_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        connections: r.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )
+            .map_err(|err| format!("query operator_top_domains: {err}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("read global domain row: {err}"))
+    }
+
+    /// Access underlying SQLite connection inside the crate (used by `migrate-legacy`).
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}

@@ -27,11 +27,30 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 anstyle = "1.0"
 askama = "0.14"
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "query",
+  "tokio",
+] }
 base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = [
+  "clock",
+  "std",
+] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
 ] }
+getrandom = "0.2"
 hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.13"
 qrcode = { version = "0.14", default-features = false }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = [
@@ -41,6 +60,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
 tokio = { version = "1.48", default-features = false, features = [
   "rt",
