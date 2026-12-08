@@ -210,15 +210,15 @@ jobs:
       - name: Verify cross-built macOS arm64 binary and ad-hoc code signature
         if: runner.os == 'macOS'
         run: |
-          chmod +x m0-artifacts/sbc/aarch64-apple-darwin/sbc
-          codesign --verify --deep --strict m0-artifacts/sbc/aarch64-apple-darwin/sbc
-          test "$(./m0-artifacts/sbc/aarch64-apple-darwin/sbc version)" = "sbc 2.0.0-alpha.0"
-          ./m0-artifacts/sbc/aarch64-apple-darwin/sbc _m0-probe
+          chmod +x m0-artifacts/aarch64-apple-darwin/sbc
+          codesign --verify --deep --strict m0-artifacts/aarch64-apple-darwin/sbc
+          test "$(./m0-artifacts/aarch64-apple-darwin/sbc version)" = "sbc 2.0.0-alpha.0"
+          ./m0-artifacts/aarch64-apple-darwin/sbc _m0-probe
       - name: Verify cross-built Windows x86_64 binary
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ver = & .\m0-artifacts\sbc\x86_64-pc-windows-gnu\sbc.exe version
+          $ver = & .\m0-artifacts\x86_64-pc-windows-gnu\sbc.exe version
           if ($LASTEXITCODE -ne 0 -or $ver -ne "sbc 2.0.0-alpha.0") { throw "unexpected version: $ver (exit $LASTEXITCODE)" }
-          & .\m0-artifacts\sbc\x86_64-pc-windows-gnu\sbc.exe _m0-probe
+          & .\m0-artifacts\x86_64-pc-windows-gnu\sbc.exe _m0-probe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
