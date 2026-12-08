@@ -125,8 +125,12 @@ fn systemd_quote_arg(text: &str) -> String {
 
 pub const LAUNCHD_LABEL: &str = "io.sbc.service";
 
-const LEGACY_LAUNCHD_LABELS: [&str; 3] =
-    ["io.sbc.proxy", "io.sbc.config-refresh", "io.sbc.upgrade"];
+const LEGACY_LAUNCHD_LABELS: [&str; 4] = [
+    "io.sbc.proxy",
+    "io.sbc.config.refresh",
+    "io.sbc.config-refresh",
+    "io.sbc.upgrade",
+];
 
 /// macOS `launchd` LaunchAgent manager for `io.sbc.service.plist`.
 pub struct LaunchdUserService<R: CommandRunner> {
@@ -160,7 +164,10 @@ impl<R: CommandRunner> LaunchdUserService<R> {
                <key>RunAtLoad</key>\n\
                <true/>\n\
                <key>KeepAlive</key>\n\
-               <true/>\n\
+               <dict>\n\
+                 <key>SuccessfulExit</key>\n\
+                 <false/>\n\
+               </dict>\n\
                <key>StandardOutPath</key>\n\
                <string>{log}</string>\n\
                <key>StandardErrorPath</key>\n\
@@ -366,9 +373,23 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
     }
 
     fn stop(&self) -> Result<(), String> {
-        let _ = self
+        let end_res = self
             .runner
             .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None);
+        if let Err(err) = end_res
+            && self.is_active()
+        {
+            return Err(err);
+        }
+        // Wait for Task Scheduler to terminate the task before returning so a subsequent
+        // `/Run` is not dropped by `MultipleInstancesPolicy=IgnoreNew`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while self.is_active() {
+            if std::time::Instant::now() >= deadline {
+                return Err("Windows scheduled task `sbc` did not stop within 15s".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         Ok(())
     }
 
@@ -481,6 +502,30 @@ mod tests {
         assert!(svc.is_active());
         svc.remove().unwrap();
         assert!(!dir.join(SYSTEMD_UNIT_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launchd_uses_crash_only_keepalive_and_cleans_go_legacy_refresh_plist() {
+        let dir = std::env::temp_dir().join(format!("sbc-svc-mac-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("io.sbc.config.refresh.plist"), "legacy").unwrap();
+        fs::write(dir.join("io.sbc.proxy.plist"), "legacy").unwrap();
+
+        let svc = LaunchdUserService {
+            agents_dir: dir.clone(),
+            sbc_bin: PathBuf::from("/Users/alice/Library/Application Support/sbc/cli/sbc"),
+            log_path: PathBuf::from("/Users/alice/Library/Application Support/sbc/sing-box.log"),
+            uid: 501,
+            runner: RecordingRunner::default(),
+        };
+        svc.install().unwrap();
+        let plist = fs::read_to_string(svc.plist_path()).unwrap();
+        assert!(plist.contains("<key>SuccessfulExit</key>"));
+        assert!(plist.contains("<false/>"));
+        assert!(!dir.join("io.sbc.config.refresh.plist").exists());
+        assert!(!dir.join("io.sbc.proxy.plist").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -15,12 +15,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::paths::{Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present};
-use crate::storage::{CaptureMode, ClientStorage, UpgradeMode};
+use crate::paths::{FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present};
+use crate::portal::{EnvelopeFetch, PortalClient};
+use crate::storage::{CaptureMode, ClientStorage, PendingUpgrade, UpgradeMode};
+use crate::trust::{SubscriptionLink, TRUSTED_PUBLIC_KEYS};
 
 /// Default per-file log size cap (2 MiB × 2 files = 4 MiB total).
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -70,8 +72,18 @@ impl RotatingLog {
         let incoming = line.len() as u64 + 1;
         let current_size = fs::metadata(&self.primary).map(|m| m.len()).unwrap_or(0);
         if current_size > 0 && current_size.saturating_add(incoming) > self.max_bytes {
-            let _ = remove_if_present(&self.rotated);
-            let _ = fs::rename(&self.primary, &self.rotated);
+            remove_if_present(&self.rotated)?;
+            match fs::rename(&self.primary, &self.rotated) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "rotate log {} -> {}: {err}",
+                        self.primary.display(),
+                        self.rotated.display()
+                    ));
+                }
+            }
         }
 
         let mut open = OpenOptions::new();
@@ -152,6 +164,121 @@ pub fn jittered_duration(base: Duration, pct: u8) -> Duration {
 pub trait MaintenanceRunner: Send + Sync {
     fn run_refresh(&self) -> Result<(), String>;
     fn run_upgrade_check(&self, auto_apply: bool) -> Result<(), String>;
+}
+
+/// Production maintenance runner backed by [`PortalClient`] and [`ClientStorage`].
+///
+/// Acquires a non-blocking exclusive lock (`FileLock::try_acquire`) so background ticks
+/// never collide with interactive `sbc refresh`/`sbc upgrade`, persists `pending_upgrade`,
+/// and sets `active_tun.tun_update_available = true` when updates are available while in TUN mode.
+pub struct PortalMaintenanceRunner {
+    pub storage: ClientStorage,
+    pub portal: PortalClient,
+    pub local_sbc_version: String,
+    pub trusted_keys: Vec<String>,
+}
+
+impl PortalMaintenanceRunner {
+    pub fn new(storage: ClientStorage, local_sbc_version: impl Into<String>) -> Self {
+        Self {
+            storage,
+            portal: PortalClient::default(),
+            local_sbc_version: local_sbc_version.into(),
+            trusted_keys: TRUSTED_PUBLIC_KEYS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl MaintenanceRunner for PortalMaintenanceRunner {
+    fn run_refresh(&self) -> Result<(), String> {
+        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
+            return Ok(());
+        };
+        let Some(creds) = self.storage.load_credentials()? else {
+            return Ok(());
+        };
+        let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
+        let mut state = self.storage.load_state()?;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("build maintenance runtime: {err}"))?;
+        let (fetch_res, usage_res) = rt.block_on(async {
+            let env_r = self
+                .portal
+                .fetch_envelope_v2(&link, state.etag.as_deref(), &self.local_sbc_version)
+                .await;
+            let usage_r = self.portal.fetch_usage_v2(&link).await;
+            (env_r, usage_r)
+        });
+
+        if let Ok(Some(usage)) = usage_res {
+            state.usage = Some(usage);
+        }
+        match fetch_res? {
+            EnvelopeFetch::NotModified => {
+                state.last_refresh_at = Some(now_utc_rfc3339());
+                self.storage.save_state(&state)?;
+            }
+            EnvelopeFetch::Updated { envelope, etag } => {
+                state.envelope = Some(*envelope);
+                state.etag = etag;
+                state.last_refresh_at = Some(now_utc_rfc3339());
+                if let Some(tun) = state.active_tun.as_mut() {
+                    tun.tun_update_available = true;
+                }
+                self.storage.save_state(&state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_upgrade_check(&self, _auto_apply: bool) -> Result<(), String> {
+        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
+            return Ok(());
+        };
+        let Some(creds) = self.storage.load_credentials()? else {
+            return Ok(());
+        };
+        let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
+        let mut state = self.storage.load_state()?;
+        let key_refs: Vec<&str> = self.trusted_keys.iter().map(String::as_str).collect();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("build maintenance runtime: {err}"))?;
+        let manifest = rt.block_on(self.portal.fetch_verified_manifest(&link, &key_refs))?;
+
+        let new_sbc = state
+            .installed_sbc_version
+            .as_deref()
+            .is_some_and(|v| v != manifest.sbc_version)
+            .then(|| manifest.sbc_version.clone());
+        let new_sb = state
+            .installed_sing_box_version
+            .as_deref()
+            .is_some_and(|v| v != manifest.sing_box_version)
+            .then(|| manifest.sing_box_version.clone());
+
+        if new_sbc.is_some() || new_sb.is_some() {
+            state.pending_upgrade = Some(PendingUpgrade {
+                sbc_version: new_sbc,
+                sing_box_version: new_sb,
+                checked_at: now_utc_rfc3339(),
+            });
+            if let Some(tun) = state.active_tun.as_mut() {
+                tun.tun_update_available = true;
+            }
+        } else {
+            state.pending_upgrade = None;
+        }
+        self.storage.save_state(&state)
+    }
 }
 
 /// Default no-op maintenance callbacks for lightweight tests.
@@ -315,10 +442,19 @@ pub async fn run_supervisor(
         #[cfg(target_os = "linux")]
         #[allow(unsafe_code)]
         unsafe {
-            // SAFETY: prctl(PR_SET_PDEATHSIG, SIGKILL) is async-signal-safe and ensures
-            // sing-box exits immediately if the supervisor is terminated abruptly.
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            let parent_pid = libc::getpid();
+            // SAFETY: prctl(PR_SET_PDEATHSIG, SIGKILL) and getppid() are async-signal-safe;
+            // checking getppid() != parent_pid closes the race if the supervisor exited before prctl.
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "supervisor exited before PR_SET_PDEATHSIG registration",
+                    ));
+                }
                 Ok(())
             });
         }
@@ -337,7 +473,22 @@ pub async fn run_supervisor(
         };
 
         #[cfg(windows)]
-        let _win_job = attach_windows_job(&child, &log);
+        let _win_job = match attach_windows_job(&child) {
+            Ok(job) => job,
+            Err(err) => {
+                log.write_event(&format!(
+                    "failed to bind child to Win32 Job Object (terminating child): {err}"
+                ));
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let delay = crash_backoff(attempt);
+                attempt = attempt.saturating_add(1);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => continue,
+                    _ = shutdown.changed() => break,
+                }
+            }
+        };
 
         if let Some(pid) = child.id() {
             let _ = fs::write(storage.layout().pid_file(), format!("{pid}\n"));
@@ -346,21 +497,11 @@ pub async fn run_supervisor(
 
         let stdout_task = child.stdout.take().map(|out| {
             let log_c = log.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = log_c.write_line(&line);
-                }
-            })
+            tokio::spawn(async move { drain_pipe_bounded(out, log_c).await })
         });
         let stderr_task = child.stderr.take().map(|err_io| {
             let log_c = log.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(err_io).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = log_c.write_line(&line);
-                }
-            })
+            tokio::spawn(async move { drain_pipe_bounded(err_io, log_c).await })
         });
 
         let exited_normally = tokio::select! {
@@ -472,11 +613,13 @@ async fn run_timer_only_loop(
                             }
                             next_refresh = Some(tokio::time::Instant::now() + jittered_duration(base, jitter_pct));
                         }
-                        if let (Some(t), Some((base, auto_apply))) = (next_upgrade, upgrade_base)
+                        if let (Some(t), Some((base, _auto_apply))) = (next_upgrade, upgrade_base)
                             && now >= t
                         {
+                            // In TUN timer-only mode, NEVER auto-apply binaries: strictly check
+                            // and record `tun_update_available` in state.json.
                             let m = Arc::clone(&maintenance);
-                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || m.run_upgrade_check(auto_apply)).await {
+                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || m.run_upgrade_check(false)).await {
                                 log.write_event(&format!("TUN timer upgrade check failed: {err}"));
                             }
                             next_upgrade = Some(tokio::time::Instant::now() + jittered_duration(base, jitter_pct));
@@ -489,24 +632,58 @@ async fn run_timer_only_loop(
     }
 }
 
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
+/// Drain a child stdout/stderr pipe in bounded 8 KiB chunks, flushing lines at `\n` or
+/// `MAX_LOG_LINE_BYTES` so an unterminated or giant line never blows memory or log rotation caps.
+async fn drain_pipe_bounded<R>(mut reader: R, log: RotatingLog)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut chunk = [0u8; 8192];
+    let mut pending = Vec::new();
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        let line = String::from_utf8_lossy(&pending)
+                            .trim_end_matches('\r')
+                            .to_string();
+                        let _ = log.write_line(&line);
+                        pending.clear();
+                    } else {
+                        pending.push(b);
+                        if pending.len() >= MAX_LOG_LINE_BYTES {
+                            let line = String::from_utf8_lossy(&pending).to_string();
+                            let _ = log.write_line(&line);
+                            pending.clear();
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        let line = String::from_utf8_lossy(&pending)
+            .trim_end_matches('\r')
+            .to_string();
+        let _ = log.write_line(&line);
+    }
+}
+
 #[cfg(windows)]
 fn attach_windows_job(
     child: &tokio::process::Child,
-    log: &RotatingLog,
-) -> Option<crate::win32::native::WindowsJobObject> {
-    let job = match crate::win32::native::WindowsJobObject::new_kill_on_close() {
-        Ok(j) => j,
-        Err(err) => {
-            log.write_event(&format!("win32 job object creation failed: {err}"));
-            return None;
-        }
-    };
-    if let Some(raw) = child.raw_handle()
-        && let Err(err) = job.assign_process_handle(raw)
-    {
-        log.write_event(&format!("win32 job assign failed: {err}"));
-    }
-    Some(job)
+) -> Result<crate::win32::native::WindowsJobObject, String> {
+    let job = crate::win32::native::WindowsJobObject::new_kill_on_close()?;
+    let raw = child
+        .raw_handle()
+        .ok_or_else(|| "spawned child has no Win32 process handle".to_string())?;
+    job.assign_process_handle(raw)?;
+    Ok(job)
 }
 
 #[cfg(test)]

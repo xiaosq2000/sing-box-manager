@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use sbm_config::LocalProxyAuth;
 use sbm_model::{ClientOs, percent_encode_component};
 
-use crate::paths::{Layout, remove_if_present, write_file_atomic};
+use crate::paths::{Layout, ensure_private_dir, remove_if_present, write_file_atomic};
 
 /// Destinations that bypass the local proxy across shells, desktops, and Docker.
 pub const NO_PROXY: &str = "localhost,127.0.0.0/8,::1,host.docker.internal";
@@ -118,6 +118,7 @@ pub fn write_env_file(
     port: u16,
     auth: Option<&LocalProxyAuth>,
 ) -> Result<(), String> {
+    ensure_private_dir(&layout.config)?;
     let content = env_on_posix(port, auth);
     write_file_atomic(&layout.env_file(), content.as_bytes(), 0o600)
 }
@@ -317,13 +318,17 @@ pub fn init_line(sbc_bin: &Path, shell_name: &str) -> String {
 }
 
 /// Idempotently add or update the `# >>> sbc >>>` block inside `rc_path`.
+///
+/// Preserves symlink targets (e.g. dotfile-managed `.zshrc`) and existing file modes,
+/// and refuses malformed/unbalanced marker blocks without modifying the file.
 pub fn add_rc_block(rc_path: &Path, sbc_bin: &Path, shell_name: &str) -> Result<(), String> {
-    let current = match fs::read_to_string(rc_path) {
+    let (target_path, mode) = resolve_rc_target_and_mode(rc_path)?;
+    let current = match fs::read_to_string(&target_path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(format!("read {}: {err}", rc_path.display())),
+        Err(err) => return Err(format!("read {}: {err}", target_path.display())),
     };
-    let mut text = strip_rc_block(&current);
+    let mut text = strip_rc_block(&current)?;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -333,33 +338,63 @@ pub fn add_rc_block(rc_path: &Path, sbc_bin: &Path, shell_name: &str) -> Result<
     text.push('\n');
     text.push_str(RC_BLOCK_END);
     text.push('\n');
-    write_file_atomic(rc_path, text.as_bytes(), 0o644)
+    write_file_atomic(&target_path, text.as_bytes(), mode)
 }
 
-/// Remove the `# >>> sbc >>>` block from `rc_path` while leaving all other lines untouched.
+/// Remove the `# >>> sbc >>>` block from `rc_path` while preserving symlinks, file mode,
+/// and all other lines. Refuses malformed/unbalanced markers without modifying the file.
 pub fn remove_rc_block(rc_path: &Path) -> Result<(), String> {
-    let current = match fs::read_to_string(rc_path) {
+    let (target_path, mode) = resolve_rc_target_and_mode(rc_path)?;
+    let current = match fs::read_to_string(&target_path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("read {}: {err}", rc_path.display())),
+        Err(err) => return Err(format!("read {}: {err}", target_path.display())),
     };
-    let next = strip_rc_block(&current);
+    let next = strip_rc_block(&current)?;
     if next != current {
-        write_file_atomic(rc_path, next.as_bytes(), 0o644)?;
+        write_file_atomic(&target_path, next.as_bytes(), mode)?;
     }
     Ok(())
 }
 
-fn strip_rc_block(text: &str) -> String {
+fn resolve_rc_target_and_mode(rc_path: &Path) -> Result<(PathBuf, u32), String> {
+    let target = match fs::symlink_metadata(rc_path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(rc_path)
+            .map_err(|err| format!("resolve symlink {}: {err}", rc_path.display()))?,
+        Ok(_) | Err(_) => rc_path.to_path_buf(),
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&target)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    Ok((target, mode))
+}
+
+fn strip_rc_block(text: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut inside = false;
     for chunk in text.split_inclusive('\n') {
         let trimmed = chunk.trim_end_matches(['\r', '\n']);
         if trimmed == RC_BLOCK_START {
+            if inside {
+                return Err(format!(
+                    "malformed shell rc file: nested `{RC_BLOCK_START}` without `{RC_BLOCK_END}`"
+                ));
+            }
             inside = true;
             continue;
         }
         if trimmed == RC_BLOCK_END {
+            if !inside {
+                return Err(format!(
+                    "malformed shell rc file: unmatched `{RC_BLOCK_END}` without `{RC_BLOCK_START}`"
+                ));
+            }
             inside = false;
             continue;
         }
@@ -367,7 +402,12 @@ fn strip_rc_block(text: &str) -> String {
             out.push_str(chunk);
         }
     }
-    out
+    if inside {
+        return Err(format!(
+            "malformed shell rc file: unmatched `{RC_BLOCK_START}` without `{RC_BLOCK_END}`"
+        ));
+    }
+    Ok(out)
 }
 
 /// Classify active proxy environment variables into `sbc`-owned vs foreign (`other`).
@@ -444,6 +484,42 @@ mod tests {
 
         remove_rc_block(&rc).unwrap();
         assert_eq!(fs::read_to_string(&rc).unwrap(), "export FOO=bar\n");
+
+        // Unmatched opening marker must fail without truncating the file.
+        let bad_rc = dir.join(".bad_rc");
+        let original = "export KEEP=1\n# >>> sbc >>>\nexport IMPORTANT=2\n";
+        fs::write(&bad_rc, original).unwrap();
+        assert!(add_rc_block(&bad_rc, Path::new("/opt/sbc/cli/sbc"), "bash").is_err());
+        assert!(remove_rc_block(&bad_rc).is_err());
+        assert_eq!(fs::read_to_string(&bad_rc).unwrap(), original);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dot_target = dir.join("managed_zshrc");
+            fs::write(&dot_target, "export DOT=1\n").unwrap();
+            fs::set_permissions(&dot_target, fs::Permissions::from_mode(0o600)).unwrap();
+            let link_rc = dir.join(".zshrc");
+            std::os::unix::fs::symlink(&dot_target, &link_rc).unwrap();
+
+            add_rc_block(&link_rc, Path::new("/opt/sbc/cli/sbc"), "zsh").unwrap();
+            assert!(
+                fs::symlink_metadata(&link_rc)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::metadata(&dot_target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(
+                fs::read_to_string(&dot_target)
+                    .unwrap()
+                    .contains(RC_BLOCK_START)
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

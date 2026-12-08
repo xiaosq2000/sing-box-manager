@@ -244,6 +244,10 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 
 /// Atomically write `data` to `path` via a unique sibling temp file with explicit Unix mode.
 ///
+/// Creates missing parent directories via `create_dir_all` without modifying permissions of
+/// existing parent directories (callers provisioning `sbc`-owned private directories must
+/// call [`ensure_private_dir`] explicitly).
+///
 /// On Windows, if renaming over a running executable fails, the active file is retired
 /// to a unique `<name>.old-<pid>-<seq>` path so updates and rollbacks remain race-free.
 pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
@@ -252,7 +256,8 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Stri
     let parent = path
         .parent()
         .ok_or_else(|| format!("path has no parent directory: {}", path.display()))?;
-    ensure_private_dir(parent)?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
 
     let file_name = path
         .file_name()
@@ -443,18 +448,23 @@ impl UninstallSentinel {
 }
 
 /// Remove unlocked uninstall sentinels in `layout.config` and `layout.data` during install.
+/// Fails closed if a sentinel directory cannot be read or an existing sentinel cannot be removed.
 pub fn clear_uninstall_sentinels(layout: &Layout) -> Result<(), String> {
     for dir in [&layout.config, &layout.data] {
-        let Ok(entries) = fs::read_dir(dir) else {
+        if !dir.exists() {
             continue;
-        };
-        for entry in entries.flatten() {
+        }
+        let entries = fs::read_dir(dir)
+            .map_err(|err| format!("read sentinel dir {}: {err}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|err| format!("iterate sentinel dir {}: {err}", dir.display()))?;
             let name = entry.file_name();
             if name
                 .to_str()
                 .is_some_and(|s| s.starts_with(UNINSTALL_SENTINEL_PREFIX))
             {
-                let _ = fs::remove_file(entry.path());
+                let _ = remove_if_present(&entry.path())?;
             }
         }
     }
@@ -542,6 +552,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+
+            // Existing parent directory permissions must never be clobbered to 0700.
+            let shared_dir = root.join("system-like");
+            fs::create_dir_all(&shared_dir).unwrap();
+            fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            write_file_atomic(&shared_dir.join("unit.service"), b"unit", 0o644).unwrap();
+            let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755);
         }
 
         // Exercise Windows .old-* retirement helper directly on all platforms.

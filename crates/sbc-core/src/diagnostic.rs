@@ -8,7 +8,9 @@
 //! - Exact TTFB (`first_response_ms`) and bounded single-stream download throughput (`1..=99 MB`).
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -23,9 +25,70 @@ use rustls::{ClientConfig, RootCertStore};
 use sbm_config::LocalProxyAuth;
 use sbm_crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+const MAX_CONNECT_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_CONNECT_HEADERS_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Thin post-TLS / post-TCP stream wrapper recording the exact `Instant` the very first
+/// HTTP response byte arrives (true TTFB, independent of trailing header delays).
+struct FirstByteTimerIo<T> {
+    inner: T,
+    first_byte: Arc<Mutex<Option<Instant>>>,
+}
+
+impl<T> FirstByteTimerIo<T> {
+    fn new(inner: T) -> (Self, Arc<Mutex<Option<Instant>>>) {
+        let slot = Arc::new(Mutex::new(None));
+        (
+            Self {
+                inner,
+                first_byte: Arc::clone(&slot),
+            },
+            slot,
+        )
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for FirstByteTimerIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+            && let Ok(mut guard) = this.first_byte.lock()
+            && guard.is_none()
+        {
+            *guard = Some(Instant::now());
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for FirstByteTimerIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Maximum number of targets permitted in a single `sbc check` invocation.
 pub const MAX_CHECK_TARGETS: usize = 24;
@@ -474,7 +537,7 @@ impl DiagnosticRequester {
             };
 
             self.run_http1(
-                TokioIo::new(tls_stream),
+                tls_stream,
                 path_and_query,
                 authority_str,
                 None,
@@ -490,7 +553,7 @@ impl DiagnosticRequester {
                 None => (path_and_query, None),
             };
             self.run_http1(
-                TokioIo::new(tcp),
+                tcp,
                 req_target,
                 authority_str,
                 proxy_auth,
@@ -506,7 +569,7 @@ impl DiagnosticRequester {
     #[allow(clippy::too_many_arguments)]
     async fn run_http1<T>(
         &self,
-        io: TokioIo<T>,
+        stream: T,
         req_uri: &str,
         host_header: &str,
         proxy_auth: Option<&LocalProxyAuth>,
@@ -517,7 +580,8 @@ impl DiagnosticRequester {
     ) where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut sender, conn) = match http1::handshake(io).await {
+        let (timed_stream, first_byte_slot) = FirstByteTimerIo::new(stream);
+        let (mut sender, conn) = match http1::handshake(TokioIo::new(timed_stream)).await {
             Ok(pair) => pair,
             Err(_) => {
                 sample.issue = "connection".to_string();
@@ -553,7 +617,13 @@ impl DiagnosticRequester {
             }
         };
 
-        sample.first_response_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+        let first_at = first_byte_slot
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or_else(Instant::now);
+        sample.first_response_ms =
+            Some(first_at.saturating_duration_since(start).as_secs_f64() * 1000.0);
         let status = resp.status().as_u16();
         sample.http_status = Some(status);
         sample.transport = "responded".to_string();
@@ -740,23 +810,16 @@ async fn http_connect_tunnel(
     tcp.flush().await.map_err(|_| "connection".to_string())?;
 
     let mut reader = BufReader::new(tcp);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|_| "connection".to_string())?;
+    let mut total_hdr_bytes = 0usize;
+    let status_line = read_connect_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|_| "connection".to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = read_connect_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
+        if line == "\r\n" || line == "\n" {
             break;
         }
     }
@@ -764,6 +827,38 @@ async fn http_connect_tunnel(
         return Err("proxy-connect".to_string());
     }
     Ok(reader.into_inner())
+}
+
+async fn read_connect_line_bounded<R>(
+    reader: &mut BufReader<R>,
+    total_bytes: &mut usize,
+) -> Result<String, String>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| "connection".to_string())?;
+        if available.is_empty() {
+            return Err("connection".to_string());
+        }
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map(|p| p + 1).unwrap_or(available.len());
+        if buf.len().saturating_add(take) > MAX_CONNECT_HEADER_LINE_BYTES
+            || total_bytes.saturating_add(take) > MAX_CONNECT_HEADERS_TOTAL_BYTES
+        {
+            return Err("proxy-connect".to_string());
+        }
+        buf.extend_from_slice(&available[..take]);
+        *total_bytes += take;
+        reader.consume(take);
+        if nl_pos.is_some() {
+            return Ok(String::from_utf8_lossy(&buf).to_string());
+        }
+    }
 }
 
 fn classify_io_error(err: &std::io::Error) -> &'static str {
@@ -1082,6 +1177,36 @@ mod tests {
             .await;
         assert_eq!(r3.transport, "failed");
         assert_eq!(r3.issue, "before-dial");
+
+        // 4. FirstResponseMS timestamps the first response byte, not delayed trailing headers.
+        let delayed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delayed_port = delayed_listener.local_addr().unwrap().port();
+        let delayed_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = delayed_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n").await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                let _ = sock
+                    .write_all(b"Content-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+        let r4 = DiagnosticRequester::default()
+            .fetch(
+                &format!("http://127.0.0.1:{delayed_port}/slow-hdr"),
+                64,
+                false,
+            )
+            .await;
+        assert!(r4.passed(false));
+        assert!(
+            r4.first_response_ms.unwrap() < 120.0,
+            "expected first-byte TTFB < 120ms despite 160ms header delay, got {:?}",
+            r4.first_response_ms
+        );
+        delayed_srv.abort();
 
         srv.abort();
     }

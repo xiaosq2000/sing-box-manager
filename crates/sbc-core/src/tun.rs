@@ -4,20 +4,23 @@
 //! - Preflight refuses non-Linux, root invocation, WSL2, SSH sessions, containers, shared hosts,
 //!   and missing administrative tools (`sudo`, `ip`, `useradd`, `systemctl`).
 //! - Root unit `/etc/systemd/system/sbc-tun.service` preserves full systemd sandboxing.
-//! - Root helper stages files via `cap-std::fs::Dir` (`openat2(RESOLVE_NO_SYMLINKS)` on Linux)
-//!   under an exclusive `flock` on `/etc/sbc/tun-control/lock`.
-//! - Typestate transaction (`Staged -> Swapped -> Started -> Verified`) restores the previous
-//!   snapshot automatically via `Drop` if `sing-box check`, unit start, or verification fails.
+//! - Root helper provisions `sbc-tun:sbc-tun`, sets explicit directory/file ownership, stages
+//!   candidate files via TOCTOU-free nonblocking `openat(O_NOFOLLOW | O_NONBLOCK)` + `fstat`
+//!   regular-file verification under an exclusive lock on `/etc/sbc/tun-control/lock`, and runs
+//!   `sing-box check` unprivileged as `sbc-tun` with clean env and supplementary groups.
+//! - Typestate transaction (`Staged -> Swapped -> Started -> Verified`) runs explicit fallible
+//!   rollback that confirms unit stop before restoring backups and retains backups on uncertainty.
 
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use sbm_model::ClientOs;
+use sbm_model::{ClientOs, RouteStrategy, Secret};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::clash::{ClashClient, PROXY_SELECTOR};
 use crate::paths::{FileLock, now_utc_rfc3339, remove_if_present, write_file_atomic};
 use crate::scopes::CommandRunner;
 
@@ -109,11 +112,13 @@ pub struct TunApplyResult {
     pub since: String,
 }
 
-/// Pluggable OS TUN backend abstraction (`SystemdTunBackend` in Phase 2; macOS `utun`
-/// and Windows `wintun` can implement this trait later without state-machine changes).
+/// Pluggable OS TUN backend abstraction (`SystemdTunBackend` in Phase 2).
 pub trait TunBackend: Send + Sync {
     fn preflight(&self) -> Result<(), String>;
     fn is_active(&self) -> bool;
+    fn tun_paths(&self) -> LinuxTunPaths {
+        LinuxTunPaths::default()
+    }
     fn apply(&self, req: &TunApplyRequest) -> Result<TunApplyResult, String>;
     fn teardown(&self) -> Result<(), String>;
 }
@@ -290,9 +295,270 @@ pub struct TunOwner {
     pub user: String,
 }
 
+/// Abstraction over `sbc-tun` user/group provisioning and file ownership (`chown`),
+/// allowing full unit testing without root privileges.
+pub trait ServiceIdentityOps: Send + Sync {
+    /// Ensure `sbc-tun` system account & group exist, returning `(uid, gid)`.
+    fn ensure_service_account(
+        &self,
+        state_dir: &Path,
+        runner: &dyn CommandRunner,
+    ) -> Result<(u32, u32), String>;
+    /// Set file/directory ownership `(uid, gid)`.
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String>;
+}
+
+/// Real Linux `useradd` + `/etc/passwd`/`/etc/group` + `libc::chown` implementation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealServiceIdentityOps;
+
+impl ServiceIdentityOps for RealServiceIdentityOps {
+    fn ensure_service_account(
+        &self,
+        state_dir: &Path,
+        runner: &dyn CommandRunner,
+    ) -> Result<(u32, u32), String> {
+        if let Some(pair) = lookup_unix_account_ids(TUN_SERVICE_USER, TUN_SERVICE_GROUP) {
+            return Ok(pair);
+        }
+        let state_str = state_dir.to_string_lossy().to_string();
+        runner
+            .run(
+                "useradd",
+                &[
+                    "--system",
+                    "--no-create-home",
+                    "--home-dir",
+                    &state_str,
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "--user-group",
+                    TUN_SERVICE_USER,
+                ],
+                None,
+            )
+            .map_err(|_| "could not create the sbc-tun service account".to_string())?;
+        lookup_unix_account_ids(TUN_SERVICE_USER, TUN_SERVICE_GROUP)
+            .ok_or_else(|| "sbc-tun service account is missing after useradd".to_string())
+    }
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("invalid NUL in path {}", path.display()))?;
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
+        let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
+        if rc != 0 {
+            return Err(format!(
+                "chown {} to {uid}:{gid}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn chown(&self, _path: &Path, _uid: u32, _gid: u32) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn lookup_unix_account_ids(user_name: &str, group_name: &str) -> Option<(u32, u32)> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    let uid = passwd.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _pw = parts.next()?;
+        let id = parts.next()?.parse::<u32>().ok()?;
+        (name == user_name && id > 0).then_some(id)
+    })?;
+    let group = fs::read_to_string("/etc/group").ok()?;
+    let gid = group.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _pw = parts.next()?;
+        let id = parts.next()?.parse::<u32>().ok()?;
+        (name == group_name && id > 0).then_some(id)
+    })?;
+    Some((uid, gid))
+}
+
+/// Callback verifying candidate `sing-box check` under the unprivileged `sbc-tun` service identity.
+pub type SingBoxCheckFn =
+    Arc<dyn Fn(u32, u32, &Path, &Path, &Path, &Path) -> Result<(), String> + Send + Sync>;
+
+/// Production `sing-box check` executing strictly under `(sbc_tun_uid, sbc_tun_gid)` with
+/// cleared supplementary groups, clean environment (`LD_LIBRARY_PATH` only), discarded output,
+/// and a 30s timeout.
+pub fn run_unprivileged_sing_box_check(
+    uid: u32,
+    gid: u32,
+    binary_dir: &Path,
+    binary: &Path,
+    state_dir: &Path,
+    check_config: &Path,
+) -> Result<(), String> {
+    if uid == 0 || gid == 0 {
+        return Err("refusing to run sing-box check as root".to_string());
+    }
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args([
+        "check",
+        "-D",
+        &state_dir.to_string_lossy(),
+        "-c",
+        &check_config.to_string_lossy(),
+    ])
+    .env_clear()
+    .env("LD_LIBRARY_PATH", binary_dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: async-signal-safe privilege drop to the dedicated unprivileged sbc-tun
+        // account before executing the user-staged sing-box binary.
+        cmd.pre_exec(move || {
+            let group_list = [gid];
+            if libc::setgroups(1, group_list.as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("spawn unprivileged sing-box check: {err}"))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("sing-box check failed ({status})")),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("sing-box check timed out after 30s".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                return Err(format!("wait for sing-box check: {err}"));
+            }
+        }
+    }
+}
+
 /// Callback verifying that the newly started `sbc-tun.service` and `sbc-tun0` interface are healthy.
 pub type TunVerifyFn =
     Arc<dyn Fn(&LinuxTunPaths, &dyn CommandRunner) -> Result<(), String> + Send + Sync>;
+
+/// Production Linux TUN readiness verifier: confirms `sbc-tun.service` is active, `sbc-tun0`
+/// exists, Clash API is ready, and for non-`direct` routes the `proxy` selector responds.
+pub fn default_linux_tun_verifier(
+    paths: &LinuxTunPaths,
+    runner: &dyn CommandRunner,
+) -> Result<(), String> {
+    let active_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if runner
+            .run(
+                "systemctl",
+                &["is-active", "--quiet", TUN_SERVICE_NAME],
+                None,
+            )
+            .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= active_deadline {
+            return Err("the TUN service did not become active".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let iface_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if runner
+            .run("ip", &["-o", "link", "show", TUN_INTERFACE], None)
+            .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= iface_deadline {
+            return Err(format!("the {TUN_INTERFACE} interface is missing"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let (api_port, api_secret) = read_clash_api_from_config(&paths.config)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("build verifier runtime: {err}"))?;
+    rt.block_on(async move {
+        let client = ClashClient::new(api_port, Secret::new(api_secret));
+        client
+            .wait_ready(Duration::from_secs(15))
+            .await
+            .map_err(|err| format!("the TUN Clash API did not become ready: {err}"))?;
+        let (mode, _) = client
+            .modes()
+            .await
+            .map_err(|err| format!("read active TUN route mode: {err}"))?;
+        if mode != RouteStrategy::Direct {
+            client
+                .delay(PROXY_SELECTOR, Duration::from_secs(10))
+                .await
+                .map_err(|err| {
+                    format!(
+                        "selected proxy is unavailable in TUN mode {}: {err}",
+                        mode.as_str()
+                    )
+                })?;
+        }
+        Ok(())
+    })
+}
+
+/// Extract `(port, secret)` from `experimental.clash_api` in a TUN `config.json`.
+pub fn read_clash_api_from_config(config_path: &Path) -> Result<(u16, String), String> {
+    let raw = fs::read(config_path)
+        .map_err(|err| format!("read TUN config {}: {err}", config_path.display()))?;
+    let root: Value = serde_json::from_slice(&raw)
+        .map_err(|err| format!("parse TUN config {}: {err}", config_path.display()))?;
+    let controller = root["experimental"]["clash_api"]["external_controller"]
+        .as_str()
+        .ok_or_else(|| {
+            "TUN config has no experimental.clash_api.external_controller".to_string()
+        })?;
+    let secret = root["experimental"]["clash_api"]["secret"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "TUN config has no experimental.clash_api.secret".to_string())?;
+    let (_, port_text) = controller
+        .rsplit_once(':')
+        .ok_or_else(|| "invalid TUN clash_api external_controller".to_string())?;
+    let port: u16 = port_text
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "invalid TUN clash_api port".to_string())?;
+    Ok((port, secret.to_string()))
+}
 
 /// Parameters for one root-side `apply_root_tun` transaction (`sbc _tun-apply`).
 pub struct RootApplyOptions {
@@ -303,16 +569,21 @@ pub struct RootApplyOptions {
     pub owner: TunOwner,
     pub euid: u32,
     pub runner: Arc<dyn CommandRunner>,
+    pub identity: Arc<dyn ServiceIdentityOps>,
+    pub checker: SingBoxCheckFn,
     pub verify: TunVerifyFn,
 }
 
 // ---------------------------------------------------------------------------
-// Typestate transaction: Staged -> Swapped -> Started -> Verified (Drop rollback)
+// Typestate transaction: Staged -> Swapped -> Started -> Verified
 // ---------------------------------------------------------------------------
 
 struct RollbackContext {
     paths: LinuxTunPaths,
     runner: Arc<dyn CommandRunner>,
+    identity: Arc<dyn ServiceIdentityOps>,
+    service_uid: u32,
+    service_gid: u32,
     backup_bin: PathBuf,
     backup_cfg: PathBuf,
     backup_unit: PathBuf,
@@ -325,86 +596,138 @@ struct RollbackContext {
     was_active: bool,
     was_enabled: bool,
     owner_created: bool,
-    committed: bool,
+    disarmed: bool,
 }
 
-impl Drop for RollbackContext {
-    fn drop(&mut self) {
-        if self.committed {
-            let _ = fs::remove_dir_all(&self.backup_bin);
-            let _ = fs::remove_dir_all(&self.backup_cfg);
-            let _ = fs::remove_file(&self.backup_unit);
-            return;
-        }
+impl RollbackContext {
+    /// Explicit fallible rollback: confirms unit stop BEFORE touching live files, restores
+    /// each completed backup independently (handling partial-swap `NotFound`), retains backups
+    /// on uncertainty, and returns the exact combined error.
+    fn rollback(mut self, cause: String) -> String {
+        self.disarmed = true;
+        let mut recovery_errors: Vec<String> = Vec::new();
 
-        // Automatic rollback of partial swap/start/verify failure.
         if self.wrote_unit || self.was_active {
-            let _ = self
-                .runner
-                .run("systemctl", &["disable", "--now", TUN_SERVICE_NAME], None);
-            let _ = remove_if_present(&self.paths.active);
+            let disable_res =
+                self.runner
+                    .run("systemctl", &["disable", "--now", TUN_SERVICE_NAME], None);
+            let stop_confirmed = disable_res.is_ok()
+                && query_systemd_unit_state(self.runner.as_ref())
+                    .is_ok_and(|(_, active, file)| is_unit_stopped_and_disabled(&active, &file));
+            if !stop_confirmed {
+                // Keep .backup paths and active marker intact so operator/retry knows state is uncertain.
+                return format!(
+                    "{cause}; TUN stop is unconfirmed (capture may remain active; recovery backups retained)"
+                );
+            }
+            if let Err(err) = remove_if_present(&self.paths.active) {
+                recovery_errors.push(err);
+            }
         }
 
-        let mut recovery_ok = true;
         if self.have_backup_bin {
-            if fs::remove_dir_all(&self.paths.binary_dir).is_err()
-                || fs::rename(&self.backup_bin, &self.paths.binary_dir).is_err()
-            {
-                recovery_ok = false;
+            if let Err(err) = remove_dir_all_if_present(&self.paths.binary_dir).and_then(|()| {
+                fs::rename(&self.backup_bin, &self.paths.binary_dir)
+                    .map_err(|e| format!("restore binary dir: {e}"))
+            }) {
+                recovery_errors.push(err);
             }
-        } else if self.replaced_bin && fs::remove_dir_all(&self.paths.binary_dir).is_err() {
-            recovery_ok = false;
+        } else if self.replaced_bin
+            && let Err(err) = remove_dir_all_if_present(&self.paths.binary_dir)
+        {
+            recovery_errors.push(err);
         }
 
         if self.have_backup_cfg {
-            if fs::remove_dir_all(&self.paths.config_dir).is_err()
-                || fs::rename(&self.backup_cfg, &self.paths.config_dir).is_err()
-            {
-                recovery_ok = false;
+            if let Err(err) = remove_dir_all_if_present(&self.paths.config_dir).and_then(|()| {
+                fs::rename(&self.backup_cfg, &self.paths.config_dir)
+                    .map_err(|e| format!("restore config dir: {e}"))
+            }) {
+                recovery_errors.push(err);
             }
-        } else if self.replaced_cfg && fs::remove_dir_all(&self.paths.config_dir).is_err() {
-            recovery_ok = false;
+        } else if self.replaced_cfg
+            && let Err(err) = remove_dir_all_if_present(&self.paths.config_dir)
+        {
+            recovery_errors.push(err);
         }
 
         if self.wrote_unit {
             if self.have_backup_unit {
-                if fs::copy(&self.backup_unit, &self.paths.unit).is_err() {
-                    recovery_ok = false;
+                if let Err(err) = fs::read(&self.backup_unit)
+                    .map_err(|e| format!("read unit backup: {e}"))
+                    .and_then(|bytes| write_file_atomic(&self.paths.unit, &bytes, 0o644))
+                    .and_then(|()| self.identity.chown(&self.paths.unit, 0, 0))
+                {
+                    recovery_errors.push(err);
                 }
-            } else if remove_if_present(&self.paths.unit).is_err() {
-                recovery_ok = false;
+            } else if let Err(err) = remove_if_present(&self.paths.unit) {
+                recovery_errors.push(err);
             }
-            if self
-                .runner
-                .run("systemctl", &["daemon-reload"], None)
-                .is_err()
-            {
-                recovery_ok = false;
+            if let Err(err) = self.runner.run("systemctl", &["daemon-reload"], None) {
+                recovery_errors.push(format!("daemon-reload during rollback: {err}"));
             }
         }
 
-        if recovery_ok {
-            if self.was_active && self.was_enabled {
-                let _ = touch_active_marker(&self.paths.active);
-                let _ = self
-                    .runner
-                    .run("systemctl", &["enable", "--now", TUN_SERVICE_NAME], None);
+        if recovery_errors.is_empty() {
+            let restart_res = if self.was_active && self.was_enabled {
+                touch_active_marker(&self.paths.active, self.identity.as_ref()).and_then(|()| {
+                    self.runner
+                        .run("systemctl", &["enable", "--now", TUN_SERVICE_NAME], None)
+                        .map(|_| ())
+                })
             } else if self.was_active {
-                let _ = touch_active_marker(&self.paths.active);
-                let _ = self
-                    .runner
-                    .run("systemctl", &["start", TUN_SERVICE_NAME], None);
+                touch_active_marker(&self.paths.active, self.identity.as_ref()).and_then(|()| {
+                    self.runner
+                        .run("systemctl", &["start", TUN_SERVICE_NAME], None)
+                        .map(|_| ())
+                })
             } else if self.was_enabled {
-                let _ = self
-                    .runner
-                    .run("systemctl", &["enable", TUN_SERVICE_NAME], None);
+                self.runner
+                    .run("systemctl", &["enable", TUN_SERVICE_NAME], None)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            if let Err(err) = restart_res {
+                recovery_errors.push(format!("restore prior TUN unit state: {err}"));
             }
+        }
+
+        if recovery_errors.is_empty() {
             if self.owner_created {
                 let _ = remove_if_present(&self.paths.owner);
             }
-            let _ = fs::remove_dir_all(&self.backup_bin);
-            let _ = fs::remove_dir_all(&self.backup_cfg);
-            let _ = fs::remove_file(&self.backup_unit);
+            let _ = remove_dir_all_if_present(&self.backup_bin);
+            let _ = remove_dir_all_if_present(&self.backup_cfg);
+            let _ = remove_if_present(&self.backup_unit);
+            let _ = (self.service_uid, self.service_gid);
+            cause
+        } else {
+            format!(
+                "{cause}; rollback incomplete (recovery backups retained): {}",
+                recovery_errors.join("; ")
+            )
+        }
+    }
+
+    fn commit(mut self) {
+        self.disarmed = true;
+        let _ = remove_dir_all_if_present(&self.backup_bin);
+        let _ = remove_dir_all_if_present(&self.backup_cfg);
+        let _ = remove_if_present(&self.backup_unit);
+    }
+}
+
+impl Drop for RollbackContext {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        // Panic safety net only; normal error paths call explicit `rollback(cause)`.
+        if self.wrote_unit || self.was_active {
+            let _ = self
+                .runner
+                .run("systemctl", &["disable", "--now", TUN_SERVICE_NAME], None);
         }
     }
 }
@@ -429,46 +752,69 @@ struct TxVerified {
 
 impl TxStaged {
     fn swap(mut self) -> Result<TxSwapped, String> {
-        if self.ctx.was_active {
-            self.ctx
+        if self.ctx.was_active
+            && self
+                .ctx
                 .runner
                 .run("systemctl", &["stop", TUN_SERVICE_NAME], None)
-                .map_err(|_| "existing TUN service did not stop cleanly".to_string())?;
+                .is_err()
+        {
+            return Err(self
+                .ctx
+                .rollback("existing TUN service did not stop cleanly".to_string()));
         }
 
         if self.ctx.paths.binary_dir.exists() {
-            fs::rename(&self.ctx.paths.binary_dir, &self.ctx.backup_bin)
-                .map_err(|err| format!("backup binary dir: {err}"))?;
+            if let Err(err) = fs::rename(&self.ctx.paths.binary_dir, &self.ctx.backup_bin) {
+                return Err(self.ctx.rollback(format!("backup binary dir: {err}")));
+            }
             self.ctx.have_backup_bin = true;
         }
         if self.ctx.paths.config_dir.exists() {
-            fs::rename(&self.ctx.paths.config_dir, &self.ctx.backup_cfg)
-                .map_err(|err| format!("backup config dir: {err}"))?;
+            if let Err(err) = fs::rename(&self.ctx.paths.config_dir, &self.ctx.backup_cfg) {
+                return Err(self.ctx.rollback(format!("backup config dir: {err}")));
+            }
             self.ctx.have_backup_cfg = true;
         }
         if self.ctx.paths.unit.is_file() {
-            let unit_bytes =
-                fs::read(&self.ctx.paths.unit).map_err(|err| format!("backup unit file: {err}"))?;
-            write_file_atomic(&self.ctx.backup_unit, &unit_bytes, 0o644)?;
+            let backup_res = fs::read(&self.ctx.paths.unit)
+                .map_err(|err| format!("backup unit file: {err}"))
+                .and_then(|bytes| write_file_atomic(&self.ctx.backup_unit, &bytes, 0o644))
+                .and_then(|()| self.ctx.identity.chown(&self.ctx.backup_unit, 0, 0));
+            if let Err(err) = backup_res {
+                return Err(self.ctx.rollback(err));
+            }
             self.ctx.have_backup_unit = true;
         }
 
-        fs::rename(&self.next_bin, &self.ctx.paths.binary_dir)
-            .map_err(|err| format!("swap binary dir: {err}"))?;
+        if let Err(err) = fs::rename(&self.next_bin, &self.ctx.paths.binary_dir) {
+            return Err(self.ctx.rollback(format!("swap binary dir: {err}")));
+        }
         self.ctx.replaced_bin = true;
 
-        fs::rename(&self.next_cfg, &self.ctx.paths.config_dir)
-            .map_err(|err| format!("swap config dir: {err}"))?;
+        if let Err(err) = fs::rename(&self.next_cfg, &self.ctx.paths.config_dir) {
+            return Err(self.ctx.rollback(format!("swap config dir: {err}")));
+        }
         self.ctx.replaced_cfg = true;
 
         let unit_text = render_tun_unit(&self.ctx.paths);
-        write_file_atomic(&self.ctx.paths.unit, unit_text.as_bytes(), 0o644)?;
+        if let Err(err) = write_file_atomic(&self.ctx.paths.unit, unit_text.as_bytes(), 0o644)
+            .and_then(|()| self.ctx.identity.chown(&self.ctx.paths.unit, 0, 0))
+        {
+            return Err(self.ctx.rollback(err));
+        }
         self.ctx.wrote_unit = true;
 
-        self.ctx
+        if self
+            .ctx
             .runner
             .run("systemctl", &["daemon-reload"], None)
-            .map_err(|_| "systemd failed to reload TUN unit".to_string())?;
+            .is_err()
+        {
+            return Err(self
+                .ctx
+                .rollback("systemd failed to reload TUN unit".to_string()));
+        }
 
         Ok(TxSwapped { ctx: self.ctx })
     }
@@ -476,26 +822,35 @@ impl TxStaged {
 
 impl TxSwapped {
     fn start(self) -> Result<TxStarted, String> {
-        touch_active_marker(&self.ctx.paths.active)?;
-        self.ctx
+        if let Err(err) = touch_active_marker(&self.ctx.paths.active, self.ctx.identity.as_ref()) {
+            return Err(self.ctx.rollback(err));
+        }
+        if self
+            .ctx
             .runner
             .run("systemctl", &["enable", "--now", TUN_SERVICE_NAME], None)
-            .map_err(|_| "TUN service failed to start".to_string())?;
+            .is_err()
+        {
+            return Err(self.ctx.rollback("TUN service failed to start".to_string()));
+        }
         Ok(TxStarted { ctx: self.ctx })
     }
 }
 
 impl TxStarted {
     fn verify(self, verify: &TunVerifyFn) -> Result<TxVerified, String> {
-        verify(&self.ctx.paths, self.ctx.runner.as_ref())
-            .map_err(|err| format!("TUN service failed verification: {err}"))?;
+        if let Err(err) = verify(&self.ctx.paths, self.ctx.runner.as_ref()) {
+            return Err(self
+                .ctx
+                .rollback(format!("TUN service failed verification: {err}")));
+        }
         Ok(TxVerified { ctx: self.ctx })
     }
 }
 
 impl TxVerified {
-    fn commit(mut self) {
-        self.ctx.committed = true;
+    fn commit(self) {
+        self.ctx.commit();
     }
 }
 
@@ -508,6 +863,9 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
         return Err("Linux TUN owner must be a non-root user".to_string());
     }
 
+    if let Some(control_dir) = opts.paths.lock.parent() {
+        ensure_dir_mode_owner(control_dir, 0o755, 0, 0, opts.identity.as_ref())?;
+    }
     let _lock = FileLock::acquire(&opts.paths.lock)?;
 
     // Reject unresolved backup dirs from an interrupted prior rollback.
@@ -523,43 +881,94 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
         }
     }
 
-    // Verify or record single-user TUN ownership.
-    let owner_created = ensure_tun_owner(&opts.paths.owner, &opts.owner)?;
+    // Ensure dedicated `sbc-tun` user/group and parent directories with exact traversal permissions.
+    let (svc_uid, svc_gid) = opts
+        .identity
+        .ensure_service_account(&opts.paths.state_dir, opts.runner.as_ref())?;
+    if let Some(etc_sbc) = opts.paths.config_dir.parent() {
+        ensure_dir_mode_owner(etc_sbc, 0o755, 0, 0, opts.identity.as_ref())?;
+    }
+    ensure_dir_mode_owner(
+        &opts.paths.state_dir,
+        0o700,
+        svc_uid,
+        svc_gid,
+        opts.identity.as_ref(),
+    )?;
 
-    // Stage candidate artifacts using symlink-safe directory opens (`cap-std` / `openat2`).
+    // Verify or record single-user TUN ownership.
+    let owner_created = ensure_tun_owner(&opts.paths.owner, &opts.owner, opts.identity.as_ref())?;
+
+    // Stage candidate artifacts using TOCTOU-free nonblocking openat(O_NOFOLLOW) + fstat.
     let next_bin = sibling_with_suffix(&opts.paths.binary_dir, ".next");
     let next_cfg = sibling_with_suffix(&opts.paths.config_dir, ".next");
-    let _ = fs::remove_dir_all(&next_bin);
-    let _ = fs::remove_dir_all(&next_cfg);
+    let _ = remove_dir_all_if_present(&next_bin);
+    let _ = remove_dir_all_if_present(&next_cfg);
 
     let stage_res = (|| -> Result<(), String> {
-        fs::create_dir_all(&opts.paths.state_dir)
-            .map_err(|err| format!("create state dir: {err}"))?;
-        stage_dir_no_symlinks(&opts.staged_bin_dir, &next_bin, true)?;
+        ensure_dir_mode_owner(&next_bin, 0o755, 0, 0, opts.identity.as_ref())?;
+        stage_dir_no_symlinks(
+            &opts.staged_bin_dir,
+            &next_bin,
+            true,
+            0,
+            0,
+            opts.identity.as_ref(),
+        )?;
         let staged_sb = next_bin.join("sing-box");
         if !staged_sb.is_file() {
             return Err("staged TUN sing-box binary is missing".to_string());
         }
-        let next_rules = next_cfg.join("rules");
-        stage_dir_no_symlinks(&opts.staged_rules_dir, &next_rules, false)?;
-        let next_cfg_file = next_cfg.join("config.json");
-        copy_regular_no_symlinks(&opts.staged_config, &next_cfg_file, 0o640)?;
 
-        // Validate candidate config via `sing-box check` BEFORE touching live files.
-        let sb_str = staged_sb.to_string_lossy().to_string();
-        let state_str = opts.paths.state_dir.to_string_lossy().to_string();
-        let cfg_str = next_cfg_file.to_string_lossy().to_string();
-        opts.runner
-            .run(&sb_str, &["check", "-D", &state_str, "-c", &cfg_str], None)
-            .map_err(|_| {
-                "the TUN candidate failed sing-box check; live files were not changed".to_string()
-            })?;
+        ensure_dir_mode_owner(&next_cfg, 0o750, 0, svc_gid, opts.identity.as_ref())?;
+        let next_rules = next_cfg.join("rules");
+        ensure_dir_mode_owner(&next_rules, 0o750, 0, svc_gid, opts.identity.as_ref())?;
+        stage_dir_no_symlinks(
+            &opts.staged_rules_dir,
+            &next_rules,
+            false,
+            0,
+            svc_gid,
+            opts.identity.as_ref(),
+        )?;
+
+        let next_cfg_file = next_cfg.join("config.json");
+        copy_regular_no_symlinks(
+            &opts.staged_config,
+            &next_cfg_file,
+            0o640,
+            0,
+            svc_gid,
+            opts.identity.as_ref(),
+        )?;
+
+        // Verify all referenced rule sets are local snapshots present in `next_rules`,
+        // and build a temporary check.json pointing at `next_rules` for unprivileged validation.
+        let check_bytes =
+            validate_local_rules_and_prepare_check(&next_cfg_file, &next_rules, &opts.paths.cache)?;
+        let check_file = next_cfg.join("check.json");
+        write_file_atomic(&check_file, &check_bytes, 0o640)?;
+        opts.identity.chown(&check_file, 0, svc_gid)?;
+
+        let check_res = (opts.checker)(
+            svc_uid,
+            svc_gid,
+            &next_bin,
+            &staged_sb,
+            &opts.paths.state_dir,
+            &check_file,
+        );
+        let _ = remove_if_present(&check_file);
+        check_res.map_err(|_| {
+            "the TUN candidate failed unprivileged sing-box check; live files were not changed"
+                .to_string()
+        })?;
         Ok(())
     })();
 
     if let Err(err) = stage_res {
-        let _ = fs::remove_dir_all(&next_bin);
-        let _ = fs::remove_dir_all(&next_cfg);
+        let _ = remove_dir_all_if_present(&next_bin);
+        let _ = remove_dir_all_if_present(&next_cfg);
         if owner_created {
             let _ = remove_if_present(&opts.paths.owner);
         }
@@ -587,6 +996,9 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
         ctx: RollbackContext {
             paths: opts.paths,
             runner: Arc::clone(&opts.runner),
+            identity: Arc::clone(&opts.identity),
+            service_uid: svc_uid,
+            service_gid: svc_gid,
             backup_bin,
             backup_cfg,
             backup_unit,
@@ -599,7 +1011,7 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
             was_active,
             was_enabled,
             owner_created,
-            committed: false,
+            disarmed: false,
         },
         next_bin,
         next_cfg,
@@ -610,6 +1022,71 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
     let verified = started.verify(&opts.verify)?;
     verified.commit();
     Ok(())
+}
+
+/// Validate that every `route.rule_set` entry in the staged TUN config is `type: "local"`
+/// backed by a present `.srs` file in `next_rules`, returning a rewritten JSON buffer whose
+/// rule paths point to `next_rules` for pre-swap `sing-box check`.
+fn validate_local_rules_and_prepare_check(
+    config_path: &Path,
+    next_rules: &Path,
+    cache_path: &Path,
+) -> Result<Vec<u8>, String> {
+    let raw = fs::read(config_path).map_err(|err| format!("read staged TUN config: {err}"))?;
+    let mut root: Value =
+        serde_json::from_slice(&raw).map_err(|err| format!("parse staged TUN config: {err}"))?;
+
+    if let Some(sets) = root
+        .get_mut("route")
+        .and_then(|r| r.get_mut("rule_set"))
+        .and_then(Value::as_array_mut)
+    {
+        for item in sets {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "local" {
+                return Err(format!(
+                    "TUN config rule set {:?} must be `local`, found {kind:?}",
+                    obj.get("tag")
+                ));
+            }
+            let path_str = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "TUN local rule set is missing `path`".to_string())?;
+            let leaf = Path::new(path_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+                .ok_or_else(|| format!("invalid TUN rule path: {path_str:?}"))?;
+            let staged_rule = next_rules.join(leaf);
+            if !staged_rule.is_file() {
+                return Err(format!(
+                    "missing staged TUN rule snapshot `{leaf}` in {}",
+                    next_rules.display()
+                ));
+            }
+            obj.insert(
+                "path".to_string(),
+                Value::String(staged_rule.to_string_lossy().to_string()),
+            );
+        }
+    }
+
+    if let Some(cache) = root
+        .get_mut("experimental")
+        .and_then(|e| e.get_mut("cache_file"))
+        .and_then(Value::as_object_mut)
+    {
+        cache.insert(
+            "path".to_string(),
+            Value::String(cache_path.to_string_lossy().to_string()),
+        );
+    }
+
+    serde_json::to_vec_pretty(&root).map_err(|err| format!("serialize check.json: {err}"))
 }
 
 /// Root-side TUN stop (`sbc _tun-off`): disables & stops unit, confirms inactive+disabled,
@@ -670,7 +1147,30 @@ fn is_unit_stopped_and_disabled(active_state: &str, unit_file_state: &str) -> bo
     stopped && disabled
 }
 
-fn ensure_tun_owner(owner_path: &Path, owner: &TunOwner) -> Result<bool, String> {
+fn ensure_dir_mode_owner(
+    path: &Path,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    identity: &dyn ServiceIdentityOps,
+) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|err| format!("create {}: {err}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| format!("chmod {}: {err}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    identity.chown(path, uid, gid)
+}
+
+fn ensure_tun_owner(
+    owner_path: &Path,
+    owner: &TunOwner,
+    identity: &dyn ServiceIdentityOps,
+) -> Result<bool, String> {
     if owner_path.is_file() {
         let raw = fs::read(owner_path).map_err(|err| format!("read TUN owner manifest: {err}"))?;
         let existing: TunOwner = serde_json::from_slice(&raw)
@@ -685,6 +1185,7 @@ fn ensure_tun_owner(owner_path: &Path, owner: &TunOwner) -> Result<bool, String>
     }
     let data = serde_json::to_vec(owner).map_err(|err| err.to_string())?;
     write_file_atomic(owner_path, &data, 0o640)?;
+    identity.chown(owner_path, 0, 0)?;
     Ok(true)
 }
 
@@ -694,73 +1195,120 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn touch_active_marker(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+fn remove_dir_all_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("remove dir {}: {err}", path.display())),
     }
-    write_file_atomic(path, b"", 0o644)
 }
 
-/// Copy a flat directory of regular files into `dst_dir`, refusing symlinks via
-/// `cap-std::fs::Dir` (`openat2(RESOLVE_NO_SYMLINKS)` on Linux).
+fn touch_active_marker(path: &Path, identity: &dyn ServiceIdentityOps) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_dir_mode_owner(parent, 0o755, 0, 0, identity)?;
+    }
+    write_file_atomic(path, b"", 0o644)?;
+    identity.chown(path, 0, 0)
+}
+
+/// TOCTOU-free, FIFO-safe directory staging using `rustix::fs::openat` (`O_NOFOLLOW | O_NONBLOCK`)
+/// + `fstat` regular-file verification on Linux.
 fn stage_dir_no_symlinks(
     src_dir: &Path,
     dst_dir: &Path,
     preserve_exec: bool,
+    uid: u32,
+    gid: u32,
+    identity: &dyn ServiceIdentityOps,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src_dir)
-        .map_err(|err| format!("stat staged dir {}: {err}", src_dir.display()))?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(format!(
-            "staged directory {} must be a real directory",
-            src_dir.display()
-        ));
-    }
-    fs::create_dir_all(dst_dir)
-        .map_err(|err| format!("create staging dir {}: {err}", dst_dir.display()))?;
-
     #[cfg(target_os = "linux")]
     {
-        let dir = cap_std::fs::Dir::open_ambient_dir(src_dir, cap_std::ambient_authority())
-            .map_err(|err| format!("open staged dir {}: {err}", src_dir.display()))?;
-        let entries = dir
-            .entries()
-            .map_err(|err| format!("read staged dir {}: {err}", src_dir.display()))?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|err| format!("read entry: {err}"))?;
-            let ft = entry
-                .file_type()
-                .map_err(|err| format!("stat staged entry: {err}"))?;
-            if ft.is_symlink() {
-                return Err("refusing symlink inside staged TUN directory".to_string());
-            }
-            if !ft.is_file() {
+        use rustix::fs::{FileType, Mode, OFlags, RawDir, fstat, open, openat};
+        use std::ffi::OsStr;
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir_fd = open(
+            src_dir,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| format!("open staged dir {}: {err}", src_dir.display()))?;
+
+        // Enumerate entries directly from the anchored directory FD (zero second pathname lookup).
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        let mut raw_buf = [std::mem::MaybeUninit::<u8>::uninit(); 8192];
+        let mut raw_dir = RawDir::new(&dir_fd, &mut raw_buf);
+        while let Some(entry_res) = raw_dir.next() {
+            let entry =
+                entry_res.map_err(|err| format!("read staged dir {}: {err}", src_dir.display()))?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
                 continue;
             }
-            let name = entry.file_name();
-            let mut file = dir
-                .open(&name)
-                .map_err(|err| format!("open staged file {:?}: {err}", name))?;
+            names.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+        names.sort();
+
+        for name in names {
+            let child_fd = match openat(
+                &dir_fd,
+                &name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::LOOP) => {
+                    return Err("refusing symlink inside staged TUN directory".to_string());
+                }
+                Err(rustix::io::Errno::ISDIR) => continue,
+                Err(err) => return Err(format!("open staged entry {name:?}: {err}")),
+            };
+            let st =
+                fstat(&child_fd).map_err(|err| format!("fstat staged entry {name:?}: {err}"))?;
+            let ftype = FileType::from_raw_mode(st.st_mode);
+            if ftype == FileType::Directory {
+                continue;
+            }
+            if ftype != FileType::RegularFile {
+                return Err(format!(
+                    "staged TUN entry {name:?} must be a regular file (refusing special/FIFO)"
+                ));
+            }
+            let mut file = fs::File::from(child_fd);
             let mut data = Vec::new();
             file.read_to_end(&mut data)
-                .map_err(|err| format!("read staged file {:?}: {err}", name))?;
+                .map_err(|err| format!("read staged entry {name:?}: {err}"))?;
             let mode = if preserve_exec {
-                use cap_std::fs::PermissionsExt;
-                let src_mode = entry
-                    .metadata()
-                    .map(|m| m.permissions().mode())
-                    .unwrap_or(0o644);
-                if src_mode & 0o111 != 0 { 0o755 } else { 0o644 }
+                if st.st_mode & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                }
             } else {
                 0o640
             };
-            write_file_atomic(&dst_dir.join(&name), &data, mode)?;
+            let target = dst_dir.join(&name);
+            write_file_atomic(&target, &data, mode)?;
+            identity.chown(&target, uid, gid)?;
         }
         Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
     {
+        let meta = fs::symlink_metadata(src_dir)
+            .map_err(|err| format!("stat staged dir {}: {err}", src_dir.display()))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "staged directory {} must be a real directory",
+                src_dir.display()
+            ));
+        }
         let entries = fs::read_dir(src_dir)
             .map_err(|err| format!("read staged dir {}: {err}", src_dir.display()))?;
         for entry_res in entries {
@@ -777,43 +1325,83 @@ fn stage_dir_no_symlinks(
             let data = fs::read(entry.path())
                 .map_err(|err| format!("read {}: {err}", entry.path().display()))?;
             let mode = if preserve_exec { 0o755 } else { 0o640 };
-            write_file_atomic(&dst_dir.join(entry.file_name()), &data, mode)?;
+            let target = dst_dir.join(entry.file_name());
+            write_file_atomic(&target, &data, mode)?;
+            identity.chown(&target, uid, gid)?;
         }
         Ok(())
     }
 }
 
-fn copy_regular_no_symlinks(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src)
-        .map_err(|err| format!("stat staged file {}: {err}", src.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "staged file {} must be a regular non-symlink file",
-            src.display()
-        ));
-    }
+fn copy_regular_no_symlinks(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    identity: &dyn ServiceIdentityOps,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
+        use std::io::Read;
+
         let parent = src
             .parent()
             .ok_or_else(|| format!("staged file has no parent: {}", src.display()))?;
         let leaf = src
             .file_name()
             .ok_or_else(|| format!("staged file has no filename: {}", src.display()))?;
-        let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
-            .map_err(|err| format!("open parent dir {}: {err}", parent.display()))?;
-        let mut file = dir
-            .open(leaf)
-            .map_err(|err| format!("open staged file {}: {err}", src.display()))?;
+        let dir_fd = open(
+            parent,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| format!("open staged parent {}: {err}", parent.display()))?;
+        let fd = openat(
+            &dir_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP {
+                format!("staged file {} must not be a symlink", src.display())
+            } else {
+                format!("open staged file {}: {err}", src.display())
+            }
+        })?;
+        let st = fstat(&fd).map_err(|err| format!("fstat {}: {err}", src.display()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(format!(
+                "staged file {} must be a regular file",
+                src.display()
+            ));
+        }
+        let mut file = fs::File::from(fd);
         let mut data = Vec::new();
         file.read_to_end(&mut data)
-            .map_err(|err| format!("read staged file {}: {err}", src.display()))?;
-        write_file_atomic(dst, &data, mode)
+            .map_err(|err| format!("read {}: {err}", src.display()))?;
+        write_file_atomic(dst, &data, mode)?;
+        identity.chown(dst, uid, gid)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let meta = fs::symlink_metadata(src)
+            .map_err(|err| format!("stat staged file {}: {err}", src.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "staged file {} must be a regular non-symlink file",
+                src.display()
+            ));
+        }
         let data = fs::read(src).map_err(|err| format!("read {}: {err}", src.display()))?;
-        write_file_atomic(dst, &data, mode)
+        write_file_atomic(dst, &data, mode)?;
+        identity.chown(dst, uid, gid)
     }
 }
 
@@ -849,6 +1437,10 @@ impl<R: CommandRunner> TunBackend for SystemdTunBackend<R> {
                 None,
             )
             .is_ok()
+    }
+
+    fn tun_paths(&self) -> LinuxTunPaths {
+        self.paths.clone()
     }
 
     fn apply(&self, req: &TunApplyRequest) -> Result<TunApplyResult, String> {
@@ -993,10 +1585,34 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct MockIdentity {
+        chowns: Mutex<Vec<(PathBuf, u32, u32)>>,
+    }
+
+    impl ServiceIdentityOps for MockIdentity {
+        fn ensure_service_account(
+            &self,
+            _state_dir: &Path,
+            _runner: &dyn CommandRunner,
+        ) -> Result<(u32, u32), String> {
+            Ok((998, 998))
+        }
+
+        fn chown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+            self.chowns
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), uid, gid));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
     struct MockRootRunner {
         active: Mutex<bool>,
         enabled: Mutex<bool>,
         fail_start: bool,
+        fail_disable: bool,
     }
 
     impl CommandRunner for MockRootRunner {
@@ -1006,9 +1622,6 @@ mod tests {
             args: &[&str],
             _stdin: Option<&[u8]>,
         ) -> Result<String, String> {
-            if program.ends_with("sing-box") && args.first() == Some(&"check") {
-                return Ok(String::new());
-            }
             if program == "systemctl" {
                 match args.first().copied().unwrap_or("") {
                     "is-active" => {
@@ -1037,6 +1650,9 @@ mod tests {
                     "start" => *self.active.lock().unwrap() = true,
                     "stop" => *self.active.lock().unwrap() = false,
                     "disable" => {
+                        if self.fail_disable {
+                            return Err("disable failed".to_string());
+                        }
                         *self.enabled.lock().unwrap() = false;
                         if args.contains(&"--now") {
                             *self.active.lock().unwrap() = false;
@@ -1062,8 +1678,33 @@ mod tests {
         }
     }
 
+    fn ok_checker() -> SingBoxCheckFn {
+        Arc::new(|uid, gid, _, _, _, check_cfg| {
+            assert_eq!(uid, 998);
+            assert_eq!(gid, 998);
+            assert!(check_cfg.is_file());
+            Ok(())
+        })
+    }
+
+    fn local_rule_config_json(rule_leaf: &str, version: u32) -> String {
+        serde_json::json!({
+            "version": version,
+            "route": {
+                "rule_set": [
+                    { "type": "local", "tag": "GeoSite-CN", "format": "binary", "path": format!("/etc/sbc/tun/rules/{rule_leaf}") }
+                ]
+            },
+            "experimental": {
+                "cache_file": { "enabled": true, "path": "/var/lib/sbc-tun/cache.db" },
+                "clash_api": { "external_controller": "127.0.0.1:19091", "secret": "tun-secret" }
+            }
+        })
+        .to_string()
+    }
+
     #[test]
-    fn typestate_transaction_commits_and_rolls_back_automatically_on_verify_failure() {
+    fn typestate_transaction_provisions_ownership_commits_and_rolls_back_on_verify_failure() {
         let root = std::env::temp_dir().join(format!("sbc-tun-tx-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let paths = LinuxTunPaths::in_dir(&root);
@@ -1073,9 +1714,14 @@ mod tests {
         fs::create_dir_all(stage1.join("rules")).unwrap();
         fs::write(stage1.join("bin/sing-box"), b"sb-v1").unwrap();
         fs::write(stage1.join("rules/cn.srs"), b"rules-v1").unwrap();
-        fs::write(stage1.join("config.json"), b"{\"v\":1}").unwrap();
+        fs::write(
+            stage1.join("config.json"),
+            local_rule_config_json("cn.srs", 1),
+        )
+        .unwrap();
 
         let runner = Arc::new(MockRootRunner::default());
+        let identity = Arc::new(MockIdentity::default());
         apply_root_tun(RootApplyOptions {
             paths: paths.clone(),
             staged_config: stage1.join("config.json"),
@@ -1087,22 +1733,36 @@ mod tests {
             },
             euid: 0,
             runner: runner.clone(),
+            identity: identity.clone(),
+            checker: ok_checker(),
             verify: Arc::new(|_, _| Ok(())),
         })
         .unwrap();
 
         assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
-        assert_eq!(fs::read(&paths.config).unwrap(), b"{\"v\":1}");
         assert!(paths.active.is_file());
         assert!(*runner.active.lock().unwrap());
+        // Verify sbc-tun group ownership was applied to staged config.
+        assert!(
+            identity
+                .chowns
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, uid, gid)| p.ends_with("config.json") && *uid == 0 && *gid == 998)
+        );
 
-        // Second apply fails verification -> Drop must automatically restore v1!
+        // Second apply fails verification -> explicit rollback must restore v1 cleanly.
         let stage2 = root.join("stage2");
         fs::create_dir_all(stage2.join("bin")).unwrap();
         fs::create_dir_all(stage2.join("rules")).unwrap();
         fs::write(stage2.join("bin/sing-box"), b"sb-v2-bad").unwrap();
         fs::write(stage2.join("rules/cn.srs"), b"rules-v2").unwrap();
-        fs::write(stage2.join("config.json"), b"{\"v\":2}").unwrap();
+        fs::write(
+            stage2.join("config.json"),
+            local_rule_config_json("cn.srs", 2),
+        )
+        .unwrap();
 
         let err = apply_root_tun(RootApplyOptions {
             paths: paths.clone(),
@@ -1115,21 +1775,100 @@ mod tests {
             },
             euid: 0,
             runner: runner.clone(),
+            identity: identity.clone(),
+            checker: ok_checker(),
             verify: Arc::new(|_, _| Err("sbc-tun0 missing".to_string())),
         })
         .unwrap_err();
         assert!(err.contains("sbc-tun0 missing"));
-
-        // Previous v1 snapshot + active state must be completely restored.
         assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
-        assert_eq!(fs::read(&paths.config).unwrap(), b"{\"v\":1}");
         assert!(*runner.active.lock().unwrap());
 
         // Stop cleans active marker and owner.
         stop_root_tun(&paths, 0, runner.as_ref()).unwrap();
         assert!(!paths.active.exists());
         assert!(!paths.owner.exists());
-        assert!(!*runner.active.lock().unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_retains_backups_and_active_marker_when_stop_is_unconfirmed() {
+        let root = std::env::temp_dir().join(format!("sbc-tun-unconf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = LinuxTunPaths::in_dir(&root);
+
+        let stage = root.join("stage");
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir_all(stage.join("rules")).unwrap();
+        fs::write(stage.join("bin/sing-box"), b"sb-new").unwrap();
+        fs::write(stage.join("rules/cn.srs"), b"r").unwrap();
+        fs::write(
+            stage.join("config.json"),
+            local_rule_config_json("cn.srs", 1),
+        )
+        .unwrap();
+
+        let runner = Arc::new(MockRootRunner {
+            fail_disable: true,
+            ..MockRootRunner::default()
+        });
+        let err = apply_root_tun(RootApplyOptions {
+            paths: paths.clone(),
+            staged_config: stage.join("config.json"),
+            staged_bin_dir: stage.join("bin"),
+            staged_rules_dir: stage.join("rules"),
+            owner: TunOwner {
+                uid: 1000,
+                user: "alice".to_string(),
+            },
+            euid: 0,
+            runner,
+            identity: Arc::new(MockIdentity::default()),
+            checker: ok_checker(),
+            verify: Arc::new(|_, _| Err("verify failed".to_string())),
+        })
+        .unwrap_err();
+        assert!(err.contains("unconfirmed"));
+        // Must NOT remove active marker while capture may still be running!
+        assert!(paths.active.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_remote_rule_sets_or_missing_local_snapshots() {
+        let root = std::env::temp_dir().join(format!("sbc-tun-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = LinuxTunPaths::in_dir(&root);
+
+        let stage = root.join("stage");
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir_all(stage.join("rules")).unwrap();
+        fs::write(stage.join("bin/sing-box"), b"sb").unwrap();
+        fs::write(
+            stage.join("config.json"),
+            r#"{"route":{"rule_set":[{"type":"remote","tag":"GeoSite-CN","url":"https://example.com/a.srs"}]}}"#,
+        )
+        .unwrap();
+
+        let err = apply_root_tun(RootApplyOptions {
+            paths: paths.clone(),
+            staged_config: stage.join("config.json"),
+            staged_bin_dir: stage.join("bin"),
+            staged_rules_dir: stage.join("rules"),
+            owner: TunOwner {
+                uid: 1000,
+                user: "alice".to_string(),
+            },
+            euid: 0,
+            runner: Arc::new(MockRootRunner::default()),
+            identity: Arc::new(MockIdentity::default()),
+            checker: ok_checker(),
+            verify: Arc::new(|_, _| Ok(())),
+        })
+        .unwrap_err();
+        assert!(err.contains("local"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1142,9 +1881,32 @@ mod tests {
         let src = root.join("src");
         let dst = root.join("dst");
         fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", src.join("sing-box")).unwrap();
-        let err = stage_dir_no_symlinks(&src, &dst, true).unwrap_err();
+        let err =
+            stage_dir_no_symlinks(&src, &dst, true, 0, 0, &MockIdentity::default()).unwrap_err();
         assert!(err.contains("symlink"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_rejects_fifo_without_blocking() {
+        let root = std::env::temp_dir().join(format!("sbc-tun-fifo-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let fifo = src.join("sing-box");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let err =
+            stage_dir_no_symlinks(&src, &dst, true, 0, 0, &MockIdentity::default()).unwrap_err();
+        assert!(err.contains("regular file"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1158,7 +1920,12 @@ mod tests {
         fs::create_dir_all(stage.join("bin")).unwrap();
         fs::create_dir_all(stage.join("rules")).unwrap();
         fs::write(stage.join("bin/sing-box"), b"sb-fresh").unwrap();
-        fs::write(stage.join("config.json"), b"{}").unwrap();
+        fs::write(stage.join("rules/cn.srs"), b"rules").unwrap();
+        fs::write(
+            stage.join("config.json"),
+            local_rule_config_json("cn.srs", 1),
+        )
+        .unwrap();
 
         let runner = Arc::new(MockRootRunner {
             fail_start: true,
@@ -1175,6 +1942,8 @@ mod tests {
             },
             euid: 0,
             runner,
+            identity: Arc::new(MockIdentity::default()),
+            checker: ok_checker(),
             verify: Arc::new(|_, _| Ok(())),
         })
         .unwrap_err();

@@ -25,6 +25,19 @@ pub const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const MAX_REST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONNECTIONS_SNAPSHOT: usize = 4096;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS_TOTAL_BYTES: usize = 64 * 1024;
+const MAX_ERROR_BODY_PREVIEW_CHARS: usize = 200;
+
+fn sanitize_error_body(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(MAX_ERROR_BODY_PREVIEW_CHARS)
+        .collect();
+    cleaned.trim().to_string()
+}
 
 /// Errors returned by [`ClashClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,10 +208,15 @@ impl ClashClient {
             conn_task.abort();
 
             if status.as_u16() >= 300 {
-                let text = String::from_utf8_lossy(&buf).trim().to_string();
+                let body_preview = if path_and_query.starts_with("/connections") {
+                    // Never surface private engine connection error details in diagnostic errors.
+                    String::new()
+                } else {
+                    sanitize_error_body(&buf)
+                };
                 return Err(ClashError::HttpStatus {
                     status: status.as_u16(),
-                    body: text,
+                    body: body_preview,
                 });
             }
             Ok(buf)
@@ -393,9 +411,51 @@ impl ClashClient {
 }
 
 /// Pure-Rust RFC 6455 loopback WebSocket stream for Clash `/connections` and `/logs`.
+///
+/// Stores incremental byte-buffer and fragment-assembly state on the struct so
+/// [`Self::next_text`] is cancel-safe when driven inside `tokio::select!` (e.g. TUI loops).
 pub struct ClashWebSocket {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: tokio::net::tcp::OwnedReadHalf,
     writer: tokio::net::tcp::OwnedWriteHalf,
+    read_buf: Vec<u8>,
+    assembled: Vec<u8>,
+    collecting: bool,
+}
+
+async fn read_header_line_bounded<R>(
+    reader: &mut BufReader<R>,
+    total_bytes: &mut usize,
+) -> Result<String, ClashError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| ClashError::NotRunning)?;
+        if available.is_empty() {
+            return Err(ClashError::Protocol(
+                "unexpected EOF during WebSocket handshake".to_string(),
+            ));
+        }
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map(|p| p + 1).unwrap_or(available.len());
+        if buf.len().saturating_add(take) > MAX_HTTP_HEADER_LINE_BYTES
+            || total_bytes.saturating_add(take) > MAX_HTTP_HEADERS_TOTAL_BYTES
+        {
+            return Err(ClashError::Protocol(
+                "WebSocket handshake headers exceeded size limit".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        *total_bytes += take;
+        reader.consume(take);
+        if nl_pos.is_some() {
+            return Ok(String::from_utf8_lossy(&buf).to_string());
+        }
+    }
 }
 
 impl ClashWebSocket {
@@ -442,25 +502,18 @@ impl ClashWebSocket {
                 .await
                 .map_err(|_| ClashError::NotRunning)?;
 
-            let mut status_line = String::new();
-            reader
-                .read_line(&mut status_line)
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
+            let mut total_hdr_bytes = 0usize;
+            let status_line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
             let status_code = status_line
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(|| ClashError::Protocol(format!("bad ws status: {status_line:?}")))?;
+                .ok_or_else(|| ClashError::Protocol("invalid WebSocket status line".to_string()))?;
 
             let mut accept_header: Option<String> = None;
             loop {
-                let mut line = String::new();
-                let n = reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|_| ClashError::NotRunning)?;
-                if n == 0 || line == "\r\n" || line == "\n" {
+                let line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
+                if line == "\r\n" || line == "\n" {
                     break;
                 }
                 if let Some((name, val)) = line.split_once(':')
@@ -473,7 +526,7 @@ impl ClashWebSocket {
             if status_code != StatusCode::SWITCHING_PROTOCOLS.as_u16() {
                 return Err(ClashError::HttpStatus {
                     status: status_code,
-                    body: status_line.trim().to_string(),
+                    body: String::new(),
                 });
             }
 
@@ -484,9 +537,15 @@ impl ClashWebSocket {
                 ));
             }
 
+            // Preserve any unread WebSocket frame bytes already buffered by `BufReader`.
+            let leftover = reader.buffer().to_vec();
+            let raw_read = reader.into_inner();
             Ok(Self {
-                reader,
+                reader: raw_read,
                 writer: write_half,
+                read_buf: leftover,
+                assembled: Vec::new(),
+                collecting: false,
             })
         };
 
@@ -495,111 +554,141 @@ impl ClashWebSocket {
             .map_err(|_| ClashError::NotRunning)?
     }
 
-    /// Read the next text message frame (assembling continuation fragments and replying to pings).
-    /// Returns `Ok(None)` on clean server close / EOF.
-    pub async fn next_text(&mut self) -> Result<Option<String>, ClashError> {
-        let mut assembled = Vec::new();
-        let mut collecting = false;
+    fn try_decode_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, ClashError> {
+        if self.read_buf.len() < 2 {
+            return Ok(None);
+        }
+        let fin = (self.read_buf[0] & 0x80) != 0;
+        let opcode = self.read_buf[0] & 0x0f;
+        let masked = (self.read_buf[1] & 0x80) != 0;
+        let len_code = self.read_buf[1] & 0x7f;
 
-        loop {
-            let mut hdr = [0u8; 2];
-            match self.reader.read_exact(&mut hdr).await {
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(err) => return Err(ClashError::Protocol(format!("ws read header: {err}"))),
-            }
-
-            let fin = (hdr[0] & 0x80) != 0;
-            let opcode = hdr[0] & 0x0f;
-            let masked = (hdr[1] & 0x80) != 0;
-            let len_code = hdr[1] & 0x7f;
-
-            let payload_len: usize = match len_code {
-                0..=125 => len_code as usize,
-                126 => {
-                    let mut ext = [0u8; 2];
-                    self.reader
-                        .read_exact(&mut ext)
-                        .await
-                        .map_err(|err| ClashError::Protocol(format!("ws read len16: {err}")))?;
-                    u16::from_be_bytes(ext) as usize
-                }
-                127 => {
-                    let mut ext = [0u8; 8];
-                    self.reader
-                        .read_exact(&mut ext)
-                        .await
-                        .map_err(|err| ClashError::Protocol(format!("ws read len64: {err}")))?;
-                    let n = u64::from_be_bytes(ext);
-                    usize::try_from(n)
-                        .map_err(|_| ClashError::Protocol("ws frame too large".to_string()))?
-                }
-                _ => unreachable!(),
-            };
-
-            if payload_len > MAX_WS_FRAME_BYTES
-                || assembled.len().saturating_add(payload_len) > MAX_WS_FRAME_BYTES
-            {
-                return Err(ClashError::Protocol(
-                    "WebSocket frame exceeded size limit".to_string(),
-                ));
-            }
-
-            let mask_key = if masked {
-                let mut m = [0u8; 4];
-                self.reader
-                    .read_exact(&mut m)
-                    .await
-                    .map_err(|err| ClashError::Protocol(format!("ws read mask: {err}")))?;
-                Some(m)
-            } else {
-                None
-            };
-
-            let mut payload = vec![0u8; payload_len];
-            self.reader
-                .read_exact(&mut payload)
-                .await
-                .map_err(|err| ClashError::Protocol(format!("ws read payload: {err}")))?;
-            if let Some(mask) = mask_key {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= mask[i % 4];
-                }
-            }
-
-            match opcode {
-                0x8 => {
-                    // Close frame
-                    let _ = self.send_control_frame(0x8, &[]).await;
+        let (payload_len, mut offset): (usize, usize) = match len_code {
+            0..=125 => (len_code as usize, 2),
+            126 => {
+                if self.read_buf.len() < 4 {
                     return Ok(None);
                 }
-                0x9 => {
-                    // Ping -> reply with Pong
-                    self.send_control_frame(0xA, &payload).await?;
-                }
-                0xA => {
-                    // Pong -> ignore
-                }
-                0x1 => {
-                    assembled.clear();
-                    assembled.extend_from_slice(&payload);
-                    if fin {
-                        let text = String::from_utf8(assembled)
-                            .map_err(|err| ClashError::Protocol(format!("ws utf8: {err}")))?;
-                        return Ok(Some(text));
-                    }
-                    collecting = true;
-                }
-                0x0 if collecting => {
-                    assembled.extend_from_slice(&payload);
-                    if fin {
-                        let text = String::from_utf8(assembled)
-                            .map_err(|err| ClashError::Protocol(format!("ws utf8: {err}")))?;
-                        return Ok(Some(text));
-                    }
-                }
-                _ => {}
+                (
+                    u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize,
+                    4,
+                )
             }
+            127 => {
+                if self.read_buf.len() < 10 {
+                    return Ok(None);
+                }
+                let n = u64::from_be_bytes([
+                    self.read_buf[2],
+                    self.read_buf[3],
+                    self.read_buf[4],
+                    self.read_buf[5],
+                    self.read_buf[6],
+                    self.read_buf[7],
+                    self.read_buf[8],
+                    self.read_buf[9],
+                ]);
+                let len = usize::try_from(n)
+                    .map_err(|_| ClashError::Protocol("ws frame too large".to_string()))?;
+                (len, 10)
+            }
+            _ => unreachable!(),
+        };
+
+        if payload_len > MAX_WS_FRAME_BYTES
+            || self.assembled.len().saturating_add(payload_len) > MAX_WS_FRAME_BYTES
+        {
+            return Err(ClashError::Protocol(
+                "WebSocket frame exceeded size limit".to_string(),
+            ));
+        }
+
+        let mask_key = if masked {
+            if self.read_buf.len() < offset + 4 {
+                return Ok(None);
+            }
+            let key = [
+                self.read_buf[offset],
+                self.read_buf[offset + 1],
+                self.read_buf[offset + 2],
+                self.read_buf[offset + 3],
+            ];
+            offset += 4;
+            Some(key)
+        } else {
+            None
+        };
+
+        if self.read_buf.len() < offset + payload_len {
+            return Ok(None);
+        }
+
+        let mut payload = self.read_buf[offset..offset + payload_len].to_vec();
+        self.read_buf.drain(0..offset + payload_len);
+        if let Some(mask) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    /// Cancel-safe read of the next text message frame (assembling continuation fragments
+    /// and replying to pings). Returns `Ok(None)` on clean server close / EOF.
+    pub async fn next_text(&mut self) -> Result<Option<String>, ClashError> {
+        loop {
+            if let Some((fin, opcode, payload)) = self.try_decode_frame()? {
+                match opcode {
+                    0x8 => {
+                        let _ = self.send_control_frame(0x8, &[]).await;
+                        return Ok(None);
+                    }
+                    0x9 => {
+                        self.send_control_frame(0xA, &payload).await?;
+                    }
+                    0xA => {}
+                    0x1 => {
+                        self.assembled.clear();
+                        self.assembled.extend_from_slice(&payload);
+                        if fin {
+                            let bytes = std::mem::take(&mut self.assembled);
+                            self.collecting = false;
+                            let text = String::from_utf8(bytes)
+                                .map_err(|err| ClashError::Protocol(format!("ws utf8: {err}")))?;
+                            return Ok(Some(text));
+                        }
+                        self.collecting = true;
+                    }
+                    0x0 if self.collecting => {
+                        self.assembled.extend_from_slice(&payload);
+                        if fin {
+                            let bytes = std::mem::take(&mut self.assembled);
+                            self.collecting = false;
+                            let text = String::from_utf8(bytes)
+                                .map_err(|err| ClashError::Protocol(format!("ws utf8: {err}")))?;
+                            return Ok(Some(text));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            let mut chunk = [0u8; 4096];
+            let n = self
+                .reader
+                .read(&mut chunk)
+                .await
+                .map_err(|err| ClashError::Protocol(format!("ws read: {err}")))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if self.read_buf.len().saturating_add(n) > MAX_WS_FRAME_BYTES + 16 {
+                return Err(ClashError::Protocol(
+                    "WebSocket buffer exceeded size limit".to_string(),
+                ));
+            }
+            self.read_buf.extend_from_slice(&chunk[..n]);
         }
     }
 
@@ -625,7 +714,7 @@ impl ClashWebSocket {
             .map_err(|err| ClashError::Protocol(format!("ws flush control: {err}")))
     }
 
-    /// Read and deserialize the next `/connections` snapshot frame.
+    /// Read and deserialize the next `/connections` snapshot frame (bounded to `MAX_CONNECTIONS_SNAPSHOT`).
     pub async fn next_connections_snapshot(
         &mut self,
     ) -> Result<Option<ConnectionsSnapshot>, ClashError> {
@@ -634,6 +723,11 @@ impl ClashWebSocket {
         };
         let snap: ConnectionsSnapshot = serde_json::from_str(&text)
             .map_err(|err| ClashError::Protocol(format!("parse ws connections: {err}")))?;
+        if snap.connections.len() > MAX_CONNECTIONS_SNAPSHOT {
+            return Err(ClashError::Protocol(
+                "WebSocket connections snapshot exceeded bound".to_string(),
+            ));
+        }
         Ok(Some(snap))
     }
 

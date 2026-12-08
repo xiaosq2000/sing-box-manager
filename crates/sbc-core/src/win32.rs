@@ -357,6 +357,23 @@ fn normalize_win_path_entry(entry: &str) -> String {
 // Native Win32 implementation (`windows-sys`)
 // ---------------------------------------------------------------------------
 
+/// Order registry batch keys so `ProxyEnable` is ALWAYS applied last (avoiding activating
+/// a stale `ProxyServer` if a subsequent write fails).
+pub fn ordered_registry_keys(changes: &BTreeMap<String, Option<RegValue>>) -> Vec<&str> {
+    let mut keys: Vec<&str> = changes
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !k.eq_ignore_ascii_case("ProxyEnable"))
+        .collect();
+    if let Some((k, _)) = changes
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ProxyEnable"))
+    {
+        keys.push(k.as_str());
+    }
+    keys
+}
+
 #[cfg(windows)]
 pub mod native {
     use std::collections::BTreeMap;
@@ -506,112 +523,141 @@ pub mod native {
             if changes.is_empty() {
                 return Ok(());
             }
-            let mut hkey: HKEY = ptr::null_mut();
-            let subkey_w = wide_null(subkey);
-            // SAFETY: Valid UTF-16 subkey pointer and stack HKEY out pointer.
-            let rc = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    subkey_w.as_ptr(),
-                    0,
-                    ptr::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    ptr::null(),
-                    &mut hkey,
-                    ptr::null_mut(),
-                )
+            let key_order = super::ordered_registry_keys(changes);
+            // Snapshot original typed values so partial write or WinInet notify failure restores cleanly.
+            let original = self.read_values(subkey, &key_order)?;
+            let apply_batch = |batch: &BTreeMap<String, Option<RegValue>>,
+                               order: &[&str]|
+             -> Result<(), String> {
+                let mut hkey: HKEY = ptr::null_mut();
+                let subkey_w = wide_null(subkey);
+                // SAFETY: Valid UTF-16 subkey pointer and stack HKEY out pointer.
+                let rc = unsafe {
+                    RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        subkey_w.as_ptr(),
+                        0,
+                        ptr::null(),
+                        REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE,
+                        ptr::null(),
+                        &mut hkey,
+                        ptr::null_mut(),
+                    )
+                };
+                if rc != ERROR_SUCCESS {
+                    return Err(format!("RegCreateKeyExW({subkey}) failed with code {rc}"));
+                }
+
+                let res = (|| -> Result<(), String> {
+                    for &name in order {
+                        let Some(maybe_val) = batch.get(name) else {
+                            continue;
+                        };
+                        let name_w = wide_null(name);
+                        match maybe_val {
+                            None => {
+                                // SAFETY: Valid open HKEY and NUL-terminated UTF-16 value name.
+                                let del_rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                                if del_rc != ERROR_SUCCESS && del_rc != ERROR_FILE_NOT_FOUND {
+                                    return Err(format!(
+                                        "RegDeleteValueW({name}) failed with code {del_rc}"
+                                    ));
+                                }
+                            }
+                            Some(val) => match val.kind {
+                                RegValueKind::DWord => {
+                                    let num: u32 = val
+                                        .text
+                                        .parse()
+                                        .map_err(|_| format!("invalid DWORD value for {name}"))?;
+                                    let bytes = num.to_le_bytes();
+                                    // SAFETY: `bytes` points to 4 valid bytes.
+                                    let set_rc = unsafe {
+                                        RegSetValueExW(
+                                            hkey,
+                                            name_w.as_ptr(),
+                                            0,
+                                            REG_DWORD,
+                                            bytes.as_ptr(),
+                                            bytes.len() as u32,
+                                        )
+                                    };
+                                    if set_rc != ERROR_SUCCESS {
+                                        return Err(format!(
+                                            "RegSetValueExW({name}) failed with code {set_rc}"
+                                        ));
+                                    }
+                                }
+                                RegValueKind::String | RegValueKind::ExpandString => {
+                                    let w = wide_null(&val.text);
+                                    let raw_type = if val.kind == RegValueKind::ExpandString {
+                                        REG_EXPAND_SZ
+                                    } else {
+                                        REG_SZ
+                                    };
+                                    // SAFETY: `w` is NUL-terminated UTF-16 buffer of `w.len() * 2` bytes.
+                                    let set_rc = unsafe {
+                                        RegSetValueExW(
+                                            hkey,
+                                            name_w.as_ptr(),
+                                            0,
+                                            raw_type,
+                                            w.as_ptr().cast::<u8>(),
+                                            (w.len() * 2) as u32,
+                                        )
+                                    };
+                                    if set_rc != ERROR_SUCCESS {
+                                        return Err(format!(
+                                            "RegSetValueExW({name}) failed with code {set_rc}"
+                                        ));
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    Ok(())
+                })();
+
+                // SAFETY: `hkey` was opened by RegCreateKeyExW above.
+                unsafe { RegCloseKey(hkey) };
+                res
             };
-            if rc != ERROR_SUCCESS {
-                return Err(format!("RegCreateKeyExW({subkey}) failed with code {rc}"));
+
+            let restore_original = || {
+                let mut rollback_map = BTreeMap::new();
+                for &name in &key_order {
+                    rollback_map.insert(name.to_string(), original.get(name).cloned());
+                }
+                let rb_order = super::ordered_registry_keys(&rollback_map);
+                let _ = apply_batch(&rollback_map, &rb_order);
+            };
+
+            if let Err(err) = apply_batch(changes, &key_order) {
+                restore_original();
+                return Err(err);
             }
 
-            let res = (|| -> Result<(), String> {
-                for (name, maybe_val) in changes {
-                    let name_w = wide_null(name);
-                    match maybe_val {
-                        None => {
-                            // SAFETY: Valid open HKEY and NUL-terminated UTF-16 value name.
-                            let del_rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                            if del_rc != ERROR_SUCCESS && del_rc != ERROR_FILE_NOT_FOUND {
-                                return Err(format!(
-                                    "RegDeleteValueW({name}) failed with code {del_rc}"
-                                ));
-                            }
-                        }
-                        Some(val) => match val.kind {
-                            RegValueKind::DWord => {
-                                let num: u32 = val
-                                    .text
-                                    .parse()
-                                    .map_err(|_| format!("invalid DWORD value for {name}"))?;
-                                let bytes = num.to_le_bytes();
-                                // SAFETY: `bytes` points to 4 valid bytes.
-                                let set_rc = unsafe {
-                                    RegSetValueExW(
-                                        hkey,
-                                        name_w.as_ptr(),
-                                        0,
-                                        REG_DWORD,
-                                        bytes.as_ptr(),
-                                        bytes.len() as u32,
-                                    )
-                                };
-                                if set_rc != ERROR_SUCCESS {
-                                    return Err(format!(
-                                        "RegSetValueExW({name}) failed with code {set_rc}"
-                                    ));
-                                }
-                            }
-                            RegValueKind::String | RegValueKind::ExpandString => {
-                                let w = wide_null(&val.text);
-                                let raw_type = if val.kind == RegValueKind::ExpandString {
-                                    REG_EXPAND_SZ
-                                } else {
-                                    REG_SZ
-                                };
-                                // SAFETY: `w` is NUL-terminated UTF-16 buffer of `w.len() * 2` bytes.
-                                let set_rc = unsafe {
-                                    RegSetValueExW(
-                                        hkey,
-                                        name_w.as_ptr(),
-                                        0,
-                                        raw_type,
-                                        w.as_ptr().cast::<u8>(),
-                                        (w.len() * 2) as u32,
-                                    )
-                                };
-                                if set_rc != ERROR_SUCCESS {
-                                    return Err(format!(
-                                        "RegSetValueExW({name}) failed with code {set_rc}"
-                                    ));
-                                }
-                            }
-                        },
-                    }
-                }
-                Ok(())
-            })();
-
-            // SAFETY: `hkey` was opened by RegCreateKeyExW above.
-            unsafe { RegCloseKey(hkey) };
-            res?;
-
-            match notify {
+            let notify_res = match notify {
                 NotifyKind::DesktopWinInet => unsafe {
                     // SAFETY: Null handle notifies system-wide WinInet settings cache.
-                    let _ = InternetSetOptionW(
+                    let ok1 = InternetSetOptionW(
                         ptr::null_mut(),
                         INTERNET_OPTION_SETTINGS_CHANGED,
                         ptr::null_mut(),
                         0,
                     );
-                    let _ = InternetSetOptionW(
+                    let ok2 = InternetSetOptionW(
                         ptr::null_mut(),
                         INTERNET_OPTION_REFRESH,
                         ptr::null_mut(),
                         0,
                     );
+                    if ok1 == 0 || ok2 == 0 {
+                        Err("InternetSetOptionW WinInet refresh failed".to_string())
+                    } else {
+                        Ok(())
+                    }
                 },
                 NotifyKind::Environment => unsafe {
                     let env_w = wide_null("Environment");
@@ -626,8 +672,13 @@ pub mod native {
                         5000,
                         &mut _result,
                     );
+                    Ok(())
                 },
-                NotifyKind::None => {}
+                NotifyKind::None => Ok(()),
+            };
+            if let Err(err) = notify_res {
+                restore_original();
+                return Err(err);
             }
             Ok(())
         }
@@ -776,6 +827,15 @@ mod tests {
             .unwrap();
         assert_eq!(inet.state(1080).unwrap(), WinProxyState::Other);
 
+        let mut map = BTreeMap::new();
+        map.insert("ProxyEnable".to_string(), None);
+        map.insert("ProxyServer".to_string(), None);
+        map.insert("ProxyOverride".to_string(), None);
+        assert_eq!(
+            ordered_registry_keys(&map),
+            vec!["ProxyOverride", "ProxyServer", "ProxyEnable"]
+        );
+
         inet.disable().unwrap();
     }
 
@@ -856,6 +916,19 @@ mod tests {
             );
         }
 
-        let _job = native::WindowsJobObject::new_kill_on_close().unwrap();
+        // Exercise real Win32 Job Object assignment against a live child process.
+        {
+            use std::os::windows::io::AsRawHandle;
+            let job = native::WindowsJobObject::new_kill_on_close().unwrap();
+            let mut child = std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+                .spawn()
+                .expect("spawn child for job object test");
+            job.assign_process_handle(child.as_raw_handle()).unwrap();
+            // Dropping `job` must terminate the child via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            drop(job);
+            let status = child.wait().expect("wait terminated child");
+            assert!(!status.success());
+        }
     }
 }

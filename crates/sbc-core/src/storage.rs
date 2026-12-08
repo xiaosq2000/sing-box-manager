@@ -14,7 +14,9 @@ use sbm_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::paths::{Layout, write_file_atomic};
+use crate::paths::{Layout, ensure_private_dir, write_file_atomic};
+use crate::portal::check_minimum_sbc_version;
+use crate::trust::{is_shared_host, should_enable_local_auth};
 
 /// Default local mixed HTTP/SOCKS5 listen port.
 pub const DEFAULT_LISTEN_PORT: u16 = 1080;
@@ -328,6 +330,64 @@ pub fn random_hex_secret(num_bytes: usize) -> Result<Secret<String>, String> {
     Ok(Secret::new(hex))
 }
 
+/// Resolve effective local mixed-proxy authentication from `(config.auth_mode, creds, shared_host)`.
+///
+/// Fails closed if authentication is required (`AuthMode::On` or `AuthMode::Auto` on a shared
+/// host) but `credentials.json` carries no local proxy credentials. Explicitly omits credentials
+/// when `AuthMode::Off`.
+pub fn resolve_local_auth(
+    config: &ClientConfig,
+    creds: &CredentialsStore,
+    shared_host: bool,
+) -> Result<Option<LocalProxyAuth>, String> {
+    if config.auth_mode == AuthMode::Off {
+        return Ok(None);
+    }
+    let required = should_enable_local_auth(config.auth_mode, shared_host);
+    match &creds.local_proxy_auth {
+        Some(stored)
+            if !stored.username.trim().is_empty() && !stored.password.expose_secret().is_empty() =>
+        {
+            Ok(Some(stored.to_config_auth()))
+        }
+        _ if required => Err(
+            "local proxy authentication is required by auth_mode/shared-host policy, but credentials.json has no local_proxy_auth"
+                .to_string(),
+        ),
+        _ => Ok(None),
+    }
+}
+
+/// Optional parameters governing deterministic config synthesis.
+#[derive(Debug, Clone)]
+pub struct SynthesisParams {
+    pub os: ClientOs,
+    pub for_tun: bool,
+    pub clash_port: Option<u16>,
+    pub shared_host: bool,
+    pub local_sbc_version: String,
+    pub tun_rules_dir: Option<String>,
+    pub tun_cache_path: Option<String>,
+}
+
+impl SynthesisParams {
+    pub fn desktop_mixed(
+        os: ClientOs,
+        shared_host: bool,
+        local_sbc_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            os,
+            for_tun: false,
+            clash_port: None,
+            shared_host,
+            local_sbc_version: local_sbc_version.into(),
+            tun_rules_dir: None,
+            tun_cache_path: None,
+        }
+    }
+}
+
 /// Typed storage accessor over a [`Layout`].
 #[derive(Debug, Clone)]
 pub struct ClientStorage {
@@ -360,6 +420,7 @@ impl ClientStorage {
     /// Validate and atomically write `config.toml` (`0600`).
     pub fn save_config(&self, cfg: &ClientConfig) -> Result<(), String> {
         cfg.validate()?;
+        ensure_private_dir(&self.layout.config)?;
         let body =
             toml::to_string_pretty(cfg).map_err(|err| format!("serialize config.toml: {err}"))?;
         write_file_atomic(&self.layout.config_file(), body.as_bytes(), 0o600)
@@ -379,6 +440,7 @@ impl ClientStorage {
 
     /// Atomically write `credentials.json` (`0600`).
     pub fn save_credentials(&self, creds: &CredentialsStore) -> Result<(), String> {
+        ensure_private_dir(&self.layout.config)?;
         let mut data = serde_json::to_vec_pretty(creds)
             .map_err(|err| format!("serialize credentials.json: {err}"))?;
         data.push(b'\n');
@@ -397,28 +459,37 @@ impl ClientStorage {
 
     /// Atomically write `state.json` (`0600`).
     pub fn save_state(&self, state: &ClientState) -> Result<(), String> {
+        ensure_private_dir(&self.layout.config)?;
         let mut data = serde_json::to_vec_pretty(state)
             .map_err(|err| format!("serialize state.json: {err}"))?;
         data.push(b'\n');
         write_file_atomic(&self.layout.state_file(), &data, 0o600)
     }
 
-    /// Deterministically synthesize a `sing-box` config from `(state.envelope, config, credentials)`.
-    pub fn synthesize_config(
+    /// Deterministically synthesize a `sing-box` config enforcing `minimum_sbc_version`,
+    /// resolved `auth_mode`, and optional local TUN rule/cache paths.
+    pub fn synthesize_config_with(
         &self,
-        os: ClientOs,
         config: &ClientConfig,
         creds: &CredentialsStore,
         state: &ClientState,
-        for_tun: bool,
-        clash_port: Option<u16>,
+        params: &SynthesisParams,
     ) -> Result<SingBoxConfig, String> {
         let envelope = state
             .envelope
             .as_ref()
             .ok_or_else(|| "no cached subscription envelope in state.json".to_string())?;
-        let api_port = clash_port.unwrap_or(creds.clash_api_port);
-        let secret = if for_tun {
+        check_minimum_sbc_version(
+            &params.local_sbc_version,
+            &envelope.release.minimum_sbc_version,
+        )?;
+        let local_auth = if params.for_tun {
+            None
+        } else {
+            resolve_local_auth(config, creds, params.shared_host)?
+        };
+        let api_port = params.clash_port.unwrap_or(creds.clash_api_port);
+        let secret = if params.for_tun {
             &creds.tun_api_secret
         } else {
             &creds.clash_api_secret
@@ -430,25 +501,54 @@ impl ClientStorage {
             });
 
         let opts = LocalClientOptions {
-            os: if for_tun { ClientOs::Linux } else { os },
+            os: if params.for_tun {
+                ClientOs::Linux
+            } else {
+                params.os
+            },
             listen_port: config.listen_port,
-            local_auth: creds
-                .local_proxy_auth
-                .as_ref()
-                .map(StoredProxyAuth::to_config_auth),
+            local_auth,
             clash_api,
             active_route: Some(config.active_route),
             active_protocol: config.active_protocol,
             brutal_override: config
                 .brutal_override
                 .map(BrutalOverride::to_config_bandwidth),
+            tun_rules_dir: params.tun_rules_dir.clone(),
+            tun_cache_path: params.tun_cache_path.clone(),
         };
 
-        if for_tun {
+        if params.for_tun {
             synthesize_desktop_tun(envelope, &opts).map_err(|err| err.to_string())
         } else {
             synthesize_desktop_mixed(envelope, &opts).map_err(|err| err.to_string())
         }
+    }
+
+    /// Convenience wrapper using host shared-host detection and installed/crate `sbc` version.
+    pub fn synthesize_config(
+        &self,
+        os: ClientOs,
+        config: &ClientConfig,
+        creds: &CredentialsStore,
+        state: &ClientState,
+        for_tun: bool,
+        clash_port: Option<u16>,
+    ) -> Result<SingBoxConfig, String> {
+        let local_ver = state
+            .installed_sbc_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let params = SynthesisParams {
+            os,
+            for_tun,
+            clash_port,
+            shared_host: is_shared_host(),
+            local_sbc_version: local_ver,
+            tun_rules_dir: None,
+            tun_cache_path: None,
+        };
+        self.synthesize_config_with(config, creds, state, &params)
     }
 
     /// Synthesize and atomically materialize `<data>/runtime/sing-box.json` (`0600`).
@@ -460,7 +560,14 @@ impl ClientStorage {
         state: &ClientState,
     ) -> Result<PathBuf, String> {
         let rendered = self.synthesize_config(os, config, creds, state, false, None)?;
-        let mut bytes = serde_json::to_vec_pretty(&rendered)
+        self.write_runtime_config(&rendered)
+    }
+
+    /// Atomically persist a synthesized [`SingBoxConfig`] into `<data>/runtime/sing-box.json` (`0600`).
+    pub fn write_runtime_config(&self, rendered: &SingBoxConfig) -> Result<PathBuf, String> {
+        ensure_private_dir(&self.layout.data)?;
+        ensure_private_dir(&self.layout.runtime_dir())?;
+        let mut bytes = serde_json::to_vec_pretty(rendered)
             .map_err(|err| format!("serialize runtime sing-box.json: {err}"))?;
         bytes.push(b'\n');
         let path = self.layout.runtime_config();
@@ -580,6 +687,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auth_mode_fails_closed_when_required_and_strips_when_off() {
+        let mut cfg = ClientConfig {
+            auth_mode: AuthMode::On,
+            ..ClientConfig::default()
+        };
+        let mut creds = CredentialsStore {
+            subscription_link: Secret::from("https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w"),
+            local_proxy_auth: None,
+            clash_api_port: 19091,
+            clash_api_secret: Secret::from("clash"),
+            tun_api_secret: Secret::from("tun"),
+        };
+        // AuthMode::On without credentials MUST fail closed.
+        assert!(resolve_local_auth(&cfg, &creds, false).is_err());
+
+        // AuthMode::Auto on shared host without credentials MUST fail closed.
+        cfg.auth_mode = AuthMode::Auto;
+        assert!(resolve_local_auth(&cfg, &creds, true).is_err());
+        assert!(resolve_local_auth(&cfg, &creds, false).unwrap().is_none());
+
+        // AuthMode::Off strips stored credentials.
+        creds.local_proxy_auth = Some(StoredProxyAuth {
+            username: "sbc".to_string(),
+            password: Secret::from("pw"),
+        });
+        cfg.auth_mode = AuthMode::Off;
+        assert!(resolve_local_auth(&cfg, &creds, true).unwrap().is_none());
     }
 
     #[test]

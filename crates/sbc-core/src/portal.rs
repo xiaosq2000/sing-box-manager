@@ -14,7 +14,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
-use sbm_model::{ClientManifestV2, ENVELOPE_VERSION, EnvelopeV2, UsageV2, parse_version};
+use sbm_model::{ClientManifestV2, ENVELOPE_VERSION, EnvelopeV2, UsageV2};
 use tokio::net::TcpStream;
 
 use crate::diagnostic::tls_connector_with_roots;
@@ -24,6 +24,105 @@ use crate::trust::{SubscriptionLink, verify_artifact_bytes, verify_client_manife
 const MAX_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 200 * 1024 * 1024;
 const MAX_EXTRACTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Enforce `local_sbc_version >= minimum_sbc_version` using strict SemVer 2.0 precedence
+/// (including prerelease ordering: `2.0.0-alpha.0 < 2.0.0`). Fails closed on unparsable versions.
+pub fn check_minimum_sbc_version(
+    local_sbc_version: &str,
+    minimum_sbc_version: &str,
+) -> Result<(), String> {
+    let min_ver = ParsedSemVer::parse(minimum_sbc_version).ok_or_else(|| {
+        format!(
+            "subscription declares unparsable minimum_sbc_version {minimum_sbc_version:?}; upgrade sbc"
+        )
+    })?;
+    let local_ver = ParsedSemVer::parse(local_sbc_version).ok_or_else(|| {
+        format!(
+            "local sbc version {local_sbc_version:?} cannot satisfy minimum_sbc_version {minimum_sbc_version}"
+        )
+    })?;
+    if local_ver < min_ver {
+        return Err(format!(
+            "this subscription requires sbc {minimum_sbc_version} or later (installed {local_sbc_version}); run `sbc upgrade`"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<Vec<String>>,
+}
+
+impl ParsedSemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+        let without_build = trimmed.split('+').next()?;
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some(_) => return None,
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let prerelease = match pre {
+            Some(p) => {
+                let ids: Vec<String> = p.split('.').map(str::to_string).collect();
+                if ids.iter().any(|s| s.is_empty()) {
+                    return None;
+                }
+                Some(ids)
+            }
+            None => None,
+        };
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+}
+
+impl Ord for ParsedSemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => {
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                            (Err(_), Err(_)) => x.cmp(y),
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    a.len().cmp(&b.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for ParsedSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// Result of fetching `GET /sub/<token>?format=sbc-v2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,16 +257,7 @@ impl PortalClient {
                 envelope.version
             ));
         }
-        if let (Some(local_ver), Some(min_ver)) = (
-            parse_version(local_sbc_version),
-            parse_version(&envelope.release.minimum_sbc_version),
-        ) && local_ver < min_ver
-        {
-            return Err(format!(
-                "this subscription requires sbc {} or later (installed {}); run `sbc upgrade`",
-                envelope.release.minimum_sbc_version, local_sbc_version
-            ));
-        }
+        check_minimum_sbc_version(local_sbc_version, &envelope.release.minimum_sbc_version)?;
 
         Ok(EnvelopeFetch::Updated {
             envelope: Box::new(envelope),
@@ -628,7 +718,7 @@ mod tests {
         .unwrap();
         let client = PortalClient::default();
 
-        // 1. Version floor rejects older sbc.
+        // 1. Version floor rejects older sbc, prerelease < final, and unparsable floor.
         assert!(
             client
                 .fetch_envelope_v2(&link, None, "1.9.0")
@@ -636,6 +726,15 @@ mod tests {
                 .unwrap_err()
                 .contains("requires sbc 2.0.0")
         );
+        assert!(
+            client
+                .fetch_envelope_v2(&link, None, "2.0.0-alpha.0")
+                .await
+                .unwrap_err()
+                .contains("requires sbc 2.0.0")
+        );
+        assert!(check_minimum_sbc_version("2.0.0", "not-a-semver").is_err());
+        assert!(check_minimum_sbc_version("2.0.0-alpha.1", "2.0.0-alpha.0").is_ok());
 
         // 2. Fresh fetch + ETag 304 Not Modified.
         let fetched = client

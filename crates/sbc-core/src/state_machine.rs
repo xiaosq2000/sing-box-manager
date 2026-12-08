@@ -1,15 +1,24 @@
 //! Unified single-axis `CaptureMode` state machine (`Off <-> Proxy <-> Tun`) with
-//! atomic handoff, saved `ProxyScopes`, and full rollback on failure or cancellation.
+//! atomic handoff, saved `ProxyScopes`, ownership-safe scope toggles, and truthful rollback.
 
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use sbm_config::LocalProxyAuth;
 use sbm_crypto::sha256_hex;
 use sbm_model::ClientOs;
 
-use crate::paths::{FileLock, write_file_atomic};
-use crate::scopes::DesktopProxy;
+use crate::paths::{FileLock, ensure_private_dir, remove_if_present, write_file_atomic};
+use crate::scopes::{DesktopProxy, ScopeState};
 use crate::service::ServiceManager;
 use crate::shell::{remove_env_file, write_env_file};
-use crate::storage::{ActiveTunState, CaptureMode, ClientStorage, StoredProxyAuth};
+use crate::storage::{
+    ActiveTunState, CaptureMode, ClientConfig, ClientStorage, CredentialsStore, SynthesisParams,
+    resolve_local_auth,
+};
 use crate::tun::{TunApplyRequest, TunBackend};
+use crate::win32::{WindowsEnvironment, WindowsRegistry, windows_env_proxy_values};
 
 /// Outcome returned when toggling a `Proxy` scope (`desktop` or `shell`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,24 +31,75 @@ pub enum ScopeToggleOutcome {
     SavedWhileOff,
 }
 
+/// Platform-aware shell environment adapter (`env.sh` on Unix, `HKCU\Environment` on Windows).
+pub trait ShellEnvAdapter: Send + Sync {
+    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String>;
+    fn disable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String>;
+}
+
+/// Unix shell environment adapter managing `<config>/env.sh`.
+#[derive(Debug, Clone)]
+pub struct PosixShellEnv {
+    pub layout: crate::paths::Layout,
+}
+
+impl ShellEnvAdapter for PosixShellEnv {
+    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
+        write_env_file(&self.layout, port, auth)
+    }
+
+    fn disable(&self, _port: u16, _auth: Option<&LocalProxyAuth>) -> Result<(), String> {
+        remove_env_file(&self.layout)
+    }
+}
+
+/// Windows shell environment adapter managing `HKCU\Environment` proxy variables.
+pub struct WindowsShellEnv<R: WindowsRegistry> {
+    pub env: WindowsEnvironment<R>,
+}
+
+impl<R: WindowsRegistry> ShellEnvAdapter for WindowsShellEnv<R> {
+    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
+        let wanted = windows_env_proxy_values(port, auth);
+        self.env.enable(&wanted, None)
+    }
+
+    fn disable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
+        self.env.move_or_clear(port, 0, auth)
+    }
+}
+
+/// Optional bounded readiness gate invoked after starting `Proxy` mode (e.g. `ClashClient::wait_ready`).
+pub type ReadinessCheckFn = Arc<dyn Fn(u16, &str) -> Result<(), String> + Send + Sync>;
+
 /// Transactional state-machine controller coordinating `ClientStorage`, `ServiceManager`,
-/// optional `DesktopProxy`, and `TunBackend`.
-pub struct CaptureController<S, D, T>
+/// `ShellEnvAdapter`, optional `DesktopProxy`, and `TunBackend`.
+///
+/// Note: Docker daemon drop-in (`proxy_scopes.docker`) is intentionally toggled explicitly via
+/// `sbc scope docker on|off --yes` and never restarted implicitly during `sbc on`/`sbc off`
+/// to avoid disrupting running user containers or prompting unexpectedly for `sudo`.
+pub struct CaptureController<S, E, D, T>
 where
     S: ServiceManager,
+    E: ShellEnvAdapter,
     D: DesktopProxy,
     T: TunBackend,
 {
     pub os: ClientOs,
+    pub shared_host: bool,
+    pub local_sbc_version: String,
     pub storage: ClientStorage,
     pub service: S,
+    pub shell_env: E,
     pub desktop: Option<D>,
     pub tun: T,
+    pub readiness_check: Option<ReadinessCheckFn>,
 }
 
-impl<S, D, T> CaptureController<S, D, T>
+impl<S, E, D, T> CaptureController<S, E, D, T>
 where
     S: ServiceManager,
+    E: ShellEnvAdapter,
     D: DesktopProxy,
     T: TunBackend,
 {
@@ -53,26 +113,53 @@ where
             .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
         let mut state = self.storage.load_state()?;
 
-        if config.capture_mode == CaptureMode::Tun || self.tun.is_active() {
+        // 1. Synthesize & validate Proxy candidate FIRST before tearing down an active TUN.
+        let local_auth = resolve_local_auth(&config, &creds, self.shared_host)?;
+        let params = SynthesisParams::desktop_mixed(
+            self.os,
+            self.shared_host,
+            self.local_sbc_version.clone(),
+        );
+        let candidate = self
+            .storage
+            .synthesize_config_with(&config, &creds, &state, &params)?;
+
+        // Check desktop scope compatibility before mutating live capture.
+        if config.proxy_scopes.desktop
+            && let Some(desktop) = &self.desktop
+        {
+            validate_desktop_enable(desktop, config.listen_port, local_auth.is_some())?;
+        }
+
+        let was_tun = config.capture_mode == CaptureMode::Tun || self.tun.is_active();
+        if was_tun {
             self.tun.teardown()?;
             state.active_tun = None;
             self.storage.save_state(&state)?;
         }
 
-        let prev_mode = config.capture_mode;
+        // Write synthesized runtime config and persist Proxy mode before starting supervisor.
+        let fallback_mode = if was_tun {
+            CaptureMode::Off
+        } else {
+            config.capture_mode
+        };
         config.capture_mode = CaptureMode::Proxy;
-        self.storage
-            .materialize_runtime_config(self.os, &config, &creds, &state)?;
+        self.storage.write_runtime_config(&candidate)?;
         self.storage.save_config(&config)?;
 
-        if let Err(err) = self.start_or_restart_service() {
-            config.capture_mode = prev_mode;
+        if let Err(err) = self
+            .start_or_restart_service()
+            .and_then(|()| self.verify_proxy_readiness(&creds))
+        {
+            let _ = self.service.stop();
+            config.capture_mode = fallback_mode;
             let _ = self.storage.save_config(&config);
             return Err(err);
         }
 
-        if let Err(err) = self.apply_proxy_scopes(&config, &creds) {
-            let _ = self.clear_proxy_scopes(&config);
+        if let Err(err) = self.apply_proxy_scopes(&config, local_auth.as_ref()) {
+            let _ = self.clear_proxy_scopes(&config, local_auth.as_ref());
             let _ = self.service.stop();
             config.capture_mode = CaptureMode::Off;
             let _ = self.storage.save_config(&config);
@@ -81,7 +168,7 @@ where
         Ok(())
     }
 
-    /// Transition `Proxy -> Tun` or `Off -> Tun` with automatic rollback on failure or cancellation.
+    /// Transition `Proxy -> Tun` or `Off -> Tun` with prerequisite checks and truthful rollback.
     pub fn enable_tun(&self) -> Result<ActiveTunState, String> {
         let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
         self.tun.preflight()?;
@@ -94,31 +181,61 @@ where
         let mut state = self.storage.load_state()?;
 
         let prev_mode = config.capture_mode;
+        let local_auth = resolve_local_auth(&config, &creds, self.shared_host)
+            .ok()
+            .flatten();
         let tun_api_port = if creds.clash_api_port > 0 {
             creds.clash_api_port
         } else {
             19091
         };
+        let tun_paths = self.tun.tun_paths();
 
-        let tun_json = self.storage.synthesize_config(
-            ClientOs::Linux,
-            &config,
-            &creds,
-            &state,
-            true,
-            Some(tun_api_port),
-        )?;
-        let tun_bytes = serde_json::to_vec_pretty(&tun_json)
+        let tun_params = SynthesisParams {
+            os: ClientOs::Linux,
+            for_tun: true,
+            clash_port: Some(tun_api_port),
+            shared_host: self.shared_host,
+            local_sbc_version: self.local_sbc_version.clone(),
+            tun_rules_dir: Some(tun_paths.rules_dir.to_string_lossy().to_string()),
+            tun_cache_path: Some(tun_paths.cache.to_string_lossy().to_string()),
+        };
+        let tun_cfg = self
+            .storage
+            .synthesize_config_with(&config, &creds, &state, &tun_params)?;
+        let tun_bytes = serde_json::to_vec_pretty(&tun_cfg)
             .map_err(|err| format!("serialize TUN config: {err}"))?;
-        let source_hash = sha256_hex(&tun_bytes);
+        let ipv6_policy = derive_ipv6_policy(&tun_cfg);
+        let source_hash = compute_tun_source_hash(&tun_bytes, &self.storage.layout().rules_dir())?;
+
+        ensure_private_dir(&self.storage.layout().runtime_dir())?;
         let staged_cfg = self.storage.layout().runtime_dir().join("tun-staged.json");
         write_file_atomic(&staged_cfg, &tun_bytes, 0o600)?;
 
-        // Clear Proxy-mode scopes and switch user supervisor into timer-only mode before TUN swap.
-        let _ = self.clear_proxy_scopes(&config);
+        // Clear Proxy-mode scopes and switch user supervisor into lightweight timer-only mode.
+        if let Err(err) = self.clear_proxy_scopes(&config, local_auth.as_ref()) {
+            let _ = remove_if_present(&staged_cfg);
+            return Err(format!(
+                "failed to clear Proxy scopes before TUN apply: {err}"
+            ));
+        }
+
         config.capture_mode = CaptureMode::Tun;
-        self.storage.save_config(&config)?;
-        let _ = self.start_or_restart_service();
+        if let Err(err) = self
+            .storage
+            .save_config(&config)
+            .and_then(|()| self.start_or_restart_service())
+        {
+            let _ = remove_if_present(&staged_cfg);
+            return Err(self.rollback_to_prior_mode(
+                prev_mode,
+                &mut config,
+                &creds,
+                &state,
+                local_auth.as_ref(),
+                format!("failed to hand off user supervisor before TUN apply: {err}"),
+            ));
+        }
 
         let apply_req = TunApplyRequest {
             staged_config: staged_cfg.clone(),
@@ -126,12 +243,12 @@ where
             rules_dir: self.storage.layout().rules_dir(),
             api_port: tun_api_port,
             source_hash,
-            ipv6_policy: "dual-stack".to_string(),
+            ipv6_policy,
         };
 
         match self.tun.apply(&apply_req) {
             Ok(applied) => {
-                let _ = crate::paths::remove_if_present(&staged_cfg);
+                let _ = remove_if_present(&staged_cfg);
                 let active = ActiveTunState {
                     interface: applied.interface,
                     api_port: applied.api_port,
@@ -141,42 +258,33 @@ where
                     tun_update_available: false,
                 };
                 state.active_tun = Some(active.clone());
-                self.storage.save_state(&state)?;
+                if let Err(save_err) = self.storage.save_state(&state) {
+                    return Err(format!(
+                        "Linux TUN is ACTIVE ({}), but persisting state.json failed: {save_err}",
+                        active.interface
+                    ));
+                }
                 Ok(active)
             }
             Err(apply_err) => {
-                let _ = crate::paths::remove_if_present(&staged_cfg);
-                // Roll back cleanly to previous capture mode.
-                config.capture_mode = prev_mode;
-                let _ = self.storage.save_config(&config);
-                let rollback_note = match prev_mode {
-                    CaptureMode::Proxy => {
-                        let _ = self
-                            .storage
-                            .materialize_runtime_config(self.os, &config, &creds, &state);
-                        match self
-                            .start_or_restart_service()
-                            .and_then(|()| self.apply_proxy_scopes(&config, &creds))
-                        {
-                            Ok(()) => "previous Proxy mode restored".to_string(),
-                            Err(rb_err) => format!("failed to restore Proxy mode: {rb_err}"),
-                        }
-                    }
-                    CaptureMode::Off => {
-                        let _ = self.service.stop();
-                        "returned to Off mode".to_string()
-                    }
-                    CaptureMode::Tun => "remained in Tun mode".to_string(),
-                };
-                Err(format!("{apply_err} ({rollback_note})"))
+                let _ = remove_if_present(&staged_cfg);
+                Err(self.rollback_to_prior_mode(
+                    prev_mode,
+                    &mut config,
+                    &creds,
+                    &state,
+                    local_auth.as_ref(),
+                    apply_err,
+                ))
             }
         }
     }
 
-    /// Transition `Proxy -> Off` or `Tun -> Off` cleanly with zero background processes remaining.
+    /// Transition `Proxy -> Off` or `Tun -> Off` cleanly, confirming service stop.
     pub fn disable(&self) -> Result<(), String> {
         let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
         let mut config = self.storage.load_config()?;
+        let creds = self.storage.load_credentials()?;
         let mut state = self.storage.load_state()?;
 
         if config.capture_mode == CaptureMode::Tun || self.tun.is_active() {
@@ -185,10 +293,15 @@ where
             self.storage.save_state(&state)?;
         }
 
-        self.clear_proxy_scopes(&config)?;
+        let local_auth = creds.as_ref().and_then(|c| {
+            resolve_local_auth(&config, c, self.shared_host)
+                .ok()
+                .flatten()
+        });
+        self.clear_proxy_scopes(&config, local_auth.as_ref())?;
         config.capture_mode = CaptureMode::Off;
         self.storage.save_config(&config)?;
-        let _ = self.service.stop();
+        self.service.stop()?;
         Ok(())
     }
 
@@ -204,11 +317,22 @@ where
                 let desktop = self.desktop.as_ref().ok_or_else(|| {
                     "desktop proxy integration is unavailable in this session".to_string()
                 })?;
+                if enabled {
+                    let creds = self.storage.load_credentials()?;
+                    let auth_active = creds
+                        .as_ref()
+                        .and_then(|c| resolve_local_auth(&config, c, self.shared_host).ok())
+                        .flatten()
+                        .is_some();
+                    validate_desktop_enable(desktop, config.listen_port, auth_active)?;
+                }
                 self.storage.save_config(&config)?;
                 let apply_res = if enabled {
                     desktop.enable(config.listen_port)
-                } else {
+                } else if desktop.state(config.listen_port)? == ScopeState::On {
                     desktop.disable()
+                } else {
+                    Ok(())
                 };
                 if let Err(err) = apply_res {
                     config.proxy_scopes.desktop = prev;
@@ -228,30 +352,88 @@ where
         }
     }
 
-    /// Toggle the `shell` proxy scope (`<config>/env.sh`).
+    /// Toggle the `shell` proxy scope (`env.sh` on Unix, `HKCU\Environment` on Windows).
     pub fn set_shell_scope(&self, enabled: bool) -> Result<ScopeToggleOutcome, String> {
         let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
         let mut config = self.storage.load_config()?;
+        let prev = config.proxy_scopes.shell;
         config.proxy_scopes.shell = enabled;
-        self.storage.save_config(&config)?;
 
         match config.capture_mode {
             CaptureMode::Proxy => {
-                if enabled {
-                    let creds = self.storage.load_credentials()?;
-                    let auth = creds
-                        .as_ref()
-                        .and_then(|c| c.local_proxy_auth.as_ref())
-                        .map(StoredProxyAuth::to_config_auth);
-                    write_env_file(self.storage.layout(), config.listen_port, auth.as_ref())?;
+                let creds = self.storage.load_credentials()?;
+                let auth = creds
+                    .as_ref()
+                    .and_then(|c| resolve_local_auth(&config, c, self.shared_host).ok())
+                    .flatten();
+                self.storage.save_config(&config)?;
+                let res = if enabled {
+                    self.shell_env.enable(config.listen_port, auth.as_ref())
                 } else {
-                    remove_env_file(self.storage.layout())?;
+                    self.shell_env.disable(config.listen_port, auth.as_ref())
+                };
+                if let Err(err) = res {
+                    config.proxy_scopes.shell = prev;
+                    let _ = self.storage.save_config(&config);
+                    return Err(err);
                 }
                 Ok(ScopeToggleOutcome::AppliedNow)
             }
-            CaptureMode::Tun => Ok(ScopeToggleOutcome::DeferredWhileTunActive),
-            CaptureMode::Off => Ok(ScopeToggleOutcome::SavedWhileOff),
+            CaptureMode::Tun => {
+                self.storage.save_config(&config)?;
+                Ok(ScopeToggleOutcome::DeferredWhileTunActive)
+            }
+            CaptureMode::Off => {
+                self.storage.save_config(&config)?;
+                Ok(ScopeToggleOutcome::SavedWhileOff)
+            }
         }
+    }
+
+    fn rollback_to_prior_mode(
+        &self,
+        prev_mode: CaptureMode,
+        config: &mut ClientConfig,
+        creds: &CredentialsStore,
+        state: &crate::storage::ClientState,
+        local_auth: Option<&LocalProxyAuth>,
+        cause: String,
+    ) -> String {
+        config.capture_mode = prev_mode;
+        let _ = self.storage.save_config(config);
+        let note = match prev_mode {
+            CaptureMode::Proxy => {
+                let params = SynthesisParams::desktop_mixed(
+                    self.os,
+                    self.shared_host,
+                    self.local_sbc_version.clone(),
+                );
+                let restored = self
+                    .storage
+                    .synthesize_config_with(config, creds, state, &params)
+                    .and_then(|cfg| self.storage.write_runtime_config(&cfg))
+                    .and_then(|_| self.start_or_restart_service())
+                    .and_then(|()| self.verify_proxy_readiness(creds))
+                    .and_then(|()| self.apply_proxy_scopes(config, local_auth));
+                match restored {
+                    Ok(()) => "previous Proxy mode restored".to_string(),
+                    Err(rb_err) => format!("failed to restore Proxy mode: {rb_err}"),
+                }
+            }
+            CaptureMode::Off => match self.service.stop() {
+                Ok(()) => "returned to Off mode".to_string(),
+                Err(stop_err) => format!("returned to Off mode (stop error: {stop_err})"),
+            },
+            CaptureMode::Tun => "remained in Tun mode".to_string(),
+        };
+        format!("{cause} ({note})")
+    }
+
+    fn verify_proxy_readiness(&self, creds: &CredentialsStore) -> Result<(), String> {
+        if let Some(check) = &self.readiness_check {
+            check(creds.clash_api_port, creds.clash_api_secret.expose_secret())?;
+        }
+        Ok(())
     }
 
     fn start_or_restart_service(&self) -> Result<(), String> {
@@ -264,30 +446,32 @@ where
 
     fn apply_proxy_scopes(
         &self,
-        config: &crate::storage::ClientConfig,
-        creds: &crate::storage::CredentialsStore,
+        config: &ClientConfig,
+        local_auth: Option<&LocalProxyAuth>,
     ) -> Result<(), String> {
         if config.proxy_scopes.shell {
-            let auth = creds
-                .local_proxy_auth
-                .as_ref()
-                .map(StoredProxyAuth::to_config_auth);
-            write_env_file(self.storage.layout(), config.listen_port, auth.as_ref())?;
+            self.shell_env.enable(config.listen_port, local_auth)?;
         } else {
-            remove_env_file(self.storage.layout())?;
+            self.shell_env.disable(config.listen_port, local_auth)?;
         }
         if config.proxy_scopes.desktop
             && let Some(desktop) = &self.desktop
         {
+            validate_desktop_enable(desktop, config.listen_port, local_auth.is_some())?;
             desktop.enable(config.listen_port)?;
         }
         Ok(())
     }
 
-    fn clear_proxy_scopes(&self, config: &crate::storage::ClientConfig) -> Result<(), String> {
-        remove_env_file(self.storage.layout())?;
+    fn clear_proxy_scopes(
+        &self,
+        config: &ClientConfig,
+        local_auth: Option<&LocalProxyAuth>,
+    ) -> Result<(), String> {
+        self.shell_env.disable(config.listen_port, local_auth)?;
         if config.proxy_scopes.desktop
             && let Some(desktop) = &self.desktop
+            && desktop.state(config.listen_port)? == ScopeState::On
         {
             desktop.disable()?;
         }
@@ -295,9 +479,74 @@ where
     }
 }
 
+fn validate_desktop_enable<D: DesktopProxy>(
+    desktop: &D,
+    port: u16,
+    local_auth_enabled: bool,
+) -> Result<(), String> {
+    if local_auth_enabled {
+        return Err(
+            "desktop proxy cannot authenticate against a password-protected local proxy; disable desktop scope or set `sbc config auth off`"
+                .to_string(),
+        );
+    }
+    if desktop.state(port)? == ScopeState::Other {
+        return Err(format!(
+            "{} desktop proxy is set to another proxy or PAC; clear it before enabling sbc desktop scope",
+            desktop.name()
+        ));
+    }
+    Ok(())
+}
+
+/// Derive the TUN IPv6 policy directly from the synthesized `SingBoxConfig` (`ipv4-only` vs `dual-stack`).
+pub fn derive_ipv6_policy(cfg: &sbm_config::SingBoxConfig) -> String {
+    if cfg
+        .dns
+        .as_ref()
+        .and_then(|d| d.strategy)
+        .is_some_and(|s| s == "ipv4_only")
+    {
+        "ipv4-only".to_string()
+    } else {
+        "dual-stack".to_string()
+    }
+}
+
+/// Compute a deterministic fingerprint covering BOTH the synthesized TUN config bytes AND
+/// the sorted contents of every `.srs` rule snapshot in `rules_dir`.
+pub fn compute_tun_source_hash(config_bytes: &[u8], rules_dir: &Path) -> Result<String, String> {
+    let mut acc = Vec::with_capacity(config_bytes.len() + 256);
+    acc.extend_from_slice(b"config:\n");
+    acc.extend_from_slice(config_bytes);
+
+    if rules_dir.is_dir() {
+        let mut rule_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let entries = fs::read_dir(rules_dir)
+            .map_err(|err| format!("read rules dir {}: {err}", rules_dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|err| format!("iterate rules dir {}: {err}", rules_dir.display()))?;
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                rule_files.push((name.to_string(), path));
+            }
+        }
+        rule_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in rule_files {
+            let bytes = fs::read(&path)
+                .map_err(|err| format!("read rule snapshot {}: {err}", path.display()))?;
+            let digest = sha256_hex(&bytes);
+            acc.extend_from_slice(format!("\nrule:{name}:{digest}").as_bytes());
+        }
+    }
+    Ok(sha256_hex(&acc))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::sync::{Arc, Mutex};
 
     use sbm_config::{default_rule_sets, direct_exceptions_from_host};
@@ -308,13 +557,14 @@ mod tests {
 
     use super::*;
     use crate::paths::Layout;
-    use crate::scopes::ScopeState;
-    use crate::storage::{ClientConfig, ClientState, CredentialsStore};
+    use crate::storage::{ClientState, StoredProxyAuth};
     use crate::tun::TunApplyResult;
 
     #[derive(Clone, Default)]
     struct FakeService {
         active: Arc<Mutex<bool>>,
+        fail_start: Arc<Mutex<bool>>,
+        fail_stop: Arc<Mutex<bool>>,
     }
 
     impl ServiceManager for FakeService {
@@ -322,14 +572,23 @@ mod tests {
             Ok(())
         }
         fn start(&self) -> Result<(), String> {
+            if *self.fail_start.lock().unwrap() {
+                return Err("start failed".to_string());
+            }
             *self.active.lock().unwrap() = true;
             Ok(())
         }
         fn stop(&self) -> Result<(), String> {
+            if *self.fail_stop.lock().unwrap() {
+                return Err("stop failed".to_string());
+            }
             *self.active.lock().unwrap() = false;
             Ok(())
         }
         fn restart(&self) -> Result<(), String> {
+            if *self.fail_start.lock().unwrap() {
+                return Err("restart failed".to_string());
+            }
             *self.active.lock().unwrap() = true;
             Ok(())
         }
@@ -344,6 +603,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct FakeDesktop {
+        state_override: Arc<Mutex<Option<ScopeState>>>,
         enabled_port: Arc<Mutex<Option<u16>>>,
     }
 
@@ -352,6 +612,9 @@ mod tests {
             "FakeDesktop"
         }
         fn state(&self, port: u16) -> Result<ScopeState, String> {
+            if let Some(forced) = *self.state_override.lock().unwrap() {
+                return Ok(forced);
+            }
             Ok(match *self.enabled_port.lock().unwrap() {
                 None => ScopeState::Off,
                 Some(p) if p == port => ScopeState::On,
@@ -400,7 +663,7 @@ mod tests {
         }
     }
 
-    fn seeded_storage(dir: &std::path::Path) -> ClientStorage {
+    fn seeded_storage(dir: &Path) -> ClientStorage {
         let storage = ClientStorage::new(Layout::in_dir(dir));
         let mut cfg = ClientConfig::default();
         cfg.proxy_scopes.desktop = true;
@@ -454,6 +717,7 @@ mod tests {
                         },
                     }],
                 }),
+                installed_sbc_version: Some("2.0.0".to_string()),
                 ..ClientState::default()
             })
             .unwrap();
@@ -461,20 +725,33 @@ mod tests {
     }
 
     #[test]
-    fn full_capture_mode_lifecycle_and_tun_rollback_preserve_scopes() {
+    fn full_capture_mode_lifecycle_ownership_guards_and_tun_fingerprint() {
         let dir = std::env::temp_dir().join(format!("sbc-sm-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let storage = seeded_storage(&dir);
+        fs::create_dir_all(storage.layout().rules_dir()).unwrap();
+        fs::write(storage.layout().rules_dir().join("cn.srs"), b"v1").unwrap();
+
         let service = FakeService::default();
         let desktop = FakeDesktop::default();
         let tun = FakeTun::default();
 
         let ctl = CaptureController {
             os: ClientOs::Linux,
+            shared_host: false,
+            local_sbc_version: "2.0.0".to_string(),
             storage: storage.clone(),
             service: service.clone(),
+            shell_env: PosixShellEnv {
+                layout: storage.layout().clone(),
+            },
             desktop: Some(desktop.clone()),
             tun: tun.clone(),
+            readiness_check: Some(Arc::new(|port, secret| {
+                assert_eq!(port, 19091);
+                assert_eq!(secret, "clash-sec");
+                Ok(())
+            })),
         };
 
         // 1. Off -> Proxy enables service, env.sh, and opted-in desktop proxy.
@@ -487,7 +764,15 @@ mod tests {
         assert!(storage.layout().env_file().is_file());
         assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080));
 
-        // 2. Failed Proxy -> Tun rolls back cleanly to Proxy + env.sh + desktop proxy!
+        // 2. Foreign desktop proxy (`Other`) is never disabled on `sbc off`.
+        *desktop.state_override.lock().unwrap() = Some(ScopeState::Other);
+        ctl.disable().unwrap();
+        assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080)); // untouched!
+        *desktop.state_override.lock().unwrap() = None;
+        *desktop.enabled_port.lock().unwrap() = None;
+
+        // 3. Re-enable Proxy -> Failed Proxy -> Tun rolls back cleanly to Proxy!
+        ctl.enable_proxy().unwrap();
         *tun.fail_apply.lock().unwrap() = true;
         let err = ctl.enable_tun().unwrap_err();
         assert!(err.contains("previous Proxy mode restored"));
@@ -498,10 +783,11 @@ mod tests {
         assert!(storage.layout().env_file().is_file());
         assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080));
 
-        // 3. Successful Proxy -> Tun clears env.sh & desktop proxy, persists Tun state.
+        // 4. Successful Proxy -> Tun derives ipv4-only policy and rule-sensitive source hash!
         *tun.fail_apply.lock().unwrap() = false;
         let active_tun = ctl.enable_tun().unwrap();
         assert_eq!(active_tun.interface, "sbc-tun0");
+        assert_eq!(active_tun.ipv6_policy, "ipv4-only");
         assert_eq!(
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Tun
@@ -509,33 +795,30 @@ mod tests {
         assert!(!storage.layout().env_file().exists());
         assert_eq!(*desktop.enabled_port.lock().unwrap(), None);
 
-        // 4. Desktop scope toggle while in Tun defers without error.
-        assert_eq!(
-            ctl.set_desktop_scope(false).unwrap(),
-            ScopeToggleOutcome::DeferredWhileTunActive
-        );
-        assert!(!storage.load_config().unwrap().proxy_scopes.desktop);
-        assert_eq!(
-            ctl.set_desktop_scope(true).unwrap(),
-            ScopeToggleOutcome::DeferredWhileTunActive
-        );
+        // Changing rule snapshot bytes changes the computed source hash.
+        let h1 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir()).unwrap();
+        fs::write(storage.layout().rules_dir().join("cn.srs"), b"v2").unwrap();
+        let h2 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir()).unwrap();
+        assert_ne!(h1, h2);
 
-        // 5. Tun -> Proxy tears down TUN and restores remembered scopes.
-        ctl.enable_proxy().unwrap();
+        // 5. Tun -> Proxy failure after teardown persists honest Off (not dead Tun!).
+        *service.fail_start.lock().unwrap() = true;
+        assert!(ctl.enable_proxy().is_err());
         assert!(!tun.is_active());
-        assert!(storage.load_state().unwrap().active_tun.is_none());
-        assert!(storage.layout().env_file().is_file());
-        assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080));
-
-        // 6. Proxy -> Off stops service and clears all scopes.
-        ctl.disable().unwrap();
         assert_eq!(
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Off
         );
-        assert!(!service.is_active());
-        assert!(!storage.layout().env_file().exists());
-        assert_eq!(*desktop.enabled_port.lock().unwrap(), None);
+        *service.fail_start.lock().unwrap() = false;
+
+        // 6. Auth-enabled local proxy refuses desktop scope cleanly.
+        let mut creds = storage.load_credentials().unwrap().unwrap();
+        creds.local_proxy_auth = Some(StoredProxyAuth {
+            username: "sbc".to_string(),
+            password: Secret::from("pw"),
+        });
+        storage.save_credentials(&creds).unwrap();
+        assert!(ctl.enable_proxy().unwrap_err().contains("desktop proxy"));
 
         let _ = fs::remove_dir_all(&dir);
     }

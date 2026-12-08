@@ -264,6 +264,8 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
             up_mbps: 100,
             down_mbps: 500,
         }),
+        tun_rules_dir: None,
+        tun_cache_path: None,
     };
 
     let mixed = synthesize_desktop_mixed(&env, &opts)
