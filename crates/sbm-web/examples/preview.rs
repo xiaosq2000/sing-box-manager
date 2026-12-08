@@ -150,6 +150,43 @@ fn main() {
             },
         ),
         (
+            "phase1-v1-linux.html",
+            "Phase 1 live mode · Go sbc 1.x copy · Linux UA · domains off",
+            PortalViewModel {
+                username: "alice".to_string(),
+                origin: "https://portal.example.com".to_string(),
+                subscription_url: Secret::from(
+                    "https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w",
+                ),
+                detected_os: PortalOs::Linux,
+                default_route: RouteStrategy::ChinaDirect,
+                default_protocol: Protocol::Snell,
+                enabled_protocols: vec![
+                    Protocol::Snell,
+                    Protocol::Trojan,
+                    Protocol::Hysteria2,
+                    Protocol::Naive,
+                ],
+                traffic_enabled: true,
+                usage: Some(UsageV2 {
+                    version: 2,
+                    cycle_start: "2026-12-01".to_string(),
+                    cycle_end: "2026-12-31".to_string(),
+                    timezone: "Asia/Shanghai".to_string(),
+                    upload_bytes: 12 * 1024 * 1024 * 1024,
+                    download_bytes: 84 * 1024 * 1024 * 1024,
+                    total_bytes: 96 * 1024 * 1024 * 1024,
+                    relay_multiplier: 2.0,
+                    plan_total_bytes: Some(1024 * 1024 * 1024 * 1024),
+                    updated_at: "2026-12-08 15:30".to_string(),
+                }),
+                daily_series: sample_series(30, 120),
+                show_user_domains: false,
+                top_domains: Vec::new(),
+                is_legacy_sbc_v1: true,
+            },
+        ),
+        (
             "mobile-ios.html",
             "Mobile iOS UA · QR privacy blur & deep link",
             PortalViewModel {
