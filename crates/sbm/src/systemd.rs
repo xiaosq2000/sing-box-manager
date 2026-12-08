@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn units_preserve_strict_privilege_separation() {
         let units = render_systemd_units(&UnitRenderParams::default());
-        assert!(units.sbm_service.contains("User=sing-box-manager"));
+        assert!(units.sbm_service.contains("User=sbm"));
         assert!(units.sbm_service.contains("NoNewPrivileges=true"));
         assert!(units.sbm_service.contains("ProtectSystem=strict"));
         assert!(

@@ -1,12 +1,10 @@
 """Snell installation and management operations use scratch state only."""
 
 import json
-import shlex
 
 import pytest
 import yaml
 
-from sing_box_manager.cli import main
 from sing_box_manager.provision import _configure_ufw, _derive_remote_config
 from sing_box_manager.release.builder import ReleaseBuilder
 from sing_box_manager.settings import Settings
@@ -84,54 +82,3 @@ def test_unix_installer_passes_snell_choice(tmp_path, platform):
     result, log = _run(tmp_path, "-p", "snell", system=platform)
     assert result.returncode == 0, result.stderr
     assert "--protocol snell" in log
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_backfill_preview_cli_is_read_only_and_forwards_remote_flag(
-    monkeypatch, remote
-):
-    calls = []
-    runtime = profile_inventory()
-    monkeypatch.setattr("sing_box_manager.settings.load_settings", lambda _: runtime)
-    monkeypatch.setattr(
-        "sing_box_manager.control_plane.runner.run",
-        lambda action, settings, **kwargs: calls.append((action, kwargs)),
-    )
-    monkeypatch.setattr(
-        "sing_box_manager.deploy.run_remote_command",
-        lambda host, command, error: calls.append(
-            (host, shlex.split(command.split(" && ", 1)[1]))
-        ),
-    )
-    main(
-        [
-            "--config",
-            "/fixture/runtime.yaml",
-            "control-plane",
-            "backfill-snell",
-            "--dry-run",
-            *(["--remote", "fixture-host"] if remote else []),
-        ]
-    )
-    if remote:
-        host, argv = calls[0]
-        assert host == "fixture-host"
-        assert argv[:3] == ["sudo", "-u", "sbm"]
-        assert argv[-2:] == ["backfill-snell", "--dry-run"]
-    else:
-        assert calls == [("backfill-snell", {"dry_run": True})]
-
-
-def test_dry_run_is_not_silently_ignored_by_other_actions(monkeypatch):
-    monkeypatch.setattr(
-        "sing_box_manager.settings.load_settings", lambda _: profile_inventory()
-    )
-    monkeypatch.setattr(
-        "sing_box_manager.control_plane.runner.run",
-        lambda *args, **kwargs: pytest.fail("must not run"),
-    )
-    with pytest.raises(SystemExit) as error:
-        main(
-            ["--config", "/fixture/runtime.yaml", "control-plane", "sync", "--dry-run"]
-        )
-    assert error.value.code == 2

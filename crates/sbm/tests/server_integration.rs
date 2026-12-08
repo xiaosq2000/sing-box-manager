@@ -432,6 +432,28 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert!(v1_json["config"]["inbounds"].is_array());
     assert!(v1_json["config_tun"]["inbounds"].is_array());
 
+    // When the pinned sing-box binary is available, prove the temporary v1 adapter
+    // produces real check-passing configs for existing Go sbc 1.x devices.
+    if let Some(sb_bin) = find_sing_box_binary() {
+        for (label, cfg_val) in [
+            ("v1-mixed", &v1_json["config"]),
+            ("v1-tun", &v1_json["config_tun"]),
+        ] {
+            let p = dir.join(format!("{label}.json"));
+            fs::write(&p, serde_json::to_vec_pretty(cfg_val).unwrap()).unwrap();
+            let out = Command::new(&sb_bin)
+                .args(["check", "-c"])
+                .arg(&p)
+                .output()
+                .expect("run sing-box check on v1 payload");
+            assert!(
+                out.status.success(),
+                "sing-box check failed for {label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     let (code_old, _, _) = http_request(
         port,
         "GET",

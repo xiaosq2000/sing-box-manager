@@ -17,7 +17,6 @@ from sing_box_manager.release.renderers import (
     AI_RULE_SET_URLS,
     API_SERVICE_TAG,
     _apply_api_service_settings,
-    _apply_v2ray_api_settings,
     apply_tls_settings,
     bundled_remote_rule_set,
     system_dns_server,
@@ -215,14 +214,6 @@ def test_apply_tls_settings_handles_server_client_and_disabled_modes() -> None:
 
 def test_apply_api_helpers_configure_and_replace_stats_services() -> None:
     rendered: dict = {}
-    _apply_v2ray_api_settings(
-        rendered, listen_address="127.0.0.1:19080", usernames=["trojan:alice"]
-    )
-    assert rendered["experimental"]["v2ray_api"] == {
-        "listen": "127.0.0.1:19080",
-        "stats": {"enabled": True, "users": ["trojan:alice"]},
-    }
-
     _apply_api_service_settings(
         rendered, listen_address="127.0.0.1:19090", secret="first"
     )

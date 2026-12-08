@@ -10,7 +10,7 @@ use sbm_model::{Protocol, Secret};
 use serde::Deserialize;
 
 /// Default unprivileged Linux service user for `sbm.service` and SQLite WAL ownership.
-pub const SERVICE_USER: &str = "sing-box-manager";
+pub const SERVICE_USER: &str = "sbm";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/sing-box-manager";
 pub const DEFAULT_DB_PATH: &str = "/var/lib/sing-box-manager/sbm.db";
 pub const DEFAULT_SYNC_TRIGGER_PATH: &str = "/var/lib/sing-box-manager/node-sync.trigger";

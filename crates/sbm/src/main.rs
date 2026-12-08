@@ -71,7 +71,7 @@ enum Commands {
 
     /// Manage proxy accounts and credentials in sbm.db.
     Account {
-        /// Execute remotely over SSH as `sudo -u sing-box-manager /usr/local/bin/sbm`.
+        /// Execute remotely over SSH as `sudo -u sbm /usr/local/bin/sbm`.
         #[arg(long)]
         remote: Option<String>,
         #[command(subcommand)]
@@ -80,7 +80,7 @@ enum Commands {
 
     /// Query billing-cycle traffic statistics and top domains.
     Traffic {
-        /// Execute remotely over SSH as `sudo -u sing-box-manager /usr/local/bin/sbm`.
+        /// Execute remotely over SSH as `sudo -u sbm /usr/local/bin/sbm`.
         #[arg(long)]
         remote: Option<String>,
         #[command(subcommand)]

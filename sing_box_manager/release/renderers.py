@@ -89,19 +89,6 @@ def apply_tls_settings(
     )
 
 
-def _apply_v2ray_api_settings(
-    rendered: dict,
-    *,
-    listen_address: str,
-    usernames: list[str],
-) -> None:
-    experimental = rendered.setdefault("experimental", {})
-    experimental["v2ray_api"] = {
-        "listen": listen_address,
-        "stats": {"enabled": True, "users": usernames},
-    }
-
-
 def _apply_api_service_settings(
     rendered: dict,
     *,

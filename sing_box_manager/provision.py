@@ -16,7 +16,7 @@ import yaml
 
 from sing_box_manager import ssh
 from sing_box_manager.deploy import (
-    REMOTE_PIXI_PYTHON_RELATIVE_PATH,
+    REMOTE_SBM_BINARY_PATH,
     SERVICE_USER,
     DeploymentError,
 )
@@ -35,6 +35,17 @@ from sing_box_manager.settings import (
 # units create cannot drift from the one the database defaults into.
 STATE_DIRECTORY_NAME = STATE_ROOT.name
 REMOTE_INVENTORY_FILENAME = "runtime.yaml"
+SBM_SERVICE_NAME = "sbm.service"
+SBM_SYNC_PATH_NAME = "sbm-sync.path"
+SBM_SYNC_SERVICE_NAME = "sbm-sync.service"
+LEGACY_UNITS = (
+    "sing-box-manager-control-plane.service",
+    "sing-box-manager-sync.path",
+    "sing-box-manager-sync.service",
+    "sing-box-manager-traffic-stats.timer",
+    "sing-box-manager-traffic-stats.service",
+    "sing-box-manager-traffic-stream.service",
+)
 NGINX_SITE_NAME = "sing-box-manager"
 NGINX_SITE_PATH = f"/etc/nginx/sites-available/{NGINX_SITE_NAME}.conf"
 NGINX_LOG_CONF_PATH = f"/etc/nginx/conf.d/{NGINX_SITE_NAME}-log.conf"
@@ -104,38 +115,28 @@ def install_managed_units(
     *,
     dry_run: bool = False,
 ) -> None:
-    """Install and enable the managed systemd units after code is in place.
-
-    Every deploy runs this, not just ``--bootstrap``. The unit files are
-    generated from this module, so a host only ever gets an edit to them by
-    having them rewritten; installing them once at bootstrap left the remote
-    pinned to whatever the units said on the day it was provisioned, and a
-    later release that depended on a new directive (a ``StateDirectory``, an
-    ``ExecStart`` path) deployed clean and then failed at runtime. Writing the
-    same bytes again is a no-op, so doing it unconditionally costs nothing.
-    """
+    """Install and enable hardened Rust `sbm` and certbot systemd units."""
+    del settings
     print("Installing managed systemd services...")
 
-    if settings.traffic_stats.enabled:
-        _install_unit(
-            hostname,
-            _traffic_stats_service_unit(remote_root),
-            "sing-box-manager-traffic-stats.service",
-            dry_run=dry_run,
-        )
-        _install_unit(
-            hostname,
-            _traffic_stats_timer_unit(),
-            "sing-box-manager-traffic-stats.timer",
-            dry_run=dry_run,
-        )
-        _install_unit(
-            hostname,
-            _traffic_stats_stream_unit(remote_root),
-            "sing-box-manager-traffic-stream.service",
-            dry_run=dry_run,
-        )
-
+    _install_unit(
+        hostname,
+        _sbm_service_unit(remote_root),
+        SBM_SERVICE_NAME,
+        dry_run=dry_run,
+    )
+    _install_unit(
+        hostname,
+        _sbm_sync_path_unit(),
+        SBM_SYNC_PATH_NAME,
+        dry_run=dry_run,
+    )
+    _install_unit(
+        hostname,
+        _sbm_sync_service_unit(remote_root),
+        SBM_SYNC_SERVICE_NAME,
+        dry_run=dry_run,
+    )
     _install_unit(
         hostname,
         _certbot_service_unit(),
@@ -149,18 +150,17 @@ def install_managed_units(
         dry_run=dry_run,
     )
 
-    units = []
-    if settings.traffic_stats.enabled:
-        units.append("sing-box-manager-traffic-stats.timer")
-        units.append("sing-box-manager-traffic-stream.service")
-    units.append("certbot-renew.timer")
-
+    retire_parts = " ; ".join(
+        f"sudo systemctl disable --now {shlex.quote(unit)} >/dev/null 2>&1 || true"
+        for unit in LEGACY_UNITS
+    )
     enable_parts = " && ".join(
-        f"sudo systemctl enable --now {shlex.quote(unit)}" for unit in units
+        f"sudo systemctl enable --now {shlex.quote(unit)}"
+        for unit in (SBM_SERVICE_NAME, SBM_SYNC_PATH_NAME, "certbot-renew.timer")
     )
     _ssh(
         hostname,
-        f"sudo systemctl daemon-reload && {enable_parts}",
+        f"({retire_parts}) && sudo systemctl daemon-reload && {enable_parts}",
         "Failed to enable managed services.",
         dry_run=dry_run,
     )
@@ -353,7 +353,7 @@ def _ship_config(
 
 
 def _derive_remote_config(settings: Settings, inventory: RuntimeInventory) -> str:
-    """Generate the remote's runtime config from local settings."""
+    """Generate the remote's runtime config for the static Rust `sbm` binary."""
     config: dict[str, object] = {
         "sing_box_version": settings.sing_box_version,
         "default_protocol": settings.default_protocol,
@@ -369,10 +369,9 @@ def _derive_remote_config(settings: Settings, inventory: RuntimeInventory) -> st
                 inventory.deployment.host,
             ],
         },
-        "control_plane": {
-            **settings.control_plane.model_dump(mode="json", exclude_none=True),
-            "secret_key": settings.control_plane.secret_key or secrets.token_hex(32),
-        },
+        "control_plane": settings.control_plane.model_dump(
+            mode="json", exclude_none=True
+        ),
         "traffic_stats": _remote_traffic_stats(settings.traffic_stats),
         "client_upgrade": {
             "policy": settings.client_upgrade.policy,
@@ -386,7 +385,6 @@ def _derive_remote_config(settings: Settings, inventory: RuntimeInventory) -> st
             "deployment_data",
             "hysteria2_data",
             "snell",
-            "vps_info",
         },
         exclude_none=True,
     )
@@ -511,6 +509,8 @@ def _install_nginx_site(
         "    listen [::]:80;\n"
         f"    server_name {server_name};\n"
         "\n"
+        "    location = /health/ { return 404; }\n"
+        "\n"
         "    location / {\n"
         f"        proxy_pass http://127.0.0.1:{port};\n"
         "        proxy_http_version 1.1;\n"
@@ -583,98 +583,74 @@ def _remote_config_path() -> str:
     return f"config/inventory/{REMOTE_INVENTORY_FILENAME}"
 
 
-def _sbm_unit(
-    *,
-    description: str,
-    after: str,
-    remote_root: str,
-    subcommand: str,
-    restart: str | None,
-) -> str:
-    """One managed unit that runs an ``sbm`` subcommand as the service user.
-
-    Every managed unit shares the same identity, working directory and state
-    directory, and every one of them has to keep sharing them: the state
-    directory is what holds the usage database, so a unit that spells it
-    differently writes its rows somewhere the others cannot read.
-
-    ``restart`` decides the whole shape rather than being one knob among
-    several, because the three properties that vary move together. A unit with
-    no restart policy is a ``oneshot`` driven by its own timer, which re-runs it
-    and is the thing that gets enabled, so the unit needs no ``[Install]``
-    section either. A unit with one is long-running, and needs both.
-    """
-    unit = (
+def _sbm_service_unit(remote_root: str) -> str:
+    cfg = f"{remote_root}/{_remote_config_path()}"
+    return (
         "[Unit]\n"
-        f"Description={description}\n"
-        f"After={after}\n"
+        "Description=sing-box-manager read-only portal and stream collector\n"
+        "After=network-online.target sing-box.service\n"
         "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
-        f"Type={'oneshot' if restart is None else 'simple'}\n"
+        "Type=simple\n"
         f"User={SERVICE_USER}\n"
         f"Group={SERVICE_USER}\n"
         f"WorkingDirectory={remote_root}\n"
         f"StateDirectory={STATE_DIRECTORY_NAME}\n"
         "StateDirectoryMode=0750\n"
-        # The environment's interpreter rather than `pixi run`: the service
-        # account cannot write the tree, and the interpreter needs nothing
-        # written there to start.
-        f"ExecStart={remote_root}/{REMOTE_PIXI_PYTHON_RELATIVE_PATH} "
-        f"-m sing_box_manager --config {_remote_config_path()} {subcommand}\n"
-    )
-    if restart is None:
-        return unit + "Environment=PYTHONUNBUFFERED=1\n"
-
-    return (
-        unit
-        + f"Restart={restart}\n"
-        + "RestartSec=5s\n"
-        + "Environment=PYTHONUNBUFFERED=1\n"
-        + "\n[Install]\nWantedBy=multi-user.target\n"
-    )
-
-
-def _traffic_stats_service_unit(remote_root: str) -> str:
-    return _sbm_unit(
-        description="sing-box-manager traffic stats collector",
-        after=("network-online.target sing-box.service"),
-        remote_root=remote_root,
-        subcommand="stats-collect",
-        restart=None,
-    )
-
-
-def _traffic_stats_stream_unit(remote_root: str) -> str:
-    """The per-connection stream daemon.
-
-    Long-running rather than timer-driven because sing-box drops connection
-    events whenever nobody is subscribed, so every second this is down is
-    traffic the domain breakdown never sees. Restart=always for the same reason;
-    the five-minute poller remains the authority on quota either way.
-    """
-    return _sbm_unit(
-        description="sing-box-manager connection stats stream",
-        after=("network-online.target sing-box.service"),
-        remote_root=remote_root,
-        subcommand="stats-stream",
-        restart="always",
-    )
-
-
-def _traffic_stats_timer_unit() -> str:
-    return (
-        "[Unit]\n"
-        "Description=Run sing-box-manager traffic stats collection "
-        "every 5 minutes\n"
-        "\n"
-        "[Timer]\n"
-        "OnCalendar=*:0/5\n"
-        "RandomizedDelaySec=30s\n"
-        "Persistent=true\n"
+        f"ExecStart={REMOTE_SBM_BINARY_PATH} --config {cfg} serve\n"
+        "Restart=on-failure\n"
+        "RestartSec=3s\n"
+        "UMask=0077\n"
+        "NoNewPrivileges=true\n"
+        "ProtectSystem=strict\n"
+        f"ReadWritePaths={STATE_ROOT}\n"
+        "ProtectHome=true\n"
+        "PrivateTmp=true\n"
+        "ProtectKernelTunables=true\n"
+        "ProtectKernelModules=true\n"
+        "ProtectControlGroups=true\n"
+        "RestrictSUIDSGID=true\n"
+        "LockPersonality=true\n"
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n"
+        "MemoryDenyWriteExecute=true\n"
         "\n"
         "[Install]\n"
-        "WantedBy=timers.target\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _sbm_sync_path_unit() -> str:
+    return (
+        "[Unit]\n"
+        "Description=Watch sing-box-manager node sync trigger\n"
+        "\n"
+        "[Path]\n"
+        f"PathChanged={STATE_ROOT}/node-sync.trigger\n"
+        f"Unit={SBM_SYNC_SERVICE_NAME}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _sbm_sync_service_unit(remote_root: str) -> str:
+    cfg = f"{remote_root}/{_remote_config_path()}"
+    return (
+        "[Unit]\n"
+        "Description=Synchronize sing-box server configuration from sbm.db\n"
+        "After=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "User=root\n"
+        f"WorkingDirectory={remote_root}\n"
+        f"ExecStart={REMOTE_SBM_BINARY_PATH} --config {cfg} sync\n"
+        "UMask=0077\n"
+        "ProtectHome=true\n"
+        "PrivateTmp=true\n"
+        "ProtectKernelModules=true\n"
+        "ProtectControlGroups=true\n"
     )
 
 

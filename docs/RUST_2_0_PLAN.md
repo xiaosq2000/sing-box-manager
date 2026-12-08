@@ -573,8 +573,8 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M1.3 — Phase 1 VPS Runtime Cutover
 
-- [ ] Wire temporary deployment support to ship the static `x86_64-unknown-linux-musl` `sbm` binary + hardened systemd units to the VPS.
-- [ ] Execute **Phase 1 Clean-Slate Cut List** (Section 9.1): retire Django, Gunicorn, PostgreSQL, KiwiVM, legacy web templates/`pygal`/`segno`, and `with_v2ray_api` custom `sing-box` server builds.
+- [x] Wire temporary deployment support to ship the static `x86_64-unknown-linux-musl` `sbm` binary + hardened systemd units to the VPS.
+- [x] Execute **Phase 1 Clean-Slate Cut List** (Section 10.1): retire Django, Gunicorn, PostgreSQL, KiwiVM, legacy web templates/`pygal`/`segno`, and `with_v2ray_api` custom `sing-box` server builds.
 - **Verification**: Full native server/sync acceptance harness, existing Go `sbc 1.x` compatibility smoke test against `sbm serve`, and full CI green.
 
 ---

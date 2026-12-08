@@ -233,10 +233,7 @@ fn server_configs_match_goldens_without_legacy_v2ray_api() {
             assert!(rendered.get("experimental").is_none());
 
             let golden_name = format!("server{prefix}-stats-{stats_enabled}");
-            let mut expected = load_golden(&golden_name);
-            if let Some(obj) = expected.as_object_mut() {
-                obj.remove("experimental");
-            }
+            let expected = load_golden(&golden_name);
             assert_eq!(rendered, expected, "mismatch for {golden_name}");
         }
     }

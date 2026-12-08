@@ -67,7 +67,6 @@ def test_psk_and_userkey_lengths_use_utf8_bytes():
         "naive-port",
         "api-port",
         "control-port",
-        "database-port",
         "http-port",
         "https-port",
     ],
@@ -87,13 +86,11 @@ def test_rejects_incomplete_or_conflicting_snell_settings(change):
         data["sing_box_version"] = "1.13.0"
     elif change == "control-port":
         data["deployment"]["snell_port"] = data["control_plane"]["port"]
-    elif change == "database-port":
-        data["deployment"]["snell_port"] = data["control_plane"]["database_port"]
     else:
         data["deployment"]["snell_port"] = {
             "trojan-port": inventory.deployment.trojan_port,
             "naive-port": inventory.deployment.naive_port,
-            "api-port": 19080,
+            "api-port": 19090,
             "http-port": 80,
             "https-port": 443,
         }[change]
@@ -120,7 +117,7 @@ def test_server_uses_multi_user_v6_without_tls_and_omits_listener_without_roster
             {"name": "snell:bob", "userkey": "synthetic-snell-bob"},
         ],
     }
-    assert "snell:alice" in config["experimental"]["v2ray_api"]["stats"]["users"]
+    assert "experimental" not in config
     assert inventory.model_dump() == original
     bootstrap = build_server_config(inventory)
     assert "snell" not in {i["type"] for i in bootstrap["inbounds"]}
@@ -147,10 +144,7 @@ def test_no_snell_listener_with_zero_enabled_users(empty):
     )
     config = build_server_config(inventory, roster, inventory.traffic_stats)
     assert "snell" not in {i["type"] for i in config["inbounds"]}
-    assert not any(
-        name.startswith("snell:")
-        for name in config["experimental"]["v2ray_api"]["stats"]["users"]
-    )
+    assert "experimental" not in config
 
 
 @pytest.mark.parametrize(

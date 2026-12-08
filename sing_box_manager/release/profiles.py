@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 from sing_box_manager.release.renderers import (
     _apply_api_service_settings,
-    _apply_v2ray_api_settings,
     apply_tls_settings,
 )
 from sing_box_manager.settings import (
@@ -131,9 +130,6 @@ def build_server_config(
             inbound["network"] = "tcp"
         config["inbounds"].append(inbound)
     if traffic_stats is not None and traffic_stats.enabled:
-        _apply_v2ray_api_settings(
-            config, listen_address=traffic_stats.api_listen, usernames=usernames
-        )
         _apply_api_service_settings(
             config,
             listen_address=traffic_stats.connection_api_listen,
