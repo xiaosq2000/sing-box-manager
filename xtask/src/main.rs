@@ -64,7 +64,7 @@ fn binary_name(package: &str, target: &str) -> String {
     }
 }
 
-fn deterministic_rustflags(root: &Path, target: &str) -> String {
+fn deterministic_encoded_rustflags(root: &Path, target: &str) -> String {
     let mut flags = vec![
         format!("--remap-path-prefix={}=/src", root.display()),
         "--remap-path-prefix=/tmp=/tmp".to_string(),
@@ -92,13 +92,22 @@ fn deterministic_rustflags(root: &Path, target: &str) -> String {
         flags.push("target-feature=+crt-static".to_string());
     }
 
-    if let Ok(existing) = env::var("RUSTFLAGS")
+    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS")
+        && !encoded.is_empty()
+    {
+        flags.extend(
+            encoded
+                .split('\x1f')
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        );
+    } else if let Ok(existing) = env::var("RUSTFLAGS")
         && !existing.trim().is_empty()
     {
-        flags.push(existing);
+        flags.extend(existing.split_whitespace().map(String::from));
     }
 
-    flags.join(" ")
+    flags.join("\x1f")
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
@@ -270,7 +279,11 @@ fn build_once(
         .arg(target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("SOURCE_DATE_EPOCH", "0")
-        .env("RUSTFLAGS", deterministic_rustflags(root, target));
+        .env_remove("RUSTFLAGS")
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            deterministic_encoded_rustflags(root, target),
+        );
 
     if target.contains("linux-musl") {
         // Ensure C build scripts (ring, bundled sqlite) do not inherit stray host
@@ -320,7 +333,9 @@ fn build_target(
     let (bin_a, sha_a, size_a) = build_once(root, package, target, &base_target_dir)?;
 
     let repro_status = if repro_check {
-        let second_dir = root.join("target").join("xtask-repro");
+        let second_dir = root
+            .join("target")
+            .join(format!("xtask-repro-{}", std::process::id()));
         if second_dir.exists() {
             fs::remove_dir_all(&second_dir)
                 .map_err(|err| format!("clean {}: {err}", second_dir.display()))?;

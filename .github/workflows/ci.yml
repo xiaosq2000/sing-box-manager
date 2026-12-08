@@ -71,19 +71,16 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-            .cache/sing-box-manager/server-binary
-          key: ${{ runner.os }}-test-build-v1-${{ hashFiles('pixi.lock') }}-${{ hashFiles('go.sum', 'sing_box_manager/traffic_stats.py', 'config/inventory/example.yaml', 'cmd/**/*.go', 'internal/**/*.go') }}
+          key: ${{ runner.os }}-test-build-v2-${{ hashFiles('pixi.lock') }}-${{ hashFiles('go.sum', 'config/inventory/example.yaml', 'cmd/**/*.go', 'internal/**/*.go') }}
           restore-keys: |
-            ${{ runner.os }}-test-build-v1-${{ hashFiles('pixi.lock') }}-
-      # Fetch both pinned builds; real-binary tests must not skip in CI.
+            ${{ runner.os }}-test-build-v2-${{ hashFiles('pixi.lock') }}-
+      # Fetch pinned official sing-box build; real-binary tests must not skip in CI.
       - run: pixi run fetch-sing-box
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - run: pixi run fetch-sing-box-server
       - run: pixi run test
         env:
           SBM_REQUIRE_SING_BOX: "1"
-          SBM_TEST_SING_BOX_SERVER: ${{ github.workspace }}/.cache/sing-box-manager/server/sing-box
       # Reuse compilation, not cached test outcomes.
       - run: pixi run go test -count=1 ./...
       - name: Build sbc for each release platform
@@ -101,34 +98,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-            .cache/sing-box-manager/server-binary
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
-
-  control-plane:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
-        with:
-          locked: true
-          environments: control-plane-test
-          cache: true
-          cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
-      - name: Check PostgreSQL portal and private HTTP lifecycle
-        run: pixi run -e control-plane-test test tests/test_control_plane*.py tests/test_routes.py tests/test_deploy.py tests/test_provision.py tests/test_remote_config.py
-        env:
-          SBM_REQUIRE_POSTGRES: "1"
-      - name: Fetch the pinned binary for native node acceptance
-        run: pixi run -e control-plane-test fetch-sing-box
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: Check native PostgreSQL, node sync, and hardened systemd deployment
-        run: pixi run -e control-plane-test python scripts/dev/test-control-plane-native.py
-        env:
-          SBM_CP_NATIVE_E2E: "1"
 
   rust:
     runs-on: ubuntu-latest

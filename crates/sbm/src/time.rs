@@ -22,18 +22,29 @@ pub fn local_date(now_utc: DateTime<Utc>, tz_name: &str) -> Result<NaiveDate, St
 
 /// Return the last day of `(year, month)`.
 pub fn days_in_month(year: i32, month: u32) -> u32 {
+    days_in_month_checked(year, month).expect("valid calendar year/month")
+}
+
+fn days_in_month_checked(year: i32, month: u32) -> Option<u32> {
+    if !(1..=12).contains(&month) {
+        return None;
+    }
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        (year.checked_add(1)?, 1)
     } else {
         (year, month + 1)
     };
-    let first_next = NaiveDate::from_ymd_opt(next_year, next_month, 1).expect("valid month");
-    first_next.pred_opt().expect("valid pred").day()
+    let first_next = NaiveDate::from_ymd_opt(next_year, next_month, 1)?;
+    Some(first_next.pred_opt()?.day())
 }
 
 fn clamp_day(year: i32, month: u32, billing_day: u32) -> NaiveDate {
-    let day = billing_day.clamp(1, days_in_month(year, month));
-    NaiveDate::from_ymd_opt(year, month, day).expect("clamped date")
+    clamp_day_checked(year, month, billing_day).expect("valid calendar date")
+}
+
+fn clamp_day_checked(year: i32, month: u32, billing_day: u32) -> Option<NaiveDate> {
+    let day = billing_day.clamp(1, days_in_month_checked(year, month)?);
+    NaiveDate::from_ymd_opt(year, month, day)
 }
 
 fn shift_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
@@ -70,19 +81,33 @@ pub fn billing_cycle_for_month(
     let (y, m) = cycle_month
         .split_once('-')
         .ok_or_else(|| format!("cycle must be YYYY-MM: {cycle_month}"))?;
+    if y.len() != 4
+        || m.len() != 2
+        || !y.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("cycle must be YYYY-MM: {cycle_month}"));
+    }
     let year: i32 = y
         .parse()
         .map_err(|_| format!("invalid year in cycle: {cycle_month}"))?;
     let month: u32 = m
         .parse()
         .map_err(|_| format!("invalid month in cycle: {cycle_month}"))?;
+    if !(1970..=9999).contains(&year) {
+        return Err(format!("year out of range (1970..=9999): {cycle_month}"));
+    }
     if !(1..=12).contains(&month) {
         return Err(format!("invalid month in cycle: {cycle_month}"));
     }
-    let start = clamp_day(year, month, billing_day);
+    let start = clamp_day_checked(year, month, billing_day)
+        .ok_or_else(|| format!("invalid billing cycle start: {cycle_month}"))?;
     let (next_year, next_month) = shift_month(year, month, 1);
-    let next_start = clamp_day(next_year, next_month, billing_day);
-    let end = next_start.pred_opt().expect("valid end");
+    let next_start = clamp_day_checked(next_year, next_month, billing_day)
+        .ok_or_else(|| format!("invalid billing cycle end: {cycle_month}"))?;
+    let end = next_start
+        .pred_opt()
+        .ok_or_else(|| format!("invalid billing cycle end: {cycle_month}"))?;
     Ok(BillingCycle {
         cycle_month: format!("{year:04}-{month:02}"),
         start,
@@ -123,5 +148,10 @@ mod tests {
         let clamp = billing_cycle_for_month("2026-02", 31).unwrap();
         assert_eq!(clamp.start.to_string(), "2026-02-28");
         assert_eq!(clamp.end.to_string(), "2026-03-30");
+
+        assert!(billing_cycle_for_month("999999-01", 1).is_err());
+        assert!(billing_cycle_for_month("1969-12", 1).is_err());
+        assert!(billing_cycle_for_month("2026-13", 1).is_err());
+        assert!(billing_cycle_for_month("2026-1", 1).is_err());
     }
 }

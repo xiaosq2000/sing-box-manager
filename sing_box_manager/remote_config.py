@@ -31,10 +31,7 @@ def _load_mapping(path: Path) -> dict[str, object]:
 
 # Deploy generates these on the server when the inventory has none, and
 # replacing one would sign operators out or revoke subscription links.
-PRESERVED_SECRETS = (
-    ("web", "subscription_secret"),
-    ("control_plane", "secret_key"),
-)
+PRESERVED_SECRETS = (("web", "subscription_secret"),)
 
 
 def _secret(config: dict[str, object], section: str, name: str) -> str | None:

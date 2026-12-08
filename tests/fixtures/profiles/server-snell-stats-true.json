@@ -130,21 +130,6 @@
       }
     ]
   },
-  "experimental": {
-    "v2ray_api": {
-      "listen": "127.0.0.1:19080",
-      "stats": {
-        "enabled": true,
-        "users": [
-          "trojan:alice",
-          "hysteria2:alice",
-          "alice",
-          "snell:alice",
-          "snell:bob"
-        ]
-      }
-    }
-  },
   "services": [
     {
       "type": "api",

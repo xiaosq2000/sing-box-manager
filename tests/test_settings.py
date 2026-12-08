@@ -33,30 +33,34 @@ def test_traffic_stats_database_defaults_outside_the_deploy_root() -> None:
 def test_settings_from_dict_parses_traffic_stats_block() -> None:
     settings = Settings.from_dict(
         {
-            "sing_box_version": "1.12.24",
+            "sing_box_version": "1.14.3",
             "traffic_stats": {
                 "enabled": True,
-                "database_path": "data/monthly-traffic.sqlite3",
+                "database_path": "data/sbm.db",
                 "timezone": "Asia/Shanghai",
+                "billing_day": 15,
                 "relay_multiplier": 2.1,
-                "api_listen": "127.0.0.1:29080",
+                "plan_total_bytes": 1024 * 1024 * 1024,
+                "record_domains": True,
             },
         }
     )
 
     assert settings.traffic_stats.enabled is True
-    assert settings.traffic_stats.database_path == Path("data/monthly-traffic.sqlite3")
+    assert settings.traffic_stats.database_path == Path("data/sbm.db")
     assert settings.traffic_stats.timezone == "Asia/Shanghai"
+    assert settings.traffic_stats.billing_day == 15
     assert settings.traffic_stats.relay_multiplier == 2.1
-    assert settings.traffic_stats.api_listen == "127.0.0.1:29080"
+    assert settings.traffic_stats.plan_total_bytes == 1024 * 1024 * 1024
+    assert settings.traffic_stats.record_domains is True
 
 
-def test_settings_from_dict_rejects_legacy_per_protocol_api_keys() -> None:
-    with pytest.raises(ValidationError, match="trojan_api_listen"):
+def test_settings_from_dict_rejects_legacy_v2ray_api_key() -> None:
+    with pytest.raises(ValidationError, match="api_listen"):
         Settings.from_dict(
             {
-                "sing_box_version": "1.14.0",
-                "traffic_stats": {"trojan_api_listen": "127.0.0.1:29080"},
+                "sing_box_version": "1.14.3",
+                "traffic_stats": {"api_listen": "127.0.0.1:19080"},
             }
         )
 
@@ -82,45 +86,15 @@ def test_settings_from_dict_parses_connection_api_block() -> None:
     assert stats.show_user_domains is True
 
 
-def test_connection_api_defaults_do_not_collide_with_the_stats_api() -> None:
-    """The single node's two API listeners must use different ports."""
-    stats = Settings.from_dict({"sing_box_version": "1.14.0"}).traffic_stats
-
-    ports = [stats.api_listen, stats.connection_api_listen]
-
-    assert len(set(ports)) == len(ports)
-
-
 def test_connection_api_secret_defaults_to_empty() -> None:
-    """Empty disables auth in sing-box, which is safe only on loopback.
-
-    The default listen addresses are all 127.0.0.1, so an unset secret is not a
-    remote exposure; binding elsewhere without setting one would be.
-    """
+    """Empty disables auth in sing-box, which is safe only on loopback."""
     stats = Settings.from_dict({"sing_box_version": "1.14.0"}).traffic_stats
 
     assert stats.connection_api_secret == ""
     assert stats.connection_api_listen.startswith("127.0.0.1:")
 
 
-def test_traffic_stats_rejects_colliding_and_exposed_listeners() -> None:
-    with pytest.raises(ValidationError, match="listeners must differ"):
-        Settings.from_dict(
-            {
-                "sing_box_version": "1.14.0",
-                "traffic_stats": {
-                    "api_listen": "127.0.0.1:19080",
-                    "connection_api_listen": "127.0.0.1:19080",
-                },
-            }
-        )
-    with pytest.raises(ValidationError, match="must be on loopback"):
-        Settings.from_dict(
-            {
-                "sing_box_version": "1.14.0",
-                "traffic_stats": {"api_listen": "0.0.0.0:19080"},
-            }
-        )
+def test_traffic_stats_rejects_exposed_unauthenticated_listener() -> None:
     with pytest.raises(ValidationError, match="required off loopback"):
         Settings.from_dict(
             {
@@ -311,3 +285,41 @@ def test_client_signing_key_is_a_top_level_setting() -> None:
     assert settings.client_signing_key == "key"
     with pytest.raises(ValueError, match="client_signing_key must be"):
         Settings.from_dict({"sing_box_version": "1.14.2", "client_signing_key": ""})
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_key"),
+    [
+        ({"control_plane": {"database_name": "sbm_control_plane"}}, "control_plane.database_name"),
+        ({"traffic_stats": {"api_listen": "127.0.0.1:19080"}}, "traffic_stats.api_listen"),
+        ({"vps_info": {"kiwi_veid": "123"}}, "vps_info"),
+    ],
+)
+def test_settings_reports_actionable_migration_hint_for_retired_v1_keys(
+    payload: dict[str, object], expected_key: str
+) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings.from_dict({"sing_box_version": "1.14.3", **payload})
+    message = str(exc_info.value)
+    assert expected_key in message
+    assert "export-legacy-pg.sh" in message
+    assert "migrate-legacy" in message
+
+
+def test_control_plane_host_must_be_loopback() -> None:
+    assert (
+        Settings.from_dict(
+            {"sing_box_version": "1.14.3", "control_plane": {"host": "127.0.0.1"}}
+        ).control_plane.host
+        == "127.0.0.1"
+    )
+    assert (
+        Settings.from_dict(
+            {"sing_box_version": "1.14.3", "control_plane": {"host": "::1"}}
+        ).control_plane.host
+        == "::1"
+    )
+    with pytest.raises(ValidationError, match="loopback"):
+        Settings.from_dict(
+            {"sing_box_version": "1.14.3", "control_plane": {"host": "0.0.0.0"}}
+        )

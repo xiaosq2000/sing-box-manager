@@ -29,7 +29,7 @@ UPSTREAM_CACHE_ROOT = Path("./.cache/sing-box-manager/upstream")
 SUPPORTED_PROTOCOLS = ("trojan", "hysteria2", "naive", "snell")
 CLIENT_UPGRADE_POLICIES = ("off", "suggested", "required")
 STATE_ROOT = Path("/var/lib/sing-box-manager")
-DEFAULT_TRAFFIC_STATS_DATABASE_PATH = STATE_ROOT / "traffic-stats.sqlite3"
+DEFAULT_TRAFFIC_STATS_DATABASE_PATH = STATE_ROOT / "sbm.db"
 USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{3,32}$")
 
 
@@ -273,36 +273,68 @@ class WebSettings(StrictModel):
         return [_text(value, "web.allowed_hosts") for value in values]
 
 
+_RETIRED_CONTROL_PLANE_KEYS = (
+    "database_name",
+    "database_user",
+    "database_host",
+    "database_socket_dir",
+    "database_port",
+    "secret_key",
+    "debug",
+)
+_RETIRED_TRAFFIC_STATS_KEYS = ("api_listen",)
+_RETIRED_TOP_LEVEL_KEYS = ("vps_info",)
+
+
+def _reject_retired_v1_keys(
+    data: object, section: str, retired_keys: tuple[str, ...]
+) -> object:
+    if not isinstance(data, dict):
+        return data
+    found = [key for key in retired_keys if key in data]
+    if not found:
+        return data
+    prefix = f"{section}." if section else ""
+    names = ", ".join(f"{prefix}{key}" for key in found)
+    raise ValueError(
+        f"Retired 1.x configuration key(s) detected: {names}. "
+        "Rust 2.0 replaced Django/PostgreSQL, V2Ray stats, and KiwiVM with unified "
+        "SQLite (`sbm.db`) and native sing-box 1.14 API. Export legacy accounts first "
+        "with `scripts/export-legacy-pg.sh` and `sbm migrate-legacy`, then remove "
+        "these keys from your inventory YAML."
+    )
+
+
 class ControlPlaneSettings(StrictModel):
-    """Django portal and control plane backed by PostgreSQL."""
+    """Loopback bind settings for the static Rust `sbm serve` daemon."""
 
     port: int = Field(default=47071, ge=1024, le=65535, strict=True)
-    secret_key: str | None = Field(default=None, min_length=50, repr=False)
-    database_name: str = "sbm_control_plane"
-    database_socket_dir: Path = Path("/var/run/postgresql")
-    database_port: int = Field(default=5432, ge=1, le=65535, strict=True)
+    host: str = "127.0.0.1"
 
-    @field_validator("database_name")
+    @model_validator(mode="before")
     @classmethod
-    def validate_database_name(cls, value: str) -> str:
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", value):
-            raise ValueError(
-                "control_plane.database_name must be a PostgreSQL identifier"
-            )
-        if value in {"postgres", "template0", "template1"}:
-            raise ValueError(
-                "control_plane.database_name must name a dedicated database"
-            )
-        return value
+    def check_retired_v1_keys(cls, data: object) -> object:
+        return _reject_retired_v1_keys(
+            data, "control_plane", _RETIRED_CONTROL_PLANE_KEYS
+        )
 
-    @field_validator("database_socket_dir")
+    @field_validator("host")
     @classmethod
-    def validate_socket_dir(cls, value: Path) -> Path:
-        if not value.is_absolute() or any(char.isspace() for char in str(value)):
+    def validate_loopback_host(cls, value: str) -> str:
+        host = value.strip().removeprefix("[").removesuffix("]")
+        if host.lower() == "localhost":
+            return host
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError as exc:
             raise ValueError(
-                "control_plane.database_socket_dir must be an absolute path without whitespace"
+                "control_plane.host must be a loopback address (e.g. 127.0.0.1 or ::1)"
+            ) from exc
+        if not addr.is_loopback:
+            raise ValueError(
+                "control_plane.host must be a loopback address (expose publicly via nginx TLS)"
             )
-        return value
+        return host
 
 
 class ClientUpgradeSettings(StrictModel):
@@ -340,12 +372,21 @@ class TrafficStatsSettings(StrictModel):
     enabled: bool = Field(default=False, strict=True)
     database_path: Path = DEFAULT_TRAFFIC_STATS_DATABASE_PATH
     timezone: str = "Asia/Shanghai"
+    billing_day: int = Field(default=1, ge=1, le=31, strict=True)
     relay_multiplier: float = 2.0
-    api_listen: str = "127.0.0.1:19080"
+    plan_total_bytes: int | None = Field(default=None, ge=1, strict=True)
     connection_api_listen: str = "127.0.0.1:19090"
     connection_api_secret: str = Field(default="", repr=False)
+    record_domains: bool = Field(default=False, strict=True)
     domain_top_n: int = Field(default=50, ge=1, strict=True)
     show_user_domains: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_retired_v1_keys(cls, data: object) -> object:
+        return _reject_retired_v1_keys(
+            data, "traffic_stats", _RETIRED_TRAFFIC_STATS_KEYS
+        )
 
     @field_validator("timezone")
     @classmethod
@@ -370,7 +411,7 @@ class TrafficStatsSettings(StrictModel):
             raise ValueError("traffic_stats.relay_multiplier must be a number >= 1")
         return float(value)
 
-    @field_validator("api_listen", "connection_api_listen")
+    @field_validator("connection_api_listen")
     @classmethod
     def validate_listen(cls, value: str, info: ValidationInfo) -> str:
         try:
@@ -393,16 +434,6 @@ class TrafficStatsSettings(StrictModel):
 
     @model_validator(mode="after")
     def validate_listeners(self) -> Self:
-        if split_listen_address(self.api_listen) == split_listen_address(
-            self.connection_api_listen
-        ):
-            raise ValueError("traffic_stats API listeners must differ")
-        if not ipaddress.ip_address(
-            split_listen_address(self.api_listen)[0]
-        ).is_loopback:
-            raise ValueError(
-                "traffic_stats.api_listen must be on loopback (the counter API has no authentication)"
-            )
         if (
             not self.connection_api_secret
             and not ipaddress.ip_address(
@@ -415,18 +446,10 @@ class TrafficStatsSettings(StrictModel):
         return self
 
 
-class VpsInfoSettings(StrictModel):
-    kiwi_veid: str = ""
-    kiwi_api_key: str = Field(default="", repr=False)
-
-
-VpsInfoConfig = VpsInfoSettings
-
-
 class Settings(StrictModel):
     """One root model for application and infrastructure settings.
 
-    PostgreSQL owns all proxy accounts and credentials.
+    The unified SQLite WAL database (`sbm.db`) owns accounts and traffic stats.
     """
 
     sing_box_version: str = "1.14.3"
@@ -434,7 +457,6 @@ class Settings(StrictModel):
     control_plane: ControlPlaneSettings = Field(default_factory=ControlPlaneSettings)
     client_upgrade: ClientUpgradeSettings = Field(default_factory=ClientUpgradeSettings)
     traffic_stats: TrafficStatsSettings = Field(default_factory=TrafficStatsSettings)
-    vps_info: VpsInfoSettings = Field(default_factory=VpsInfoSettings)
     config_root: Path = CONFIG_ROOT
     releases_root: Path = RELEASES_ROOT
     upstream_cache_root: Path = UPSTREAM_CACHE_ROOT
@@ -452,6 +474,11 @@ class Settings(StrictModel):
         default_factory=lambda data: "snell" if data["snell"].psk else "trojan"
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def check_retired_v1_keys(cls, data: object) -> object:
+        return _reject_retired_v1_keys(data, "", _RETIRED_TOP_LEVEL_KEYS)
+
     @field_validator("sing_box_version", "client_signing_key")
     @classmethod
     def validate_text(cls, value: str | None, info: ValidationInfo) -> str | None:
@@ -468,15 +495,9 @@ class Settings(StrictModel):
 
     @model_validator(mode="after")
     def validate_control_plane_port(self) -> Self:
-        ports = {self.control_plane.database_port}
+        ports: set[int] = set()
         if self.traffic_stats.enabled:
-            ports.update(
-                split_listen_address(address)[1]
-                for address in (
-                    self.traffic_stats.api_listen,
-                    self.traffic_stats.connection_api_listen,
-                )
-            )
+            ports.add(split_listen_address(self.traffic_stats.connection_api_listen)[1])
         if self.deployment_data is not None:
             ports.update(
                 (self.deployment_data.trojan_port, self.deployment_data.naive_port)
@@ -506,15 +527,10 @@ class Settings(StrictModel):
                 deployment.trojan_port,
                 deployment.naive_port,
                 self.control_plane.port,
-                self.control_plane.database_port,
             }
             if self.traffic_stats.enabled:
-                ports.update(
-                    split_listen_address(address)[1]
-                    for address in (
-                        self.traffic_stats.api_listen,
-                        self.traffic_stats.connection_api_listen,
-                    )
+                ports.add(
+                    split_listen_address(self.traffic_stats.connection_api_listen)[1]
                 )
             if port in ports:
                 raise ValueError(

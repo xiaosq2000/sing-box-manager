@@ -2,22 +2,30 @@
 //!
 //! Security invariants:
 //! - Zero HTTP write routes (`POST`/`PUT`/`PATCH`/`DELETE`), zero `/admin/`, zero login/CSRF.
-//! - Constant-time subscription token lookup across enabled accounts.
+//! - `Host` header validated against `web.allowed_hosts` + canonical `deployment.host`.
+//! - Portal links, QR codes, and install commands always use canonical `https://<deployment.host>`.
+//! - Constant-time subscription token lookup across enabled accounts (without N+1 credential reads).
 //! - `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer` on all `/sub/*` routes.
-//! - Manifest-allowlisted `/sub/{token}/files/{*path}` with strict path traversal prevention.
-//! - Temporary Phase 1 `?format=sbc` v1 compatibility adapter (retired in Phase 2 M2.3).
+//! - Manifest-allowlisted `/sub/{token}/files/{*path}` streamed asynchronously with path traversal prevention.
+//! - Temporary Phase 1 `?format=sbc` and v1 release manifest adapter (retired in Phase 2 M2.3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use bytes::Bytes;
 use chrono::Utc;
+use hyper::body::{Body as HttpBody, Frame};
 use sbm_config::{
     LocalClientOptions, default_rule_sets, direct_exceptions_from_host, synthesize_desktop_mixed,
     synthesize_desktop_tun, synthesize_mobile_tun,
@@ -29,7 +37,9 @@ use sbm_model::{
     Secret, minimum_sing_box_version, parse_version,
 };
 use sbm_web::render_portal_html;
+use serde::Deserialize;
 use serde_json::json;
+use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::config::ServerSettings;
 use crate::store::{AccountRecord, Store};
@@ -39,6 +49,7 @@ const FALLBACK_INSTALL_SH: &str =
     "#!/bin/sh\necho 'install.sh is not configured on this server' >&2\nexit 1\n";
 const FALLBACK_INSTALL_PS1: &str =
     "Write-Error 'install.ps1 is not configured on this server'\nexit 1\n";
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Shared application state for `sbm serve`.
 #[derive(Clone)]
@@ -57,7 +68,63 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sub/{token}/", get(subscription_page))
         .route("/sub/{token}/usage", get(subscription_usage))
         .route("/sub/{token}/files/{*path}", get(subscription_file))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_allowed_host,
+        ))
         .with_state(state)
+}
+
+fn extract_host_name(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if let Some((h, _port)) = raw.rsplit_once(':')
+        && !h.contains(':')
+    {
+        h
+    } else {
+        raw
+    };
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn is_allowed_host(host: &str, settings: &ServerSettings) -> bool {
+    let canonical = settings
+        .deployment
+        .host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == canonical {
+        return true;
+    }
+    if settings.web.allowed_hosts.is_empty() {
+        return matches!(host, "localhost" | "127.0.0.1" | "::1");
+    }
+    settings
+        .web
+        .allowed_hosts
+        .iter()
+        .any(|allowed| allowed.trim().trim_end_matches('.').to_ascii_lowercase() == host)
+}
+
+async fn enforce_allowed_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(host) = extract_host_name(req.headers()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !is_allowed_host(&host, &state.settings) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    next.run(req).await
+}
+
+fn canonical_public_origin(settings: &ServerSettings) -> String {
+    format!("https://{}", settings.deployment.host.trim())
 }
 
 fn private_headers(extra_etag: Option<&str>) -> HeaderMap {
@@ -91,22 +158,6 @@ fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn public_origin(headers: &HeaderMap, settings: &ServerSettings) -> String {
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s == "http" || s == "https")
-        .unwrap_or_else(|| "https".to_string());
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .unwrap_or(&settings.deployment.host);
-    format!("{scheme}://{host}")
-}
-
 fn resolve_release_dir(settings: &ServerSettings) -> Option<PathBuf> {
     let current = settings.releases_root.join("current");
     if current.is_dir() {
@@ -123,65 +174,146 @@ fn resolve_release_dir(settings: &ServerSettings) -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Deserialize)]
+struct ReleaseMemberEntry {
+    arcname: String,
+    #[serde(default)]
+    src: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseManifestFile {
+    #[serde(default)]
+    client_members: Vec<ReleaseMemberEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyClientFileEntry {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyClientManifestV1 {
+    version: u32,
+    #[serde(default)]
+    sbc: Option<String>,
+    #[serde(default)]
+    sbc_version: Option<String>,
+    #[serde(default)]
+    build_id: Option<String>,
+    files: Vec<LegacyClientFileEntry>,
+}
+
 struct ClientReleaseInfo {
-    client_dir: PathBuf,
     manifest_sha256: String,
     build_id: String,
     sbc_version: String,
-    allowed_paths: Vec<String>,
+    is_legacy_v1: bool,
+    files: HashMap<String, PathBuf>,
 }
 
 fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
     let release_dir = resolve_release_dir(settings)?;
-    let client_dir = if release_dir.join("client/manifest.json").is_file() {
+    let has_client_subdir = release_dir.join("client/manifest.json").is_file();
+    let client_dir = if has_client_subdir {
         release_dir.join("client")
     } else if release_dir.join("manifest.json").is_file() {
-        release_dir
+        release_dir.clone()
     } else {
         return None;
     };
-    let manifest_bytes = fs::read(client_dir.join("manifest.json")).ok()?;
+
+    let manifest_path = client_dir.join("manifest.json");
+    let manifest_bytes = fs::read(&manifest_path).ok()?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-    let mut allowed = vec!["manifest.json".to_string(), "manifest.json.sig".to_string()];
+    let mut files = HashMap::new();
+    files.insert("manifest.json".to_string(), manifest_path);
+    files.insert(
+        "manifest.json.sig".to_string(),
+        client_dir.join("manifest.json.sig"),
+    );
 
-    // Support both ClientManifestV2 and legacy v1 manifest during Phase 1 rollout.
-    if let Ok(v2) = serde_json::from_slice::<ClientManifestV2>(&manifest_bytes) {
+    // Phase 2 ClientManifestV2 (`version: 2`, `artifacts` relative to `client/`).
+    if let Ok(v2) = serde_json::from_slice::<ClientManifestV2>(&manifest_bytes)
+        && v2.version == sbm_model::MANIFEST_VERSION
+    {
         for art in &v2.artifacts {
-            allowed.push(art.path.clone());
+            if is_safe_relative_path(&art.path) {
+                files.insert(art.path.clone(), client_dir.join(&art.path));
+            }
         }
         return Some(ClientReleaseInfo {
-            client_dir,
             manifest_sha256,
             build_id: v2.build_id,
             sbc_version: v2.sbc_version,
-            allowed_paths: allowed,
+            is_legacy_v1: false,
+            files,
         });
     }
 
-    let raw: serde_json::Value = serde_json::from_slice(&manifest_bytes).ok()?;
-    if let Some(files) = raw.get("files").and_then(|v| v.as_object()) {
-        for name in files.keys() {
-            allowed.push(name.clone());
+    // Phase 1 Go sbc v1 release: strictly require `version == 1`, explicit `files`, and a
+    // non-empty `sbc` version so operator server-only release manifests (`manifest_version: 3`)
+    // are never misidentified as client downloads.
+    let v1: LegacyClientManifestV1 = serde_json::from_slice(&manifest_bytes).ok()?;
+    if v1.version != 1 {
+        return None;
+    }
+    let sbc_version = v1.sbc.or(v1.sbc_version).filter(|s| !s.trim().is_empty())?;
+    let build_id = v1
+        .build_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| manifest_sha256.clone());
+
+    let signed_paths: HashSet<String> = v1
+        .files
+        .into_iter()
+        .map(|entry| entry.path)
+        .filter(|p| is_safe_relative_path(p))
+        .collect();
+
+    // Reuse release-level manifest.json `client_members` (`arcname -> src`) ONLY for paths
+    // authorized by the signed client/manifest.json (`signed_paths` plus manifest/sig).
+    let mut storage_map: HashMap<String, PathBuf> = HashMap::new();
+    if has_client_subdir {
+        let top_manifest_path = release_dir.join("manifest.json");
+        if let Ok(top_bytes) = fs::read(&top_manifest_path)
+            && let Ok(top) = serde_json::from_slice::<ReleaseManifestFile>(&top_bytes)
+        {
+            for member in top.client_members {
+                let src = if member.src.is_empty() {
+                    member.arcname.as_str()
+                } else {
+                    member.src.as_str()
+                };
+                if is_safe_relative_path(&member.arcname) && is_safe_relative_path(src) {
+                    let target = release_dir.join(src);
+                    storage_map.insert(member.arcname, target);
+                }
+            }
         }
     }
-    let sbc_version = raw
-        .get("sbc_version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("2.0.0")
-        .to_string();
-    let build_id = raw
-        .get("build_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&manifest_sha256[..16])
-        .to_string();
+
+    for signed_path in signed_paths {
+        if let Some(mapped) = storage_map.remove(&signed_path) {
+            files.insert(signed_path, mapped);
+        } else {
+            let in_client = client_dir.join(&signed_path);
+            let target = if in_client.is_file() {
+                in_client
+            } else {
+                release_dir.join(&signed_path)
+            };
+            files.insert(signed_path, target);
+        }
+    }
 
     Some(ClientReleaseInfo {
-        client_dir,
         manifest_sha256,
         build_id,
         sbc_version,
-        allowed_paths: allowed,
+        is_legacy_v1: true,
+        files,
     })
 }
 
@@ -194,7 +326,7 @@ fn authenticate_token(state: &AppState, token: &str) -> Option<AccountRecord> {
 fn build_account_envelope_v2(
     state: &AppState,
     account: &AccountRecord,
-) -> Option<(EnvelopeV2, Vec<Protocol>, Protocol)> {
+) -> Option<(EnvelopeV2, Vec<Protocol>, Protocol, bool)> {
     let protocols = {
         let guard = state.store.lock().ok()?;
         guard.build_node_protocols(account, &state.settings).ok()?
@@ -210,6 +342,7 @@ fn build_account_envelope_v2(
     };
 
     let release_info = load_client_release(&state.settings);
+    let is_legacy_v1 = release_info.as_ref().is_some_and(|r| r.is_legacy_v1);
     let min_sb = minimum_sing_box_version(&state.settings.sing_box_version)
         .unwrap_or_else(|_| state.settings.sing_box_version.clone());
 
@@ -256,7 +389,7 @@ fn build_account_envelope_v2(
         }],
     };
 
-    Some((envelope, held, default_protocol))
+    Some((envelope, held, default_protocol, is_legacy_v1))
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -326,7 +459,8 @@ async fn subscription(
     let Some(account) = authenticate_token(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((envelope, held, default_protocol)) = build_account_envelope_v2(&state, &account)
+    let Some((envelope, held, default_protocol, _is_legacy_v1)) =
+        build_account_envelope_v2(&state, &account)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -495,7 +629,8 @@ async fn subscription_page(
     let Some(account) = authenticate_token(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((_envelope, held, default_protocol)) = build_account_envelope_v2(&state, &account)
+    let Some((_envelope, held, default_protocol, is_legacy_sbc_v1)) =
+        build_account_envelope_v2(&state, &account)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -505,7 +640,7 @@ async fn subscription_page(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let detected_os = PortalOs::detect_from_user_agent(ua);
-    let origin = public_origin(&req_headers, &state.settings);
+    let origin = canonical_public_origin(&state.settings);
     let subscription_url = format!("{origin}/sub/{token}");
 
     let now = Utc::now();
@@ -555,6 +690,7 @@ async fn subscription_page(
         show_user_domains: state.settings.traffic_stats.record_domains
             && state.settings.traffic_stats.show_user_domains,
         top_domains,
+        is_legacy_sbc_v1,
     };
 
     match render_portal_html(&model) {
@@ -577,6 +713,54 @@ fn is_safe_relative_path(path: &str) -> bool {
         && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+struct AsyncFileBody {
+    file: tokio::fs::File,
+    buf: Vec<u8>,
+    done: bool,
+}
+
+impl AsyncFileBody {
+    fn new(file: tokio::fs::File) -> Self {
+        Self {
+            file,
+            buf: vec![0u8; FILE_STREAM_CHUNK_BYTES],
+            done: false,
+        }
+    }
+}
+
+impl HttpBody for AsyncFileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        let mut read_buf = ReadBuf::new(&mut this.buf);
+        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => {
+                this.done = true;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    this.done = true;
+                    Poll::Ready(None)
+                } else {
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(filled)))))
+                }
+            }
+        }
+    }
+}
+
 async fn subscription_file(
     State(state): State<AppState>,
     AxumPath((token, rel_path)): AxumPath<(String, String)>,
@@ -587,13 +771,13 @@ async fn subscription_file(
     let Some(release) = load_client_release(&state.settings) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !release.allowed_paths.iter().any(|p| p == &rel_path) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let full = release.client_dir.join(&rel_path);
-    let Ok(bytes) = fs::read(&full) else {
+    let Some(full) = release.files.get(&rel_path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Ok(file) = tokio::fs::File::open(full).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let content_length = file.metadata().await.ok().map(|m| m.len());
 
     let media_type = if rel_path == "manifest.json" {
         "application/json"
@@ -604,5 +788,10 @@ async fn subscription_file(
     };
     let mut headers = private_headers(None);
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
-    (StatusCode::OK, headers, bytes).into_response()
+    if let Some(len) = content_length
+        && let Ok(val) = HeaderValue::from_str(&len.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    (StatusCode::OK, headers, Body::new(AsyncFileBody::new(file))).into_response()
 }

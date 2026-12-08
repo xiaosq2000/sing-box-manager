@@ -7,29 +7,17 @@ version = "0.1.0"
 
 [dependencies]
 age = ">=1.3.1,<2"
-argon2-cffi = "25.1.0.*"
-django = ">=5.2,<5.3"
 go-sops = ">=3.12.2,<4"
-gunicorn = ">=23,<24"
 httpx = "0.27.0.*"
-psycopg = ">=3.2,<4"
 pydantic = "2.12.5.*"
-pygal = ">=3.1.3,<4"
 python = "3.12.*"
 python-dotenv = ">=1.2.2,<2"
 pyyaml = "6.0.3.*"
 rich = ">=14.3.3,<15"
 rsync = ">=3.4.3,<4"
-segno = ">=1.6.6,<2"
-whitenoise = ">=6.9,<7"
 
 [pypi-dependencies]
 cryptography = ">=46,<47"
-# Floor tracks GRPC_GENERATED_VERSION in sing_box_manager/proto/*_pb2_grpc.py:
-# the generated module raises at import against an older grpcio. Keep this and
-# the grpcio-tools dev pin moving together.
-grpcio = ">=1.81.1,<2"
-protobuf = ">=6.33.0,<7"
 pygithub = ">=2.9.0, <3"
 tyro = ">=1.0.11, <2"
 
@@ -42,9 +30,9 @@ prettier = ">=3.8.1,<4"
 # pytest-gitignore 1.3 requires the collection hook from pytest 9.0.
 pytest = ">=9.0.2,<9.1"
 ruff = ">=0.15.9,<0.16"
-shellcheck = ">=0.11.0,<0.12"
+shellcheck = ">=0.11.0,<12"
 taplo = ">=0.10.0,<0.11"
-ty = ">=0.0.28,<0.0.29"
+ty = ">=0.0.28,<0.029"
 
 [feature.dev.tasks]
 ci = "act -P ubuntu-latest=catthehacker/ubuntu:act-latest"
@@ -92,32 +80,25 @@ lint-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shellcheck"
 check-cross = { cmd = "bash -euo pipefail -c 'for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./cmd/sbc; done; GOOS=windows GOARCH=amd64 go vet ./...; GOOS=darwin GOARCH=amd64 go vet ./...; GOOS=windows GOARCH=amd64 go test -c ./internal/cli -o /dev/null; for os in linux darwin windows; do GOOS=$os GOARCH=amd64 go test -tags e2e -c ./internal/e2e -o /dev/null; done'" }
 check-secrets = { cmd = "bash scripts/dev/check-secrets.sh" }
 
-# Run from the workspace root so the generated _pb2_grpc module imports its
-# _pb2 sibling by full package path rather than as a bare top-level module.
-gen-proto = "python -m grpc_tools.protoc --proto_path=. --python_out=. --pyi_out=. --grpc_python_out=. sing_box_manager/proto/sing_box_api.proto"
-
 precommit-install = "pre-commit install --hook-type commit-msg --hook-type pre-commit --hook-type pre-push"
 precommit-run = { cmd = "pre-commit run --all-files --show-diff-on-failure" }
 precommit-uninstall = "pre-commit uninstall --hook-type commit-msg --hook-type pre-commit --hook-type pre-push"
 
 test = { cmd = "pytest -q" }
-test-postgres = { cmd = "pytest -q tests/test_control_plane*.py tests/test_routes.py tests/test_deploy.py tests/test_provision.py tests/test_remote_config.py", default-environment = "control-plane-test", env = { SBM_REQUIRE_POSTGRES = "1" } }
-# Downloads the sing-box release the example inventory pins, for tests that
-# run a real binary.
+# Downloads the official sing-box release the example inventory pins, for tests
+# that run a real binary.
 fetch-sing-box = "python -m tests.fetch_sing_box"
-fetch-sing-box-server = "python -m tests.fetch_sing_box --server"
 test-go = { cmd = "go test ./..." }
 test-rust = { cmd = "cargo test --workspace --locked" }
 typecheck = { cmd = "ty check" }
 
 [feature.dev.pypi-dependencies]
-grpcio-tools = ">=1.81.1,<2"
 pillow = ">=12,<13"
 pytest-gitignore = ">=1.3, <2"
 zxing-cpp = ">=2.3,<4"
 
 # Go never downloads another toolchain, and cgo stays off. The style environment
-# includes Go so the hooks can format Go code.
+# includes Go so the hooks can format Go code (retired in Phase 2 M2.3).
 [feature.go.dependencies]
 go = ">=1.25.5,<1.26"
 
@@ -134,15 +115,7 @@ build-sbc-rust = "cargo xtask build-sbc --all"
 build-sbm-rust = "cargo xtask build-sbm"
 check-cross-rust = "cargo xtask check-cross --repro-check"
 
-[feature.control-plane-test.dependencies]
-postgresql = ">=17,<18"
-
 [environments]
-control-plane-test = { features = [
-  "dev",
-  "go",
-  "control-plane-test",
-], solve-group = "runtime" }
 default = { features = ["dev", "go"], solve-group = "runtime" }
 rust-cross = { features = ["rust-cross"], no-default-feature = true }
 style = { features = ["dev", "go"], no-default-feature = true }

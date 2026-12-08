@@ -8,20 +8,24 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sbm_config::{ServerRoster, ServerUserCredential};
 use sbm_crypto::{constant_time_eq, subscription_token};
 use sbm_model::{
     DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, Hysteria2Endpoint, NaiveEndpoint,
     NodeProtocols, Protocol, SUPPORTED_PROTOCOLS, Secret, SnellEndpoint, TrojanEndpoint, UsageV2,
-    is_valid_subscription_token, validate_secret_value, validate_username,
+    is_valid_subscription_token, parse_version, validate_secret_value, validate_username,
 };
 use serde::Serialize;
 
 use crate::config::ServerSettings;
-use crate::time::{billing_cycle_for_date, local_date, trailing_dates};
+use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dates};
 
 const SCHEMA_VERSION: i64 = 1;
+
+/// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug
+/// (3.51.3+ mainline excludes all vulnerable 3.50.x and 3.51.0–3.51.2 releases).
+pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -186,6 +190,22 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Verify the linked SQLite library is at least [`MINIMUM_SQLITE_VERSION`].
+pub fn assert_safe_sqlite_version(conn: &Connection) -> Result<String, String> {
+    let version: String = conn
+        .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+        .map_err(|err| format!("query sqlite_version: {err}"))?;
+    let parsed =
+        parse_version(&version).ok_or_else(|| format!("unparsable sqlite_version: {version}"))?;
+    let floor = parse_version(MINIMUM_SQLITE_VERSION).expect("valid minimum sqlite version");
+    if parsed < floor {
+        return Err(format!(
+            "SQLite {version} is older than required {MINIMUM_SQLITE_VERSION} (WAL-reset fix)"
+        ));
+    }
+    Ok(version)
+}
+
 /// Unified SQLite WAL store handle.
 pub struct Store {
     conn: Connection,
@@ -202,6 +222,7 @@ impl Store {
         }
         let conn = Connection::open(path)
             .map_err(|err| format!("open sqlite {}: {err}", path.display()))?;
+        assert_safe_sqlite_version(&conn)?;
         let store = Self { conn };
         store.configure_and_migrate(true)?;
         #[cfg(unix)]
@@ -212,10 +233,34 @@ impl Store {
         Ok(store)
     }
 
+    /// Open an existing `sbm.db` strictly read-only without creating files, running DDL,
+    /// changing journal mode, or altering filesystem permissions.
+    pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err(format!("database file does not exist: {}", path.display()));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| format!("open sqlite read-only {}: {err}", path.display()))?;
+        assert_safe_sqlite_version(&conn)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
+            .map_err(|err| format!("configure read-only sqlite pragmas: {err}"))?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|err| format!("read user_version: {err}"))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!("unsupported sbm.db schema version: {version}"));
+        }
+        Ok(Self { conn })
+    }
+
     /// Open an in-memory SQLite database (for isolated unit/integration tests).
     pub fn open_in_memory() -> Result<Self, String> {
         let conn =
             Connection::open_in_memory().map_err(|err| format!("open memory sqlite: {err}"))?;
+        assert_safe_sqlite_version(&conn)?;
         let store = Self { conn };
         store.configure_and_migrate(false)?;
         Ok(store)
@@ -259,6 +304,45 @@ impl Store {
         } else {
             Err("unexpected sqlite ping result".to_string())
         }
+    }
+
+    /// Read a key from `stats_metadata`.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM stats_metadata WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("query stats_metadata {key}: {err}"))
+    }
+
+    /// Return true if accounts or traffic tables already hold any rows.
+    pub fn has_any_data(&self) -> Result<bool, String> {
+        for table in ["accounts", "daily_usage", "monthly_usage", "daily_domains"] {
+            let count: i64 = self
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(|err| format!("count {table}: {err}"))?;
+            if count > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Clear any retained destination hostnames from `connection_checkpoints`
+    /// (called on collector startup when `record_domains = false`).
+    pub fn clear_checkpoint_domains(&self) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE connection_checkpoints SET domain = '' WHERE domain != ''",
+                [],
+            )
+            .map_err(|err| format!("clear checkpoint domains: {err}"))
     }
 
     /// Create a new account with generated credentials for the specified protocols.
@@ -503,15 +587,34 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Delete an account (cascading to credentials).
-    pub fn delete_account(&self, username: &str) -> Result<bool, String> {
-        let changed = self
+    /// Delete an account (cascading to credentials), optionally purging its traffic history.
+    pub fn delete_account(&mut self, username: &str, purge_traffic: bool) -> Result<bool, String> {
+        let tx = self
             .conn
+            .transaction()
+            .map_err(|err| format!("begin delete_account tx: {err}"))?;
+        let changed = tx
             .execute(
                 "DELETE FROM accounts WHERE username = ?1",
                 params![username],
             )
             .map_err(|err| format!("delete account {username}: {err}"))?;
+        if changed > 0 && purge_traffic {
+            for table in [
+                "daily_usage",
+                "monthly_usage",
+                "daily_domains",
+                "connection_checkpoints",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE username = ?1"),
+                    params![username],
+                )
+                .map_err(|err| format!("purge {table} for {username}: {err}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|err| format!("commit delete_account {username}: {err}"))?;
         Ok(changed > 0)
     }
 
@@ -526,7 +629,14 @@ impl Store {
             .ok_or_else(|| format!("account not found: {username}"))?;
         let existing = self.account_credentials(account.id)?;
         let targets: Vec<Protocol> = match protocol {
-            Some(p) => vec![p],
+            Some(p) => {
+                if !existing.iter().any(|c| c.protocol == p) {
+                    return Err(format!(
+                        "account {username} does not have a {p} credential to rotate"
+                    ));
+                }
+                vec![p]
+            }
             None => existing.iter().map(|c| c.protocol).collect(),
         };
         if targets.is_empty() {
@@ -539,13 +649,17 @@ impl Store {
             .map_err(|err| format!("begin rotate tx: {err}"))?;
         for &proto in &targets {
             let new_secret = random_secret(24)?;
-            tx.execute(
-                "INSERT INTO credentials (account_id, protocol, secret, enabled)
-                 VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(account_id, protocol) DO UPDATE SET secret = excluded.secret",
-                params![account.id, proto.as_str(), new_secret.expose_secret()],
-            )
-            .map_err(|err| format!("rotate {username}/{proto}: {err}"))?;
+            let changed = tx
+                .execute(
+                    "UPDATE credentials SET secret = ?1 WHERE account_id = ?2 AND protocol = ?3",
+                    params![new_secret.expose_secret(), account.id, proto.as_str()],
+                )
+                .map_err(|err| format!("rotate {username}/{proto}: {err}"))?;
+            if changed == 0 {
+                return Err(format!(
+                    "account {username} does not have a {proto} credential to rotate"
+                ));
+            }
         }
         tx.execute(
             "UPDATE accounts SET updated_at = ?1 WHERE id = ?2",
@@ -572,7 +686,8 @@ impl Store {
         Ok(new_counter)
     }
 
-    /// Find the enabled account matching `token` in constant time across all enabled accounts.
+    /// Find the enabled account matching `token` in constant time across all enabled accounts
+    /// without loading unrelated credentials.
     pub fn find_account_by_token(
         &self,
         secret: &str,
@@ -581,19 +696,55 @@ impl Store {
         if secret.is_empty() || !is_valid_subscription_token(token) {
             return Ok(None);
         }
-        let accounts = self.list_accounts()?;
-        let mut matched: Option<AccountRecord> = None;
-        for account in accounts {
-            if !account.enabled {
-                continue;
-            }
-            let expected =
-                subscription_token(secret, &account.username, account.subscription_counter);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, username, enabled, subscription_counter, created_at, updated_at
+                 FROM accounts
+                 WHERE enabled = 1
+                 ORDER BY id ASC",
+            )
+            .map_err(|err| format!("prepare find_account_by_token: {err}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|err| format!("query find_account_by_token: {err}"))?;
+
+        let mut matched: Option<(i64, String, bool, u64, String, String)> = None;
+        for item in rows {
+            let row = item.map_err(|err| format!("read enabled account row: {err}"))?;
+            let expected = subscription_token(secret, &row.1, row.3);
             if constant_time_eq(expected.as_bytes(), token.as_bytes()) {
-                matched = Some(account);
+                matched = Some(row);
             }
         }
-        Ok(matched)
+        let Some((id, username, enabled, subscription_counter, created_at, updated_at)) = matched
+        else {
+            return Ok(None);
+        };
+        let creds = self.account_credentials(id)?;
+        let protocols = creds
+            .into_iter()
+            .filter(|c| enabled && c.enabled)
+            .map(|c| c.protocol)
+            .collect();
+        Ok(Some(AccountRecord {
+            id,
+            username,
+            enabled,
+            subscription_counter,
+            created_at,
+            updated_at,
+            protocols,
+        }))
     }
 
     /// Project all accounts into a `ServerRoster` for `sbm_config::synthesize_server`.
@@ -796,11 +947,17 @@ impl Store {
         }
 
         for cp in &batch.upsert_checkpoints {
+            let stored_domain = if batch.record_domains {
+                cp.domain.as_str()
+            } else {
+                ""
+            };
             tx.execute(
                 "INSERT INTO connection_checkpoints
                     (connection_id, username, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(connection_id) DO UPDATE SET
+                   domain = excluded.domain,
                    accounted_upload = excluded.accounted_upload,
                    accounted_download = excluded.accounted_download,
                    closed = excluded.closed,
@@ -809,7 +966,7 @@ impl Store {
                     &cp.connection_id,
                     &cp.username,
                     &cp.protocol,
-                    &cp.domain,
+                    stored_domain,
                     cp.accounted_upload as i64,
                     cp.accounted_download as i64,
                     i64::from(cp.closed),
@@ -989,6 +1146,64 @@ impl Store {
         for item in rows {
             let (username, protocol, up, down) =
                 item.map_err(|err| format!("read summary row: {err}"))?;
+            let entry = acc
+                .entry(username.clone())
+                .or_insert_with(|| UserCycleTotals {
+                    username,
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    total_bytes: 0,
+                    by_protocol: BTreeMap::new(),
+                });
+            entry.upload_bytes = entry.upload_bytes.saturating_add(up);
+            entry.download_bytes = entry.download_bytes.saturating_add(down);
+            entry.total_bytes = entry.upload_bytes.saturating_add(entry.download_bytes);
+            *entry.by_protocol.entry(protocol).or_insert(0) += up.saturating_add(down);
+        }
+
+        let mut list: Vec<UserCycleTotals> = acc.into_values().collect();
+        list.sort_by(|a, b| {
+            b.total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        Ok(list)
+    }
+
+    /// Operator summary for a billing cycle: uses `daily_usage` when rows exist in
+    /// `[cycle.start, cycle.end]`, falling back to `monthly_usage` for pre-daily historical cycles.
+    pub fn operator_traffic_summary_for_cycle(
+        &self,
+        cycle: &BillingCycle,
+    ) -> Result<Vec<UserCycleTotals>, String> {
+        let daily = self.operator_traffic_summary(cycle.start, cycle.end)?;
+        if !daily.is_empty() {
+            return Ok(daily);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT username, protocol, SUM(upload_bytes), SUM(download_bytes)
+                 FROM monthly_usage
+                 WHERE cycle_month = ?1
+                 GROUP BY username, protocol",
+            )
+            .map_err(|err| format!("prepare monthly fallback summary: {err}"))?;
+        let rows = stmt
+            .query_map(params![&cycle.cycle_month], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            })
+            .map_err(|err| format!("query monthly fallback summary: {err}"))?;
+
+        let mut acc: BTreeMap<String, UserCycleTotals> = BTreeMap::new();
+        for item in rows {
+            let (username, protocol, up, down) =
+                item.map_err(|err| format!("read monthly fallback row: {err}"))?;
             let entry = acc
                 .entry(username.clone())
                 .or_insert_with(|| UserCycleTotals {

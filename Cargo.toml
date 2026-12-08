@@ -52,7 +52,9 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = [
+  "bundled",
+] }
 rustls = { version = "0.23", default-features = false, features = [
   "ring",
   "std",

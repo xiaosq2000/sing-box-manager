@@ -381,3 +381,22 @@ def test_installer_selects_exactly_the_requested_protocol_set(server_fixture) ->
     config = json.loads((root / "usr/local/etc/sing-box/config.json").read_text())
     assert [entry["type"] for entry in config["inbounds"]] == ["trojan", "naive"]
     assert not (root / "etc/sysctl.d/99-sing-box-hysteria2.conf").exists()
+
+
+def test_installer_config_file_flag_replaces_legacy_config_atomically(
+    server_fixture, tmp_path
+) -> None:
+    root, _package, _state, _env = server_fixture
+    old_cfg = root / "usr/local/etc/sing-box/config.json"
+    old_cfg.write_text(json.dumps({"experimental": {"v2ray_api": {"listen": "127.0.0.1:19080"}}}))
+
+    staged = tmp_path / "native-api-config.json"
+    native_cfg = {
+        "inbounds": [{"type": "trojan", "users": [{"name": "trojan:alice", "password": "pw"}]}],
+        "services": [{"type": "api", "listen": "127.0.0.1", "listen_port": 19090}],
+    }
+    staged.write_text(json.dumps(native_cfg))
+
+    result = run_installer(server_fixture, "--config-file", str(staged))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(old_cfg.read_text()) == native_cfg

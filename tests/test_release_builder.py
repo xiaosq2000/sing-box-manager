@@ -100,26 +100,18 @@ def test_release_validates_all_client_profiles_without_server_tls_paths(
         assert "fullchain.pem" not in serialized
 
 
-def test_stats_build_keeps_the_custom_server_binary(tmp_path, monkeypatch):
+def test_stats_build_uses_official_upstream_binary_with_api_service(
+    tmp_path, monkeypatch
+):
     settings = _build_settings(tmp_path)
     settings.traffic_stats = TrafficStatsSettings(enabled=True)
     builder = _builder(settings, monkeypatch)
-
-    def custom():
-        path = builder._staging_dir / "sing-box-linux-amd64-server"
-        path.write_bytes(b"custom binary")
-        return path
-
-    monkeypatch.setattr(builder, "_build_custom_server_binary", custom)
     result = builder.build()
-    assert (result.server_package_dir / "sing-box").read_bytes() == b"custom binary"
     assert (result.server_package_dir / "sing-box").is_symlink()
-    assert not (result.release_dir / "sing-box-linux-amd64-server").exists()
     node = json.loads((result.server_package_dir / "config.json").read_text())
-    assert (
-        node["experimental"]["v2ray_api"]["listen"] == settings.traffic_stats.api_listen
-    )
+    assert "experimental" not in node
     assert len(node["services"]) == 1
+    assert node["services"][0]["type"] == "api"
 
 
 def test_unchanged_build_reuses_existing_release(tmp_path, monkeypatch):

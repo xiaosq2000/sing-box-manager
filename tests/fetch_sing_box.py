@@ -44,16 +44,6 @@ def host_platform() -> str:
 
 def main() -> None:
     settings = load_settings(EXAMPLE_INVENTORY)
-    if "--server" in sys.argv[1:]:
-        from sing_box_manager.traffic_stats import build_custom_server_binary
-
-        destination = ROOT / ".cache/sing-box-manager/server/sing-box"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        build_custom_server_binary(settings, destination)
-        print(
-            f"sing-box {settings.sing_box_version} with V2Ray counters: {destination}"
-        )
-        return
     host = host_platform()
     payload = ReleaseBuilder(settings).fetch_upstream_payload(host)
     # The naive outbound loads libcronet.so from beside the binary, so the whole

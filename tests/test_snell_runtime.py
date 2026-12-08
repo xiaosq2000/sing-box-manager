@@ -22,17 +22,31 @@ from tests.test_m3_profiles import (
     profile_roster,
     roster_user_protocols,
 )
-from tests.test_m3_runtime import _destination
 from tests.test_sing_box_114 import (
     _connect,
     _port,
     _running,
     _server,
+    _SocksHandler,
     assert_desktop_routing,
     routing_fixtures,
     use_routing_fixtures,
 )
 from tests.test_sing_box_114 import binary as binary
+
+
+@contextmanager
+def _destination(config):
+    with _server(_SocksHandler) as destination:
+        config["outbounds"] = [
+            {
+                "type": "socks",
+                "tag": "direct",
+                "server": "127.0.0.1",
+                "server_port": destination.server_address[1],
+            }
+        ]
+        yield destination
 
 
 def _snell_protocols(inventory, username):

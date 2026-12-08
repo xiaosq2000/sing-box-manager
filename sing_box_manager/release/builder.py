@@ -68,7 +68,6 @@ from sing_box_manager.settings import (
     TrojanUser,
     load_runtime_inventory,
 )
-from sing_box_manager.traffic_stats import build_custom_server_binary
 
 T = TypeVar("T")
 
@@ -159,7 +158,6 @@ class ReleaseBuilder:
         self._upstream_cache_root = self._resolve_path(settings.upstream_cache_root)
         self._reporter = reporter or PlainReleaseReporter()
         self._download_paths: dict[str, Path] = {}
-        self._custom_server_binary_path: Path | None = None
         self._payload_digests: set[str] = set()
         self._rule_snapshot_paths: list[Path] = []
 
@@ -174,7 +172,6 @@ class ReleaseBuilder:
         """Run the full release pipeline."""
         original_cwd = Path.cwd()
         started_at = perf_counter()
-        self._custom_server_binary_path = None
         self._payload_digests = set()
         self._rule_snapshot_paths = []
 
@@ -209,14 +206,6 @@ class ReleaseBuilder:
                 action=self._extract_archives,
                 summary=lambda extracted: f"{extracted} archives extracted",
             )
-            if self._settings.traffic_stats.enabled:
-                self._custom_server_binary_path = self._run_stage(
-                    key="custom_server_binary",
-                    title="Build custom server binary",
-                    total=1,
-                    action=self._build_custom_server_binary,
-                    summary=lambda path: path.name,
-                )
             self._run_stage(
                 key="rules",
                 title="Prepare initial rule sets",
@@ -753,11 +742,7 @@ class ReleaseBuilder:
         )
         if linux is None:
             raise ValueError("Release validation requires the Linux amd64 binary")
-        binary = (
-            self._custom_server_binary_path
-            if server and self._custom_server_binary_path
-            else self._upstream_payload_dir(linux) / "sing-box"
-        )
+        binary = self._upstream_payload_dir(linux) / "sing-box"
         check_config(binary, config, label=label, server=server)
 
     def _validate_client_configs(self, inventory: RuntimeInventory) -> None:
@@ -797,12 +782,6 @@ class ReleaseBuilder:
             ),
             "validation/mobile",
         )
-
-    def _build_custom_server_binary(self) -> Path:
-        """Build the traffic-stats server binary from upstream source."""
-        destination = self._staging_dir / "sing-box-linux-amd64-server"
-        destination.unlink(missing_ok=True)
-        return build_custom_server_binary(self._settings, destination)
 
     def _link_payload_into(self, server_dir: Path, source: Path, name: str) -> str:
         """Adopt a large file into the store and point the server package at it.
@@ -899,29 +878,12 @@ class ReleaseBuilder:
             ):
                 if not file_path.is_file():
                     continue
-                if (
-                    self._custom_server_binary_path is not None
-                    and file_path.name == "sing-box"
-                ):
-                    continue
                 self._link_payload_into(server_dir, file_path, file_path.name)
-
-        if self._custom_server_binary_path is not None:
-            self._link_payload_into(
-                server_dir, self._custom_server_binary_path, "sing-box"
-            )
 
         rendered = build_server_config(
             inventory, traffic_stats=self._settings.traffic_stats
         )
         self._check_config(rendered, "server/config.json", server=True)
-        if self._custom_server_binary_path is not None:
-            # The payload store and the server package now hold the binary.
-            # A copy at the release root has no manifest entry, but rsync
-            # would upload it again on every new release.
-            staging_binary = self._custom_server_binary_path
-            if staging_binary.is_relative_to(self._staging_dir):
-                staging_binary.unlink(missing_ok=True)
         _write_file_with_mode(
             server_dir / "config.json",
             json.dumps(rendered, indent=4).encode("utf-8"),

@@ -204,11 +204,7 @@ class _DNS(socketserver.BaseRequestHandler):
 
 @pytest.fixture
 def routed_node(tmp_path, deployment, binary):
-    value = os.environ.get("SBM_TEST_SING_BOX_SERVER")
-    if not value:
-        if os.environ.get("SBM_REQUIRE_SING_BOX"):
-            pytest.fail("The pinned custom server binary is required")
-        pytest.skip("Set SBM_TEST_SING_BOX_SERVER to the pinned custom server build")
+    value = str(binary)
     inventory = with_snell(profile_inventory())
     inventory.deployment_data = deployment.model_copy(
         update={
@@ -478,11 +474,7 @@ class _EchoUDP(socketserver.BaseRequestHandler):
 def test_real_direct_udp_cannot_retarget_checked_peer(
     tmp_path, binary, deployment, protocol, connected
 ):
-    value = os.environ.get("SBM_TEST_SING_BOX_SERVER")
-    if not value:
-        if os.environ.get("SBM_REQUIRE_SING_BOX"):
-            pytest.fail("The pinned custom server binary is required")
-        pytest.skip("Set SBM_TEST_SING_BOX_SERVER to the pinned custom server build")
+    value = str(binary)
     inventory = profile_inventory()
     inventory.deployment_data = deployment.model_copy(
         update={
@@ -679,11 +671,7 @@ def _destination_server(host, port, network):
 def test_real_direct_hostname_uses_checked_answers_and_fallbacks(
     tmp_path, binary, deployment, protocol, network, resolve_first
 ):
-    value = os.environ.get("SBM_TEST_SING_BOX_SERVER")
-    if not value:
-        if os.environ.get("SBM_REQUIRE_SING_BOX"):
-            pytest.fail("The pinned custom server binary is required")
-        pytest.skip("Set SBM_TEST_SING_BOX_SERVER to the pinned custom server build")
+    value = str(binary)
     inventory = profile_inventory()
     inventory.deployment_data = deployment.model_copy(
         update={

@@ -1,27 +1,4 @@
-"""Remote deployment: ship the code and the artifacts in one command.
-
-The VPS used to be a git checkout that had to be hand-updated to exactly the
-commit a release was built from before deploy would proceed, on a box whose
-whole purpose is working around network interference -- and it needed a
-credential that could read a private repo to do it. Artifacts were one prebuilt
-archive per user per platform, in a directory named after the commit sha, so
-every commit created a brand-new remote directory and rsync re-transferred all
-1.2 GB from scratch even for a docs typo.
-
-Now one command ships both halves:
-
-* **code**, over rsync from an explicit allowlist, so the VPS needs no git, no
-  LFS and no repo credential -- the deploy key can be revoked;
-* **artifacts**, as a shared content-addressed store plus a small
-  content-addressed release directory, so a payload that did not change
-  transfers nothing at all.
-
-The allowlist is the dangerous part and is deliberately narrow. ``--delete`` is
-only ever scoped inside directories wholly owned by git. Server-local state is
-never a delete target. The derived runtime config is the sole exception to the
-otherwise append-only state rule: it is staged, validated and atomically
-published while retaining the server's existing session secret.
-"""
+"""Remote deployment: ship the static Rust `sbm` binary and release artifacts."""
 
 from __future__ import annotations
 
@@ -33,23 +10,19 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-if TYPE_CHECKING:
-    from sing_box_manager.settings import RuntimeInventory
-
+import yaml
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 
 from sing_box_manager import ssh
 from sing_box_manager.release import artifacts
-from sing_box_manager.release.digest_cache import sha256_for_path
 from sing_box_manager.release.manifest import (
     MANIFEST_FILENAME,
-    MANIFEST_VERSION,
     SERVER_DIR_NAME,
 )
 from sing_box_manager.release.store import (
@@ -57,39 +30,24 @@ from sing_box_manager.release.store import (
     STORE_DIR_NAME,
     UPSTREAM_DIR_NAME,
 )
+from sing_box_manager.remote_config import PRESERVED_SECRETS
 from sing_box_manager.settings import SUPPORTED_PROTOCOLS, Settings
 
-# The account the portal and the collectors run as. It reads the deployed tree
-# through its group and writes only its systemd StateDirectory.
-SERVICE_USER = "sbm"
-TRAFFIC_STATS_SERVICE_NAME = "sing-box-manager-traffic-stats.service"
-TRAFFIC_STREAM_SERVICE_NAME = "sing-box-manager-traffic-stream.service"
-RSYNC_PROGRESS_PATTERN = re.compile(r"(?<!\d)(\d{1,3})%(?!\d)")
-RSYNC_VERSION_PATTERN = re.compile(r"version\s+(\d+\.\d+\.\d+)")
-REMOTE_PIXI_RSYNC_RELATIVE_PATH = ".pixi/envs/default/bin/rsync"
-REMOTE_PIXI_PYTHON_RELATIVE_PATH = ".pixi/envs/default/bin/python"
-REMOTE_CONFIG_RELATIVE_PATH = "config/inventory/runtime.yaml"
+if TYPE_CHECKING:
+    from sing_box_manager.settings import RuntimeInventory
 
-# Directories that are 100% git-tracked, and therefore the only places
-# `--delete` is allowed to run. Anything holding server-local state is absent
-# from both lists on purpose.
-CODE_TREE_PATHS = (
-    "sing_box_manager",
+SERVICE_USER = "sbm"
+REMOTE_SBM_BINARY_PATH = "/usr/local/bin/sbm"
+LOCAL_RUST_SBM_RELATIVE_PATH = Path(
+    "target/xtask-build/x86_64-unknown-linux-musl/release/sbm"
+)
+REMOTE_CONFIG_RELATIVE_PATH = "config/inventory/runtime.yaml"
+RSYNC_PROGRESS_PATTERN = re.compile(r"(?<!\d)(\d{1,3})%(?!\d)")
+
+SUPPORT_TREE_PATHS = (
     "scripts",
-    "docs",
+    "sing_box_manager/web/client",
 )
-# Tracked files that live next to untracked siblings. Synced individually and
-# never with `--delete`, because their parent directories are mixed.
-CODE_FILE_PATHS = (
-    "pixi.toml",
-    "pixi.lock",
-    "pyproject.toml",
-    "config/inventory/example.yaml",
-)
-# CPython invalidates bytecode on source mtime and size, so neither pushing nor
-# deleting these matters -- but deleting them under `--delete` would be churn.
-CODE_SYNC_EXCLUDES = ("__pycache__/",)
-PIXI_LOCK_RELATIVE_PATH = "pixi.lock"
 
 VERSION_FILENAME = "VERSION"
 STORE_PARTIAL_DIR = ".rsync-partial"
@@ -135,16 +93,6 @@ class _Remote:
     release_info: str
     deployment_info: str
     version_file: str
-    # Empty while bootstrapping, before `pixi install` has produced one.
-    rsync_path: str = ""
-
-    @property
-    def pixi_rsync_path(self) -> str:
-        return os.fspath(Path(self.root) / REMOTE_PIXI_RSYNC_RELATIVE_PATH)
-
-    @property
-    def pixi_python_path(self) -> str:
-        return os.fspath(Path(self.root) / REMOTE_PIXI_PYTHON_RELATIVE_PATH)
 
 
 def deploy_release(
@@ -154,7 +102,7 @@ def deploy_release(
     settings: Settings,
     options: DeployOptions = DeployOptions(),
 ) -> None:
-    """Deploy the active release, and the code that serves it, to a remote host."""
+    """Deploy the static Rust `sbm` binary and active release to a remote host."""
     if options.bootstrap and options.skip_code:
         raise DeploymentError("--bootstrap cannot be combined with --skip-code.")
     normalized_hostname = _normalize_hostname(hostname)
@@ -184,12 +132,8 @@ def deploy_release(
         normalized_remote_root,
         settings,
         release_dir_name=release_dir.name,
-        manage_control_plane=not options.skip_code,
     )
 
-    # One connection for the whole run. Each remote step used to pay for
-    # its own handshake, and on a path where those get reset the deploy
-    # died partway through more often than it finished.
     with ssh.multiplexed_session(normalized_hostname):
         print(f"Deploying release {release_dir.name} to {normalized_hostname}")
         print(f"Remote root: {normalized_remote_root}")
@@ -208,70 +152,52 @@ def deploy_release(
         )
 
         print("Checking remote host...")
-        remote = _preflight(remote, options, normalized_protocols)
+        _preflight(remote, options, normalized_protocols)
+        _check_legacy_migration_guard(remote, settings, options)
 
         if options.skip_code:
-            print("Skipping code sync (--skip-code).")
+            print("Skipping Rust sbm binary and support sync (--skip-code).")
         else:
-            remote = _sync_code(remote, artifacts.PROJECT_ROOT, options)
-
-        _ensure_manifest_compatibility(remote, options)
+            _sync_rust_server_and_support(remote, artifacts.PROJECT_ROOT, options)
 
         print("Syncing shared payload store...")
         _rsync_directory(
             _Transfer(
                 source=store_dir,
                 destination=_rsync_remote_target(remote.hostname, remote.store_dir),
-                # Both `prefix/` and `payload/` have to travel: the server package's
-                # sing-box binary is a relative symlink into `payload/`, so shipping
-                # only the prefixes would leave it dangling on the remote.
-                # `upstream/` is a build input and stays on the build host.
-                #
-                # Deliberately no `--delete`: the store is shared across releases, so
-                # "not in this release" and "unreferenced" are different questions.
-                # `sbm gc` answers the second one. `--partial-dir` lets an interrupted
-                # blob resume instead of restarting; `--ignore-existing` would be wrong
-                # here for the same reason -- it would skip that partial blob forever.
                 options=(
                     "-a",
-                    "-z",
                     "-s",
-                    f"--exclude={UPSTREAM_DIR_NAME}/",
+                    "--partial",
                     f"--partial-dir={STORE_PARTIAL_DIR}",
+                    f"--exclude={UPSTREAM_DIR_NAME}/",
                 ),
-                error_message=f"Failed to sync the payload store to {remote.hostname}.",
+                error_message=(
+                    f"Failed to sync shared payload store to {remote.hostname}."
+                ),
                 description="Sync payload store",
             ),
-            remote,
             options,
         )
 
-        print("Syncing active release directory...")
+        print(f"Syncing release {release_dir.name}...")
         _rsync_directory(
             _Transfer(
                 source=release_dir,
                 destination=_rsync_remote_target(remote.hostname, remote.release_dir),
-                # No `-z`: the payload here is already compressed or tiny. `--delete`
-                # is safe because the directory is named after a hash of its contents.
-                # `-a` implies `-p`, so the rendered configs keep the 0600 and the
-                # `users/` directory keeps the 0700 the builder gave them -- the
-                # receiving umask never gets a say.
-                options=("-a", "-s", "--delete"),
+                options=("-a", "-z", "-s", "--delete", "--delay-updates"),
                 error_message=(
-                    f"Failed to sync release directory {release_dir.name} "
-                    f"to {remote.hostname}."
+                    f"Failed to sync release {release_dir.name} to {remote.hostname}."
                 ),
-                description="Sync active release",
+                description=f"Sync {release_dir.name}",
             ),
-            remote,
             options,
         )
 
-        print("Uploading generated portal metadata...")
+        print("Uploading release metadata...")
         _upload_metadata(remote, options, release_info_path)
 
-        # Before anything below runs code or installs a binary from the tree.
-        print("Locking down the deployed tree...")
+        print("Locking down deployed tree...")
         _lock_down_remote_tree(remote, options)
 
         _apply_and_verify_remote(
@@ -296,12 +222,7 @@ def _build_remote(
     settings: Settings,
     *,
     release_dir_name: str,
-    manage_control_plane: bool = True,
 ) -> _Remote:
-    if manage_control_plane:
-        from sing_box_manager.control_plane.deployment import validate_deployment
-
-        validate_deployment(remote_root, settings)
     releases_root = _resolve_remote_project_path(remote_root, settings.releases_root)
     release_dir = os.fspath(Path(releases_root) / release_dir_name)
     return _Remote(
@@ -365,8 +286,8 @@ def _require_local_artifacts(
             if missing:
                 raise DeploymentError(
                     "Selected --protocol not present in the packaged bootstrap config: "
-                    f"{', '.join(missing)}. Enable user-backed protocols via Django Admin "
-                    "and `control-plane sync-node` after bootstrap."
+                    f"{', '.join(missing)}. Manage user protocols via `sbm account` "
+                    "and `sbm sync` after bootstrap."
                 )
 
 
@@ -374,13 +295,8 @@ def _preflight(
     remote: _Remote,
     options: DeployOptions,
     protocols: Sequence[str] = (),
-) -> _Remote:
-    """Check the remote can be deployed to, and resolve its rsync binary.
-
-    Bootstrapping a fresh host is the one case where the pixi environment is
-    not there yet, so the code sync has to fall back to the system rsync and
-    ``pixi install`` creates the managed one before anything else uses it.
-    """
+) -> None:
+    """Verify the remote host has standard rsync, sudo, and systemctl (no remote pixi)."""
     required_dirs = [
         remote.releases_root,
         remote.store_dir,
@@ -389,27 +305,14 @@ def _preflight(
     checks = [
         f"test -d {shlex.quote(remote.root)}",
         f"test -w {shlex.quote(remote.root)}",
+        "command -v rsync >/dev/null",
         "command -v systemctl >/dev/null",
         "command -v sudo >/dev/null",
     ]
-
-    if options.bootstrap:
-        checks.append("command -v rsync >/dev/null")
-        checks.append("command -v pixi >/dev/null")
-        failure = (
-            f"Remote host {remote.hostname} is not ready to bootstrap at "
-            f"{remote.root}. Expected a writable directory plus rsync, pixi, "
-            "sudo and systemctl on PATH."
-        )
-    else:
-        pixi_toml = os.fspath(Path(remote.root) / "pixi.toml")
-        checks.append(f"test -f {shlex.quote(pixi_toml)}")
-        checks.append(f"test -x {shlex.quote(remote.pixi_rsync_path)}")
-        failure = (
-            f"Remote root not ready at {remote.root} on {remote.hostname}. "
-            f"Expected pixi.toml, a pixi-managed rsync at {remote.pixi_rsync_path} "
-            "(deploy once with --bootstrap), plus sudo and systemctl."
-        )
+    failure = (
+        f"Remote host {remote.hostname} is not ready at {remote.root}. "
+        "Expected a writable directory plus rsync, sudo, and systemctl on PATH."
+    )
 
     _run_remote_command(remote.hostname, " && ".join(checks), failure)
     if protocols and not options.bootstrap:
@@ -419,7 +322,7 @@ def _preflight(
             (
                 "--protocol only applies to initial sing-box installation; "
                 "existing hosts keep their DB-synced node configuration. "
-                "Manage enabled protocols in Django Admin."
+                "Manage enabled protocols with `sbm account`."
             ),
         )
     _run_remote_command(
@@ -429,132 +332,142 @@ def _preflight(
         dry_run=options.dry_run,
     )
 
-    if options.bootstrap:
-        # No `--rsync-path`: the managed binary does not exist yet.
-        return replace(remote, rsync_path="")
 
-    _ensure_rsync_versions_match(remote.hostname, remote.pixi_rsync_path)
-    return replace(remote, rsync_path=remote.pixi_rsync_path)
+def _check_legacy_migration_guard(
+    remote: _Remote,
+    settings: Settings,
+    options: DeployOptions,
+) -> None:
+    """Fail closed if a legacy 1.x Django/PG deployment has not completed migration into sbm.db."""
+    if options.dry_run:
+        return
 
-
-def _sync_code(remote: _Remote, project_root: Path, options: DeployOptions) -> _Remote:
-    """Push the tracked code, then rebuild the environment only if it moved."""
-    lock_changed = options.bootstrap or _remote_lock_differs(remote, project_root)
-
-    print("Syncing project code...")
-    for tree in CODE_TREE_PATHS:
-        source = project_root / tree
-        _require_directory(source, f"Code path missing from the working tree: {source}")
-        _rsync_directory(
-            _Transfer(
-                source=source,
-                destination=_rsync_remote_target(
-                    remote.hostname, os.fspath(Path(remote.root) / tree)
-                ),
-                # `--delete` is confined to this subtree, which git owns
-                # entirely. `--delay-updates` means an interrupted run never
-                # leaves a half-written code tree behind.
-                options=(
-                    "-a",
-                    "-z",
-                    "-s",
-                    "--delete",
-                    "--delay-updates",
-                    *[f"--exclude={pattern}" for pattern in CODE_SYNC_EXCLUDES],
-                ),
-                error_message=f"Failed to sync {tree} to {remote.hostname}.",
-                description=f"Sync {tree}",
-            ),
-            remote,
-            options,
+    raw_db = settings.traffic_stats.database_path
+    db_path = os.fspath(raw_db if raw_db.is_absolute() else Path(remote.root) / raw_db)
+    # Check legacy unit existence first without touching SQLite on native 2.0 hosts.
+    # When legacy 1.x is present, inspect sbm.db strictly as unprivileged SERVICE_USER.
+    py_check = (
+        "import os, sqlite3, sys\n"
+        "db = sys.argv[1]\n"
+        "migrated = False\n"
+        "if os.path.isfile(db):\n"
+        "    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)\n"
+        "    try:\n"
+        "        row = conn.execute(\"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='stats_metadata'\").fetchone()\n"
+        "        if row and row[0]:\n"
+        "            m = conn.execute(\"SELECT value FROM stats_metadata WHERE key = 'legacy_migration_completed_at'\").fetchone()\n"
+        "            migrated = bool(m and m[0])\n"
+        "    finally:\n"
+        "        conn.close()\n"
+        "print('OK' if migrated else 'NEED_MIGRATION')\n"
+    )
+    cmd = (
+        "if [ ! -e /etc/systemd/system/sing-box-manager-control-plane.service ]; then "
+        "echo OK; "
+        "else "
+        f"sudo -u {shlex.quote(SERVICE_USER)} python3 -c {shlex.quote(py_check)} {shlex.quote(db_path)}; "
+        "fi"
+    )
+    status = _run_remote_stdout(
+        remote.hostname,
+        cmd,
+        f"Failed to check legacy 1.x migration state on {remote.hostname}.",
+    )
+    if status.strip() == "NEED_MIGRATION":
+        raise DeploymentError(
+            f"Legacy 1.x control-plane unit detected on {remote.hostname}, and {db_path} "
+            "has no completed legacy migration marker. Refusing blind cutover (would return 404 "
+            "for existing subscribers).\n"
+            "Migrate legacy accounts and traffic first:\n"
+            "  1. Quiesce legacy 1.x writers on the VPS:\n"
+            "     sudo systemctl stop sing-box-manager-control-plane.service "
+            "sing-box-manager-traffic-collector.service sing-box-manager-domain-collector.service || true\n"
+            "  2. Copy scripts/export-legacy-pg.sh and the static Linux sbm binary to the VPS "
+            "(build locally with `pixi run build-sbm-rust`), then export PostgreSQL accounts:\n"
+            "     sudo -u postgres bash /tmp/export-legacy-pg.sh /tmp/sbm-legacy-accounts.json && "
+            f"sudo chown {SERVICE_USER}:{SERVICE_USER} /tmp/sbm-legacy-accounts.json\n"
+            "  3. Import into sbm.db explicitly via `--db` (preserving subscription counters and exact traffic totals):\n"
+            f"     sudo -u {SERVICE_USER} /tmp/sbm migrate-legacy --db {db_path} "
+            "--accounts-json /tmp/sbm-legacy-accounts.json "
+            "--legacy-traffic-db /var/lib/sing-box-manager/traffic-stats.sqlite3"
         )
 
-    for name in CODE_FILE_PATHS:
-        source = project_root / name
-        _require_file(source, f"Code file missing from the working tree: {source}")
+
+def _resolve_local_rust_sbm_binary(project_root: Path, options: DeployOptions) -> Path:
+    explicit = os.environ.get("SBM_RUST_BINARY")
+    if explicit:
+        path = Path(explicit)
+        _require_file(path, f"SBM_RUST_BINARY not found: {path}")
+        return path
+
+    candidate = project_root / LOCAL_RUST_SBM_RELATIVE_PATH
+    if options.dry_run:
+        return candidate
+
+    print("Building static Linux musl `sbm` binary...")
+    _run_command(
+        ["pixi", "run", "build-sbm-rust"],
+        "Failed to build static Rust `sbm` binary via `pixi run build-sbm-rust`.",
+    )
+    _require_file(
+        candidate,
+        f"Expected static Rust `sbm` binary at {candidate} after build.",
+    )
+    return candidate
+
+
+def _sync_rust_server_and_support(
+    remote: _Remote, project_root: Path, options: DeployOptions
+) -> None:
+    """Ship the static Rust `sbm` binary and minimal installer/script assets."""
+    sbm_binary = _resolve_local_rust_sbm_binary(project_root, options)
+    staged_binary = os.fspath(Path(remote.root) / ".sbm.bin.tmp")
+    print("Uploading static Rust `sbm` binary...")
+    if not options.dry_run or sbm_binary.is_file():
         _rsync_file(
             _Transfer(
-                source=source,
-                destination=_rsync_remote_target(
-                    remote.hostname, os.fspath(Path(remote.root) / name)
-                ),
+                source=sbm_binary,
+                destination=_rsync_remote_target(remote.hostname, staged_binary),
                 options=("-a", "-z", "-s"),
-                error_message=f"Failed to sync {name} to {remote.hostname}.",
+                error_message=f"Failed to upload static `sbm` binary to {remote.hostname}.",
             ),
-            remote,
             options,
         )
-
-    if not lock_changed:
-        print("pixi.lock unchanged; skipping remote environment install.")
-        return remote
-
-    print("Installing remote pixi environment (pixi.lock changed)...")
+    backup_path = f"{REMOTE_SBM_BINARY_PATH}.prev"
     _run_remote_command(
         remote.hostname,
-        f"cd {shlex.quote(remote.root)} && pixi install --locked",
-        f"Failed to install the pixi environment on {remote.hostname}.",
+        (
+            f"if [ -f {shlex.quote(REMOTE_SBM_BINARY_PATH)} ]; then "
+            f"sudo cp -p {shlex.quote(REMOTE_SBM_BINARY_PATH)} {shlex.quote(backup_path)}; "
+            f"fi && "
+            f"sudo install -o root -g root -m 0755 "
+            f"{shlex.quote(staged_binary)} {shlex.quote(REMOTE_SBM_BINARY_PATH)} && "
+            f"rm -f {shlex.quote(staged_binary)}"
+        ),
+        f"Failed to install {REMOTE_SBM_BINARY_PATH} on {remote.hostname}.",
         dry_run=options.dry_run,
     )
 
-    if options.dry_run:
-        return remote
-
-    # `pixi install` can replace the rsync binary this deploy is about to use
-    # for the artifact transfers, so both the path and the version check have to
-    # be redone rather than carried over from preflight.
-    _run_remote_command(
-        remote.hostname,
-        f"test -x {shlex.quote(remote.pixi_rsync_path)}",
-        f"No pixi-managed rsync at {remote.pixi_rsync_path} on {remote.hostname} "
-        "after `pixi install`.",
-    )
-    _ensure_rsync_versions_match(remote.hostname, remote.pixi_rsync_path)
-    return replace(remote, rsync_path=remote.pixi_rsync_path)
-
-
-def _remote_lock_differs(remote: _Remote, project_root: Path) -> bool:
-    """Whether the remote pixi.lock is about to change.
-
-    Solving an environment costs minutes on a weak CPU, so skipping it when
-    nothing moved is most of the win on an ordinary deploy. Comparing before the
-    sync means one remote round trip instead of two.
-    """
-    local_digest = sha256_for_path(project_root / PIXI_LOCK_RELATIVE_PATH)
-    remote_path = os.fspath(Path(remote.root) / PIXI_LOCK_RELATIVE_PATH)
-    output = _run_remote_stdout(
-        remote.hostname,
-        f"sha256sum {shlex.quote(remote_path)} 2>/dev/null | cut -d' ' -f1",
-        f"Failed to read the remote pixi.lock digest from {remote.hostname}.",
-    )
-    return output != local_digest
-
-
-def _ensure_manifest_compatibility(remote: _Remote, options: DeployOptions) -> None:
-    """Check the remote code can read the manifest this release writes.
-
-    Only interesting when the code sync was skipped -- otherwise the remote is
-    running the code that just shipped. The interpreter is addressed by absolute
-    path because `_run_remote_command` uses a non-login shell, where `pixi run`
-    is unreliable.
-    """
-    if options.dry_run or options.bootstrap:
-        return
-
-    output = _run_remote_stdout(
-        remote.hostname,
-        (
-            f"cd {shlex.quote(remote.root)} && "
-            f"{shlex.quote(remote.pixi_python_path)} -c "
-            "'import sing_box_manager.release.manifest as m; "
-            "print(m.MANIFEST_VERSION)'"
-        ),
-        f"Failed to read the remote manifest version from {remote.hostname}.",
-    )
-    if output != str(MANIFEST_VERSION):
-        raise DeploymentError(
-            f"Remote code reads manifest version {output}, but this release "
-            f"writes version {MANIFEST_VERSION}. Deploy without --skip-code."
+    print("Syncing server scripts and client bootstrap installers...")
+    for tree in SUPPORT_TREE_PATHS:
+        source = project_root / tree
+        _require_directory(source, f"Support path missing from working tree: {source}")
+        remote_target_dir = os.fspath(Path(remote.root) / tree)
+        _run_remote_command(
+            remote.hostname,
+            f"mkdir -p {shlex.quote(remote_target_dir)}",
+            f"Failed to create {remote_target_dir} on {remote.hostname}.",
+            dry_run=options.dry_run,
+        )
+        _rsync_directory(
+            _Transfer(
+                source=source,
+                destination=_rsync_remote_target(remote.hostname, remote_target_dir),
+                options=("-a", "-z", "-s", "--delete", "--delay-updates"),
+                error_message=f"Failed to sync {tree} to {remote.hostname}.",
+                description=f"Sync {tree}",
+            ),
+            options,
         )
 
 
@@ -582,13 +495,11 @@ def _upload_metadata(
                     options=("-a", "-z", "-s"),
                     error_message=f"Failed to upload {label} to {remote.hostname}.",
                 ),
-                remote,
                 options,
             )
 
 
 def _version_file_contents(release_info: artifacts.ReleaseInfo) -> str:
-    """What replaces `git log` for forensics on a host that has no git."""
     fields = {
         "release_id": release_info.release_id or "",
         "release_dir": release_info.release_dir_name,
@@ -608,10 +519,6 @@ def _provision_if_bootstrapping(
     inventory: RuntimeInventory | None,
     options: DeployOptions,
 ) -> None:
-    """Bring a bare host up to the point where a release can land on it.
-
-    Imported lazily to avoid the provisioning module's dependency on this one.
-    """
     if not options.bootstrap:
         return
 
@@ -639,13 +546,33 @@ def _load_deploy_inventory(settings: Settings) -> RuntimeInventory | None:
     return load_runtime_inventory(_resolve_local_project_path(settings.config_path))
 
 
+def _merge_preserved_secrets(incoming_yaml: str, existing_yaml: str | None) -> str:
+    """Retain server-generated secrets from an existing remote runtime.yaml."""
+    if not existing_yaml:
+        return incoming_yaml
+    incoming = yaml.safe_load(incoming_yaml) or {}
+    current = yaml.safe_load(existing_yaml) or {}
+    if not isinstance(incoming, dict) or not isinstance(current, dict):
+        return incoming_yaml
+    for section, name in PRESERVED_SECRETS:
+        cur_sec = current.get(section)
+        if not isinstance(cur_sec, dict):
+            continue
+        existing = cur_sec.get(name)
+        if isinstance(existing, str) and existing.strip():
+            inc_sec = incoming.setdefault(section, {})
+            if isinstance(inc_sec, dict):
+                inc_sec[name] = existing
+    return yaml.dump(incoming, default_flow_style=False, sort_keys=False)
+
+
 def _sync_remote_config(
     remote: _Remote,
     settings: Settings,
     inventory: RuntimeInventory | None,
     options: DeployOptions,
 ) -> None:
-    """Publish the local derived config without rotating the server secret."""
+    """Publish the derived runtime.yaml atomically without requiring remote Python."""
     if inventory is None:
         return
 
@@ -655,11 +582,24 @@ def _sync_remote_config(
     staged_path = os.fspath(Path(remote.root) / ".sbm-runtime-config.deploy.tmp")
 
     print("Synchronizing server runtime configuration...")
+    existing_yaml: str | None = None
+    if not options.dry_run:
+        existing_yaml = (
+            _run_remote_stdout(
+                remote.hostname,
+                f"if sudo test -f {shlex.quote(target_path)}; then sudo cat {shlex.quote(target_path)}; fi",
+                f"Failed to read existing runtime configuration on {remote.hostname}.",
+            )
+            or None
+        )
+
+    merged_yaml = _merge_preserved_secrets(
+        _derive_remote_config(settings, inventory),
+        existing_yaml,
+    )
     with tempfile.TemporaryDirectory() as staging:
         local_path = Path(staging) / "runtime.yaml"
-        local_path.write_text(
-            _derive_remote_config(settings, inventory), encoding="utf-8"
-        )
+        local_path.write_text(merged_yaml, encoding="utf-8")
         local_path.chmod(0o600)
         _rsync_file(
             _Transfer(
@@ -670,16 +610,15 @@ def _sync_remote_config(
                     f"Failed to stage runtime configuration on {remote.hostname}."
                 ),
             ),
-            remote,
             options,
         )
 
+    target_dir = os.fspath(Path(target_path).parent)
     command = (
-        f"cd {shlex.quote(remote.root)} && sudo "
-        f"{shlex.quote(remote.pixi_python_path)} "
-        "-m sing_box_manager.remote_config "
-        f"{shlex.quote(staged_path)} {shlex.quote(target_path)} "
-        f"{shlex.quote(remote.root)}"
+        f"sudo mkdir -p {shlex.quote(target_dir)} && "
+        f"sudo install -o root -g {SERVICE_USER} -m 0640 "
+        f"{shlex.quote(staged_path)} {shlex.quote(target_path)} && "
+        f"rm -f {shlex.quote(staged_path)}"
     )
     _run_remote_command(
         remote.hostname,
@@ -693,8 +632,11 @@ def node_install_command(
     remote_root: str,
     server_dir: str,
     protocols: Sequence[str],
+    *,
+    runtime_config_path: str | None = None,
+    database_path: str | None = None,
 ) -> str:
-    """Install the sing-box binary, preserving an existing DB-synced config."""
+    """Install the sing-box binary and stage a DB-synced native-API config when sbm.db exists."""
     flags = "".join(f" -p {shlex.quote(protocol)}" for protocol in protocols)
     current_installer = shlex.quote(
         str(Path(remote_root) / "scripts/server-install.sh")
@@ -704,6 +646,31 @@ def node_install_command(
         "--preserve-config"
     )
     initial_cmd = f"cd {shlex.quote(server_dir)} && ./server-install.sh{flags}"
+
+    if runtime_config_path and database_path:
+        sb_candidate = shlex.quote(os.fspath(Path(server_dir) / "sing-box"))
+        sync_stage_cmd = (
+            "stage_dir=$($_sudo mktemp -d) || exit 1; "
+            "trap '$_sudo rm -rf \"$stage_dir\"' EXIT; "
+            'staged="$stage_dir/config.json"; '
+            f"$_sudo {shlex.quote(REMOTE_SBM_BINARY_PATH)} "
+            f"--config {shlex.quote(runtime_config_path)} "
+            f'sync --no-reload --sing-box {sb_candidate} --output "$staged" && '
+            f"$_sudo bash {current_installer} --package-dir {shlex.quote(server_dir)} "
+            '--config-file "$staged"'
+        )
+        return (
+            f"cd {shlex.quote(remote_root)} || exit 1; "
+            'if [ "$(id -u)" -eq 0 ]; then _sudo=""; else _sudo="sudo"; fi; '
+            f"if $_sudo test -f {shlex.quote(database_path)}; then "
+            f"{sync_stage_cmd}; "
+            "elif $_sudo test -f /usr/local/etc/sing-box/config.json; then "
+            f"$_sudo {preserve_cmd}; "
+            "else "
+            f"cd {shlex.quote(server_dir)} && $_sudo ./server-install.sh{flags}; "
+            "fi"
+        )
+
     return (
         f"cd {shlex.quote(remote_root)} || exit 1; "
         "if [ -f /usr/local/etc/sing-box/config.json ]; then "
@@ -721,63 +688,53 @@ def _apply_and_verify_remote(
     inventory: RuntimeInventory | None,
     options: DeployOptions,
 ) -> None:
-    """Pause watcher, install services, publish config, and verify before advancing."""
-    node_sync_paused = False
-    try:
-        if not options.skip_code:
-            from sing_box_manager.control_plane.deployment import pause_node_sync
-
-            node_sync_paused = not options.dry_run
-            pause_node_sync(remote.hostname, dry_run=options.dry_run)
-
-        _install_services(remote, protocols, options)
-        _sync_remote_config(remote, settings, inventory, options)
-        _install_managed_units(remote.hostname, remote.root, settings, options)
-        _verify_services(remote, settings, options)
-        _install_nginx_log_redaction(remote.hostname, options)
-        print("Publishing generated portal metadata...")
-        _publish_metadata(remote, options)
-    except BaseException as exc:
-        if node_sync_paused:
-            recovery_error = _resume_node_sync_best_effort(remote.hostname)
-            if recovery_error is not None and isinstance(exc, DeploymentError):
-                raise DeploymentError(f"{exc} (Warning: {recovery_error})") from exc
-        raise
-
-
-def _resume_node_sync_best_effort(hostname: str) -> DeploymentError | None:
-    """Re-enable the node-sync watcher and reconcile DB state after a failed deploy."""
-    from sing_box_manager.control_plane.deployment import (
-        SYNC_PATH_NAME,
-        SYNC_SERVICE_NAME,
+    _sync_remote_config(remote, settings, inventory, options)
+    _install_services(remote, protocols, settings, options)
+    _install_managed_units(remote.hostname, remote.root, settings, options)
+    _restart_and_verify_sbm(remote, settings, options)
+    _update_nginx_upstream_port(
+        remote.hostname,
+        settings.control_plane.port,
+        options,
+        upstream_host=settings.control_plane.host,
     )
+    _install_nginx_log_redaction(remote.hostname, options)
 
-    try:
-        _run_remote_command(
-            hostname,
-            (
-                f"if sudo systemctl cat {SYNC_PATH_NAME} >/dev/null 2>&1; then "
-                f"sudo systemctl enable --now {SYNC_PATH_NAME}; fi && "
-                f"if sudo systemctl cat {SYNC_SERVICE_NAME} >/dev/null 2>&1; then "
-                f"sudo systemctl start {SYNC_SERVICE_NAME}; fi"
-            ),
-            f"Failed to re-enable and reconcile {SYNC_PATH_NAME} on {hostname}.",
-        )
-    except DeploymentError as exc:
-        return exc
-    return None
+    print("Updating active release symlink...")
+    release_dir_name = Path(remote.release_dir).name
+    current_link = shlex.quote(os.fspath(Path(remote.releases_root) / "current"))
+    _run_remote_command(
+        remote.hostname,
+        f"sudo ln -sfn {shlex.quote(release_dir_name)} {current_link}",
+        f"Failed to update active release symlink on {remote.hostname}.",
+        dry_run=options.dry_run,
+    )
+    print("Publishing generated portal metadata...")
+    _publish_metadata(remote, options)
 
 
 def _install_services(
     remote: _Remote,
     protocols: Sequence[str],
+    settings: Settings,
     options: DeployOptions,
 ) -> None:
     service_name = "sing-box.service"
+    runtime_config = os.fspath(Path(remote.root) / REMOTE_CONFIG_RELATIVE_PATH)
+    raw_db = settings.traffic_stats.database_path
+    resolved_db = os.fspath(
+        raw_db if raw_db.is_absolute() else Path(remote.root) / raw_db
+    )
     print("Installing single sing-box node service...")
     _run_remote_command(
         remote.hostname,
-        node_install_command(remote.root, remote.server_dir, protocols),
+        node_install_command(
+            remote.root,
+            remote.server_dir,
+            protocols,
+            runtime_config_path=runtime_config,
+            database_path=resolved_db,
+        ),
         f"Failed to install sing-box on {remote.hostname}.",
         dry_run=options.dry_run,
     )
@@ -803,35 +760,12 @@ def _publish_metadata(remote: _Remote, options: DeployOptions) -> None:
 
 
 def _lock_down_remote_tree(remote: _Remote, options: DeployOptions) -> None:
-    """Make root own the remote root, readable but not writable by the service.
-
-    Root runs code from this tree during a deploy (the runtime config publisher,
-    `server-install.sh`, a remote `gc`) and installs the sing-box binary from its
-    store, which the protocol services then run as root. If the service account
-    could write here, a compromise of the internet-facing portal would become
-    root at the next deploy.
-
-    Bytecode caches are deleted rather than re-owned. The code sync excludes
-    them, so one the service account wrote while it owned the tree would outlive
-    the sync and be imported by root.
-
-    The pre-existing `node-sync.trigger` file is the one file the portal must
-    overwrite in place, so its ownership is restored immediately after lockdown
-    (needed especially for `--skip-code` deploys that skip control-plane setup).
-    """
     root = shlex.quote(remote.root)
-    package = shlex.quote(os.fspath(Path(remote.root) / "sing_box_manager"))
-    trigger = shlex.quote(os.fspath(Path(remote.generated_dir) / "node-sync.trigger"))
     _run_remote_command(
         remote.hostname,
         (
-            f"sudo find {package} -name __pycache__ -type d -prune "
-            "-exec rm -rf {} + && "
             f"sudo chown -R root:{SERVICE_USER} {root} && "
-            f"sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root} && "
-            f"if [ -f {trigger} ] && [ ! -L {trigger} ]; then "
-            f"sudo chown {SERVICE_USER}:{SERVICE_USER} {trigger} && "
-            f"sudo chmod 0600 {trigger}; fi"
+            f"sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root}"
         ),
         f"Failed to lock down the deployed tree on {remote.hostname}.",
         dry_run=options.dry_run,
@@ -844,10 +778,6 @@ def _install_managed_units(
     settings: Settings,
     options: DeployOptions,
 ) -> None:
-    """Refresh the systemd units this project owns on the remote.
-
-    Imported lazily to avoid the provisioning module's dependency on this one.
-    """
     from sing_box_manager.provision import install_managed_units
 
     install_managed_units(
@@ -858,98 +788,49 @@ def _install_managed_units(
     )
 
 
-def _verify_services(
+def _restart_and_verify_sbm(
     remote: _Remote, settings: Settings, options: DeployOptions
 ) -> None:
-    if not options.skip_code:
-        from sing_box_manager.control_plane.deployment import (
-            deploy as deploy_control_plane,
-        )
+    from sing_box_manager.provision import (
+        SBM_SERVICE_NAME,
+        format_loopback_url_host,
+    )
 
-        deploy_control_plane(
-            remote.hostname, remote.root, settings, dry_run=options.dry_run
-        )
-    _verify_traffic_stats_collector(remote, settings, options)
+    url_host = format_loopback_url_host(settings.control_plane.host)
+    port = settings.control_plane.port
+    health_url = f"http://{url_host}:{port}/health/"
+    print("Restarting static Rust `sbm.service` and checking readiness...")
+    _run_remote_command(
+        remote.hostname,
+        (
+            f"sudo systemctl restart {shlex.quote(SBM_SERVICE_NAME)} && "
+            f"for _ in $(seq 1 20); do "
+            f"if curl -fsS -g {shlex.quote(health_url)} >/dev/null 2>&1; then exit 0; fi; "
+            f"sleep 0.5; done; exit 1"
+        ),
+        f"{SBM_SERVICE_NAME} failed readiness check on {health_url}.",
+        dry_run=options.dry_run,
+    )
+
+
+def _update_nginx_upstream_port(
+    hostname: str,
+    port: int,
+    options: DeployOptions,
+    *,
+    upstream_host: str = "127.0.0.1",
+) -> None:
+    from sing_box_manager.provision import update_nginx_upstream_port
+
+    update_nginx_upstream_port(
+        hostname, port, dry_run=options.dry_run, upstream_host=upstream_host
+    )
 
 
 def _install_nginx_log_redaction(hostname: str, options: DeployOptions) -> None:
-    """Keep subscription tokens out of nginx's access log, on every deploy.
-
-    Imported lazily to avoid the provisioning module's dependency on this one.
-    """
     from sing_box_manager.provision import install_nginx_log_redaction
 
     install_nginx_log_redaction(hostname, dry_run=options.dry_run)
-
-
-def _verify_traffic_stats_collector(
-    remote: _Remote, settings: Settings, options: DeployOptions
-) -> None:
-    """Run one collection under systemd and fail the deploy if it does not pass.
-
-    The collector is a timer-driven oneshot, so nothing else in a deploy ever
-    exercises it: the portal comes up healthy while the collection that feeds
-    it has been failing every five minutes since the sync. Starting the unit
-    here runs it the way the timer will -- same user, same sandboxing, same
-    state directory -- and `systemctl start` on a oneshot waits for the exit
-    code, so a broken collector surfaces now instead of in the journal.
-    """
-    if (
-        options.dry_run
-        or not settings.traffic_stats.enabled
-        or not _remote_unit_exists(remote.hostname, TRAFFIC_STATS_SERVICE_NAME)
-    ):
-        return
-
-    print("Verifying the traffic stats collector...")
-    _run_remote_command(
-        remote.hostname,
-        f"sudo systemctl start {shlex.quote(TRAFFIC_STATS_SERVICE_NAME)}",
-        (
-            f"{TRAFFIC_STATS_SERVICE_NAME} failed on {remote.hostname}. "
-            f"Run `journalctl -u {TRAFFIC_STATS_SERVICE_NAME} -n 50` there "
-            "for the collector's own error."
-        ),
-    )
-    _verify_traffic_stream_daemon(remote, settings, options)
-
-
-def _verify_traffic_stream_daemon(
-    remote: _Remote, settings: Settings, options: DeployOptions
-) -> None:
-    """Restart the stream daemon and confirm it stays up.
-
-    The oneshot above cannot cover this one: a long-running unit that crashes on
-    startup is restarted forever by systemd without ever failing a deploy, so
-    the domain breakdown would quietly stop filling while everything else looks
-    healthy. Restarting also picks up the new code, which a running daemon would
-    otherwise keep ignoring until the next reboot.
-    """
-    if (
-        options.dry_run
-        or not settings.traffic_stats.enabled
-        or not _remote_unit_exists(remote.hostname, TRAFFIC_STREAM_SERVICE_NAME)
-    ):
-        return
-
-    print("Verifying the connection stats stream...")
-    _run_remote_command(
-        remote.hostname,
-        f"sudo systemctl restart {shlex.quote(TRAFFIC_STREAM_SERVICE_NAME)}",
-        f"Failed to restart {TRAFFIC_STREAM_SERVICE_NAME} on {remote.hostname}.",
-    )
-    # Give it long enough to fail on a bad config rather than catching it in the
-    # window before its first connection attempt.
-    _run_remote_command(
-        remote.hostname,
-        f"sleep 5 && sudo systemctl is-active --quiet "
-        f"{shlex.quote(TRAFFIC_STREAM_SERVICE_NAME)}",
-        (
-            f"{TRAFFIC_STREAM_SERVICE_NAME} is not active on {remote.hostname}. "
-            f"Run `journalctl -u {TRAFFIC_STREAM_SERVICE_NAME} -n 50` there "
-            "for the daemon's own error."
-        ),
-    )
 
 
 def _publish_deployment_info(
@@ -957,15 +838,9 @@ def _publish_deployment_info(
     options: DeployOptions,
     release_info: artifacts.ReleaseInfo,
 ) -> None:
-    """Publish the timestamp only after every deployment health check passed."""
     if options.dry_run:
         return
     if release_info.release_id is None:
-        # `release_id` is provenance, and older release-info.json files predate
-        # it. Everything has already been synced, installed and restarted by the
-        # time this runs, so a missing id must not turn a healthy deploy into a
-        # failure -- the portal already hides the timestamp when it cannot match
-        # the marker to the served release.
         print(
             "Skipping deployment metadata: release metadata has no release_id. "
             "Rebuild with `sbm release` to record the last-deployed timestamp."
@@ -993,15 +868,12 @@ def _publish_deployment_info(
                     f"Failed to upload deployment metadata to {remote.hostname}."
                 ),
             ),
-            remote,
             options,
         )
     staged = shlex.quote(f"{remote.deployment_info}.tmp")
     _run_remote_command(
         remote.hostname,
         (
-            # This lands after the tree was locked down, so it gets the same
-            # ownership explicitly instead of the uploader's.
             f"sudo chown root:{SERVICE_USER} {staged} && "
             f"sudo chmod 0640 {staged} && "
             f"mv -f {staged} {shlex.quote(remote.deployment_info)}"
@@ -1057,7 +929,6 @@ def _normalize_remote_root(remote_root: str) -> str:
 
 
 def _normalize_protocols(protocols: Sequence[str] | None) -> tuple[str, ...]:
-    # Leave the installer default intact: a release may omit unused Naive.
     requested = protocols or ()
     normalized_protocols: list[str] = []
     for protocol in requested:
@@ -1073,79 +944,8 @@ def _normalize_protocols(protocols: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(normalized_protocols)
 
 
-def _parse_rsync_version(output: str) -> str:
-    match = RSYNC_VERSION_PATTERN.search(output)
-    if match is None:
-        raise DeploymentError(f"Failed to parse rsync version from output: {output!r}")
-    return match.group(1)
-
-
-def _local_rsync_version() -> str:
-    output = _run_command_stdout(
-        ["rsync", "--version"],
-        "Failed to read local rsync version.",
-    )
-    return _parse_rsync_version(output)
-
-
-def _remote_rsync_version(hostname: str, remote_rsync_path: str) -> str:
-    output = _run_remote_stdout(
-        hostname,
-        f"{shlex.quote(remote_rsync_path)} --version",
-        f"Failed to read remote rsync version from {hostname}.",
-    )
-    return _parse_rsync_version(output)
-
-
-def _ensure_rsync_versions_match(hostname: str, remote_rsync_path: str) -> None:
-    print("Verifying rsync versions match...")
-    local_version = _local_rsync_version()
-    remote_version = _remote_rsync_version(hostname, remote_rsync_path)
-    if local_version != remote_version:
-        raise DeploymentError(
-            f"Local rsync ({local_version}) does not match remote rsync "
-            f"({remote_version}) at {remote_rsync_path} on {hostname}. "
-            "Deploy with --bootstrap, or run `pixi install` on the remote, "
-            "to align versions."
-        )
-
-
-def _remote_unit_exists(hostname: str, unit_name: str) -> bool:
-    output = _run_remote_stdout(
-        hostname,
-        (
-            f"if systemctl cat {shlex.quote(unit_name)} >/dev/null 2>&1; "
-            "then printf 1; else printf 0; fi"
-        ),
-        f"Failed to inspect {unit_name} on {hostname}.",
-    )
-    return output == "1"
-
-
 def _rsync_remote_target(hostname: str, remote_path: str) -> str:
     return f"{hostname}:{remote_path}"
-
-
-def remote_python_command(remote_root: str, arguments: Sequence[str]) -> str:
-    """Run an `sbm` subcommand through the remote's own interpreter.
-
-    Addressed by absolute path rather than through `pixi run`: remote commands
-    go through a non-login shell where pixi may not be on PATH. `cd` first so
-    relative paths resolve against the project root.
-    """
-    interpreter = os.fspath(Path(remote_root) / REMOTE_PIXI_PYTHON_RELATIVE_PATH)
-    invocation = " ".join(
-        shlex.quote(part)
-        for part in (
-            interpreter,
-            "-m",
-            "sing_box_manager",
-            "--config",
-            REMOTE_CONFIG_RELATIVE_PATH,
-            *arguments,
-        )
-    )
-    return f"cd {shlex.quote(remote_root)} && {invocation}"
 
 
 def run_remote_command(hostname: str, remote_command: str, error_message: str) -> None:
@@ -1171,13 +971,6 @@ def _run_remote_stdout(hostname: str, remote_command: str, error_message: str) -
 
 
 def _run_command(command: list[str], error_message: str) -> None:
-    """Run a command, retrying handshakes that died before the remote ran.
-
-    stderr is captured only so `ssh.with_connection_retry` can classify it, and
-    replayed either way -- an ssh warning the user would have seen live before
-    must not vanish into the classifier.
-    """
-
     def attempt() -> None:
         completed = subprocess.run(
             command, check=True, stderr=subprocess.PIPE, text=True
@@ -1193,30 +986,22 @@ def _run_command(command: list[str], error_message: str) -> None:
         raise DeploymentError(error_message) from exc
 
 
-def _rsync_command(
-    transfer: _Transfer, remote: _Remote, options: DeployOptions
-) -> list[str]:
+def _rsync_command(transfer: _Transfer, options: DeployOptions) -> list[str]:
     command: list[str] = [
         "rsync",
         *transfer.options,
         "-e",
-        ssh.rsync_transport(remote.hostname),
+        ssh.rsync_transport(transfer.destination.split(":", 1)[0]),
     ]
-    if remote.rsync_path:
-        command.extend(["--rsync-path", remote.rsync_path])
     if options.dry_run:
-        # `--dry-run` alongside `--delete` is how you confirm no delete rule
-        # reaches server-local state; `--stats` turns that into a byte estimate.
         command.extend(["--dry-run", "--stats"])
     elif options.show_progress:
         command.append("--info=progress2")
     return command
 
 
-def _rsync_directory(
-    transfer: _Transfer, remote: _Remote, options: DeployOptions
-) -> None:
-    command = _rsync_command(transfer, remote, options)
+def _rsync_directory(transfer: _Transfer, options: DeployOptions) -> None:
+    command = _rsync_command(transfer, options)
     command.extend([f"{transfer.source}/", f"{transfer.destination}/"])
 
     if options.dry_run:
@@ -1233,8 +1018,8 @@ def _rsync_directory(
     _run_command(command, transfer.error_message)
 
 
-def _rsync_file(transfer: _Transfer, remote: _Remote, options: DeployOptions) -> None:
-    command = _rsync_command(transfer, remote, options)
+def _rsync_file(transfer: _Transfer, options: DeployOptions) -> None:
+    command = _rsync_command(transfer, options)
     command.extend([str(transfer.source), transfer.destination])
     if options.dry_run:
         print(f"  [dry-run] {shlex.join(command)}")
@@ -1242,7 +1027,6 @@ def _rsync_file(transfer: _Transfer, remote: _Remote, options: DeployOptions) ->
 
 
 def should_show_deploy_progress(stdout: TextIO | None = None) -> bool:
-    """Return whether deploy should render interactive progress."""
     output_stream = stdout or sys.stdout
     return output_stream.isatty()
 
@@ -1263,13 +1047,6 @@ def _run_rsync_directory_with_progress(
 
 
 def _stream_rsync_progress(command: list[str], description: str) -> None:
-    """One rsync run, rendering `--info=progress2` as a bar.
-
-    stderr goes to a temporary file rather than a second pipe: the loop below
-    drains stdout a byte at a time until EOF, and a pipe filling up unread in
-    the meantime would deadlock the transfer. It is collected rather than
-    inherited so a failed run can be classified as a lost handshake or not.
-    """
     with tempfile.TemporaryFile(
         mode="w+", encoding="utf-8", errors="replace"
     ) as errors:
@@ -1280,7 +1057,6 @@ def _stream_rsync_progress(command: list[str], description: str) -> None:
             text=True,
             bufsize=1,
         )
-
         stdout = process.stdout
         if stdout is None:
             raise subprocess.CalledProcessError(1, command, stderr="")
@@ -1327,7 +1103,6 @@ def _parse_rsync_progress_percent(text: str) -> int | None:
     match = RSYNC_PROGRESS_PATTERN.search(text)
     if match is None:
         return None
-
     return min(int(match.group(1)), 100)
 
 

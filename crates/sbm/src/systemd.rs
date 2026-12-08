@@ -2,7 +2,7 @@
 //! - `sbm.service`: unprivileged `sing-box-manager`, 100% read-only HTTP + SQLite WAL writer.
 //! - `sbm-sync.path` & `sbm-sync.service`: root-only trigger unit running `sbm sync`.
 
-use crate::config::{DEFAULT_STATE_DIR, SERVICE_USER};
+use crate::config::{DEFAULT_CONFIG_PATHS, DEFAULT_STATE_DIR, SERVICE_USER};
 
 /// Rendered hardened systemd unit files for a single VPS deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +26,7 @@ impl Default for UnitRenderParams {
     fn default() -> Self {
         Self {
             binary_path: "/usr/local/bin/sbm".to_string(),
-            config_path: "/etc/sing-box-manager/runtime.yaml".to_string(),
+            config_path: DEFAULT_CONFIG_PATHS[0].to_string(),
             state_dir: DEFAULT_STATE_DIR.to_string(),
             trigger_path: format!("{DEFAULT_STATE_DIR}/node-sync.trigger"),
             service_user: SERVICE_USER.to_string(),
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn units_preserve_strict_privilege_separation() {
         let units = render_systemd_units(&UnitRenderParams::default());
-        assert!(units.sbm_service.contains("User=sing-box-manager"));
+        assert!(units.sbm_service.contains("User=sbm"));
         assert!(units.sbm_service.contains("NoNewPrivileges=true"));
         assert!(units.sbm_service.contains("ProtectSystem=strict"));
         assert!(
@@ -135,7 +135,7 @@ mod tests {
         );
         assert!(units.sync_service.contains("User=root"));
         assert!(units.sync_service.contains(
-            "ExecStart=/usr/local/bin/sbm --config /etc/sing-box-manager/runtime.yaml sync"
+            "ExecStart=/usr/local/bin/sbm --config /opt/sing-box-manager/config/inventory/runtime.yaml sync"
         ));
     }
 }

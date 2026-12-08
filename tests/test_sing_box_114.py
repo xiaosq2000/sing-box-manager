@@ -715,14 +715,7 @@ def test_single_server_config_accepts_v114(
     stats_enabled: bool,
     naive_roster: str,
 ) -> None:
-    server_binary = os.environ.get("SBM_TEST_SING_BOX_SERVER")
-    if stats_enabled and not server_binary:
-        if os.environ.get("SBM_REQUIRE_SING_BOX"):
-            pytest.fail("CI must build the pinned stats server binary")
-        pytest.skip(
-            "Run `pixi run fetch-sing-box-server` and set SBM_TEST_SING_BOX_SERVER"
-        )
-    selected_binary = server_binary if stats_enabled else str(binary)
+    selected_binary = str(binary)
     inventory = RuntimeInventory(
         deployment=deployment,
         hysteria2=Hysteria2Inventory(obfs_password="fixture-obfs"),
@@ -760,8 +753,4 @@ def test_single_server_config_accepts_v114(
     assert [inbound["type"] for inbound in config["inbounds"]] == expected_protocols
     if stats_enabled:
         assert len(config["services"]) == 1
-        assert config["experimental"]["v2ray_api"]["stats"]["users"] == (
-            ["trojan:alice", "hysteria2:alice", "alice"]
-            if naive_roster == "enabled"
-            else ["trojan:alice"]
-        )
+        assert "experimental" not in config

@@ -63,6 +63,7 @@ fn main() {
                 daily_series: sample_series(30, 120),
                 show_user_domains: false,
                 top_domains: Vec::new(),
+                is_legacy_sbc_v1: false,
             },
         ),
         (
@@ -113,6 +114,7 @@ fn main() {
                         connections: 615,
                     },
                 ],
+                is_legacy_sbc_v1: false,
             },
         ),
         (
@@ -144,6 +146,7 @@ fn main() {
                 daily_series: Vec::new(),
                 show_user_domains: false,
                 top_domains: Vec::new(),
+                is_legacy_sbc_v1: false,
             },
         ),
         (
@@ -164,6 +167,7 @@ fn main() {
                 daily_series: Vec::new(),
                 show_user_domains: false,
                 top_domains: Vec::new(),
+                is_legacy_sbc_v1: false,
             },
         ),
     ];
