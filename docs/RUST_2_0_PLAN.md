@@ -564,11 +564,11 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M1.2 — `sbm` Single-Binary Server, Unified SQLite WAL, Native Collector & Operator CLI
 
-- [ ] Implement unified SQLite WAL store (`sbm.db`) and lossless `sbm migrate-legacy` importer from existing PostgreSQL (`accounts`/`credentials`) and `traffic-stats.sqlite3` with exact row/byte reconciliation tests.
-- [ ] Implement `sbm serve` (`axum` on `127.0.0.1:<port>` behind Nginx):
+- [x] Implement unified SQLite WAL store (`sbm.db`) and lossless `sbm migrate-legacy` importer from existing PostgreSQL (`accounts`/`credentials`) and `traffic-stats.sqlite3` with exact row/byte reconciliation tests.
+- [x] Implement `sbm serve` (`axum` on `127.0.0.1:<port>` behind Nginx):
   - Strictly `GET`-only public routes: `/health/`, `/install.sh`, `/install.ps1`, `/sub/<token>` (`sbc-v2`, `mobile`, and temporary Phase 1 `?format=sbc` v1 adapter), `/sub/<token>/usage`, `/sub/<token>/` (in-process `sbm_web::render`), `/sub/<token>/files/<path>`.
   - In-process `daemon.StartedService/SubscribeConnections` gRPC collector (using committed `prost` stubs) with `connection_checkpoints` replay deduplication and optional `record_domains` toggle.
-- [ ] Implement pure-CLI operator subcommands (`sbm account ...`, `sbm traffic ...`, `sbm live`, `sbm sync`) with `sudo -u sing-box-manager` SSH invocation discipline and hardened systemd units (`sbm.service` + root `sbm-sync.path` / `sbm-sync.service`).
+- [x] Implement pure-CLI operator subcommands (`sbm account ...`, `sbm traffic ...`, `sbm live`, `sbm sync`) with `sudo -u sing-box-manager` SSH invocation discipline and hardened systemd units (`sbm.service` + root `sbm-sync.path` / `sbm-sync.service`).
 - **Verification**: Native Rust integration tests running official upstream `sing-box` server binary + `sbm serve` + both v2 and temporary v1 client probes + `sbm migrate-legacy` fixture parity tests.
 
 #### M1.3 — Phase 1 VPS Runtime Cutover

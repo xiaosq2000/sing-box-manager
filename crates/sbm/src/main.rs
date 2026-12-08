@@ -1,64 +1,914 @@
-//! `sbm 2.0` single-binary server & operator CLI entrypoint (M0 skeleton).
+//! `sbm 2.0` single-binary VPS server and pure-CLI operator entrypoint.
 
 use std::env;
-use std::process::ExitCode;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use chrono::Utc;
+use clap::{Args, Parser, Subcommand};
+use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
+use sbm::config::{SERVICE_USER, ServerSettings};
+use sbm::migrate::migrate_legacy;
+use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
+use sbm::server::{AppState, build_router};
+use sbm::store::Store;
+use sbm::sync::{SyncOptions, request_node_sync, sync_node};
+use sbm::systemd::{UnitRenderParams, render_systemd_units};
+use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
+use sbm_crypto::subscription_token;
+use sbm_model::{Protocol, SUPPORTED_PROTOCOLS};
+use sbm_ui::{ThemeChoice, Ui, format_bytes, safe_text};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 fn build_version() -> &'static str {
     option_env!("SBM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-fn sqlite_probe() -> Result<String, String> {
-    let conn = Connection::open_in_memory().map_err(|err| format!("open sqlite: {err}"))?;
-    let version: String = conn
-        .query_row("SELECT sqlite_version()", [], |row| row.get(0))
-        .map_err(|err| format!("query sqlite_version: {err}"))?;
-    Ok(version)
+#[derive(Parser)]
+#[command(
+    name = "sbm",
+    about = "sing-box-manager 2.0 single-binary VPS server and operator CLI",
+    disable_version_flag = true
+)]
+struct Cli {
+    /// Path to runtime YAML configuration (falls back to SBM_CONFIG).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Print version and exit.
+    #[arg(short = 'V', long = "version")]
+    version_flag: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
 }
 
-fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("version" | "--version" | "-V") | None => {
-            println!("sbm {}", sbm_ui::safe_text(build_version()));
-            ExitCode::SUCCESS
+#[derive(Subcommand)]
+enum Commands {
+    /// Print binary version.
+    Version,
+
+    /// Internal M0 SQLite + crypto smoke probe.
+    #[command(name = "_m0-probe", hide = true)]
+    M0Probe,
+
+    /// Run the strictly GET-only HTTP portal and in-process gRPC traffic collector.
+    Serve {
+        /// Override bind host (default from config control_plane.host).
+        #[arg(long)]
+        host: Option<String>,
+        /// Override bind port (default from config control_plane.port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Disable background SubscribeConnections collector task.
+        #[arg(long)]
+        no_collector: bool,
+    },
+
+    /// Manage proxy accounts and credentials in sbm.db.
+    Account {
+        /// Execute remotely over SSH as `sudo -u sing-box-manager /usr/local/bin/sbm`.
+        #[arg(long)]
+        remote: Option<String>,
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+
+    /// Query billing-cycle traffic statistics and top domains.
+    Traffic {
+        /// Execute remotely over SSH as `sudo -u sing-box-manager /usr/local/bin/sbm`.
+        #[arg(long)]
+        remote: Option<String>,
+        #[command(subcommand)]
+        action: TrafficAction,
+    },
+
+    /// Stream live connections directly from sing-box's local gRPC API service.
+    Live {
+        /// Filter by bare username.
+        #[arg(long)]
+        user: Option<String>,
+        /// Print the first snapshot frame and exit.
+        #[arg(long)]
+        once: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Execute remotely over SSH.
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Render, validate (`sing-box check`), atomically install, and reload server config.
+    Sync {
+        /// Print synthesized server JSON to stdout without writing or reloading.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override output path (default from config server_config_path).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Override sing-box binary used for `sing-box check`.
+        #[arg(long)]
+        sing_box: Option<PathBuf>,
+        /// Skip `systemctl reload-or-restart` after atomic swap.
+        #[arg(long)]
+        no_reload: bool,
+    },
+
+    /// Losslessly import legacy PostgreSQL JSON export and/or traffic-stats.sqlite3 into sbm.db.
+    MigrateLegacy(MigrateArgs),
+
+    /// Render hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+    Units {
+        #[arg(long, default_value = "/usr/local/bin/sbm")]
+        binary: String,
+        #[arg(long, default_value = "/etc/sing-box-manager/runtime.yaml")]
+        runtime_config: String,
+        #[arg(long, default_value = "/var/lib/sing-box-manager")]
+        state_dir: String,
+        /// Write rendered unit files into this directory instead of printing to stdout.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountAction {
+    /// List all accounts.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new account with random credentials.
+    Add {
+        username: String,
+        /// Comma-separated protocols or "all" (default: all).
+        #[arg(long, default_value = "all")]
+        protocols: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable an existing account and trigger node sync.
+    Enable { username: String },
+    /// Disable an existing account and trigger node sync.
+    Disable { username: String },
+    /// Permanently delete an account and trigger node sync.
+    Delete { username: String },
+    /// Rotate per-protocol credentials for an account and trigger node sync.
+    Rotate {
+        username: String,
+        /// Rotate only one protocol (trojan, hysteria2, naive, snell).
+        #[arg(long)]
+        protocol: Option<String>,
+    },
+    /// Print the current subscription and portal URLs for an account.
+    Link {
+        username: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate subscription_counter to invalidate leaked links.
+    ResetLink {
+        username: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrafficAction {
+    /// Show billing-cycle totals ranked by user.
+    Summary {
+        #[arg(long)]
+        cycle: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed cycle usage and 30-day trend for one user.
+    User {
+        username: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show top domains across all users (requires record_domains = true).
+    Domains {
+        #[arg(long)]
+        cycle: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct MigrateArgs {
+    /// Target unified SQLite WAL database path (overrides config database_path).
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Path to exported legacy accounts/credentials JSON array.
+    #[arg(long)]
+    accounts_json: Option<PathBuf>,
+    /// Path to existing legacy `traffic-stats.sqlite3`.
+    #[arg(long)]
+    legacy_traffic_db: Option<PathBuf>,
+    /// Verify counts and byte sums without mutating the target DB.
+    #[arg(long)]
+    dry_run: bool,
+    /// Emit machine-readable JSON report.
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_protocol_list(spec: &str) -> Result<Vec<Protocol>, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(SUPPORTED_PROTOCOLS.to_vec());
+    }
+    let mut out = Vec::new();
+    for item in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let proto: Protocol = item.parse()?;
+        if !out.contains(&proto) {
+            out.push(proto);
         }
-        Some("_m0-probe") => match sqlite_probe() {
-            Ok(sqlite_ver) => {
-                let digest = sbm_crypto::sha256_hex(sqlite_ver.as_bytes());
+    }
+    if out.is_empty() {
+        return Err("at least one protocol must be specified".to_string());
+    }
+    Ok(out)
+}
+
+/// Forward a remote CLI command over SSH as unprivileged `SERVICE_USER` so SQLite
+/// `-wal`/`-shm` sidecars never become root-owned.
+fn forward_over_ssh(remote_host: &str, forwarded_args: &[String]) -> Result<(), String> {
+    let mut remote_cmd = vec![
+        "sudo".to_string(),
+        "-u".to_string(),
+        SERVICE_USER.to_string(),
+        "/usr/local/bin/sbm".to_string(),
+    ];
+    remote_cmd.extend(forwarded_args.iter().cloned());
+    let quoted = remote_cmd
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let status = Command::new("ssh")
+        .args([remote_host, &quoted])
+        .status()
+        .map_err(|err| format!("spawn ssh to {remote_host}: {err}"))?;
+    if !status.success() {
+        return Err(format!("remote sbm exited with status {status}"));
+    }
+    Ok(())
+}
+
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+fn forward_args_without_remote() -> Vec<String> {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut idx = 0;
+    while idx < raw.len() {
+        if raw[idx] == "--remote" {
+            idx += 2;
+            continue;
+        }
+        if raw[idx].starts_with("--remote=") {
+            idx += 1;
+            continue;
+        }
+        out.push(raw[idx].clone());
+        idx += 1;
+    }
+    out
+}
+
+fn run_m0_probe() -> Result<(), String> {
+    let store = Store::open_in_memory()?;
+    store.ping()?;
+    let conn =
+        rusqlite::Connection::open_in_memory().map_err(|err| format!("open sqlite: {err}"))?;
+    let sqlite_ver: String = conn
+        .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+        .map_err(|err| format!("query sqlite_version: {err}"))?;
+    let digest = sbm_crypto::sha256_hex(sqlite_ver.as_bytes());
+    println!(
+        "m0-ok version={} envelope={} sqlite={} digest={}",
+        build_version(),
+        sbm_web::ENVELOPE_VERSION,
+        sqlite_ver,
+        &digest[..12],
+    );
+    Ok(())
+}
+
+fn run_serve(
+    settings: ServerSettings,
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    no_collector: bool,
+) -> Result<(), String> {
+    let bind_host = host_override.unwrap_or_else(|| settings.control_plane.host.clone());
+    let bind_port = port_override.unwrap_or(settings.control_plane.port);
+    let addr: SocketAddr = format!("{bind_host}:{bind_port}")
+        .parse()
+        .map_err(|err| format!("invalid bind address {bind_host}:{bind_port}: {err}"))?;
+
+    let store = Arc::new(Mutex::new(Store::open(&settings.database_path)?));
+    let settings = Arc::new(settings);
+    let app = build_router(AppState {
+        settings: Arc::clone(&settings),
+        store: Arc::clone(&store),
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("build tokio runtime: {err}"))?;
+
+    rt.block_on(async move {
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|err| format!("bind {addr}: {err}"))?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let collector_handle = if !no_collector && settings.traffic_stats.enabled {
+            let cfg = CollectorConfig {
+                listen_addr: settings.traffic_stats.connection_api_listen.clone(),
+                secret: settings
+                    .traffic_stats
+                    .connection_api_secret
+                    .expose_secret()
+                    .clone(),
+                timezone: settings.traffic_stats.timezone.clone(),
+                billing_day: settings.traffic_stats.billing_day,
+                record_domains: settings.traffic_stats.record_domains,
+            };
+            Some(tokio::spawn(run_collector_loop(
+                cfg,
+                Arc::clone(&store),
+                shutdown_rx,
+            )))
+        } else {
+            None
+        };
+
+        eprintln!(
+            "sbm {} serving read-only HTTP on http://{addr}",
+            build_version()
+        );
+        let serve_result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            })
+            .await;
+
+        if let Some(handle) = collector_handle {
+            let _ = handle.await;
+        }
+        serve_result.map_err(|err| format!("axum serve error: {err}"))
+    })
+}
+
+fn run_account_command(
+    settings: &ServerSettings,
+    action: AccountAction,
+    ui: &Ui,
+) -> Result<(), String> {
+    let mut store = Store::open(&settings.database_path)?;
+    match action {
+        AccountAction::List { json } => {
+            let accounts = store.list_accounts()?;
+            if json {
                 println!(
-                    "m0-ok version={} envelope={} sqlite={} digest={}",
-                    build_version(),
-                    sbm_web::ENVELOPE_VERSION,
-                    sqlite_ver,
-                    &digest[..12],
+                    "{}",
+                    serde_json::to_string_pretty(&accounts).map_err(|e| e.to_string())?
                 );
-                ExitCode::SUCCESS
+            } else {
+                let rows: Vec<Vec<String>> = accounts
+                    .iter()
+                    .map(|a| {
+                        let protos = a
+                            .protocols
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        vec![
+                            a.username.clone(),
+                            if a.enabled { "enabled" } else { "disabled" }.to_string(),
+                            if protos.is_empty() {
+                                "-".to_string()
+                            } else {
+                                protos
+                            },
+                            a.subscription_counter.to_string(),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    ui.table(&["Username", "State", "Protocols", "Counter"], &rows)
+                );
             }
-            Err(err) => {
-                eprintln!("m0-error: {err}");
-                ExitCode::FAILURE
+            Ok(())
+        }
+        AccountAction::Add {
+            username,
+            protocols,
+            json,
+        } => {
+            let protos = parse_protocol_list(&protocols)?;
+            let record = store.create_account(&username, &protos)?;
+            let _ = request_node_sync(&settings.sync_trigger_path);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "created account {} ({} protocols) and requested node sync",
+                        record.username,
+                        record.protocols.len()
+                    ))
+                );
             }
-        },
-        Some(other) => {
-            eprintln!(
-                "sbm {} (M0 skeleton): unknown command {:?}",
-                build_version(),
-                sbm_ui::safe_text(other)
+            Ok(())
+        }
+        AccountAction::Enable { username } => {
+            if !store.set_account_enabled(&username, true)? {
+                return Err(format!("account not found: {username}"));
+            }
+            let _ = request_node_sync(&settings.sync_trigger_path);
+            println!(
+                "{}",
+                ui.ok(&format!("enabled {username} and requested node sync"))
             );
-            ExitCode::from(2)
+            Ok(())
+        }
+        AccountAction::Disable { username } => {
+            if !store.set_account_enabled(&username, false)? {
+                return Err(format!("account not found: {username}"));
+            }
+            let _ = request_node_sync(&settings.sync_trigger_path);
+            println!(
+                "{}",
+                ui.ok(&format!("disabled {username} and requested node sync"))
+            );
+            Ok(())
+        }
+        AccountAction::Delete { username } => {
+            if !store.delete_account(&username)? {
+                return Err(format!("account not found: {username}"));
+            }
+            let _ = request_node_sync(&settings.sync_trigger_path);
+            println!(
+                "{}",
+                ui.ok(&format!("deleted {username} and requested node sync"))
+            );
+            Ok(())
+        }
+        AccountAction::Rotate { username, protocol } => {
+            let parsed = match protocol {
+                Some(p) => Some(p.parse::<Protocol>()?),
+                None => None,
+            };
+            let rotated = store.rotate_credentials(&username, parsed)?;
+            let _ = request_node_sync(&settings.sync_trigger_path);
+            let names = rotated
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "{}",
+                ui.ok(&format!(
+                    "rotated {username} ({names}) and requested node sync"
+                ))
+            );
+            Ok(())
+        }
+        AccountAction::Link { username, json } => {
+            let secret = settings
+                .subscription_secret()
+                .ok_or_else(|| "web.subscription_secret is not configured".to_string())?;
+            let acc = store
+                .get_account(&username)?
+                .ok_or_else(|| format!("account not found: {username}"))?;
+            let token = subscription_token(&secret, &acc.username, acc.subscription_counter);
+            let sub_url = format!("https://{}/sub/{token}", settings.deployment.host);
+            let portal_url = format!("{sub_url}/");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "username": acc.username,
+                        "subscription_url": sub_url,
+                        "portal_url": portal_url,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", ui.kv("Portal", &portal_url, 12));
+                println!("{}", ui.kv("Subscription", &sub_url, 12));
+            }
+            Ok(())
+        }
+        AccountAction::ResetLink { username, json } => {
+            let secret = settings
+                .subscription_secret()
+                .ok_or_else(|| "web.subscription_secret is not configured".to_string())?;
+            let counter = store.reset_subscription_link(&username)?;
+            let token = subscription_token(&secret, &username, counter);
+            let sub_url = format!("https://{}/sub/{token}", settings.deployment.host);
+            let portal_url = format!("{sub_url}/");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "username": username,
+                        "subscription_counter": counter,
+                        "subscription_url": sub_url,
+                        "portal_url": portal_url,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!("rotated subscription link for {username}"))
+                );
+                println!("{}", ui.kv("Portal", &portal_url, 12));
+                println!("{}", ui.kv("Subscription", &sub_url, 12));
+            }
+            Ok(())
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn run_traffic_command(
+    settings: &ServerSettings,
+    action: TrafficAction,
+    ui: &Ui,
+) -> Result<(), String> {
+    let store = Store::open(&settings.database_path)?;
+    let now = Utc::now();
+    let today = local_date(now, &settings.traffic_stats.timezone)?;
 
-    #[test]
-    fn bundled_sqlite_opens_in_memory() {
-        let ver = sqlite_probe().expect("sqlite probe");
-        assert!(ver.starts_with("3."));
+    match action {
+        TrafficAction::Summary { cycle, json } => {
+            let bounds = match cycle {
+                Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
+                None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
+            };
+            let list = store.operator_traffic_summary(bounds.start, bounds.end)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "cycle_month": bounds.cycle_month,
+                        "start": bounds.start.to_string(),
+                        "end": bounds.end.to_string(),
+                        "users": list,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.header(&format!(
+                        "Traffic Summary ({} .. {})",
+                        bounds.start, bounds.end
+                    ))
+                );
+                let rows: Vec<Vec<String>> = list
+                    .iter()
+                    .map(|u| {
+                        vec![
+                            u.username.clone(),
+                            format_bytes(u.upload_bytes),
+                            format_bytes(u.download_bytes),
+                            format_bytes(u.total_bytes),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    ui.table(&["User", "Upload", "Download", "Total"], &rows)
+                );
+            }
+            Ok(())
+        }
+        TrafficAction::User { username, json } => {
+            let usage = store.user_usage_v2(&username, settings, now)?;
+            let series = store.user_daily_series(&username, today, 30)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "usage": usage,
+                        "daily_series": series,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", ui.header(&format!("Traffic · {username}")));
+                println!(
+                    "{}",
+                    ui.kv(
+                        "Cycle",
+                        &format!(
+                            "{} ~ {} ({})",
+                            usage.cycle_start, usage.cycle_end, usage.timezone
+                        ),
+                        10
+                    )
+                );
+                println!("{}", ui.kv("Upload", &format_bytes(usage.upload_bytes), 10));
+                println!(
+                    "{}",
+                    ui.kv("Download", &format_bytes(usage.download_bytes), 10)
+                );
+                println!(
+                    "{}",
+                    ui.kv("Billed", &format_bytes(usage.billed_bytes()), 10)
+                );
+            }
+            Ok(())
+        }
+        TrafficAction::Domains { cycle, limit, json } => {
+            let bounds = match cycle {
+                Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
+                None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
+            };
+            let rows = store.operator_top_domains(bounds.start, bounds.end, limit)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+            } else {
+                let table_rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.domain.clone(),
+                            format_bytes(r.upload_bytes),
+                            format_bytes(r.download_bytes),
+                            format_bytes(r.total_bytes()),
+                            r.connections.to_string(),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    ui.table(
+                        &["Domain", "Upload", "Download", "Total", "Conns"],
+                        &table_rows
+                    )
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_live_command(
+    settings: &ServerSettings,
+    user_filter: Option<String>,
+    once: bool,
+    json: bool,
+    ui: &Ui,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("build tokio runtime: {err}"))?;
+
+    rt.block_on(async move {
+        let mut stream = ConnectionStream::connect(
+            &settings.traffic_stats.connection_api_listen,
+            settings.traffic_stats.connection_api_secret.expose_secret(),
+            DEFAULT_STREAM_INTERVAL_NS,
+        )
+        .await?;
+
+        let mut agg = sbm::collector::ConnectionAggregator::new(
+            settings.traffic_stats.timezone.clone(),
+            settings.traffic_stats.billing_day,
+            false,
+            std::collections::HashMap::new(),
+        );
+
+        while let Some(frame) = stream.next_frame().await? {
+            agg.apply_frame(&frame, Utc::now());
+            let mut conns = agg.live_connections();
+            if let Some(ref filter) = user_filter {
+                conns.retain(|c| c.username == *filter);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&conns).map_err(|e| e.to_string())?
+                );
+            } else {
+                let rows: Vec<Vec<String>> = conns
+                    .iter()
+                    .map(|c| {
+                        vec![
+                            c.username.clone(),
+                            c.protocol.clone(),
+                            if c.domain.is_empty() {
+                                c.destination.clone()
+                            } else {
+                                c.domain.clone()
+                            },
+                            format_bytes(c.upload_bytes),
+                            format_bytes(c.download_bytes),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    ui.table(&["User", "Proto", "Target", "Up", "Down"], &rows)
+                );
+            }
+            if once {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    let ui = Ui::detect(ThemeChoice::Auto);
+
+    if cli.version_flag || cli.command.is_none() {
+        println!("sbm {}", safe_text(build_version()));
+        return Ok(());
+    }
+
+    match cli.command.unwrap() {
+        Commands::Version => {
+            println!("sbm {}", safe_text(build_version()));
+            Ok(())
+        }
+        Commands::M0Probe => run_m0_probe(),
+        Commands::Serve {
+            host,
+            port,
+            no_collector,
+        } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            run_serve(settings, host, port, no_collector)
+        }
+        Commands::Account { remote, action } => {
+            if let Some(host) = remote {
+                return forward_over_ssh(&host, &forward_args_without_remote());
+            }
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            run_account_command(&settings, action, &ui)
+        }
+        Commands::Traffic { remote, action } => {
+            if let Some(host) = remote {
+                return forward_over_ssh(&host, &forward_args_without_remote());
+            }
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            run_traffic_command(&settings, action, &ui)
+        }
+        Commands::Live {
+            user,
+            once,
+            json,
+            remote,
+        } => {
+            if let Some(host) = remote {
+                return forward_over_ssh(&host, &forward_args_without_remote());
+            }
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            run_live_command(&settings, user, once, json, &ui)
+        }
+        Commands::Sync {
+            dry_run,
+            output,
+            sing_box,
+            no_reload,
+        } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let store = Store::open(&settings.database_path)?;
+            let out_path = output.unwrap_or_else(|| settings.server_config_path.clone());
+            let sb_bin = sing_box.unwrap_or_else(|| settings.sing_box_binary.clone());
+            let rendered = sync_node(
+                &settings,
+                &store,
+                &SyncOptions {
+                    output_path: &out_path,
+                    sing_box_binary: &sb_bin,
+                    systemd_service: &settings.sing_box_service,
+                    dry_run,
+                    reload_service: !no_reload,
+                },
+            )?;
+            if dry_run {
+                println!("{rendered}");
+            } else {
+                println!("{}", ui.ok(&format!("synchronized {}", out_path.display())));
+            }
+            Ok(())
+        }
+        Commands::MigrateLegacy(args) => {
+            let db_path = match args.db {
+                Some(p) => p,
+                None => ServerSettings::load(cli.config.as_deref())?.database_path,
+            };
+            let mut store = Store::open(&db_path)?;
+            let report = migrate_legacy(
+                &mut store,
+                args.accounts_json.as_deref(),
+                args.legacy_traffic_db.as_deref(),
+                args.dry_run,
+            )?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "migrated {} accounts, {} credentials, {} daily rows ({} up / {} down), {} monthly rows, {} domain rows{}",
+                        report.accounts_imported,
+                        report.credentials_imported,
+                        report.daily_rows_imported,
+                        format_bytes(report.daily_upload_bytes),
+                        format_bytes(report.daily_download_bytes),
+                        report.monthly_rows_imported,
+                        report.domain_rows_imported,
+                        if report.dry_run { " [dry-run]" } else { "" },
+                    ))
+                );
+            }
+            Ok(())
+        }
+        Commands::Units {
+            binary,
+            runtime_config,
+            state_dir,
+            out_dir,
+        } => {
+            let trigger_path = format!("{}/node-sync.trigger", state_dir.trim_end_matches('/'));
+            let units = render_systemd_units(&UnitRenderParams {
+                binary_path: binary,
+                config_path: runtime_config,
+                state_dir,
+                trigger_path,
+                service_user: SERVICE_USER.to_string(),
+            });
+            if let Some(dir) = out_dir {
+                fs::create_dir_all(&dir)
+                    .map_err(|err| format!("create {}: {err}", dir.display()))?;
+                fs::write(dir.join("sbm.service"), &units.sbm_service)
+                    .map_err(|err| format!("write sbm.service: {err}"))?;
+                fs::write(dir.join("sbm-sync.path"), &units.sync_path)
+                    .map_err(|err| format!("write sbm-sync.path: {err}"))?;
+                fs::write(dir.join("sbm-sync.service"), &units.sync_service)
+                    .map_err(|err| format!("write sbm-sync.service: {err}"))?;
+                println!(
+                    "{}",
+                    ui.ok(&format!("wrote systemd units to {}", dir.display()))
+                );
+            } else {
+                println!("# --- sbm.service ---\n{}", units.sbm_service);
+                println!("# --- sbm-sync.path ---\n{}", units.sync_path);
+                println!("# --- sbm-sync.service ---\n{}", units.sync_service);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let ui = Ui::detect(ThemeChoice::Auto);
+            eprintln!("{}", ui.err(&err));
+            ExitCode::FAILURE
+        }
     }
 }

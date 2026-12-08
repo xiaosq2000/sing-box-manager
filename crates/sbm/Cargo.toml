@@ -7,14 +7,40 @@ version.workspace = true
 [lints]
 workspace = true
 
+[lib]
+name = "sbm"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sbm"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
 rusqlite.workspace = true
 sbm-config.workspace = true
 sbm-crypto.workspace = true
 sbm-model.workspace = true
 sbm-ui.workspace = true
 sbm-web.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio = { workspace = true, features = [
+  "fs",
+  "macros",
+  "process",
+  "rt-multi-thread",
+  "signal",
+] }
