@@ -8,6 +8,8 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 ed25519-dalek.workspace = true
+hmac.workspace = true
 sbm-model.workspace = true
 sha2.workspace = true

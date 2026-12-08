@@ -8,3 +8,5 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+anstyle.workspace = true
+unicode-width.workspace = true

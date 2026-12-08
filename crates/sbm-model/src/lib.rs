@@ -1,6 +1,8 @@
-//! Pure semantic domain types for Rust 2.0 (`EnvelopeV2`, `UsageV2`, `ClientManifestV2`).
+//! Pure semantic domain types for Rust 2.0 (`EnvelopeV2`, `UsageV2`, `ClientManifestV2`,
+//! routing strategies, protocols, validation helpers, and portal view models).
 
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -10,10 +12,33 @@ pub const ENVELOPE_VERSION: u32 = 2;
 /// Signed client download manifest schema version.
 pub const MANIFEST_VERSION: u32 = 2;
 
-/// Wrapper for sensitive credentials that redacts in `Debug`, `Display`, and `Serialize`.
+/// Maximum local Hysteria2 Brutal bandwidth override (Mbps).
+pub const MAX_BRUTAL_MBPS: u32 = 10_000;
+
+/// Expected ASCII length of a base64url-encoded 16-byte HMAC subscription token.
+pub const SUBSCRIPTION_TOKEN_LEN: usize = 22;
+
+/// Canonical proxy protocol ordering used across server configs and client selectors.
+pub const SUPPORTED_PROTOCOLS: [Protocol; 4] = [
+    Protocol::Trojan,
+    Protocol::Hysteria2,
+    Protocol::Naive,
+    Protocol::Snell,
+];
+
+/// Canonical routing strategy ordering.
+pub const ROUTE_STRATEGIES: [RouteStrategy; 5] = [
+    RouteStrategy::Direct,
+    RouteStrategy::AiOnly,
+    RouteStrategy::GfwProxy,
+    RouteStrategy::ChinaDirect,
+    RouteStrategy::Global,
+];
+
+/// Wrapper for sensitive credentials that redacts in `Debug`, `Display`, and default `Serialize`.
 ///
-/// Protocol boundaries must explicitly call [`Secret::expose_secret`] to serialize
-/// or transmit the underlying value.
+/// Protocol boundaries must explicitly call [`Secret::expose_secret`] or opt into
+/// [`serialize_wire_secret`] to transmit the underlying value.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct Secret<T>(T);
@@ -27,6 +52,18 @@ impl<T> Secret<T> {
     /// Explicitly access the underlying secret at a protocol boundary.
     pub fn expose_secret(&self) -> &T {
         &self.0
+    }
+}
+
+impl From<String> for Secret<String> {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for Secret<String> {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_string())
     }
 }
 
@@ -48,12 +85,675 @@ impl<T> Serialize for Secret<T> {
     }
 }
 
+/// Explicit wire-protocol serializer for credential fields in authenticated protocol payloads.
+pub fn serialize_wire_secret<S: Serializer>(
+    secret: &Secret<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
+}
+
+/// Supported outbound/inbound proxy protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Trojan,
+    Hysteria2,
+    Naive,
+    Snell,
+}
+
+impl Protocol {
+    /// Canonical wire/config tag name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trojan => "trojan",
+            Self::Hysteria2 => "hysteria2",
+            Self::Naive => "naive",
+            Self::Snell => "snell",
+        }
+    }
+
+    /// Human-readable display label.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Trojan => "Trojan",
+            Self::Hysteria2 => "Hysteria2",
+            Self::Naive => "Naive",
+            Self::Snell => "Snell v6",
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Protocol {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "trojan" => Ok(Self::Trojan),
+            "hysteria2" => Ok(Self::Hysteria2),
+            "naive" => Ok(Self::Naive),
+            "snell" => Ok(Self::Snell),
+            other => Err(format!("unsupported protocol: {other}")),
+        }
+    }
+}
+
+/// Client routing strategy corresponding to a `sing-box` Clash mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RouteStrategy {
+    #[serde(rename = "direct")]
+    Direct,
+    #[serde(rename = "ai-only")]
+    AiOnly,
+    #[serde(rename = "gfw-proxy")]
+    GfwProxy,
+    #[serde(rename = "china-direct")]
+    ChinaDirect,
+    #[serde(rename = "global")]
+    Global,
+}
+
+impl RouteStrategy {
+    /// Default routing strategy for newly provisioned accounts.
+    pub const DEFAULT: Self = Self::ChinaDirect;
+
+    /// Canonical Clash mode name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::AiOnly => "ai-only",
+            Self::GfwProxy => "gfw-proxy",
+            Self::ChinaDirect => "china-direct",
+            Self::Global => "global",
+        }
+    }
+
+    /// Legacy short alias accepted on desktop Clash modes, if any.
+    pub const fn alias(self) -> Option<&'static str> {
+        match self {
+            Self::AiOnly => Some("ai"),
+            Self::GfwProxy => Some("gfw"),
+            Self::ChinaDirect => Some("china"),
+            Self::Direct | Self::Global => None,
+        }
+    }
+
+    /// Concise English summary for CLI/TUI displays.
+    pub const fn summary_en(self) -> &'static str {
+        match self {
+            Self::Direct => "All allowed traffic direct, including AI services",
+            Self::AiOnly => "AI services proxied; everything else direct",
+            Self::GfwProxy => "GFW-blocked and AI sites proxied; others direct",
+            Self::ChinaDirect => "China sites direct; overseas, GFW, and AI proxied",
+            Self::Global => "All non-LAN, non-exception traffic proxied",
+        }
+    }
+
+    /// Parse canonical name or short alias (`ai`, `gfw`, `china`).
+    pub fn parse_with_alias(input: &str) -> Result<Self, String> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "direct" => Ok(Self::Direct),
+            "ai-only" | "ai" => Ok(Self::AiOnly),
+            "gfw-proxy" | "gfw" => Ok(Self::GfwProxy),
+            "china-direct" | "china" => Ok(Self::ChinaDirect),
+            "global" => Ok(Self::Global),
+            other => Err(format!("unsupported route strategy: {other}")),
+        }
+    }
+}
+
+impl fmt::Display for RouteStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RouteStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_with_alias(s)
+    }
+}
+
+/// Desktop client operating system target for `sing-box` config synthesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientOs {
+    Linux,
+    Darwin,
+    Windows,
+}
+
+impl ClientOs {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Darwin => "darwin",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// Subscriber portal OS tab selection (detected from HTTP `User-Agent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortalOs {
+    MacOs,
+    Linux,
+    Windows,
+    Ios,
+    Android,
+}
+
+impl PortalOs {
+    /// Slug used for HTML radio tab IDs and CSS selectors.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::MacOs => "macos",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Ios => "ios",
+            Self::Android => "android",
+        }
+    }
+
+    /// Detect the most likely OS tab from a browser `User-Agent` header.
+    pub fn detect_from_user_agent(user_agent: &str) -> Self {
+        let ua = user_agent.to_ascii_lowercase();
+        if ua.contains("iphone") || ua.contains("ipad") || ua.contains("ipod") {
+            Self::Ios
+        } else if ua.contains("android") {
+            Self::Android
+        } else if ua.contains("windows") {
+            Self::Windows
+        } else if ua.contains("macintosh") || ua.contains("mac os x") {
+            Self::MacOs
+        } else if ua.contains("linux") || ua.contains("x11") {
+            Self::Linux
+        } else {
+            Self::MacOs
+        }
+    }
+}
+
+/// Parsed `major.minor.patch` semantic version triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SemVer {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl SemVer {
+    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// Minimum compatible `sing-box` release floor (`major.minor.0`).
+    pub const fn minor_floor(self) -> Self {
+        Self::new(self.major, self.minor, 0)
+    }
+}
+
+impl fmt::Display for SemVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Parse leading `major.minor.patch` from a version string (e.g. `"1.14.3"` or `"v1.14.3-rc1"`).
+pub fn parse_version(text: &str) -> Option<SemVer> {
+    let trimmed = text.trim().strip_prefix('v').unwrap_or(text.trim());
+    let mut parts = trimmed.split('.');
+    let major = parse_leading_u32(parts.next()?)?;
+    let minor = parse_leading_u32(parts.next()?)?;
+    let patch = parse_leading_u32(parts.next()?)?;
+    Some(SemVer::new(major, minor, patch))
+}
+
+fn parse_leading_u32(segment: &str) -> Option<u32> {
+    let digits_len = segment.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    segment[..digits_len].parse().ok()
+}
+
+/// Compute minimum compatible `sing-box` version (`major.minor.0`) matching Python `subscription.py`.
+pub fn minimum_sing_box_version(pinned: &str) -> Result<String, String> {
+    let parsed =
+        parse_version(pinned).ok_or_else(|| format!("unsupported sing-box version: {pinned}"))?;
+    Ok(parsed.minor_floor().to_string())
+}
+
+/// Validate an account username (`^[a-zA-Z0-9_-]{3,32}$`).
+pub fn validate_username(username: &str) -> Result<(), String> {
+    let len = username.len();
+    if !(3..=32).contains(&len)
+        || !username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("username must match ^[a-zA-Z0-9_-]{3,32}$".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a non-empty credential secret with no outer whitespace or control characters.
+pub fn validate_secret_value(secret: &str) -> Result<(), String> {
+    if secret.is_empty()
+        || secret.trim() != secret
+        || secret.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+    {
+        return Err(
+            "secret must be non-empty without outer whitespace or control characters".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Check whether `token` matches the 22-character URL-safe subscription token grammar.
+pub fn is_valid_subscription_token(token: &str) -> bool {
+    token.len() == SUBSCRIPTION_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Replace `/sub/<token>` path segments with `/sub/[token]` for log/error redaction.
+pub fn redact_subscription_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("/sub/") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 5..];
+        let token_len = after
+            .bytes()
+            .take_while(|&b| !matches!(b, b'/' | b'?' | b'"' | b'\'') && !b.is_ascii_whitespace())
+            .count();
+        if token_len == 0 {
+            out.push_str("/sub/");
+            rest = after;
+        } else {
+            out.push_str("/sub/[token]");
+            rest = &after[token_len..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Mask a subscription URL for safe on-screen display (`https://host/sub/abcd••••••••wxyz`).
+pub fn mask_subscription_url(url: &str) -> String {
+    let Some(idx) = url.find("/sub/") else {
+        return "[REDACTED]".to_string();
+    };
+    let prefix = &url[..idx + 5];
+    let after = &url[idx + 5..];
+    let token_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let token = &after[..token_end];
+    let suffix = &after[token_end..];
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 8 {
+        format!("{prefix}••••••••{suffix}")
+    } else {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}{head}••••••••{tail}{suffix}")
+    }
+}
+
+/// Percent-encode a string matching RFC 3986 unreserved characters (Python `urllib.parse.quote(s, safe="")`).
+pub fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Build the official `sing-box` mobile remote-profile URL and deep-link import URI
+/// matching `sing_box_manager/control_plane/mobile.py`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileImportLinks {
+    pub remote_url: String,
+    pub import_uri: String,
+}
+
+pub fn build_mobile_import_links(subscription_url: &str, username: &str) -> MobileImportLinks {
+    let remote_url = format!("{subscription_url}?format=mobile");
+    let display_name = format!("{username} - sing-box");
+    let import_uri = format!(
+        "sing-box://import-remote-profile?url={}#{}",
+        percent_encode_component(&remote_url),
+        percent_encode_component(&display_name),
+    );
+    MobileImportLinks {
+        remote_url,
+        import_uri,
+    }
+}
+
+/// Kind of artifact tracked inside [`ClientManifestV2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArtifactKind {
+    #[serde(rename = "sbc")]
+    Sbc,
+    #[serde(rename = "sing-box")]
+    SingBox,
+    #[serde(rename = "rule-set")]
+    RuleSet,
+}
+
+/// Single downloadable file verified by [`ClientManifestV2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestArtifact {
+    pub kind: ArtifactKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Offline Ed25519-signed release manifest (`ClientManifestV2`) — sole digest authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientManifestV2 {
+    pub version: u32,
+    pub build_id: String,
+    pub sbc_version: String,
+    pub sing_box_version: String,
+    pub minimum_sing_box_version: String,
+    pub artifacts: Vec<ManifestArtifact>,
+}
+
+impl ClientManifestV2 {
+    /// Locate a platform binary artifact (`sbc` or `sing-box`).
+    pub fn find_binary(&self, kind: ArtifactKind, platform: &str) -> Option<&ManifestArtifact> {
+        self.artifacts
+            .iter()
+            .find(|art| art.kind == kind && art.platform.as_deref() == Some(platform))
+    }
+
+    /// Locate a rule-set artifact by relative path (e.g. `rules/<hash>.srs`).
+    pub fn find_rule_set_by_path(&self, path: &str) -> Option<&ManifestArtifact> {
+        self.artifacts
+            .iter()
+            .find(|art| art.kind == ArtifactKind::RuleSet && art.path == path)
+    }
+}
+
+/// Account identifier inside [`EnvelopeV2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub username: String,
+}
+
+/// Release pointer metadata inside [`EnvelopeV2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasePointer {
+    pub build_id: String,
+    pub manifest_sha256: String,
+    pub sbc_version: String,
+    pub minimum_sbc_version: String,
+    pub sing_box_version: String,
+    pub minimum_sing_box_version: String,
+}
+
+/// Direct-bypass matchers (portal host + configured suffixes + optional IP CIDRs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectExceptions {
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub domain_suffixes: Vec<String>,
+    #[serde(default)]
+    pub ip_cidrs: Vec<String>,
+}
+
+/// Remote rule-set reference inside [`EnvelopeV2`] (digests verified exclusively via `ClientManifestV2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSetRef {
+    pub tag: String,
+    pub url: String,
+    pub path: String,
+}
+
+/// Routing policy inputs inside [`EnvelopeV2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingSpec {
+    pub default_route: RouteStrategy,
+    pub default_protocol: Protocol,
+    #[serde(default)]
+    pub direct_exceptions: DirectExceptions,
+    pub rule_sets: Vec<RuleSetRef>,
+}
+
+/// Client-side TLS metadata for a proxy node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeTlsSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Trojan protocol endpoint credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrojanEndpoint {
+    pub port: u16,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    pub password: Secret<String>,
+}
+
+/// Hysteria2 protocol endpoint credentials and transport parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hysteria2Endpoint {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_range: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_interval: Option<String>,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    pub password: Secret<String>,
+    pub obfs_type: String,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    pub obfs_password: Secret<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_mbps: Option<u32>,
+}
+
+/// NaiveProxy protocol endpoint credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NaiveEndpoint {
+    pub port: u16,
+    pub username: String,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    pub password: Secret<String>,
+}
+
+/// Snell v6 protocol endpoint credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnellEndpoint {
+    pub port: u16,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    pub psk: Secret<String>,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    pub userkey: Secret<String>,
+    pub version: u8,
+}
+
+/// All enabled protocol endpoints offered to one account on one node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeProtocols {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trojan: Option<TrojanEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hysteria2: Option<Hysteria2Endpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naive: Option<NaiveEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell: Option<SnellEndpoint>,
+}
+
+impl NodeProtocols {
+    /// Enabled protocols in canonical order (`trojan`, `hysteria2`, `naive`, `snell`).
+    pub fn enabled_protocols(&self) -> Vec<Protocol> {
+        let mut out = Vec::with_capacity(4);
+        if self.trojan.is_some() {
+            out.push(Protocol::Trojan);
+        }
+        if self.hysteria2.is_some() {
+            out.push(Protocol::Hysteria2);
+        }
+        if self.naive.is_some() {
+            out.push(Protocol::Naive);
+        }
+        if self.snell.is_some() {
+            out.push(Protocol::Snell);
+        }
+        out
+    }
+}
+
+/// Single proxy server node entry inside [`EnvelopeV2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSpec {
+    pub name: String,
+    pub host: String,
+    pub ip: String,
+    pub tls: NodeTlsSpec,
+    pub protocols: NodeProtocols,
+}
+
+/// Pure cacheable semantic subscription envelope (`GET /sub/<token>?format=sbc-v2`).
+///
+/// Volatile traffic counters live in [`UsageV2`] (`GET /sub/<token>/usage`) so
+/// `EnvelopeV2` supports true HTTP `ETag` / `304 Not Modified` caching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvelopeV2 {
+    pub version: u32,
+    pub account: AccountSummary,
+    pub release: ReleasePointer,
+    pub routing: RoutingSpec,
+    pub nodes: Vec<NodeSpec>,
+}
+
+/// Structured traffic and billing quota payload (`GET /sub/<token>/usage`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageV2 {
+    pub version: u32,
+    pub cycle_start: String,
+    pub cycle_end: String,
+    pub timezone: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub relay_multiplier: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_total_bytes: Option<u64>,
+    pub updated_at: String,
+}
+
+impl UsageV2 {
+    /// Effective billed bytes after applying `relay_multiplier`.
+    pub fn billed_bytes(&self) -> u64 {
+        let multiplier = if self.relay_multiplier.is_finite() && self.relay_multiplier > 0.0 {
+            self.relay_multiplier
+        } else {
+            1.0
+        };
+        ((self.total_bytes as f64) * multiplier).round() as u64
+    }
+
+    /// Percentage of `plan_total_bytes` consumed (unclamped `0.0..`), if a plan cap is configured.
+    pub fn quota_percent(&self) -> Option<f64> {
+        let cap = self.plan_total_bytes?;
+        if cap == 0 {
+            return None;
+        }
+        Some((self.billed_bytes() as f64) * 100.0 / (cap as f64))
+    }
+}
+
+/// One day's traffic counters for the subscriber portal 30-day stacked bar chart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyTrafficPoint {
+    /// ISO local date (`YYYY-MM-DD`).
+    pub date: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+impl DailyTrafficPoint {
+    pub const fn total_bytes(&self) -> u64 {
+        self.upload_bytes.saturating_add(self.download_bytes)
+    }
+}
+
+/// One top-domain breakdown entry for the subscriber portal (shown only when enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainTrafficRow {
+    pub domain: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+impl DomainTrafficRow {
+    pub const fn total_bytes(&self) -> u64 {
+        self.upload_bytes.saturating_add(self.download_bytes)
+    }
+}
+
+/// Complete domain view model rendered by `crates/sbm-web` for `GET /sub/<token>/`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortalViewModel {
+    pub username: String,
+    pub origin: String,
+    pub subscription_url: Secret<String>,
+    pub detected_os: PortalOs,
+    pub default_route: RouteStrategy,
+    pub default_protocol: Protocol,
+    pub enabled_protocols: Vec<Protocol>,
+    pub traffic_enabled: bool,
+    pub usage: Option<UsageV2>,
+    pub daily_series: Vec<DailyTrafficPoint>,
+    pub show_user_domains: bool,
+    pub top_domains: Vec<DomainTrafficRow>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn secret_redacts_in_debug_display_and_serialize() {
+    fn secret_redacts_in_debug_display_and_standalone_serialize() {
         let secret = Secret::new("top-secret-token".to_string());
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
         assert_eq!(format!("{secret}"), "[REDACTED]");
@@ -62,5 +762,90 @@ mod tests {
             "\"[REDACTED]\""
         );
         assert_eq!(secret.expose_secret(), "top-secret-token");
+    }
+
+    #[test]
+    fn wire_endpoint_exposes_secret_only_in_json_not_debug() {
+        let ep = TrojanEndpoint {
+            port: 8443,
+            password: Secret::from("real-trojan-pass"),
+        };
+        assert!(!format!("{ep:?}").contains("real-trojan-pass"));
+        let json = serde_json::to_string(&ep).expect("wire json");
+        assert!(json.contains("real-trojan-pass"));
+        let decoded: TrojanEndpoint = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded.password.expose_secret(), "real-trojan-pass");
+    }
+
+    #[test]
+    fn route_strategy_aliases_and_versions_match_python_contract() {
+        assert_eq!(
+            RouteStrategy::parse_with_alias("ai"),
+            Ok(RouteStrategy::AiOnly)
+        );
+        assert_eq!(
+            RouteStrategy::parse_with_alias("gfw"),
+            Ok(RouteStrategy::GfwProxy)
+        );
+        assert_eq!(
+            RouteStrategy::parse_with_alias("china"),
+            Ok(RouteStrategy::ChinaDirect)
+        );
+        assert_eq!(minimum_sing_box_version("1.14.3").as_deref(), Ok("1.14.0"));
+        assert!(minimum_sing_box_version("bad").is_err());
+    }
+
+    #[test]
+    fn token_redaction_and_masking_protect_credentials() {
+        let log = "GET /sub/Gs7Ne0JyRFlItsrdAAky8w/files/manifest.json 200";
+        assert_eq!(
+            redact_subscription_tokens(log),
+            "GET /sub/[token]/files/manifest.json 200"
+        );
+        assert_eq!(
+            mask_subscription_url("https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w"),
+            "https://vpn.example.com/sub/Gs7N••••••••ky8w"
+        );
+        assert!(is_valid_subscription_token("Gs7Ne0JyRFlItsrdAAky8w"));
+        assert!(!is_valid_subscription_token("too-short"));
+    }
+
+    #[test]
+    fn mobile_import_uri_matches_python_baseline() {
+        let links = build_mobile_import_links("https://vpn.example.com/sub/abc123", "alice");
+        assert_eq!(
+            links.remote_url,
+            "https://vpn.example.com/sub/abc123?format=mobile"
+        );
+        assert_eq!(
+            links.import_uri,
+            "sing-box://import-remote-profile?url=https%3A%2F%2Fvpn.example.com%2Fsub%2Fabc123%3Fformat%3Dmobile#alice%20-%20sing-box"
+        );
+    }
+
+    #[test]
+    fn portal_os_detects_all_five_platforms() {
+        assert_eq!(
+            PortalOs::detect_from_user_agent(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"
+            ),
+            PortalOs::Ios
+        );
+        assert_eq!(
+            PortalOs::detect_from_user_agent("Mozilla/5.0 (Linux; Android 15; Pixel 9)"),
+            PortalOs::Android
+        );
+        assert_eq!(
+            PortalOs::detect_from_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+            PortalOs::Windows
+        );
+        assert_eq!(
+            PortalOs::detect_from_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)"),
+            PortalOs::MacOs
+        );
+        assert_eq!(
+            PortalOs::detect_from_user_agent("Mozilla/5.0 (X11; Linux x86_64)"),
+            PortalOs::Linux
+        );
     }
 }

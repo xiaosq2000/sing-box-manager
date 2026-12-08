@@ -1,0 +1,473 @@
+//! Golden JSON parity tests against `tests/fixtures/profiles/*.json` and real
+//! `sing-box check` validation across all four synthesized profile families.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sbm_config::{
+    BrutalBandwidth, ClashApiConfig, LocalClientOptions, LocalProxyAuth, ServerApiServiceConfig,
+    ServerConfigInput, ServerRoster, ServerTlsConfig, ServerUserCredential, default_rule_sets,
+    direct_exceptions_from_host, synthesize_desktop_mixed, synthesize_desktop_tun,
+    synthesize_mobile_tun, synthesize_server,
+};
+use sbm_model::{
+    AccountSummary, ClientOs, EnvelopeV2, Hysteria2Endpoint, NaiveEndpoint, NodeProtocols,
+    NodeSpec, NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
+    SnellEndpoint, TrojanEndpoint,
+};
+use serde_json::Value;
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn load_golden(name: &str) -> Value {
+    let path = workspace_root()
+        .join("tests/fixtures/profiles")
+        .join(format!("{name}.json"));
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read golden {}: {err}", path.display()));
+    serde_json::from_str(&text).expect("parse golden JSON")
+}
+
+fn sample_envelope(include_snell: bool) -> EnvelopeV2 {
+    let protocols = NodeProtocols {
+        trojan: Some(TrojanEndpoint {
+            port: 8443,
+            password: Secret::from("change-me"),
+        }),
+        hysteria2: Some(Hysteria2Endpoint {
+            port: 58080,
+            port_range: None,
+            hop_interval: None,
+            password: Secret::from("change-me"),
+            obfs_type: "salamander".to_string(),
+            obfs_password: Secret::from("change-me-obfs"),
+            up_mbps: None,
+            down_mbps: None,
+        }),
+        naive: Some(NaiveEndpoint {
+            port: 9443,
+            username: "alice".to_string(),
+            password: Secret::from("change-me"),
+        }),
+        snell: include_snell.then(|| SnellEndpoint {
+            port: 10443,
+            psk: Secret::from("synthetic-shared-snell-psk"),
+            userkey: Secret::from("synthetic-snell-alice"),
+            version: 6,
+        }),
+    };
+
+    EnvelopeV2 {
+        version: 2,
+        account: AccountSummary {
+            username: "alice".to_string(),
+        },
+        release: ReleasePointer {
+            build_id: "0000000000000000".to_string(),
+            manifest_sha256: "1111111111111111".to_string(),
+            sbc_version: "2.0.0-alpha.0".to_string(),
+            minimum_sbc_version: "2.0.0".to_string(),
+            sing_box_version: "1.14.3".to_string(),
+            minimum_sing_box_version: "1.14.0".to_string(),
+        },
+        routing: RoutingSpec {
+            default_route: RouteStrategy::ChinaDirect,
+            default_protocol: if include_snell {
+                Protocol::Snell
+            } else {
+                Protocol::Trojan
+            },
+            direct_exceptions: direct_exceptions_from_host(
+                "vpn.example.com",
+                &["portal.example.net".to_string()],
+            ),
+            rule_sets: default_rule_sets(),
+        },
+        nodes: vec![NodeSpec {
+            name: "vpn.example.com".to_string(),
+            host: "vpn.example.com".to_string(),
+            ip: "8.8.8.8".to_string(),
+            tls: NodeTlsSpec {
+                enabled: true,
+                server_name: Some("vpn.example.com".to_string()),
+            },
+            protocols,
+        }],
+    }
+}
+
+fn sample_server_input(include_snell: bool, stats_enabled: bool) -> ServerConfigInput {
+    let roster = ServerRoster {
+        trojan: vec![
+            ServerUserCredential {
+                username: "alice".to_string(),
+                secret: Secret::from("change-me"),
+                enabled: true,
+            },
+            ServerUserCredential {
+                username: "disabled-user".to_string(),
+                secret: Secret::from("change-me"),
+                enabled: false,
+            },
+        ],
+        hysteria2: vec![
+            ServerUserCredential {
+                username: "alice".to_string(),
+                secret: Secret::from("change-me"),
+                enabled: true,
+            },
+            ServerUserCredential {
+                username: "disabled-user".to_string(),
+                secret: Secret::from("change-me"),
+                enabled: false,
+            },
+        ],
+        naive: vec![
+            ServerUserCredential {
+                username: "alice".to_string(),
+                secret: Secret::from("change-me"),
+                enabled: true,
+            },
+            ServerUserCredential {
+                username: "disabled-user".to_string(),
+                secret: Secret::from("change-me"),
+                enabled: false,
+            },
+        ],
+        snell: if include_snell {
+            vec![
+                ServerUserCredential {
+                    username: "alice".to_string(),
+                    secret: Secret::from("synthetic-snell-alice"),
+                    enabled: true,
+                },
+                ServerUserCredential {
+                    username: "bob".to_string(),
+                    secret: Secret::from("synthetic-snell-bob"),
+                    enabled: true,
+                },
+                ServerUserCredential {
+                    username: "disabled-user".to_string(),
+                    secret: Secret::from("synthetic-snell-disabled"),
+                    enabled: false,
+                },
+            ]
+        } else {
+            Vec::new()
+        },
+    };
+
+    ServerConfigInput {
+        trojan_port: 8443,
+        hysteria2_port: 58080,
+        naive_port: 9443,
+        snell_port: include_snell.then_some(10443),
+        tls: ServerTlsConfig {
+            enabled: true,
+            server_name: Some("vpn.example.com".to_string()),
+            key_path: Some("/etc/letsencrypt/live/vpn.example.com/privkey.pem".to_string()),
+            certificate_path: Some(
+                "/etc/letsencrypt/live/vpn.example.com/fullchain.pem".to_string(),
+            ),
+        },
+        hysteria2_obfs_password: Secret::from("change-me-obfs"),
+        snell_psk: include_snell.then(|| Secret::from("synthetic-shared-snell-psk")),
+        roster,
+        api_service: stats_enabled.then(|| ServerApiServiceConfig {
+            listen: "127.0.0.1".to_string(),
+            listen_port: 19090,
+            secret: Secret::from(""),
+        }),
+    }
+}
+
+#[test]
+fn desktop_and_mobile_configs_match_all_golden_fixtures() {
+    for (include_snell, prefix) in [(false, ""), (true, "-snell")] {
+        let env = sample_envelope(include_snell);
+
+        for os in [ClientOs::Linux, ClientOs::Darwin, ClientOs::Windows] {
+            let rendered = synthesize_desktop_mixed(&env, &LocalClientOptions::defaults_for(os))
+                .expect("synthesize desktop")
+                .to_value()
+                .expect("to value");
+            let golden_name = format!("desktop{prefix}-{}", os.as_str());
+            assert_eq!(
+                rendered,
+                load_golden(&golden_name),
+                "mismatch for {golden_name}"
+            );
+        }
+
+        let mobile = synthesize_mobile_tun(&env)
+            .expect("synthesize mobile")
+            .to_value()
+            .expect("to value");
+        let mobile_name = format!("mobile{prefix}");
+        assert_eq!(
+            mobile,
+            load_golden(&mobile_name),
+            "mismatch for {mobile_name}"
+        );
+    }
+}
+
+#[test]
+fn server_configs_match_goldens_without_legacy_v2ray_api() {
+    for (include_snell, prefix) in [(false, ""), (true, "-snell")] {
+        for stats_enabled in [false, true] {
+            let rendered = synthesize_server(&sample_server_input(include_snell, stats_enabled))
+                .expect("synthesize server")
+                .to_value()
+                .expect("to value");
+
+            // 2.0 server configs intentionally drop legacy experimental.v2ray_api.
+            assert!(rendered.get("experimental").is_none());
+
+            let golden_name = format!("server{prefix}-stats-{stats_enabled}");
+            let mut expected = load_golden(&golden_name);
+            if let Some(obj) = expected.as_object_mut() {
+                obj.remove("experimental");
+            }
+            assert_eq!(rendered, expected, "mismatch for {golden_name}");
+        }
+    }
+}
+
+#[test]
+fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
+    let mut env = sample_envelope(true);
+    if let Some(hy2) = env.nodes[0].protocols.hysteria2.as_mut() {
+        hy2.port_range = Some("20000:50000".to_string());
+        hy2.hop_interval = Some("45s".to_string());
+    }
+
+    let opts = LocalClientOptions {
+        os: ClientOs::Linux,
+        listen_port: 1088,
+        local_auth: Some(LocalProxyAuth {
+            username: "local-user".to_string(),
+            password: Secret::from("local-pass"),
+        }),
+        clash_api: Some(ClashApiConfig {
+            external_controller: "127.0.0.1:19091".to_string(),
+            secret: Secret::from("clash-secret"),
+        }),
+        active_route: Some(RouteStrategy::AiOnly),
+        active_protocol: Some(Protocol::Hysteria2),
+        brutal_override: Some(BrutalBandwidth {
+            up_mbps: 100,
+            down_mbps: 500,
+        }),
+    };
+
+    let mixed = synthesize_desktop_mixed(&env, &opts)
+        .expect("mixed with overrides")
+        .to_value()
+        .expect("value");
+    assert_eq!(mixed["inbounds"][0]["listen_port"], 1088);
+    assert_eq!(mixed["inbounds"][0]["users"][0]["username"], "local-user");
+    assert_eq!(mixed["inbounds"][0]["users"][0]["password"], "local-pass");
+    assert_eq!(mixed["outbounds"][0]["default"], "hysteria2");
+    assert_eq!(mixed["outbounds"][2]["server_ports"][0], "20000:50000");
+    assert_eq!(mixed["outbounds"][2]["hop_interval"], "45s");
+    assert_eq!(mixed["outbounds"][2]["up_mbps"], 100);
+    assert_eq!(mixed["outbounds"][2]["down_mbps"], 500);
+    assert_eq!(
+        mixed["experimental"]["clash_api"]["default_mode"],
+        "ai-only"
+    );
+    assert_eq!(
+        mixed["experimental"]["clash_api"]["external_controller"],
+        "127.0.0.1:19091"
+    );
+    assert_eq!(mixed["experimental"]["clash_api"]["secret"], "clash-secret");
+
+    let tun = synthesize_desktop_tun(&env, &opts)
+        .expect("desktop tun")
+        .to_value()
+        .expect("value");
+    assert_eq!(tun["inbounds"][0]["type"], "tun");
+    assert_eq!(tun["inbounds"][0]["interface_name"], "sbc-tun0");
+    assert_eq!(tun["inbounds"][0]["auto_redirect"], true);
+    assert_eq!(tun["inbounds"][0]["dns_mode"], "hijack");
+    assert_eq!(tun["dns"]["strategy"], "ipv4_only");
+    assert_eq!(tun["route"]["auto_detect_interface"], true);
+    assert!(
+        tun["dns"]["servers"]
+            .as_array()
+            .expect("dns servers")
+            .iter()
+            .all(|s| s["tag"] != "system")
+    );
+    assert!(
+        tun["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .all(|o| o["tag"] != "direct-system")
+    );
+}
+
+#[test]
+fn rejects_invalid_brutal_or_missing_protocol() {
+    let env = sample_envelope(false);
+    let mut bad_brutal = LocalClientOptions::defaults_for(ClientOs::Linux);
+    bad_brutal.brutal_override = Some(BrutalBandwidth {
+        up_mbps: 0,
+        down_mbps: 100,
+    });
+    assert!(synthesize_desktop_mixed(&env, &bad_brutal).is_err());
+
+    let mut bad_proto = LocalClientOptions::defaults_for(ClientOs::Linux);
+    bad_proto.active_protocol = Some(Protocol::Snell);
+    assert!(synthesize_desktop_mixed(&env, &bad_proto).is_err());
+}
+
+fn find_sing_box_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("SBM_TEST_SING_BOX") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let cached = workspace_root().join(".cache/sing-box-manager/bin/sing-box");
+    cached.is_file().then_some(cached)
+}
+
+fn run_sing_box_check(binary: &Path, label: &str, json_text: &str) {
+    let dir = env::temp_dir().join(format!("sbm-config-check-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let cfg_path = dir.join(format!("{label}.json"));
+    fs::write(&cfg_path, json_text).expect("write config");
+
+    let output = Command::new(binary)
+        .args(["check", "-c"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap_or_else(|err| panic!("spawn sing-box check for {label}: {err}"));
+
+    let _ = fs::remove_file(&cfg_path);
+    assert!(
+        output.status.success(),
+        "sing-box check failed for {label}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn generate_ephemeral_tls(binary: &Path, dir: &Path) -> (PathBuf, PathBuf) {
+    let output = Command::new(binary)
+        .args(["generate", "tls-keypair", "config-check.invalid"])
+        .output()
+        .expect("run sing-box generate tls-keypair");
+    assert!(
+        output.status.success(),
+        "sing-box generate tls-keypair failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 pem");
+    let cert_begin = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let cert_end_marker = concat!("-----END ", "CERTIFICATE-----");
+    let key_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let key_end_marker = concat!("-----END ", "PRIVATE KEY-----");
+
+    let cert_start = stdout.find(cert_begin).expect("pem cert start");
+    let cert_end = stdout.find(cert_end_marker).expect("pem cert end") + cert_end_marker.len();
+    let key_start = stdout.find(key_begin).expect("pem key start");
+    let key_end = stdout.find(key_end_marker).expect("pem key end") + key_end_marker.len();
+
+    let cert_path = dir.join("check.crt");
+    let key_path = dir.join("check.key");
+    fs::write(&cert_path, format!("{}\n", &stdout[cert_start..cert_end])).expect("write cert");
+    fs::write(&key_path, format!("{}\n", &stdout[key_start..key_end])).expect("write key");
+    (cert_path, key_path)
+}
+
+#[test]
+fn all_synthesized_profiles_pass_real_sing_box_check() {
+    let Some(binary) = find_sing_box_binary() else {
+        if env::var("SBM_REQUIRE_SING_BOX").as_deref() == Ok("1") {
+            panic!(
+                "SBM_REQUIRE_SING_BOX=1 is set but .cache/sing-box-manager/bin/sing-box is missing"
+            );
+        }
+        return;
+    };
+
+    let mut env = sample_envelope(true);
+    if let Some(hy2) = env.nodes[0].protocols.hysteria2.as_mut() {
+        hy2.port_range = Some("20000:50000".to_string());
+    }
+
+    for os in [ClientOs::Linux, ClientOs::Darwin, ClientOs::Windows] {
+        let mut opts = LocalClientOptions::defaults_for(os);
+        opts.listen_port = 1088;
+        opts.local_auth = Some(LocalProxyAuth {
+            username: "sbc".to_string(),
+            password: Secret::from("test-pass"),
+        });
+        opts.clash_api = Some(ClashApiConfig {
+            external_controller: "127.0.0.1:19091".to_string(),
+            secret: Secret::from("clash-test-secret"),
+        });
+        opts.brutal_override = Some(BrutalBandwidth {
+            up_mbps: 50,
+            down_mbps: 200,
+        });
+        let json = synthesize_desktop_mixed(&env, &opts)
+            .expect("desktop mixed")
+            .to_json_pretty()
+            .expect("json");
+        run_sing_box_check(&binary, &format!("desktop-mixed-{}", os.as_str()), &json);
+    }
+
+    let mut tun_opts = LocalClientOptions::defaults_for(ClientOs::Linux);
+    tun_opts.clash_api = Some(ClashApiConfig {
+        external_controller: "127.0.0.1:19092".to_string(),
+        secret: Secret::from("tun-secret"),
+    });
+    let tun_json = synthesize_desktop_tun(&env, &tun_opts)
+        .expect("desktop tun")
+        .to_json_pretty()
+        .expect("json");
+    run_sing_box_check(&binary, "desktop-tun-linux", &tun_json);
+
+    let mobile_json = synthesize_mobile_tun(&env)
+        .expect("mobile tun")
+        .to_json_pretty()
+        .expect("json");
+    run_sing_box_check(&binary, "mobile-tun", &mobile_json);
+
+    // Server configs require TLS enabled for Hysteria2/Naive; use an ephemeral keypair
+    // generated by `sing-box generate tls-keypair` to validate full TLS + Snell + services: api.
+    let tls_dir = env::temp_dir().join(format!("sbm-config-tls-{}", std::process::id()));
+    fs::create_dir_all(&tls_dir).expect("create tls temp dir");
+    let (cert_path, key_path) = generate_ephemeral_tls(&binary, &tls_dir);
+
+    for (include_snell, stats_enabled) in [(false, false), (true, false), (true, true)] {
+        let mut srv = sample_server_input(include_snell, stats_enabled);
+        srv.tls.enabled = true;
+        srv.tls.certificate_path = Some(cert_path.to_string_lossy().into_owned());
+        srv.tls.key_path = Some(key_path.to_string_lossy().into_owned());
+        let json = synthesize_server(&srv)
+            .expect("server config")
+            .to_json_pretty()
+            .expect("json");
+        run_sing_box_check(
+            &binary,
+            &format!("server-snell-{include_snell}-stats-{stats_enabled}"),
+            &json,
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tls_dir);
+}

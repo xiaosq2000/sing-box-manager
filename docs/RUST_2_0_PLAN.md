@@ -555,11 +555,11 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M1.1 — Shared Rust Core (`sbm-model`, `sbm-crypto`, `sbm-config`, `sbm-ui`, `sbm-web`)
 
-- [ ] Implement `crates/sbm-model` (`EnvelopeV2`, `UsageV2`, `ClientManifestV2`, `RouteStrategy`, `ProtocolCredentials`, `Secret<T>`, HMAC-SHA256 subscription token cross-checked against existing Python test vectors).
-- [ ] Implement `crates/sbm-crypto` (pure-Rust Ed25519 signing/verification + SHA-256).
-- [ ] Implement `crates/sbm-config` synthesizing `DesktopMixed`, `DesktopTun`, `MobileTun`, and `ServerNode` (with `services: [{type: "api"}]`, without `experimental.v2ray_api`); validate every protocol/OS/route combination against the pinned upstream `sing-box check` binary.
-- [ ] Implement `crates/sbm-ui` (`Ui`, `clap_styles()`, `auto` / Rosé Pine Main / Dawn `TuiTheme`, `Glyphs::detect()`, CJK width helpers, `safe_text`, `Spinner`).
-- [ ] Implement `crates/sbm-web` (`askama` templates, Rosé Pine Dawn/Main CSS, `<3 KB` JS, rounded vector `<svg>` QR code with privacy blur, inline `<svg>` quota bar / 30-day stacked bar chart / optional domain bars, and `examples/preview.rs` writing `/tmp/sbm-web-preview/`).
+- [x] Implement `crates/sbm-model` (`EnvelopeV2`, `UsageV2`, `ClientManifestV2`, `RouteStrategy`, `ProtocolCredentials`, `Secret<T>`, HMAC-SHA256 subscription token cross-checked against existing Python test vectors).
+- [x] Implement `crates/sbm-crypto` (pure-Rust Ed25519 signing/verification + SHA-256).
+- [x] Implement `crates/sbm-config` synthesizing `DesktopMixed`, `DesktopTun`, `MobileTun`, and `ServerNode` (with `services: [{type: "api"}]`, without `experimental.v2ray_api`); validate every protocol/OS/route combination against the pinned upstream `sing-box check` binary.
+- [x] Implement `crates/sbm-ui` (`Ui`, `clap_styles()`, `auto` / Rosé Pine Main / Dawn `TuiTheme`, `Glyphs::detect()`, CJK width helpers, `safe_text`, `Spinner`).
+- [x] Implement `crates/sbm-web` (`askama` templates, Rosé Pine Dawn/Main CSS, `<3 KB` JS, rounded vector `<svg>` QR code with privacy blur, inline `<svg>` quota bar / 30-day stacked bar chart / optional domain bars, and `examples/preview.rs` writing `/tmp/sbm-web-preview/`).
 - **Verification**: `cargo test --workspace`, real `sing-box check` parity suite, and local browser inspection of `/tmp/sbm-web-preview/`.
 
 #### M1.2 — `sbm` Single-Binary Server, Unified SQLite WAL, Native Collector & Operator CLI

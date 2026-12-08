@@ -140,7 +140,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
         with:
           locked: true
-          environments: rust-cross
+          environments: default rust-cross
           cache: true
           cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -160,12 +160,18 @@ jobs:
           key: ${{ runner.os }}-rust-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-rust-v1-
+      - name: Fetch pinned sing-box binary for sbm-config validation
+        run: pixi run fetch-sing-box
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run Rust workspace and policy tests
+      - name: Run Rust workspace, policy, and real sing-box check tests
         run: cargo test --workspace --locked
+        env:
+          SBM_REQUIRE_SING_BOX: "1"
       - name: Cross-build all 5 sbc targets and static sbm with reproducibility check
         run: pixi run -e rust-cross cargo xtask check-cross --repro-check --out-dir "$RUNNER_TEMP/m0-artifacts"
       - name: Verify Linux musl binaries locally
