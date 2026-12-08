@@ -519,22 +519,23 @@ Visual and interaction grammar:
 
 ### 8.1 Target Matrix
 
-| Artifact | Release Platform    | Rust Target Triple           | Primary Build Strategy (Verified in M0)                             |
-| :------- | :------------------ | :--------------------------- | :------------------------------------------------------------------ |
-| `sbc`    | `linux-amd64`       | `x86_64-unknown-linux-musl`  | `cargo-zigbuild` (static ELF, zero glibc floor)                     |
-| `sbc`    | `linux-arm64`       | `aarch64-unknown-linux-musl` | `cargo-zigbuild` (static ELF)                                       |
-| `sbc`    | `darwin-amd64`      | `x86_64-apple-darwin`        | `cargo-zigbuild` (M0 gate; fallback: CI `macos-latest` native)      |
-| `sbc`    | `darwin-arm64`      | `aarch64-apple-darwin`       | `cargo-zigbuild` (M0 gate; fallback: CI `macos-latest` native)      |
-| `sbc`    | `windows-amd64`     | `x86_64-pc-windows-msvc`     | `cargo-xwin` (`+crt-static`; fallback: CI `windows-latest` native)  |
-| `sbm`    | VPS (`linux-amd64`) | `x86_64-unknown-linux-musl`  | `cargo-zigbuild` (static ELF with bundled SQLite, zero remote deps) |
+| Artifact | Release Platform    | Rust Target Triple           | Locked Build Strategy (Verified in M0)                                                              |
+| :------- | :------------------ | :--------------------------- | :-------------------------------------------------------------------------------------------------- |
+| `sbc`    | `linux-amd64`       | `x86_64-unknown-linux-musl`  | `cargo-zigbuild` (static ELF, zero glibc floor)                                                     |
+| `sbc`    | `linux-arm64`       | `aarch64-unknown-linux-musl` | `cargo-zigbuild` (static ELF)                                                                       |
+| `sbc`    | `darwin-amd64`      | `x86_64-apple-darwin`        | `cargo-zigbuild` + deterministic `LC_UUID` normalization                                            |
+| `sbc`    | `darwin-arm64`      | `aarch64-apple-darwin`       | `cargo-zigbuild` + deterministic `LC_UUID` & ad-hoc `CodeDirectory` normalization                   |
+| `sbc`    | `windows-amd64`     | `x86_64-pc-windows-gnu`      | `cargo-zigbuild` (PE32+ importing built-in Windows OS + UCRT DLLs only; zero `cargo-xwin` / WinSDK) |
+| `sbm`    | VPS (`linux-amd64`) | `x86_64-unknown-linux-musl`  | `cargo-zigbuild` (static ELF with bundled SQLite, zero remote deps)                                 |
 
-### 8.2 M0 Cross-Build Verification Gate & Fallback Policy
+### 8.2 M0 Cross-Build Verification Gate Result (2026-12-08)
 
-Because `sbc-core` depends on `tokio-rustls` with `ring` (which compiles C and platform assembly) plus `windows-sys`, **M0 executes before any business logic is written**:
+All 6 targets (`sbc` × 5 client targets linking `tokio-rustls` + `ring` + `webpki-roots` + `ed25519-dalek` + `windows-sys`, plus static `sbm` linking bundled `rusqlite`) build cleanly from a single Linux host via `pixi`-locked `zig` + `cargo-zigbuild` (`pixi run check-cross-rust`) with identical SHA-256 digests across independent clean rebuilds (`--remap-path-prefix`, `CARGO_INCREMENTAL=0`, `SOURCE_DATE_EPOCH=0`):
 
-1. Build a minimal `sbc` skeleton linking `tokio-rustls` (`ring` + `webpki-roots`), `ed25519-dalek`, and `windows-sys` for all 5 targets from Linux via a single build entrypoint (`cargo xtask build-clients` / `pixi run check-cross`).
-2. Verify clean builds, expected binary headers/ABI, and identical SHA-256 digests across two clean rebuilds (`--remap-path-prefix`).
-3. **Explicit fallback trigger**: If `apple-darwin` + `ring` under `cargo-zigbuild` (or `windows-msvc` under `cargo-xwin`) proves brittle or non-reproducible, lock the release pipeline immediately to **GitHub Actions 3-OS native builds** (`ubuntu-latest`, `macos-latest`, `windows-latest`) with local `sbm release` fetching commit-pinned artifacts, verifying checksums, and signing `manifest.json` offline with the workstation's Ed25519 key.
+- **Windows**: `x86_64-pc-windows-gnu` via `cargo-zigbuild` eliminates `cargo-xwin` and the Microsoft WinSDK download, imports only standard Windows OS + Universal CRT DLLs (zero MinGW runtime DLLs), and is natively deterministic.
+- **macOS**: `cargo-zigbuild` links `ring` cleanly against standard `/usr/lib/libSystem.B.dylib`, `/usr/lib/libcharset.1.dylib`, and `/usr/lib/libiconv.2.dylib`; `xtask` replaces Zig's random 16-byte Mach-O `LC_UUID` with a deterministic content-derived UUID and refreshes affected SHA-256 page slots in the ad-hoc `LC_CODE_SIGNATURE` `CodeDirectory`.
+- **Hosted native verification**: CI (`ci.yml`) runs the Linux-cross-built `aarch64-apple-darwin` binary (`codesign --verify --deep --strict` + `_m0-probe`) on `macos-latest` and the `x86_64-pc-windows-gnu` binary (`_m0-probe`) on `windows-latest`.
+- **Fallback retained**: If a future upstream `ring`/Zig upgrade breaks Linux-hosted macOS/Windows cross-linking, the release pipeline can switch cleanly to GitHub Actions 3-OS native builds + local offline Ed25519 signing.
 
 ---
 
@@ -544,9 +545,9 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 ### M0 — Workspace Skeleton & 5-Target Cross-Build Gate (PR #65)
 
-- [ ] Initialize Cargo workspace (`Cargo.toml`, `rust-toolchain.toml`), crate dependency policy test, and `xtask` build entrypoint.
-- [ ] Run the M0 cross-build PoC (`tokio-rustls` + `ring` + `webpki-roots` + `windows-sys` across all 5 targets) and lock either local Linux cross-build or CI 3-OS native build + offline signing.
-- **Verification**: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, deterministic 5-target build verification, and existing `pixi run check` green.
+- [x] Initialize Cargo workspace (`Cargo.toml`, `rust-toolchain.toml`), crate dependency policy test, and `xtask` build entrypoint.
+- [x] Run the M0 cross-build PoC (`tokio-rustls` + `ring` + `webpki-roots` + `windows-sys` across all 5 targets, plus static `sbm` with bundled SQLite) and lock Linux-hosted `cargo-zigbuild` (`x86_64-pc-windows-gnu` for Windows + deterministic Mach-O normalization) with hosted `macos-latest`/`windows-latest` binary execution in CI.
+- **Verification**: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, deterministic 6-target build verification (`pixi run check-cross-rust`), and full `pixi run check` green.
 
 ---
 

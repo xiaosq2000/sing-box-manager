@@ -129,3 +129,96 @@ jobs:
         run: pixi run -e control-plane-test python scripts/dev/test-control-plane-native.py
         env:
           SBM_CP_NATIVE_E2E: "1"
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
+        with:
+          locked: true
+          environments: rust-cross
+          cache: true
+          cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, x86_64-apple-darwin, aarch64-apple-darwin, x86_64-pc-windows-gnu
+      - name: Restore Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-rust-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-v1-
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Rust workspace and policy tests
+        run: cargo test --workspace --locked
+      - name: Cross-build all 5 sbc targets and static sbm with reproducibility check
+        run: pixi run -e rust-cross cargo xtask check-cross --repro-check --out-dir "$RUNNER_TEMP/m0-artifacts"
+      - name: Verify Linux musl binaries locally
+        run: |
+          test "$("$RUNNER_TEMP/m0-artifacts/sbc/x86_64-unknown-linux-musl/sbc" version)" = "sbc 2.0.0-alpha.0"
+          "$RUNNER_TEMP/m0-artifacts/sbc/x86_64-unknown-linux-musl/sbc" _m0-probe
+          test "$("$RUNNER_TEMP/m0-artifacts/sbm/x86_64-unknown-linux-musl/sbm" version)" = "sbm 2.0.0-alpha.0"
+          "$RUNNER_TEMP/m0-artifacts/sbm/x86_64-unknown-linux-musl/sbm" _m0-probe
+      - name: Upload cross-compiled macOS and Windows binaries for native runner verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-m0-cross-artifacts
+          path: |
+            ${{ runner.temp }}/m0-artifacts/sbc/aarch64-apple-darwin/sbc
+            ${{ runner.temp }}/m0-artifacts/sbc/x86_64-pc-windows-gnu/sbc.exe
+          retention-days: 1
+      - name: Save Rust cache
+        if: github.event_name == 'push' && github.ref_name == 'main' && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+  rust-cross-verify:
+    needs: rust
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Download Linux-cross-compiled binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rust-m0-cross-artifacts
+          path: m0-artifacts
+      - name: Verify cross-built macOS arm64 binary and ad-hoc code signature
+        if: runner.os == 'macOS'
+        run: |
+          chmod +x m0-artifacts/aarch64-apple-darwin/sbc
+          codesign --verify --deep --strict m0-artifacts/aarch64-apple-darwin/sbc
+          test "$(./m0-artifacts/aarch64-apple-darwin/sbc version)" = "sbc 2.0.0-alpha.0"
+          ./m0-artifacts/aarch64-apple-darwin/sbc _m0-probe
+      - name: Verify cross-built Windows x86_64 binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = & .\m0-artifacts\x86_64-pc-windows-gnu\sbc.exe version
+          if ($LASTEXITCODE -ne 0 -or $ver -ne "sbc 2.0.0-alpha.0") { throw "unexpected version: $ver (exit $LASTEXITCODE)" }
+          & .\m0-artifacts\x86_64-pc-windows-gnu\sbc.exe _m0-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

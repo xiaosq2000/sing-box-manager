@@ -39,7 +39,7 @@ def forbidden_path(path: str) -> bool:
             name == ".sops.yaml" or name.endswith(".sops.yaml"),
             name.endswith(PRIVATE_SUFFIXES) or ".sqlite3-" in name,
             any(part in PRIVATE_DIRECTORIES for part in parts),
-            parts[0] in {"data", "releases"},
+            parts[0] in {"data", "releases", "target"},
             parts[:2] == ("config", "generated"),
             parts[:2] == ("config", "inventory") and path != PUBLIC_INVENTORY,
         )

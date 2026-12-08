@@ -44,6 +44,7 @@ SPEC.loader.exec_module(policy)
         ".pixi/envs/default/bin/python",
         ".cache/output.json",
         ".worktrees/private/README.md",
+        "target/debug/sbc",
         "tests/__pycache__/test.pyc",
     ],
 )

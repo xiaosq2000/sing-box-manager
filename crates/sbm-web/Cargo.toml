@@ -1,0 +1,11 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "sbm-web"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sbm-model.workspace = true
