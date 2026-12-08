@@ -23,8 +23,9 @@ use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dat
 
 const SCHEMA_VERSION: i64 = 1;
 
-/// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug (fixed in 3.50.4).
-pub const MINIMUM_SQLITE_VERSION: &str = "3.50.4";
+/// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug
+/// (3.51.3+ mainline excludes all vulnerable 3.50.x and 3.51.0–3.51.2 releases).
+pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (

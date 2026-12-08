@@ -133,14 +133,19 @@ fn empty_daily_series_renders_graceful_empty_chart_svg() {
 #[test]
 fn quickstart_commands_match_v1_and_v2_release_cli_syntax() {
     let mut model = base_model();
+    model.enabled_protocols.push(Protocol::Hysteria2);
     model.is_legacy_sbc_v1 = false;
     let v2 = render_portal_html(&model).expect("render v2 portal");
     assert!(v2.contains("sbc scope desktop on"));
     assert!(v2.contains("sbc mode tun"));
+    assert!(v2.contains("sbc config brutal"));
 
     model.is_legacy_sbc_v1 = true;
     let v1 = render_portal_html(&model).expect("render v1 portal");
     assert!(v1.contains("sbc desktop on"));
     assert!(v1.contains("sbc tun on"));
+    assert!(v1.contains("sbc brutal"));
+    assert!(v1.contains("sbc --help"));
     assert!(!v1.contains("sbc scope desktop on"));
+    assert!(!v1.contains("sbc config brutal"));
 }

@@ -126,7 +126,7 @@
                   <span class="step-num">3</span>
                   <div>
                     <div class="step-title">常用控制命令</div>
-                    <div class="meta">安装完成后重新打开终端即可使用：<code>sbc</code>（打开交互界面）、<code>sbc on</code> / <code>sbc off</code>、{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}（同步接管 macOS 系统代理）。</div>
+                    <div class="meta">安装完成后重新打开终端即可使用：{% if is_legacy_sbc_v1 %}<code>sbc status</code>（查看状态）、{% else %}<code>sbc</code>（打开交互 TUI）、{% endif %}<code>sbc on</code> / <code>sbc off</code>、{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}（同步接管 macOS 系统代理）。</div>
                   </div>
                 </li>
               </ol>
@@ -158,7 +158,7 @@
                   <span class="step-num">3</span>
                   <div>
                     <div class="step-title">常用控制与全局 TUN 接管</div>
-                    <div class="meta">运行 <code>sbc</code> 打开交互面板，或执行 <code>sbc on</code> / <code>sbc off</code>、{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}；本机桌面 Linux 可按需执行 {% if is_legacy_sbc_v1 %}<code>sbc tun on</code>{% else %}<code>sbc mode tun</code>{% endif %} 开启全系统 TUN（仅本机独享环境可用，无需手动停代理）。</div>
+                    <div class="meta">{% if is_legacy_sbc_v1 %}运行 <code>sbc status</code> 查看状态，或{% else %}运行 <code>sbc</code> 打开交互面板，或{% endif %}执行 <code>sbc on</code> / <code>sbc off</code>、{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}；本机桌面 Linux 可按需执行 {% if is_legacy_sbc_v1 %}<code>sbc tun on</code>{% else %}<code>sbc mode tun</code>{% endif %} 开启全系统 TUN（仅本机独享环境可用，无需手动停代理）。</div>
                   </div>
                 </li>
               </ol>
@@ -190,7 +190,7 @@
                   <span class="step-num">3</span>
                   <div>
                     <div class="step-title">常用控制命令</div>
-                    <div class="meta">重开 PowerShell 窗口后执行 <code>sbc</code>（交互面板）、<code>sbc on</code> / <code>sbc off</code>，以及 {% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}（写入 Windows 系统代理并即时生效）。</div>
+                    <div class="meta">重开 PowerShell 窗口后执行 {% if is_legacy_sbc_v1 %}<code>sbc status</code>（查看状态）、{% else %}<code>sbc</code>（交互面板）、{% endif %}<code>sbc on</code> / <code>sbc off</code>，以及 {% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}（写入 Windows 系统代理并即时生效）。</div>
                   </div>
                 </li>
               </ol>
@@ -337,7 +337,7 @@
 
         <h3>{% if is_legacy_sbc_v1 %}sbc{% else %}sbc 2.0{% endif %} 常用英文命令对照</h3>
         <div class="cheat-grid">
-          <div class="cheat-item"><code>sbc</code><span class="meta">{% if is_legacy_sbc_v1 %}打开交互控制界面{% else %}打开 4 标签交互 TUI 面板{% endif %}</span></div>
+          <div class="cheat-item"><code>{% if is_legacy_sbc_v1 %}sbc --help{% else %}sbc{% endif %}</code><span class="meta">{% if is_legacy_sbc_v1 %}查看全部命令与参数说明{% else %}打开 4 标签交互 TUI 面板{% endif %}</span></div>
           <div class="cheat-item"><code>sbc on / sbc off</code><span class="meta">开启或彻底关闭代理服务</span></div>
           <div class="cheat-item"><code>{% if is_legacy_sbc_v1 %}sbc tun on{% else %}sbc mode tun{% endif %}</code><span class="meta">切换本机 Linux 全局 TUN 模式</span></div>
           <div class="cheat-item"><code>sbc route ai-only</code><span class="meta">热切换分流策略（免重启）</span></div>

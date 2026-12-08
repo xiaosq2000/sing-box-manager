@@ -97,7 +97,7 @@ impl ConnectionAggregator {
                 closed_order.push_back(id.clone());
             }
         }
-        let mut agg = Self {
+        Self {
             timezone,
             billing_day,
             record_domains,
@@ -108,9 +108,7 @@ impl ConnectionAggregator {
             pending: HashMap::new(),
             dirty_checkpoints: HashSet::new(),
             removed_checkpoints: HashSet::new(),
-        };
-        agg.prune_closed_checkpoints();
-        agg
+        }
     }
 
     /// Override the maximum number of closed replay checkpoints retained in memory and SQLite.
@@ -764,7 +762,7 @@ pub async fn run_collector_loop(
                     tokio::select! {
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() {
-                                flush_to_store(&mut aggregator, &store);
+                                flush_with_retry(&mut aggregator, &store).await;
                                 return;
                             }
                         }
@@ -809,7 +807,21 @@ pub async fn run_collector_loop(
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 
-    flush_to_store(&mut aggregator, &store);
+    flush_with_retry(&mut aggregator, &store).await;
+}
+
+async fn flush_with_retry(aggregator: &mut ConnectionAggregator, store: &Arc<Mutex<Store>>) {
+    for attempt in 0..5 {
+        if flush_to_store(aggregator, store) {
+            return;
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    eprintln!(
+        "sbm collector final shutdown flush exhausted retries; pending deltas may rely on sing-box replay"
+    );
 }
 
 fn flush_to_store(aggregator: &mut ConnectionAggregator, store: &Arc<Mutex<Store>>) -> bool {

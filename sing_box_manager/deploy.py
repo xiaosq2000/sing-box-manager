@@ -338,42 +338,56 @@ def _check_legacy_migration_guard(
     settings: Settings,
     options: DeployOptions,
 ) -> None:
-    """Fail closed if a legacy 1.x Django/PG deployment has not migrated into sbm.db yet."""
-    if options.dry_run or options.bootstrap:
+    """Fail closed if a legacy 1.x Django/PG deployment has not completed migration into sbm.db."""
+    if options.dry_run:
         return
 
-    db_path = str(settings.traffic_stats.database_path)
+    raw_db = settings.traffic_stats.database_path
+    db_path = os.fspath(raw_db if raw_db.is_absolute() else Path(remote.root) / raw_db)
+    # Check legacy unit existence first without touching SQLite on native 2.0 hosts.
+    # When legacy 1.x is present, inspect sbm.db strictly as unprivileged SERVICE_USER.
     py_check = (
-        "import os, sqlite3, sys; "
-        "legacy = os.path.exists('/etc/systemd/system/sing-box-manager-control-plane.service'); "
-        "db = sys.argv[1]; "
-        "count = 0\n"
+        "import os, sqlite3, sys\n"
+        "db = sys.argv[1]\n"
+        "migrated = False\n"
         "if os.path.isfile(db):\n"
         "    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)\n"
         "    try:\n"
-        "        row = conn.execute(\"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='accounts'\").fetchone()\n"
+        "        row = conn.execute(\"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='stats_metadata'\").fetchone()\n"
         "        if row and row[0]:\n"
-        "            count = conn.execute('SELECT COUNT(*) FROM accounts').fetchone()[0]\n"
+        "            m = conn.execute(\"SELECT value FROM stats_metadata WHERE key = 'legacy_migration_completed_at'\").fetchone()\n"
+        "            migrated = bool(m and m[0])\n"
         "    finally:\n"
         "        conn.close()\n"
-        "print('NEED_MIGRATION' if (legacy and count == 0) else 'OK')"
+        "print('OK' if migrated else 'NEED_MIGRATION')\n"
+    )
+    cmd = (
+        "if [ ! -e /etc/systemd/system/sing-box-manager-control-plane.service ]; then "
+        "echo OK; "
+        "else "
+        f"sudo -u {shlex.quote(SERVICE_USER)} python3 -c {shlex.quote(py_check)} {shlex.quote(db_path)}; "
+        "fi"
     )
     status = _run_remote_stdout(
         remote.hostname,
-        f"sudo python3 -c {shlex.quote(py_check)} {shlex.quote(db_path)}",
+        cmd,
         f"Failed to check legacy 1.x migration state on {remote.hostname}.",
     )
     if status.strip() == "NEED_MIGRATION":
-        runtime_cfg = os.fspath(Path(remote.root) / REMOTE_CONFIG_RELATIVE_PATH)
         raise DeploymentError(
-            f"Legacy 1.x control-plane unit detected on {remote.hostname}, but {db_path} "
-            "is missing or has 0 migrated accounts. Refusing blind cutover (would return 404 "
+            f"Legacy 1.x control-plane unit detected on {remote.hostname}, and {db_path} "
+            "has no completed legacy migration marker. Refusing blind cutover (would return 404 "
             "for existing subscribers).\n"
             "Migrate legacy accounts and traffic first:\n"
-            "  1. Export PostgreSQL accounts on the VPS:\n"
-            f"     sudo -u postgres bash {remote.root}/scripts/export-legacy-pg.sh /tmp/sbm-legacy-accounts.json\n"
-            "  2. Import into sbm.db (preserving subscription counters and exact traffic totals):\n"
-            f"     sudo -u {SERVICE_USER} {REMOTE_SBM_BINARY_PATH} --config {runtime_cfg} migrate-legacy "
+            "  1. Quiesce legacy 1.x writers on the VPS:\n"
+            "     sudo systemctl stop sing-box-manager-control-plane.service "
+            "sing-box-manager-traffic-collector.service sing-box-manager-domain-collector.service || true\n"
+            "  2. Copy scripts/export-legacy-pg.sh and the static Linux sbm binary to the VPS "
+            "(build locally with `pixi run build-sbm-rust`), then export PostgreSQL accounts:\n"
+            "     sudo -u postgres bash /tmp/export-legacy-pg.sh /tmp/sbm-legacy-accounts.json && "
+            f"sudo chown {SERVICE_USER}:{SERVICE_USER} /tmp/sbm-legacy-accounts.json\n"
+            "  3. Import into sbm.db explicitly via `--db` (preserving subscription counters and exact traffic totals):\n"
+            f"     sudo -u {SERVICE_USER} /tmp/sbm migrate-legacy --db {db_path} "
             "--accounts-json /tmp/sbm-legacy-accounts.json "
             "--legacy-traffic-db /var/lib/sing-box-manager/traffic-stats.sqlite3"
         )
@@ -678,7 +692,12 @@ def _apply_and_verify_remote(
     _install_services(remote, protocols, settings, options)
     _install_managed_units(remote.hostname, remote.root, settings, options)
     _restart_and_verify_sbm(remote, settings, options)
-    _update_nginx_upstream_port(remote.hostname, settings.control_plane.port, options)
+    _update_nginx_upstream_port(
+        remote.hostname,
+        settings.control_plane.port,
+        options,
+        upstream_host=settings.control_plane.host,
+    )
     _install_nginx_log_redaction(remote.hostname, options)
 
     print("Updating active release symlink...")
@@ -702,6 +721,10 @@ def _install_services(
 ) -> None:
     service_name = "sing-box.service"
     runtime_config = os.fspath(Path(remote.root) / REMOTE_CONFIG_RELATIVE_PATH)
+    raw_db = settings.traffic_stats.database_path
+    resolved_db = os.fspath(
+        raw_db if raw_db.is_absolute() else Path(remote.root) / raw_db
+    )
     print("Installing single sing-box node service...")
     _run_remote_command(
         remote.hostname,
@@ -710,7 +733,7 @@ def _install_services(
             remote.server_dir,
             protocols,
             runtime_config_path=runtime_config,
-            database_path=str(settings.traffic_stats.database_path),
+            database_path=resolved_db,
         ),
         f"Failed to install sing-box on {remote.hostname}.",
         dry_run=options.dry_run,
@@ -768,29 +791,40 @@ def _install_managed_units(
 def _restart_and_verify_sbm(
     remote: _Remote, settings: Settings, options: DeployOptions
 ) -> None:
-    from sing_box_manager.provision import SBM_SERVICE_NAME
+    from sing_box_manager.provision import (
+        SBM_SERVICE_NAME,
+        format_loopback_url_host,
+    )
 
+    url_host = format_loopback_url_host(settings.control_plane.host)
     port = settings.control_plane.port
+    health_url = f"http://{url_host}:{port}/health/"
     print("Restarting static Rust `sbm.service` and checking readiness...")
     _run_remote_command(
         remote.hostname,
         (
             f"sudo systemctl restart {shlex.quote(SBM_SERVICE_NAME)} && "
             f"for _ in $(seq 1 20); do "
-            f"if curl -fsS http://127.0.0.1:{port}/health/ >/dev/null 2>&1; then exit 0; fi; "
+            f"if curl -fsS -g {shlex.quote(health_url)} >/dev/null 2>&1; then exit 0; fi; "
             f"sleep 0.5; done; exit 1"
         ),
-        f"{SBM_SERVICE_NAME} failed readiness check on http://127.0.0.1:{port}/health/.",
+        f"{SBM_SERVICE_NAME} failed readiness check on {health_url}.",
         dry_run=options.dry_run,
     )
 
 
 def _update_nginx_upstream_port(
-    hostname: str, port: int, options: DeployOptions
+    hostname: str,
+    port: int,
+    options: DeployOptions,
+    *,
+    upstream_host: str = "127.0.0.1",
 ) -> None:
     from sing_box_manager.provision import update_nginx_upstream_port
 
-    update_nginx_upstream_port(hostname, port, dry_run=options.dry_run)
+    update_nginx_upstream_port(
+        hostname, port, dry_run=options.dry_run, upstream_host=upstream_host
+    )
 
 
 def _install_nginx_log_redaction(hostname: str, options: DeployOptions) -> None:

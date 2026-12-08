@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
@@ -345,6 +345,23 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn parse_loopback_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = if trimmed.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        trimmed
+            .parse::<IpAddr>()
+            .map_err(|err| format!("invalid bind host '{host}': {err}"))?
+    };
+    if !ip.is_loopback() {
+        return Err(format!(
+            "refusing to bind sbm serve on non-loopback address {ip}:{port}; expose only via local nginx TLS"
+        ));
+    }
+    Ok(SocketAddr::new(ip, port))
+}
+
 fn run_serve(
     settings: ServerSettings,
     host_override: Option<String>,
@@ -353,14 +370,7 @@ fn run_serve(
 ) -> Result<(), String> {
     let bind_host = host_override.unwrap_or_else(|| settings.control_plane.host.clone());
     let bind_port = port_override.unwrap_or(settings.control_plane.port);
-    let addr: SocketAddr = format!("{bind_host}:{bind_port}")
-        .parse()
-        .map_err(|err| format!("invalid bind address {bind_host}:{bind_port}: {err}"))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!(
-            "refusing to bind sbm serve on non-loopback address {addr}; expose only via local nginx TLS"
-        ));
-    }
+    let addr = parse_loopback_bind_addr(&bind_host, bind_port)?;
 
     let store = Arc::new(Mutex::new(Store::open(&settings.database_path)?));
     let settings = Arc::new(settings);

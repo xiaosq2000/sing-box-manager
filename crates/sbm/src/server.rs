@@ -9,7 +9,7 @@
 //! - Manifest-allowlisted `/sub/{token}/files/{*path}` streamed asynchronously with path traversal prevention.
 //! - Temporary Phase 1 `?format=sbc` and v1 release manifest adapter (retired in Phase 2 M2.3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -194,13 +194,13 @@ struct LegacyClientFileEntry {
 
 #[derive(Debug, Deserialize)]
 struct LegacyClientManifestV1 {
+    version: u32,
     #[serde(default)]
     sbc: Option<String>,
     #[serde(default)]
     sbc_version: Option<String>,
     #[serde(default)]
     build_id: Option<String>,
-    #[serde(default)]
     files: Vec<LegacyClientFileEntry>,
 }
 
@@ -235,7 +235,9 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
     );
 
     // Phase 2 ClientManifestV2 (`version: 2`, `artifacts` relative to `client/`).
-    if let Ok(v2) = serde_json::from_slice::<ClientManifestV2>(&manifest_bytes) {
+    if let Ok(v2) = serde_json::from_slice::<ClientManifestV2>(&manifest_bytes)
+        && v2.version == sbm_model::MANIFEST_VERSION
+    {
         for art in &v2.artifacts {
             if is_safe_relative_path(&art.path) {
                 files.insert(art.path.clone(), client_dir.join(&art.path));
@@ -250,28 +252,34 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
         });
     }
 
-    // Phase 1 Go sbc v1 release: parse typed v1 client/manifest.json AND reuse
-    // release-level manifest.json `client_members` (`arcname -> src`) so rules stored
-    // under `<release>/rules/` resolve accurately alongside `<release>/client/sbc/*`.
+    // Phase 1 Go sbc v1 release: strictly require `version == 1`, explicit `files`, and a
+    // non-empty `sbc` version so operator server-only release manifests (`manifest_version: 3`)
+    // are never misidentified as client downloads.
     let v1: LegacyClientManifestV1 = serde_json::from_slice(&manifest_bytes).ok()?;
-    let sbc_version = v1
-        .sbc
-        .or(v1.sbc_version)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "1.0.0".to_string());
+    if v1.version != 1 {
+        return None;
+    }
+    let sbc_version = v1.sbc.or(v1.sbc_version).filter(|s| !s.trim().is_empty())?;
     let build_id = v1
         .build_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| manifest_sha256.clone());
 
-    let mut mapped_from_release_manifest = false;
+    let signed_paths: HashSet<String> = v1
+        .files
+        .into_iter()
+        .map(|entry| entry.path)
+        .filter(|p| is_safe_relative_path(p))
+        .collect();
+
+    // Reuse release-level manifest.json `client_members` (`arcname -> src`) ONLY for paths
+    // authorized by the signed client/manifest.json (`signed_paths` plus manifest/sig).
+    let mut storage_map: HashMap<String, PathBuf> = HashMap::new();
     if has_client_subdir {
         let top_manifest_path = release_dir.join("manifest.json");
         if let Ok(top_bytes) = fs::read(&top_manifest_path)
             && let Ok(top) = serde_json::from_slice::<ReleaseManifestFile>(&top_bytes)
-            && !top.client_members.is_empty()
         {
-            mapped_from_release_manifest = true;
             for member in top.client_members {
                 let src = if member.src.is_empty() {
                     member.arcname.as_str()
@@ -280,24 +288,23 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
                 };
                 if is_safe_relative_path(&member.arcname) && is_safe_relative_path(src) {
                     let target = release_dir.join(src);
-                    files.insert(member.arcname, target);
+                    storage_map.insert(member.arcname, target);
                 }
             }
         }
     }
 
-    if !mapped_from_release_manifest {
-        for entry in v1.files {
-            if !is_safe_relative_path(&entry.path) {
-                continue;
-            }
-            let in_client = client_dir.join(&entry.path);
+    for signed_path in signed_paths {
+        if let Some(mapped) = storage_map.remove(&signed_path) {
+            files.insert(signed_path, mapped);
+        } else {
+            let in_client = client_dir.join(&signed_path);
             let target = if in_client.is_file() {
                 in_client
             } else {
-                release_dir.join(&entry.path)
+                release_dir.join(&signed_path)
             };
-            files.insert(entry.path, target);
+            files.insert(signed_path, target);
         }
     }
 

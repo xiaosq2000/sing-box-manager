@@ -742,7 +742,9 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
     fs::write(rel.join("client/manifest.json"), &client_manifest_bytes).unwrap();
     fs::write(rel.join("client/manifest.json.sig"), b"sig-v1\n").unwrap();
 
-    // Release-level manifest.json mapping public arcnames to release-relative src paths.
+    // Release-level manifest.json mapping public arcnames to release-relative src paths,
+    // including an extra member NOT listed in signed client/manifest.json (must stay blocked!).
+    fs::write(rel.join("client/unsigned-extra.bin"), b"UNSIGNED").unwrap();
     let top_manifest = serde_json::json!({
         "manifest_version": 3,
         "upstream_version": "1.14.3",
@@ -750,7 +752,8 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
             {"arcname": "manifest.json", "src": "client/manifest.json", "mode": 420, "size": client_manifest_bytes.len(), "sha256": client_manifest_sha},
             {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-v1\n")},
             {"arcname": "sbc/linux-amd64", "src": "client/sbc/linux-amd64", "mode": 493, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
-            {"arcname": "rules/geosite-cn.srs", "src": "rules/geosite-cn.srs", "mode": 420, "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)}
+            {"arcname": "rules/geosite-cn.srs", "src": "rules/geosite-cn.srs", "mode": 420, "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)},
+            {"arcname": "unsigned-extra.bin", "src": "client/unsigned-extra.bin", "mode": 420, "size": 8, "sha256": sbm_crypto::sha256_hex(b"UNSIGNED")}
         ]
     });
     fs::write(
@@ -809,6 +812,14 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
     )
     .await;
     assert_eq!(code, 404);
+    let (code, _, _) = http_request(
+        port,
+        "GET",
+        &format!("/sub/{token}/files/unsigned-extra.bin"),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 404);
 
     // 2. EnvelopeV2 reflects the Go sbc commit hash and full 64-char manifest digest.
     let (code, _, body) =
@@ -860,6 +871,17 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
         .unwrap();
     let evil_resp = sender2.send_request(evil_req).await.unwrap();
     assert_eq!(evil_resp.status().as_u16(), 400);
+
+    // 5. Server-only release (no client/manifest.json) must NOT expose the operator manifest.
+    fs::remove_dir_all(rel.join("client")).unwrap();
+    let (code, _, _) = http_request(
+        port,
+        "GET",
+        &format!("/sub/{token}/files/manifest.json"),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 404);
 
     srv.abort();
     let _ = fs::remove_dir_all(&dir);

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::Utc;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sbm_model::{Protocol, Secret, validate_secret_value, validate_username};
 use serde::{Deserialize, Serialize};
 
@@ -144,11 +144,39 @@ pub fn migrate_legacy(
         dry_run: opts.dry_run,
     };
 
-    // 2. Execute the entire import + exact verification inside ONE destination transaction.
+    // 2. Execute eligibility check + entire import + exact verification inside ONE
+    //    BEGIN IMMEDIATE transaction so concurrent invocations cannot race.
     let tx = store
         .conn_mut()
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("begin legacy migration tx: {err}"))?;
+
+    if !opts.force {
+        let marker: Option<String> = tx
+            .query_row(
+                "SELECT value FROM stats_metadata WHERE key = ?1",
+                params![MIGRATION_MARKER_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("query migration marker: {err}"))?;
+        if let Some(ts) = marker {
+            return Err(format!(
+                "legacy migration already completed at {ts}; pass --force to re-import and overwrite"
+            ));
+        }
+        for table in ["accounts", "daily_usage", "monthly_usage", "daily_domains"] {
+            let count: i64 = tx
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(|err| format!("count {table}: {err}"))?;
+            if count > 0 {
+                return Err(
+                    "target sbm.db already contains live data; pass --force to import and overwrite"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     for acc in &accounts {
         tx.execute(

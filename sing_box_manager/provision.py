@@ -11,6 +11,7 @@ from __future__ import annotations
 import secrets
 import shlex
 import subprocess
+from pathlib import Path
 
 import yaml
 
@@ -102,6 +103,7 @@ def provision_remote(  # noqa: PLR0913
         inventory.deployment.host,
         settings.control_plane.port,
         dry_run=dry_run,
+        upstream_host=settings.control_plane.host,
     )
 
     print("Obtaining TLS certificate...")
@@ -495,14 +497,26 @@ def _ufw_nat_redirect_commands(port_range: str, target_port: int) -> list[str]:
     return parts
 
 
+def format_loopback_url_host(host: str) -> str:
+    """Format a validated loopback host for HTTP URLs and nginx `proxy_pass`."""
+    cleaned = host.strip().removeprefix("[").removesuffix("]")
+    if cleaned.lower() == "localhost":
+        return "127.0.0.1"
+    if ":" in cleaned:
+        return f"[{cleaned}]"
+    return cleaned
+
+
 def _install_nginx_site(
     hostname: str,
     server_name: str,
     port: int,
     *,
     dry_run: bool,
+    upstream_host: str = "127.0.0.1",
 ) -> None:
     """Write the nginx reverse-proxy config and enable the site."""
+    url_host = format_loopback_url_host(upstream_host)
     config = (
         "server {\n"
         "    listen 80;\n"
@@ -512,7 +526,7 @@ def _install_nginx_site(
         "    location = /health/ { return 404; }\n"
         "\n"
         "    location / {\n"
-        f"        proxy_pass http://127.0.0.1:{port};\n"
+        f"        proxy_pass http://{url_host}:{port};\n"
         "        proxy_http_version 1.1;\n"
         "        proxy_set_header Host $host;\n"
         "        proxy_set_header X-Real-IP $remote_addr;\n"
@@ -587,7 +601,13 @@ def _sbm_service_unit(remote_root: str, settings: Settings | None = None) -> str
     cfg = f"{remote_root}/{_remote_config_path()}"
     rw_paths: list[str] = [str(STATE_ROOT)]
     if settings is not None:
-        db_parent = str(settings.traffic_stats.database_path.parent)
+        raw_db_path = settings.traffic_stats.database_path
+        resolved_db = (
+            raw_db_path
+            if raw_db_path.is_absolute()
+            else Path(remote_root) / raw_db_path
+        )
+        db_parent = str(resolved_db.parent)
         if db_parent and db_parent != "." and db_parent not in rw_paths:
             rw_paths.append(db_parent)
     return (
@@ -723,13 +743,16 @@ def nginx_log_redaction_script(site_path: str, conf_path: str) -> str:
     )
 
 
-def nginx_upstream_port_script(site_path: str, port: int) -> str:
-    """Update the managed loopback proxy_pass port while preserving Certbot TLS blocks."""
+def nginx_upstream_port_script(
+    site_path: str, port: int, upstream_host: str = "127.0.0.1"
+) -> str:
+    """Update the managed loopback proxy_pass target while preserving Certbot TLS blocks."""
     site = shlex.quote(site_path)
+    url_host = format_loopback_url_host(upstream_host)
     py_code = (
         "import re, sys; from pathlib import Path; "
         "p = Path(sys.argv[1]); text = p.read_text(encoding='utf-8'); "
-        f"updated, n = re.subn(r'(proxy_pass\\s+http://127\\.0\\.0\\.1:)\\d+;', rf'\\g<1>{int(port)};', text); "
+        f"updated, n = re.subn(r'(proxy_pass\\s+http://)(?:127\\.\\d+\\.\\d+\\.\\d+|\\[::1\\]|localhost):\\d+;', rf'\\g<1>{url_host}:{int(port)};', text); "
         "assert n >= 1, 'no loopback proxy_pass directive found in nginx site'; "
         "p.write_text(updated, encoding='utf-8')"
     )
@@ -737,11 +760,12 @@ def nginx_upstream_port_script(site_path: str, port: int) -> str:
         f"[ -f {site} ] || {{ echo 'missing nginx site {site_path}' >&2; exit 1; }}\n"
         "work=$(mktemp -d) || exit 1\n"
         f'cp -p {site} "$work/site" || exit 1\n'
-        f"if python3 -c {shlex.quote(py_code)} {site} && nginx -t; then\n"
-        "    systemctl reload nginx; status=$?\n"
+        f"if python3 -c {shlex.quote(py_code)} {site} && nginx -t && systemctl reload nginx; then\n"
+        "    status=0\n"
         "else\n"
         "    status=1\n"
         f'    cp -p "$work/site" {site}\n'
+        "    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true\n"
         "fi\n"
         'rm -rf "$work"\n'
         "exit $status\n"
@@ -749,15 +773,22 @@ def nginx_upstream_port_script(site_path: str, port: int) -> str:
 
 
 def update_nginx_upstream_port(
-    hostname: str, port: int, *, dry_run: bool = False
+    hostname: str,
+    port: int,
+    *,
+    dry_run: bool = False,
+    upstream_host: str = "127.0.0.1",
 ) -> None:
-    """Keep the existing nginx site upstream port synced with `control_plane.port`."""
-    print(f"Syncing nginx upstream port to 127.0.0.1:{port}...")
-    script = nginx_upstream_port_script(NGINX_SITE_PATH, port)
+    """Keep the existing nginx site upstream target synced with `control_plane`."""
+    url_host = format_loopback_url_host(upstream_host)
+    print(f"Syncing nginx upstream target to {url_host}:{port}...")
+    script = nginx_upstream_port_script(
+        NGINX_SITE_PATH, port, upstream_host=upstream_host
+    )
     _ssh(
         hostname,
         f"sudo sh -c {shlex.quote(script)}",
-        f"Failed to update nginx upstream port to {port}; previous site was restored.",
+        f"Failed to update nginx upstream target to {url_host}:{port}; previous site was restored.",
         dry_run=dry_run,
     )
 

@@ -109,15 +109,8 @@ pub fn load_roster_for_sync(
     settings: &ServerSettings,
     config_path: Option<&Path>,
 ) -> Result<ServerRoster, String> {
-    if !settings.database_path.is_file() {
-        return Err(format!(
-            "database file does not exist: {}",
-            settings.database_path.display()
-        ));
-    }
-
     #[cfg(unix)]
-    if should_drop_privileges_for_db(&settings.database_path)? {
+    if is_running_as_root() {
         let exe =
             std::env::current_exe().map_err(|err| format!("locate current sbm binary: {err}"))?;
         let mut cmd = Command::new("runuser");
@@ -143,22 +136,22 @@ pub fn load_roster_for_sync(
     }
 
     let _ = config_path;
+    if !settings.database_path.is_file() {
+        return Err(format!(
+            "database file does not exist: {}",
+            settings.database_path.display()
+        ));
+    }
     let store = Store::open_read_only(&settings.database_path)?;
     store.build_server_roster(snell_enabled_in(settings))
 }
 
 #[cfg(unix)]
-fn should_drop_privileges_for_db(db_path: &Path) -> Result<bool, String> {
+fn is_running_as_root() -> bool {
     use std::os::unix::fs::MetadataExt;
-    let is_root = fs::metadata("/proc/self")
+    fs::metadata("/proc/self")
         .map(|meta| meta.uid() == 0)
-        .unwrap_or(false);
-    if !is_root {
-        return Ok(false);
-    }
-    let db_meta = fs::metadata(db_path)
-        .map_err(|err| format!("stat database {}: {err}", db_path.display()))?;
-    Ok(db_meta.uid() != 0)
+        .unwrap_or(false)
 }
 
 /// Build the full `ServerConfigInput` from settings + a preloaded `ServerRoster`.
@@ -366,10 +359,24 @@ fn apply_sync_locked(
                     opts.output_path.display()
                 ));
             }
-            let _ = Command::new("systemctl")
+            let restart_res = Command::new("systemctl")
                 .args(["restart", opts.systemd_service])
                 .status();
-            return Err(format!("{err}; restored previous server config"));
+            match restart_res {
+                Ok(status) if status.success() => {
+                    return Err(format!("{err}; restored previous server config"));
+                }
+                Ok(status) => {
+                    return Err(format!(
+                        "{err}; restored previous server config but rollback restart failed ({status})"
+                    ));
+                }
+                Err(restart_err) => {
+                    return Err(format!(
+                        "{err}; restored previous server config but rollback restart failed: {restart_err}"
+                    ));
+                }
+            }
         }
         return Err(err);
     }

@@ -7,11 +7,11 @@
 #
 # Defaults:
 #   OUTPUT_JSON = /tmp/sbm-legacy-accounts.json (mode 0600)
-#   DB_NAME     = ${PGDATABASE:-sing_box_manager}
+#   DB_NAME     = ${PGDATABASE:-sbm_control_plane}
 set -euo pipefail
 
 output_path="${1:-/tmp/sbm-legacy-accounts.json}"
-db_name="${2:-${PGDATABASE:-sing_box_manager}}"
+db_name="${2:-${PGDATABASE:-sbm_control_plane}}"
 
 if ! command -v psql >/dev/null 2>&1; then
 	echo "error: psql is required to export legacy PostgreSQL accounts" >&2

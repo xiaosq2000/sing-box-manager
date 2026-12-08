@@ -83,6 +83,17 @@ def test_sbm_service_unit_adds_custom_database_directory_to_read_write_paths(
     unit = _sbm_service_unit("/opt/sing-box-manager", custom)
     assert f"ReadWritePaths=/var/lib/sing-box-manager {custom_db.parent}" in unit
 
+    # Relative database_path must resolve against remote_root for systemd ReadWritePaths.
+    rel = settings.model_copy(
+        update={
+            "traffic_stats": settings.traffic_stats.model_copy(
+                update={"database_path": custom_db.parent.relative_to(tmp_path) / "sbm.db"}
+            )
+        }
+    )
+    rel_unit = _sbm_service_unit("/opt/sing-box-manager", rel)
+    assert "ReadWritePaths=/var/lib/sing-box-manager /opt/sing-box-manager/custom-state" in rel_unit
+
 
 def test_nginx_upstream_port_script_updates_port_preserving_certbot_tls(
     tmp_path,
@@ -90,24 +101,33 @@ def test_nginx_upstream_port_script_updates_port_preserving_certbot_tls(
     import subprocess
 
     site = tmp_path / "site.conf"
-    site.write_text(
+    original = (
         "server {\n"
         "    listen 443 ssl;\n"
         "    ssl_certificate /etc/letsencrypt/live/vpn.example.com/fullchain.pem;\n"
         "    location / {\n"
         "        proxy_pass http://127.0.0.1:47071;\n"
         "    }\n"
-        "}\n",
-        encoding="utf-8",
+        "}\n"
     )
-    script = nginx_upstream_port_script(str(site), 48080)
-    # Run the embedded python rewrite against the fixture site without real nginx/systemctl.
+    site.write_text(original, encoding="utf-8")
+    script = nginx_upstream_port_script(str(site), 48080, upstream_host="::1")
     sandbox = script.replace("nginx -t", "true").replace("systemctl reload nginx", "true")
     result = subprocess.run(["sh", "-c", sandbox], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     updated = site.read_text(encoding="utf-8")
-    assert "proxy_pass http://127.0.0.1:48080;" in updated
+    assert "proxy_pass http://[::1]:48080;" in updated
     assert "ssl_certificate /etc/letsencrypt/live/vpn.example.com/fullchain.pem;" in updated
+
+    # Reload failure must restore the previous site config on disk.
+    site.write_text(original, encoding="utf-8")
+    fail_script = nginx_upstream_port_script(str(site), 49090)
+    fail_sandbox = fail_script.replace("nginx -t", "true").replace(
+        "systemctl reload nginx", "false"
+    )
+    fail_res = subprocess.run(["sh", "-c", fail_sandbox], capture_output=True, text=True, check=False)
+    assert fail_res.returncode != 0
+    assert site.read_text(encoding="utf-8") == original
 
 
 def test_rust_sbm_systemd_units_preserve_privilege_separation() -> None:
