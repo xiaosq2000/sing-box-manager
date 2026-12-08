@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>订阅门户 · {{ username }}</title>
+    <script>{{ theme_boot_js|safe }}</script>
+    <style>{{ css|safe }}</style>
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <div class="brand-group">
+          <span class="brand-mark" aria-hidden="true">◈</span>
+          <h1 class="brand-title">sing-box 订阅门户</h1>
+          <span class="badge badge--accent mono">{{ username }}</span>
+          {% if has_usage %}
+          <span class="badge mono">{{ cycle_start }} ~ {{ cycle_end }} · {{ timezone }}</span>
+          {% endif %}
+        </div>
+        <div class="theme-switch" role="group" aria-label="页面主题">
+          <button type="button" data-set-theme="system" aria-pressed="true">跟随系统</button>
+          <button type="button" data-set-theme="light" aria-pressed="false">浅色</button>
+          <button type="button" data-set-theme="dark" aria-pressed="false">深色</button>
+        </div>
+      </header>
+
+      <section class="card" aria-labelledby="sec-cred">
+        <div class="card-head">
+          <h2 id="sec-cred">配额与订阅凭据</h2>
+          {% if has_usage %}
+          <span class="meta mono">更新于 {{ updated_at }}</span>
+          {% endif %}
+        </div>
+
+        {% if has_usage %}
+        <div class="metrics-row">
+          <div class="metric-box">
+            <div class="metric-label"><span class="dot dot--up"></span>上传</div>
+            <div class="metric-value mono">{{ upload_text }}</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label"><span class="dot dot--down"></span>下载</div>
+            <div class="metric-value mono">{{ download_text }}</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">本周期计费合计{% if show_multiplier %}（{{ multiplier_text }}×）{% endif %}</div>
+            <div class="metric-value mono">{{ billed_text }}</div>
+          </div>
+          {% if has_plan_cap %}
+          <div class="metric-box">
+            <div class="metric-label">周期配额占比</div>
+            <div class="metric-value mono">
+              <span class="{{ quota_badge_class }}">{{ quota_percent_text }}</span>
+              <span class="meta"> / {{ plan_cap_text }}</span>
+            </div>
+          </div>
+          {% endif %}
+        </div>
+        {{ quota_svg|safe }}
+        {% endif %}
+
+        <div class="cred-box">
+          <div class="cred-row">
+            <span
+              id="cred-display"
+              class="cred-url mono"
+              data-masked="{{ masked_url }}"
+              data-full="{{ full_url }}"
+            >{{ masked_url }}</span>
+            <button type="button" class="btn btn--primary" data-copy-text="{{ full_url }}">复制订阅链接</button>
+            <button type="button" id="cred-eye" class="btn" aria-pressed="false">显示链接</button>
+          </div>
+          <p class="security-note">
+            订阅链接等同账号密码，请勿截图外传或分享给他人；若不慎泄露请联系管理员重置链接。
+          </p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="sec-setup">
+        <div class="card-head">
+          <h2 id="sec-setup">快速配置指南</h2>
+          <span class="meta">已按当前设备自动预选平台标签，可随时切换</span>
+        </div>
+
+        <div class="os-tabs">
+          <input class="os-radio" type="radio" name="os-tab" id="os-macos" {% if detected_os == "macos" %}checked{% endif %} />
+          <input class="os-radio" type="radio" name="os-tab" id="os-linux" {% if detected_os == "linux" %}checked{% endif %} />
+          <input class="os-radio" type="radio" name="os-tab" id="os-windows" {% if detected_os == "windows" %}checked{% endif %} />
+          <input class="os-radio" type="radio" name="os-tab" id="os-ios" {% if detected_os == "ios" %}checked{% endif %} />
+          <input class="os-radio" type="radio" name="os-tab" id="os-android" {% if detected_os == "android" %}checked{% endif %} />
+
+          <div class="os-nav" role="tablist" aria-label="操作系统">
+            <label class="os-tab-label" for="os-macos">macOS</label>
+            <label class="os-tab-label" for="os-linux">Linux</label>
+            <label class="os-tab-label" for="os-windows">Windows</label>
+            <label class="os-tab-label" for="os-ios">iOS</label>
+            <label class="os-tab-label" for="os-android">Android</label>
+          </div>
+
+          <div class="os-panels">
+            <div class="os-panel" data-panel="macos">
+              <ol class="step-list">
+                <li class="step-item">
+                  <span class="step-num">1</span>
+                  <div>
+                    <div class="step-title">在终端运行一键安装命令</div>
+                    <div class="code-block">
+                      <pre><code>{{ unix_install_cmd }}</code></pre>
+                      <button type="button" class="btn" data-copy-text="{{ unix_install_cmd }}">复制命令</button>
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <span class="step-num">2</span>
+                  <div>
+                    <div class="step-title">粘贴你的订阅链接完成绑定</div>
+                    <button type="button" class="btn btn--primary" data-copy-text="{{ full_url }}">复制订阅链接</button>
+                    <div class="callout">
+                      终端提示为英文；粘贴订阅链接时为密码隐藏输入，屏幕上不会回显任何字符，粘贴一次后直接按回车即可。
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <span class="step-num">3</span>
+                  <div>
+                    <div class="step-title">常用控制命令</div>
+                    <div class="meta">安装完成后重新打开终端即可使用：<code>sbc</code>（打开交互 TUI）、<code>sbc on</code> / <code>sbc off</code>、<code>sbc scope desktop on</code>（同步接管 macOS 系统代理）。</div>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <div class="os-panel" data-panel="linux">
+              <ol class="step-list">
+                <li class="step-item">
+                  <span class="step-num">1</span>
+                  <div>
+                    <div class="step-title">在终端运行一键安装命令（默认免 root 用户态安装，兼容共享服务器 / HPC）</div>
+                    <div class="code-block">
+                      <pre><code>{{ unix_install_cmd }}</code></pre>
+                      <button type="button" class="btn" data-copy-text="{{ unix_install_cmd }}">复制命令</button>
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <span class="step-num">2</span>
+                  <div>
+                    <div class="step-title">粘贴你的订阅链接完成绑定</div>
+                    <button type="button" class="btn btn--primary" data-copy-text="{{ full_url }}">复制订阅链接</button>
+                    <div class="callout">
+                      终端提示为英文；粘贴订阅链接时为密码隐藏输入，屏幕上不会回显任何字符，粘贴一次后直接按回车即可。
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <span class="step-num">3</span>
+                  <div>
+                    <div class="step-title">常用控制与全局 TUN 接管</div>
+                    <div class="meta">运行 <code>sbc</code> 打开交互面板，或执行 <code>sbc on</code> / <code>sbc off</code>、<code>sbc scope desktop on</code>；本机桌面 Linux 可按需执行 <code>sbc mode tun</code> 开启全系统 TUN（仅本机独享环境可用，无需手动停代理）。</div>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <div class="os-panel" data-panel="windows">
+              <ol class="step-list">
+                <li class="step-item">
+                  <span class="step-num">1</span>
+                  <div>
+                    <div class="step-title">在 PowerShell 中运行一键安装命令</div>
+                    <div class="code-block">
+                      <pre><code>{{ windows_install_cmd }}</code></pre>
+                      <button type="button" class="btn" data-copy-text="{{ windows_install_cmd }}">复制命令</button>
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <span class="step-num">2</span>
+                  <div>
+                    <div class="step-title">粘贴你的订阅链接完成绑定</div>
+                    <button type="button" class="btn btn--primary" data-copy-text="{{ full_url }}">复制订阅链接</button>
+                    <div class="callout">
+                      终端提示为英文；粘贴订阅链接时为密码隐藏输入，屏幕上不会回显任何字符，粘贴一次后直接按回车即可。
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <span class="step-num">3</span>
+                  <div>
+                    <div class="step-title">常用控制命令</div>
+                    <div class="meta">重开 PowerShell 窗口后执行 <code>sbc</code>（交互面板）、<code>sbc on</code> / <code>sbc off</code>，以及 <code>sbc scope desktop on</code>（写入 Windows 系统代理并即时生效）。</div>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <div class="os-panel" data-panel="ios">
+              <div class="mobile-grid">
+                <ol class="step-list">
+                  <li class="step-item">
+                    <span class="step-num">1</span>
+                    <div>
+                      <div class="step-title">安装官方 sing-box 应用</div>
+                      <div class="meta">请使用非中国大陆地区 Apple ID 在 App Store 搜索并安装官方 <strong>sing-box</strong>，切勿下载第三方仿冒应用。</div>
+                    </div>
+                  </li>
+                  <li class="step-item">
+                    <span class="step-num">2</span>
+                    <div>
+                      <div class="step-title">导入统一远程配置</div>
+                      <div class="mobile-actions">
+                        <a class="btn btn--primary" href="{{ mobile_import_uri }}" rel="noreferrer">在 sing-box 中一键导入</a>
+                        <button type="button" class="btn" data-copy-text="{{ mobile_remote_url }}">复制远程链接</button>
+                        <a class="btn" href="{{ mobile_remote_url }}" download="sing-box-mobile.json">下载 JSON</a>
+                      </div>
+                      <div class="meta">若同一台手机直接点上方按钮导入；跨设备请点右侧二维码后用系统相机扫码。导入后建议在应用内开启 <strong>Auto Update</strong> 自动更新配置。</div>
+                    </div>
+                  </li>
+                </ol>
+                <div class="qr-frame" data-qr-frame data-blurred="true" tabindex="0" aria-label="凭据二维码，默认已模糊保护">
+                  {{ qr_svg|safe }}
+                  <button type="button" class="qr-overlay" tabindex="-1">点击显示凭据二维码</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="os-panel" data-panel="android">
+              <div class="mobile-grid">
+                <ol class="step-list">
+                  <li class="step-item">
+                    <span class="step-num">1</span>
+                    <div>
+                      <div class="step-title">安装官方 sing-box for Android</div>
+                      <div class="meta">请从 <strong>Google Play</strong> 或 <strong>SagerNet/sing-box GitHub Releases</strong> 获取官方安装包，避免第三方修改版。</div>
+                    </div>
+                  </li>
+                  <li class="step-item">
+                    <span class="step-num">2</span>
+                    <div>
+                      <div class="step-title">导入统一远程配置</div>
+                      <div class="mobile-actions">
+                        <a class="btn btn--primary" href="{{ mobile_import_uri }}" rel="noreferrer">在 sing-box 中一键导入</a>
+                        <button type="button" class="btn" data-copy-text="{{ mobile_remote_url }}">复制远程链接</button>
+                        <a class="btn" href="{{ mobile_remote_url }}" download="sing-box-mobile.json">下载 JSON</a>
+                      </div>
+                      <div class="meta">跨设备可点开右侧二维码并用 sing-box 应用内扫码导入；导入后请在配置详情中开启 <strong>Auto Update</strong>。</div>
+                    </div>
+                  </li>
+                </ol>
+                <div class="qr-frame" data-qr-frame data-blurred="true" tabindex="0" aria-label="凭据二维码，默认已模糊保护">
+                  {{ qr_svg|safe }}
+                  <button type="button" class="qr-overlay" tabindex="-1">点击显示凭据二维码</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="sec-guide">
+        <div class="card-head">
+          <h2 id="sec-guide">分流策略、协议与 sbc 2.0 速查</h2>
+          <span class="meta mono">默认分流 {{ default_route }} · 默认协议 {{ default_protocol }}</span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>策略（<code>sbc route &lt;name&gt;</code>）</th>
+                <th>国内站点</th>
+                <th>海外镜像 / 数据集</th>
+                <th>被封站点</th>
+                <th>AI 服务</th>
+                <th>适用场景</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono"><strong>china-direct</strong>{% if default_route == "china-direct" %} <span class="badge">默认</span>{% endif %}</td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td>日常通用浏览</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>gfw-proxy</strong>{% if default_route == "gfw-proxy" %} <span class="badge">默认</span>{% endif %}</td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td>省流量日常使用</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>ai-only</strong>{% if default_route == "ai-only" %} <span class="badge">默认</span>{% endif %}</td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td>服务器 / 科研大文件下载</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>global</strong>{% if default_route == "global" %} <span class="badge">默认</span>{% endif %}</td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td><span class="pill pill--proxy">代理</span></td>
+                <td>除局域网与直连例外外全局代理</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>direct</strong>{% if default_route == "direct" %} <span class="badge">默认</span>{% endif %}</td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td><span class="pill pill--direct">直连</span></td>
+                <td>临时直连排障（含 AI 直连）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>当前账号可用协议</h3>
+        <div class="proto-grid">
+          {% for proto in protocol_cards %}
+          <div class="proto-card">
+            <div class="proto-card-head">
+              <strong>{{ proto.title }}</strong>
+              {% if proto.is_default %}<span class="badge badge--accent">默认</span>{% endif %}
+            </div>
+            <p>{{ proto.guidance }}</p>
+          </div>
+          {% endfor %}
+        </div>
+
+        <h3>sbc 2.0 常用英文命令对照</h3>
+        <div class="cheat-grid">
+          <div class="cheat-item"><code>sbc</code><span class="meta">打开 4 标签交互 TUI 面板</span></div>
+          <div class="cheat-item"><code>sbc on / sbc off</code><span class="meta">开启或彻底关闭代理服务</span></div>
+          <div class="cheat-item"><code>sbc mode tun</code><span class="meta">切换本机 Linux 全局 TUN 模式</span></div>
+          <div class="cheat-item"><code>sbc route ai-only</code><span class="meta">热切换分流策略（免重启）</span></div>
+          <div class="cheat-item"><code>sbc protocol hysteria2</code><span class="meta">热切换出口协议（免重启）</span></div>
+          <div class="cheat-item"><code>sbc check / sbc status</code><span class="meta">检测连通性与查看配额状态</span></div>
+        </div>
+      </section>
+
+      {% if traffic_enabled %}
+      <section class="card" aria-labelledby="sec-telemetry">
+        <div class="card-head">
+          <h2 id="sec-telemetry">近 30 天流量趋势</h2>
+          <div class="meta">
+            <span class="dot dot--up"></span> 上传 &nbsp;
+            <span class="dot dot--down"></span> 下载
+          </div>
+        </div>
+        {{ daily_chart_svg|safe }}
+
+        {% if show_domains_table %}
+        <h3>热门访问域名</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>域名</th>
+                <th>占比</th>
+                <th>上传</th>
+                <th>下载</th>
+                <th>合计</th>
+                <th>连接数</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in domain_rows %}
+              <tr>
+                <td class="mono">{{ row.domain }}</td>
+                <td>
+                  <span class="domain-bar" aria-hidden="true">
+                    <span class="domain-bar-fill" style="width: {{ row.bar_percent }}%"></span>
+                  </span>
+                </td>
+                <td class="mono">{{ row.upload_text }}</td>
+                <td class="mono">{{ row.download_text }}</td>
+                <td class="mono">{{ row.total_text }}</td>
+                <td class="mono">{{ row.connections }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      <section class="card" aria-labelledby="sec-faq">
+        <div class="card-head">
+          <h2 id="sec-faq">常见问题与排障</h2>
+        </div>
+        <div class="faq-list">
+          <details>
+            <summary>新打开的终端没有自动走代理怎么办？</summary>
+            <p>确认安装时未跳过 shell 配置，并检查 <code>sbc status</code> 为开启状态；也可手动执行 <code>eval "$(sbc env on)"</code> 或将 <code>eval "$(sbc init zsh)"</code> / <code>bash</code> 写入 shell 启动脚本。</p>
+          </details>
+          <details>
+            <summary>下载数据集、模型权重或拉取镜像时如何避免消耗流量？</summary>
+            <p>执行 <code>sbc route ai-only</code> 或 <code>sbc route gfw-proxy</code>，大流量海外镜像与科研数据集将自动走直连，仅 AI 或被封站点走代理。</p>
+          </details>
+          <details>
+            <summary>桌面应用、Docker 或 Linux TUN 模式有什么区别？</summary>
+            <p><code>sbc scope desktop on</code> 将浏览器等桌面软件指向本机代理；Linux 上 <code>sbc scope docker on</code> 单独接管 Docker 守护进程；若需要全系统无感接管，本机独享 Linux 可使用 <code>sbc mode tun</code>（无需先关代理，自动无缝切换）。</p>
+          </details>
+          <details>
+            <summary>订阅链接或二维码不慎泄露如何处理？</summary>
+            <p>请联系管理员执行 <code>sbm account reset-link &lt;用户名&gt;</code>，旧链接会立即失效并签发新链接，随后使用新链接重新导入或执行 <code>sbc config link set</code>。</p>
+          </details>
+        </div>
+      </section>
+    </main>
+    <script>{{ js|safe }}</script>
+  </body>
+</html>

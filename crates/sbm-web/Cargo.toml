@@ -8,4 +8,6 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+askama.workspace = true
+qrcode.workspace = true
 sbm-model.workspace = true
