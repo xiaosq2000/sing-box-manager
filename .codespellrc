@@ -1,2 +1,2 @@
 [codespell]
-ignore-words-list = iTerm
+ignore-words-list = iTerm,ratatui
