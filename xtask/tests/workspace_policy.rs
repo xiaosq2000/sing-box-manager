@@ -205,7 +205,11 @@ fn forbidden_external_dependencies_are_absent() {
             "sbm-web",
             &["tokio", "hyper", "reqwest", "axum", "rusqlite"],
         ),
-        ("sbc-core", &["clap", "ratatui", "axum", "rusqlite"]),
+        (
+            "sbc-core",
+            &["clap", "ratatui", "axum", "rusqlite", "core-foundation-sys"],
+        ),
+        ("sbc", &["axum", "rusqlite", "core-foundation-sys"]),
     ];
 
     for (crate_name, banned_list) in per_crate_bans {

@@ -1,0 +1,569 @@
+//! Single-unit user service managers across Linux (`systemd --user`), macOS (`launchd`),
+//! and Windows (Scheduled Task with `S4U` -> `InteractiveToken` fallback).
+//!
+//! Replaces 3 legacy 1.x units/plists/tasks per user with 1 thin supervisor unit (`sbc run`),
+//! cleaning up any retired 1.x maintenance units on install and removal.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::paths::{remove_if_present, write_file_atomic};
+use crate::scopes::CommandRunner;
+
+/// Unified user-space service manager controlling the single `sbc run` supervisor unit.
+pub trait ServiceManager: Send + Sync {
+    fn install(&self) -> Result<(), String>;
+    fn start(&self) -> Result<(), String>;
+    fn stop(&self) -> Result<(), String>;
+    fn restart(&self) -> Result<(), String>;
+    fn is_active(&self) -> bool;
+    fn remove(&self) -> Result<(), String>;
+}
+
+// ---------------------------------------------------------------------------
+// Linux: ~/.config/systemd/user/sbc.service
+// ---------------------------------------------------------------------------
+
+pub const SYSTEMD_UNIT_NAME: &str = "sbc.service";
+
+const LEGACY_SYSTEMD_UNITS: [&str; 4] = [
+    "sbc-config-refresh.timer",
+    "sbc-config-refresh.service",
+    "sbc-upgrade.timer",
+    "sbc-upgrade.service",
+];
+
+/// Linux `systemd --user` service manager for `sbc.service`.
+pub struct SystemdUserService<R: CommandRunner> {
+    pub unit_dir: PathBuf,
+    pub sbc_bin: PathBuf,
+    pub runner: R,
+}
+
+impl<R: CommandRunner> SystemdUserService<R> {
+    pub fn render_unit(&self) -> String {
+        let escaped = systemd_quote_arg(&self.sbc_bin.to_string_lossy());
+        format!(
+            "[Unit]\n\
+             Description=sbc user supervisor\n\
+             After=network-online.target\n\
+             \n\
+             [Service]\n\
+             ExecStart={escaped} run\n\
+             Restart=on-failure\n\
+             RestartSec=5s\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        )
+    }
+
+    fn systemctl(&self, args: &[&str]) -> Result<String, String> {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("--user");
+        full.extend_from_slice(args);
+        self.runner.run("systemctl", &full, None)
+    }
+
+    fn cleanup_legacy(&self) {
+        for legacy in LEGACY_SYSTEMD_UNITS {
+            let _ = self.systemctl(&["disable", "--now", legacy]);
+            let _ = remove_if_present(&self.unit_dir.join(legacy));
+        }
+    }
+}
+
+impl<R: CommandRunner> ServiceManager for SystemdUserService<R> {
+    fn install(&self) -> Result<(), String> {
+        self.cleanup_legacy();
+        fs::create_dir_all(&self.unit_dir)
+            .map_err(|err| format!("create {}: {err}", self.unit_dir.display()))?;
+        let unit_path = self.unit_dir.join(SYSTEMD_UNIT_NAME);
+        write_file_atomic(&unit_path, self.render_unit().as_bytes(), 0o644)?;
+        self.systemctl(&["daemon-reload"])?;
+        self.systemctl(&["enable", SYSTEMD_UNIT_NAME])?;
+        Ok(())
+    }
+
+    fn start(&self) -> Result<(), String> {
+        self.systemctl(&["start", SYSTEMD_UNIT_NAME])?;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        self.systemctl(&["stop", SYSTEMD_UNIT_NAME])?;
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        self.systemctl(&["restart", SYSTEMD_UNIT_NAME])?;
+        Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        self.systemctl(&["is-active", "--quiet", SYSTEMD_UNIT_NAME])
+            .is_ok()
+    }
+
+    fn remove(&self) -> Result<(), String> {
+        let _ = self.systemctl(&["disable", "--now", SYSTEMD_UNIT_NAME]);
+        self.cleanup_legacy();
+        let _ = remove_if_present(&self.unit_dir.join(SYSTEMD_UNIT_NAME))?;
+        let _ = self.systemctl(&["daemon-reload"]);
+        Ok(())
+    }
+}
+
+fn systemd_quote_arg(text: &str) -> String {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+// ---------------------------------------------------------------------------
+// macOS: ~/Library/LaunchAgents/io.sbc.service.plist
+// ---------------------------------------------------------------------------
+
+pub const LAUNCHD_LABEL: &str = "io.sbc.service";
+
+const LEGACY_LAUNCHD_LABELS: [&str; 4] = [
+    "io.sbc.proxy",
+    "io.sbc.config.refresh",
+    "io.sbc.config-refresh",
+    "io.sbc.upgrade",
+];
+
+/// macOS `launchd` LaunchAgent manager for `io.sbc.service.plist`.
+pub struct LaunchdUserService<R: CommandRunner> {
+    pub agents_dir: PathBuf,
+    pub sbc_bin: PathBuf,
+    pub log_path: PathBuf,
+    pub uid: u32,
+    pub runner: R,
+}
+
+impl<R: CommandRunner> LaunchdUserService<R> {
+    pub fn plist_path(&self) -> PathBuf {
+        self.agents_dir.join(format!("{LAUNCHD_LABEL}.plist"))
+    }
+
+    pub fn render_plist(&self) -> String {
+        let bin = escape_xml(&self.sbc_bin.to_string_lossy());
+        let log = escape_xml(&self.log_path.to_string_lossy());
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n\
+             <dict>\n\
+               <key>Label</key>\n\
+               <string>{LAUNCHD_LABEL}</string>\n\
+               <key>ProgramArguments</key>\n\
+               <array>\n\
+                 <string>{bin}</string>\n\
+                 <string>run</string>\n\
+               </array>\n\
+               <key>RunAtLoad</key>\n\
+               <true/>\n\
+               <key>KeepAlive</key>\n\
+               <dict>\n\
+                 <key>SuccessfulExit</key>\n\
+                 <false/>\n\
+               </dict>\n\
+               <key>StandardOutPath</key>\n\
+               <string>{log}</string>\n\
+               <key>StandardErrorPath</key>\n\
+               <string>{log}</string>\n\
+             </dict>\n\
+             </plist>\n"
+        )
+    }
+
+    fn domain(&self) -> String {
+        format!("gui/{}", self.uid)
+    }
+
+    fn cleanup_legacy(&self) {
+        let dom = self.domain();
+        for label in LEGACY_LAUNCHD_LABELS {
+            let path = self.agents_dir.join(format!("{label}.plist"));
+            let path_s = path.to_string_lossy().to_string();
+            let _ = self
+                .runner
+                .run("launchctl", &["bootout", &dom, &path_s], None);
+            let _ = remove_if_present(&path);
+        }
+    }
+}
+
+impl<R: CommandRunner> ServiceManager for LaunchdUserService<R> {
+    fn install(&self) -> Result<(), String> {
+        self.cleanup_legacy();
+        fs::create_dir_all(&self.agents_dir)
+            .map_err(|err| format!("create {}: {err}", self.agents_dir.display()))?;
+        write_file_atomic(&self.plist_path(), self.render_plist().as_bytes(), 0o644)
+    }
+
+    fn start(&self) -> Result<(), String> {
+        let dom = self.domain();
+        let path_s = self.plist_path().to_string_lossy().to_string();
+        let _ = self
+            .runner
+            .run("launchctl", &["bootout", &dom, &path_s], None);
+        self.runner
+            .run("launchctl", &["bootstrap", &dom, &path_s], None)?;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        let target = format!("{}/{LAUNCHD_LABEL}", self.domain());
+        let _ = self.runner.run("launchctl", &["bootout", &target], None);
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        let target = format!("{}/{LAUNCHD_LABEL}", self.domain());
+        self.runner
+            .run("launchctl", &["kickstart", "-k", &target], None)?;
+        Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        let target = format!("{}/{LAUNCHD_LABEL}", self.domain());
+        self.runner
+            .run("launchctl", &["print", &target], None)
+            .is_ok()
+    }
+
+    fn remove(&self) -> Result<(), String> {
+        self.cleanup_legacy();
+        let dom = self.domain();
+        let path = self.plist_path();
+        let path_s = path.to_string_lossy().to_string();
+        let _ = self
+            .runner
+            .run("launchctl", &["bootout", &dom, &path_s], None);
+        let _ = remove_if_present(&path)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows: Single Scheduled Task `sbc` (S4U with InteractiveToken fallback)
+// ---------------------------------------------------------------------------
+
+pub const WINDOWS_TASK_NAME: &str = "sbc";
+
+const LEGACY_WINDOWS_TASKS: [&str; 3] = ["sbc-proxy", "sbc-config-refresh", "sbc-upgrade"];
+
+/// Windows Task Scheduler manager for the single `sbc` supervisor task.
+pub struct WindowsTaskService<R: CommandRunner> {
+    pub tasks_dir: PathBuf,
+    pub sbc_bin: PathBuf,
+    pub user_id: String,
+    pub runner: R,
+}
+
+impl<R: CommandRunner> WindowsTaskService<R> {
+    pub fn xml_path(&self) -> PathBuf {
+        self.tasks_dir.join(format!("{WINDOWS_TASK_NAME}.xml"))
+    }
+
+    pub fn render_xml(&self, logon_type: &str) -> String {
+        let user = escape_xml(&self.user_id);
+        let cmd = escape_xml(&self.sbc_bin.to_string_lossy());
+        let work_dir = self
+            .sbc_bin
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy()
+            .to_string();
+        let work_dir_xml = escape_xml(&work_dir);
+
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+             <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+               <RegistrationInfo>\n\
+                 <Description>sbc user supervisor</Description>\n\
+               </RegistrationInfo>\n\
+               <Triggers>\n\
+                 <LogonTrigger>\n\
+                   <Enabled>true</Enabled>\n\
+                   <UserId>{user}</UserId>\n\
+                 </LogonTrigger>\n\
+               </Triggers>\n\
+               <Principals>\n\
+                 <Principal id=\"Author\">\n\
+                   <UserId>{user}</UserId>\n\
+                   <LogonType>{logon_type}</LogonType>\n\
+                   <RunLevel>LeastPrivilege</RunLevel>\n\
+                 </Principal>\n\
+               </Principals>\n\
+               <Settings>\n\
+                 <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+                 <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+                 <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+                 <AllowHardTerminate>true</AllowHardTerminate>\n\
+                 <StartWhenAvailable>true</StartWhenAvailable>\n\
+                 <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+                 <Enabled>true</Enabled>\n\
+                 <Hidden>false</Hidden>\n\
+                 <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+                 <WakeToRun>false</WakeToRun>\n\
+                 <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+                 <Priority>4</Priority>\n\
+                 <RestartOnFailure>\n\
+                   <Interval>PT1M</Interval>\n\
+                   <Count>3</Count>\n\
+                 </RestartOnFailure>\n\
+               </Settings>\n\
+               <Actions Context=\"Author\">\n\
+                 <Exec>\n\
+                   <Command>{cmd}</Command>\n\
+                   <Arguments>run</Arguments>\n\
+                   <WorkingDirectory>{work_dir_xml}</WorkingDirectory>\n\
+                 </Exec>\n\
+               </Actions>\n\
+             </Task>\n"
+        )
+    }
+
+    fn register_with_logon(&self, logon_type: &str) -> Result<(), String> {
+        fs::create_dir_all(&self.tasks_dir)
+            .map_err(|err| format!("create {}: {err}", self.tasks_dir.display()))?;
+        let xml_path = self.xml_path();
+        let utf16 = encode_utf16le_bom(&self.render_xml(logon_type));
+        write_file_atomic(&xml_path, &utf16, 0o644)?;
+        let path_s = xml_path.to_string_lossy().to_string();
+        self.runner.run(
+            "schtasks.exe",
+            &["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", &path_s, "/F"],
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn cleanup_legacy(&self) {
+        for task in LEGACY_WINDOWS_TASKS {
+            let _ = self
+                .runner
+                .run("schtasks.exe", &["/End", "/TN", task], None);
+            let _ = self
+                .runner
+                .run("schtasks.exe", &["/Delete", "/TN", task, "/F"], None);
+            let _ = remove_if_present(&self.tasks_dir.join(format!("{task}.xml")));
+        }
+    }
+}
+
+impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
+    fn install(&self) -> Result<(), String> {
+        self.cleanup_legacy();
+        match self.register_with_logon("S4U") {
+            Ok(()) => Ok(()),
+            Err(s4u_err) => self
+                .register_with_logon("InteractiveToken")
+                .map_err(|int_err| format!("S4U: {s4u_err}; InteractiveToken: {int_err}")),
+        }
+    }
+
+    fn start(&self) -> Result<(), String> {
+        self.runner
+            .run("schtasks.exe", &["/Run", "/TN", WINDOWS_TASK_NAME], None)?;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        let end_res = self
+            .runner
+            .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None);
+        if let Err(err) = end_res
+            && self.is_active()
+        {
+            return Err(err);
+        }
+        // Wait for Task Scheduler to terminate the task before returning so a subsequent
+        // `/Run` is not dropped by `MultipleInstancesPolicy=IgnoreNew`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while self.is_active() {
+            if std::time::Instant::now() >= deadline {
+                return Err("Windows scheduled task `sbc` did not stop within 15s".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        self.stop()?;
+        self.start()
+    }
+
+    fn is_active(&self) -> bool {
+        let cmd =
+            format!("(Get-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}' -ErrorAction Stop).State");
+        self.runner
+            .run(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &cmd,
+                ],
+                None,
+            )
+            .is_ok_and(|out| out.trim() == "Running")
+    }
+
+    fn remove(&self) -> Result<(), String> {
+        self.cleanup_legacy();
+        let _ = self
+            .runner
+            .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None);
+        let _ = self.runner.run(
+            "schtasks.exe",
+            &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
+            None,
+        );
+        let _ = remove_if_present(&self.xml_path())?;
+        Ok(())
+    }
+}
+
+pub fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Encode UTF-16LE with BOM as consumed by Windows `schtasks.exe /Create /XML`.
+pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.push(0xFF);
+    out.push(0xFE);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct RecordingRunner {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        fail_if_contains: Option<String>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _stdin: Option<&[u8]>,
+        ) -> Result<String, String> {
+            let mut full = vec![program.to_string()];
+            full.extend(args.iter().map(|s| (*s).to_string()));
+            self.calls.lock().unwrap().push(full.clone());
+            if let Some(needle) = &self.fail_if_contains
+                && full.iter().any(|a| a.contains(needle))
+            {
+                return Err("simulated failure".to_string());
+            }
+            Ok("\"\\sbc\",\"N/A\",\"Running\"\n".to_string())
+        }
+    }
+
+    #[test]
+    fn systemd_unit_is_single_sbc_run_and_cleans_legacy_units() {
+        let dir = std::env::temp_dir().join(format!("sbc-svc-linux-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sbc-config-refresh.timer"), "legacy").unwrap();
+
+        let runner = RecordingRunner::default();
+        let svc = SystemdUserService {
+            unit_dir: dir.clone(),
+            sbc_bin: PathBuf::from("/opt/sbc/cli/sbc"),
+            runner: runner.clone(),
+        };
+        svc.install().unwrap();
+        let text = fs::read_to_string(dir.join(SYSTEMD_UNIT_NAME)).unwrap();
+        assert!(text.contains("ExecStart=\"/opt/sbc/cli/sbc\" run"));
+        assert!(!dir.join("sbc-config-refresh.timer").exists());
+
+        svc.start().unwrap();
+        assert!(svc.is_active());
+        svc.remove().unwrap();
+        assert!(!dir.join(SYSTEMD_UNIT_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launchd_uses_crash_only_keepalive_and_cleans_go_legacy_refresh_plist() {
+        let dir = std::env::temp_dir().join(format!("sbc-svc-mac-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("io.sbc.config.refresh.plist"), "legacy").unwrap();
+        fs::write(dir.join("io.sbc.proxy.plist"), "legacy").unwrap();
+
+        let svc = LaunchdUserService {
+            agents_dir: dir.clone(),
+            sbc_bin: PathBuf::from("/Users/alice/Library/Application Support/sbc/cli/sbc"),
+            log_path: PathBuf::from("/Users/alice/Library/Application Support/sbc/sing-box.log"),
+            uid: 501,
+            runner: RecordingRunner::default(),
+        };
+        svc.install().unwrap();
+        let plist = fs::read_to_string(svc.plist_path()).unwrap();
+        assert!(plist.contains("<key>SuccessfulExit</key>"));
+        assert!(plist.contains("<false/>"));
+        assert!(!dir.join("io.sbc.config.refresh.plist").exists());
+        assert!(!dir.join("io.sbc.proxy.plist").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_task_falls_back_from_s4u_to_interactive_token() {
+        let dir = std::env::temp_dir().join(format!("sbc-svc-win-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let attempts = Arc::new(Mutex::new(0usize));
+
+        struct FailFirstCreate(Arc<Mutex<usize>>);
+        impl CommandRunner for FailFirstCreate {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _stdin: Option<&[u8]>,
+            ) -> Result<String, String> {
+                if program == "schtasks.exe" && args.first() == Some(&"/Create") {
+                    let mut n = self.0.lock().unwrap();
+                    *n += 1;
+                    if *n == 1 {
+                        return Err("S4U denied by policy".to_string());
+                    }
+                }
+                Ok(String::new())
+            }
+        }
+
+        let svc = WindowsTaskService {
+            tasks_dir: dir.clone(),
+            sbc_bin: PathBuf::from(r"C:\Users\Alice\sbc\cli\sbc.exe"),
+            user_id: "S-1-5-21-1000".to_string(),
+            runner: FailFirstCreate(Arc::clone(&attempts)),
+        };
+        svc.install().unwrap();
+        assert_eq!(*attempts.lock().unwrap(), 2);
+        let raw = fs::read(svc.xml_path()).unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xFE]); // UTF-16LE BOM
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

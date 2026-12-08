@@ -172,6 +172,11 @@ pub struct LocalClientOptions {
     pub active_route: Option<RouteStrategy>,
     pub active_protocol: Option<Protocol>,
     pub brutal_override: Option<BrutalBandwidth>,
+    /// When set for `DesktopTun`, emits offline `type: "local"` rule sets pointing to
+    /// `<tun_rules_dir>/<snapshot_filename>` so the root TUN unit never fetches remote rules.
+    pub tun_rules_dir: Option<String>,
+    /// Optional explicit absolute `cache_file.path` (e.g. `/var/lib/sbc-tun/cache.db`).
+    pub tun_cache_path: Option<String>,
 }
 
 impl LocalClientOptions {
@@ -185,6 +190,8 @@ impl LocalClientOptions {
             active_route: None,
             active_protocol: None,
             brutal_override: None,
+            tun_rules_dir: None,
+            tun_cache_path: None,
         }
     }
 }
@@ -540,9 +547,14 @@ pub struct RuleSetConfig {
     pub rule_set_type: &'static str,
     pub tag: String,
     pub format: &'static str,
-    pub url: String,
-    pub update_interval: &'static str,
-    pub http_client: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_interval: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_client: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_path: Option<String>,
 }
@@ -602,7 +614,7 @@ pub struct CacheFileConfig {
     pub enabled: bool,
     pub store_dns: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<&'static str>,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -899,13 +911,17 @@ fn synthesize_client(
     } else {
         envelope.routing.rule_sets.clone()
     };
+    let tun_rules_dir = (profile == ClientProfile::DesktopTun)
+        .then(|| opts.and_then(|o| o.tun_rules_dir.as_deref()))
+        .flatten();
     let route = build_client_route(
         &envelope.routing.direct_exceptions,
         &rule_sets_src,
         profile,
         include_aliases,
         direct_sys_outbound,
-    );
+        tun_rules_dir,
+    )?;
 
     let clash_api = match opts.and_then(|o| o.clash_api.as_ref()) {
         Some(api) if !is_mobile_tun => ClashApiExperimental {
@@ -945,7 +961,14 @@ fn synthesize_client(
             cache_file: CacheFileConfig {
                 enabled: true,
                 store_dns: true,
-                path: (!is_mobile_tun).then_some(CACHE_FILE),
+                path: if is_mobile_tun {
+                    None
+                } else {
+                    Some(
+                        opts.and_then(|o| o.tun_cache_path.clone())
+                            .unwrap_or_else(|| CACHE_FILE.to_string()),
+                    )
+                },
             },
             clash_api,
         }),
@@ -1140,7 +1163,8 @@ fn build_client_route(
     profile: ClientProfile,
     include_aliases: bool,
     direct_sys_outbound: &'static str,
-) -> RouteConfig {
+    tun_rules_dir: Option<&str>,
+) -> Result<RouteConfig, ConfigError> {
     let is_desktop_tun = profile == ClientProfile::DesktopTun;
     let is_mobile_tun = profile == ClientProfile::MobileTun;
 
@@ -1312,26 +1336,52 @@ fn build_client_route(
         });
     }
 
-    let rule_set = rule_sets_src
-        .iter()
-        .map(|rs| RuleSetConfig {
-            rule_set_type: "remote",
-            tag: rs.tag.clone(),
-            format: "binary",
-            url: rs.url.clone(),
-            update_interval: "1d",
-            http_client: "rule-downloads",
-            initial_path: (!is_mobile_tun).then(|| rs.path.clone()),
-        })
-        .collect();
+    let mut rule_set = Vec::with_capacity(rule_sets_src.len());
+    for rs in rule_sets_src {
+        if let Some(dir) = tun_rules_dir {
+            let leaf = rs
+                .path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+                .ok_or_else(|| {
+                    ConfigError(format!(
+                        "invalid TUN rule snapshot path {:?} for {}",
+                        rs.path, rs.tag
+                    ))
+                })?;
+            let clean_dir = dir.trim_end_matches('/');
+            rule_set.push(RuleSetConfig {
+                rule_set_type: "local",
+                tag: rs.tag.clone(),
+                format: "binary",
+                path: Some(format!("{clean_dir}/{leaf}")),
+                url: None,
+                update_interval: None,
+                http_client: None,
+                initial_path: None,
+            });
+        } else {
+            rule_set.push(RuleSetConfig {
+                rule_set_type: "remote",
+                tag: rs.tag.clone(),
+                format: "binary",
+                path: None,
+                url: Some(rs.url.clone()),
+                update_interval: Some("1d"),
+                http_client: Some("rule-downloads"),
+                initial_path: (!is_mobile_tun).then(|| rs.path.clone()),
+            });
+        }
+    }
 
-    RouteConfig {
+    Ok(RouteConfig {
         rule_set,
         rules,
         final_outbound: PROXY_TAG,
         default_http_client: Some("rule-downloads"),
         auto_detect_interface: is_desktop_tun.then_some(true),
-    }
+    })
 }
 
 fn server_tls(tls: &ServerTlsConfig) -> Result<TlsConfig, ConfigError> {
