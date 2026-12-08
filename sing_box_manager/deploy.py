@@ -374,14 +374,16 @@ def _check_legacy_migration_guard(
         f"Failed to check legacy 1.x migration state on {remote.hostname}.",
     )
     if status.strip() == "NEED_MIGRATION":
+        from sing_box_manager.provision import LEGACY_UNITS
+
+        legacy_units = " ".join(LEGACY_UNITS)
         raise DeploymentError(
             f"Legacy 1.x control-plane unit detected on {remote.hostname}, and {db_path} "
             "has no completed legacy migration marker. Refusing blind cutover (would return 404 "
             "for existing subscribers).\n"
             "Migrate legacy accounts and traffic first:\n"
             "  1. Quiesce legacy 1.x writers on the VPS:\n"
-            "     sudo systemctl stop sing-box-manager-control-plane.service "
-            "sing-box-manager-traffic-collector.service sing-box-manager-domain-collector.service || true\n"
+            f"     sudo systemctl stop {legacy_units} || true\n"
             "  2. Copy scripts/export-legacy-pg.sh and the static Linux sbm binary to the VPS "
             "(build locally with `pixi run build-sbm-rust`), then export PostgreSQL accounts:\n"
             "     sudo -u postgres bash /tmp/export-legacy-pg.sh /tmp/sbm-legacy-accounts.json && "

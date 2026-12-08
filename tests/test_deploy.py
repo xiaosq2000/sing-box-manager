@@ -212,7 +212,7 @@ def test_deploy_fails_closed_when_legacy_control_plane_is_not_migrated(
         lambda host, cmd, err: "NEED_MIGRATION",
     )
 
-    with pytest.raises(DeploymentError, match="export-legacy-pg.sh"):
+    with pytest.raises(DeploymentError, match="export-legacy-pg.sh") as exc_info:
         deploy_release(
             hostname="vps-fixture",
             protocols=None,
@@ -220,6 +220,10 @@ def test_deploy_fails_closed_when_legacy_control_plane_is_not_migrated(
             settings=settings,
             options=DeployOptions(dry_run=False),
         )
+    from sing_box_manager.provision import LEGACY_UNITS
+
+    for unit in LEGACY_UNITS:
+        assert unit in str(exc_info.value)
     # Must stop before uploading binary or touching releases/current.
     assert not any("ln -sfn" in cmd or REMOTE_SBM_BINARY_PATH in cmd for cmd in mutating_cmds)
 
