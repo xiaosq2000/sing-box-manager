@@ -14,7 +14,9 @@ use sbc::tui::render::draw;
 use sbc_core::clash::{ClashConnection, ClashConnectionMetadata, ConnectionsSnapshot};
 use sbc_core::diagnostic::CheckPreset;
 use sbc_core::paths::Layout;
-use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, ClientStorage, CredentialsStore};
+use sbc_core::storage::{
+    CaptureMode, ClientConfig, ClientState, ClientStorage, CredentialsStore, StoredProxyAuth,
+};
 use sbm_config::{default_rule_sets, direct_exceptions_from_host};
 use sbm_model::{
     AccountSummary, ENVELOPE_VERSION, EnvelopeV2, Hysteria2Endpoint, NodeProtocols, NodeSpec,
@@ -76,7 +78,10 @@ impl IsolatedEnv {
         self.storage
             .save_credentials(&CredentialsStore {
                 subscription_link: Secret::from(format!("https://vpn.example.com/sub/{SUB_TOKEN}")),
-                local_proxy_auth: None,
+                local_proxy_auth: Some(StoredProxyAuth {
+                    username: "sbc".to_string(),
+                    password: Secret::from("fixture-local-pw"),
+                }),
                 clash_api_port: 0,
                 clash_api_secret: Secret::from("clash-sec"),
                 tun_api_secret: Secret::from("tun-sec"),
