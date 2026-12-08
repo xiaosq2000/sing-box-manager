@@ -919,16 +919,23 @@ mod tests {
         // Exercise real Win32 Job Object assignment against a live child process.
         {
             use std::os::windows::io::AsRawHandle;
+            use std::time::{Duration, Instant};
             let job = native::WindowsJobObject::new_kill_on_close().unwrap();
             let mut child = std::process::Command::new("cmd.exe")
-                .args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+                .args(["/C", "ping -n 15 127.0.0.1 >NUL"])
                 .spawn()
                 .expect("spawn child for job object test");
             job.assign_process_handle(child.as_raw_handle()).unwrap();
-            // Dropping `job` must terminate the child via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            // Dropping `job` must terminate the 14s child immediately via
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (Windows terminates job processes with exit 0).
+            let dropped_at = Instant::now();
             drop(job);
-            let status = child.wait().expect("wait terminated child");
-            assert!(!status.success());
+            let _status = child.wait().expect("wait terminated child");
+            assert!(
+                dropped_at.elapsed() < Duration::from_secs(5),
+                "expected Win32 Job Object close to terminate child promptly, took {:?}",
+                dropped_at.elapsed()
+            );
         }
     }
 }
