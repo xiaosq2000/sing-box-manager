@@ -1,0 +1,20 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "sbm"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sbm"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite.workspace = true
+sbm-config.workspace = true
+sbm-crypto.workspace = true
+sbm-model.workspace = true
+sbm-ui.workspace = true
+sbm-web.workspace = true

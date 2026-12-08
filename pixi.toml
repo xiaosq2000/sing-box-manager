@@ -55,6 +55,7 @@ check = [
   { task = "typecheck" },
   { task = "test" },
   { task = "test-go" },
+  { task = "test-rust" },
 ]
 style = [{ task = "format" }, { task = "lint" }]
 
@@ -64,27 +65,34 @@ format = [
   { task = "format-prettier" },
   { task = "format-shell" },
   { task = "format-go" },
+  { task = "format-rust" },
 ]
 lint = [
   { task = "lint-python" },
   { task = "lint-codespell" },
   { task = "lint-shell" },
   { task = "lint-go" },
+  { task = "lint-rust" },
   { task = "lint-public-tree" },
 ]
 
 format-go = { cmd = "git ls-files -z '*.go' | xargs -0 gofmt -w", default-environment = "style" }
 format-prettier = { cmd = "prettier --write --ignore-unknown --log-level warn .", default-environment = "style" }
 format-python = { cmd = "ruff format", default-environment = "style" }
+format-rust = { cmd = "cargo fmt --all", default-environment = "style" }
 format-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shfmt -w", default-environment = "style" }
 format-toml = { cmd = "git ls-files -z '*.toml' | xargs -0 taplo fmt", default-environment = "style", env = { RUST_LOG = "WARN" } }
 lint-codespell = { cmd = "git ls-files | grep -v '^third_party/' | xargs codespell --config .codespellrc", default-environment = "style" }
 lint-go = { cmd = "go vet ./...", default-environment = "style" }
 lint-public-tree = { cmd = "python scripts/dev/check-public-tree.py --history", default-environment = "style" }
 lint-python = { cmd = "ruff check --fix .", default-environment = "style" }
+lint-rust = { cmd = "cargo clippy --workspace --all-targets --locked -- -D warnings", default-environment = "style" }
 lint-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shellcheck", default-environment = "style" }
 
+build-sbc-rust = { cmd = "cargo xtask build-sbc --all", default-environment = "rust-cross" }
+build-sbm-rust = { cmd = "cargo xtask build-sbm", default-environment = "rust-cross" }
 check-cross = { cmd = "bash -euo pipefail -c 'for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./cmd/sbc; done; GOOS=windows GOARCH=amd64 go vet ./...; GOOS=darwin GOARCH=amd64 go vet ./...; GOOS=windows GOARCH=amd64 go test -c ./internal/cli -o /dev/null; for os in linux darwin windows; do GOOS=$os GOARCH=amd64 go test -tags e2e -c ./internal/e2e -o /dev/null; done'" }
+check-cross-rust = { cmd = "cargo xtask check-cross --repro-check", default-environment = "rust-cross" }
 check-secrets = { cmd = "bash scripts/dev/check-secrets.sh" }
 
 # Run from the workspace root so the generated _pb2_grpc module imports its
@@ -102,6 +110,7 @@ test-postgres = { cmd = "pytest -q tests/test_control_plane*.py tests/test_route
 fetch-sing-box = "python -m tests.fetch_sing_box"
 fetch-sing-box-server = "python -m tests.fetch_sing_box --server"
 test-go = { cmd = "go test ./..." }
+test-rust = { cmd = "cargo test --workspace --locked" }
 typecheck = { cmd = "ty check" }
 
 [feature.dev.pypi-dependencies]
@@ -119,6 +128,10 @@ go = ">=1.25.5,<1.26"
 CGO_ENABLED = "0"
 GOTOOLCHAIN = "local"
 
+[feature.rust-cross.dependencies]
+cargo-zigbuild = ">=0.24,<1"
+zig = ">=0.17,<1"
+
 [feature.control-plane-test.dependencies]
 postgresql = ">=17,<18"
 
@@ -129,6 +142,7 @@ control-plane-test = { features = [
   "control-plane-test",
 ], solve-group = "runtime" }
 default = { features = ["dev", "go"], solve-group = "runtime" }
+rust-cross = { features = ["rust-cross"], no-default-feature = true }
 style = { features = ["dev", "go"], no-default-feature = true }
 
 [tasks.sbm]

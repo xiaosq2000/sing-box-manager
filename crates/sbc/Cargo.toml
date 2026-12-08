@@ -1,0 +1,19 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "sbc"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sbc"
+path = "src/main.rs"
+
+[dependencies]
+sbc-core.workspace = true
+sbm-config.workspace = true
+sbm-crypto.workspace = true
+sbm-model.workspace = true
+sbm-ui.workspace = true

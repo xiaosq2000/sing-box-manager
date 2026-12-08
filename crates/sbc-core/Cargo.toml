@@ -1,0 +1,20 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "sbc-core"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustls.workspace = true
+sbm-config.workspace = true
+sbm-crypto.workspace = true
+sbm-model.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

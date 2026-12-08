@@ -1,0 +1,12 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "xtask"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sbm-crypto.workspace = true
+serde_json.workspace = true
