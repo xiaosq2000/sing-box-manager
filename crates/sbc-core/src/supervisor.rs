@@ -216,6 +216,7 @@ impl MaintenanceRunner for PortalMaintenanceRunner {
             (env_r, usage_r)
         });
 
+        let config = self.storage.load_config()?;
         if let Ok(Some(usage)) = usage_res {
             state.usage = Some(usage);
         }
@@ -225,13 +226,25 @@ impl MaintenanceRunner for PortalMaintenanceRunner {
                 self.storage.save_state(&state)?;
             }
             EnvelopeFetch::Updated { envelope, etag } => {
-                state.envelope = Some(*envelope);
-                state.etag = etag;
-                state.last_refresh_at = Some(now_utc_rfc3339());
-                if let Some(tun) = state.active_tun.as_mut() {
+                let mut candidate_state = state.clone();
+                candidate_state.envelope = Some(*envelope);
+                candidate_state.etag = etag;
+                candidate_state.last_refresh_at = Some(now_utc_rfc3339());
+                if let Some(tun) = candidate_state.active_tun.as_mut() {
                     tun.tun_update_available = true;
                 }
-                self.storage.save_state(&state)?;
+                if config.capture_mode == CaptureMode::Proxy {
+                    let rendered = self.storage.synthesize_config(
+                        Layout::current_os(),
+                        &config,
+                        &creds,
+                        &candidate_state,
+                        false,
+                        None,
+                    )?;
+                    self.storage.write_runtime_config(&rendered)?;
+                }
+                self.storage.save_state(&candidate_state)?;
             }
         }
         Ok(())
@@ -306,6 +319,8 @@ pub struct SupervisorOptions {
     pub maintenance: Arc<dyn MaintenanceRunner>,
     /// Jitter percentage for timers (default 10%).
     pub jitter_pct: u8,
+    /// Optional reload trigger restarting the supervised `sing-box` child immediately (zero backoff).
+    pub reload: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Default for SupervisorOptions {
@@ -316,6 +331,7 @@ impl Default for SupervisorOptions {
             log: None,
             maintenance: Arc::new(NoopMaintenance),
             jitter_pct: 10,
+            reload: None,
         }
     }
 }
@@ -504,12 +520,26 @@ pub async fn run_supervisor(
             tokio::spawn(async move { drain_pipe_bounded(err_io, log_c).await })
         });
 
+        let reload_notify = opts.reload.clone();
+        let mut reloaded = false;
         let exited_normally = tokio::select! {
             status = child.wait() => {
                 match status {
                     Ok(s) => log.write_event(&format!("child exited with {s}")),
                     Err(e) => log.write_event(&format!("child wait error: {e}")),
                 }
+                true
+            }
+            _ = async {
+                match &reload_notify {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                log.write_event("reload requested; restarting child with updated runtime");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                reloaded = true;
                 true
             }
             _ = shutdown.changed() => {
@@ -534,6 +564,10 @@ pub async fn run_supervisor(
 
         if !exited_normally || *shutdown.borrow() {
             break;
+        }
+        if reloaded {
+            attempt = 0;
+            continue;
         }
 
         if started_at.elapsed() >= HEALTHY_UPTIME_RESET {
