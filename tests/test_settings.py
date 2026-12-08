@@ -285,3 +285,41 @@ def test_client_signing_key_is_a_top_level_setting() -> None:
     assert settings.client_signing_key == "key"
     with pytest.raises(ValueError, match="client_signing_key must be"):
         Settings.from_dict({"sing_box_version": "1.14.2", "client_signing_key": ""})
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_key"),
+    [
+        ({"control_plane": {"database_name": "sbm_control_plane"}}, "control_plane.database_name"),
+        ({"traffic_stats": {"api_listen": "127.0.0.1:19080"}}, "traffic_stats.api_listen"),
+        ({"vps_info": {"kiwi_veid": "123"}}, "vps_info"),
+    ],
+)
+def test_settings_reports_actionable_migration_hint_for_retired_v1_keys(
+    payload: dict[str, object], expected_key: str
+) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings.from_dict({"sing_box_version": "1.14.3", **payload})
+    message = str(exc_info.value)
+    assert expected_key in message
+    assert "export-legacy-pg.sh" in message
+    assert "migrate-legacy" in message
+
+
+def test_control_plane_host_must_be_loopback() -> None:
+    assert (
+        Settings.from_dict(
+            {"sing_box_version": "1.14.3", "control_plane": {"host": "127.0.0.1"}}
+        ).control_plane.host
+        == "127.0.0.1"
+    )
+    assert (
+        Settings.from_dict(
+            {"sing_box_version": "1.14.3", "control_plane": {"host": "::1"}}
+        ).control_plane.host
+        == "::1"
+    )
+    with pytest.raises(ValidationError, match="loopback"):
+        Settings.from_dict(
+            {"sing_box_version": "1.14.3", "control_plane": {"host": "0.0.0.0"}}
+        )

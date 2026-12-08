@@ -83,6 +83,7 @@ struct PortalTemplate<'a> {
     daily_chart_svg: String,
     show_domains_table: bool,
     domain_rows: Vec<DomainRowView>,
+    is_legacy_sbc_v1: bool,
 }
 
 fn protocol_card(proto: Protocol, is_default: bool) -> ProtocolCardView {
@@ -279,6 +280,7 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
         daily_chart_svg,
         show_domains_table,
         domain_rows,
+        is_legacy_sbc_v1: model.is_legacy_sbc_v1,
     };
 
     template

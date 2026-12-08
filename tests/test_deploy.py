@@ -144,6 +144,11 @@ def test_deploy_ships_static_rust_sbm_without_remote_pixi_or_postgres(
     )
     monkeypatch.setattr(
         deploy,
+        "_update_nginx_upstream_port",
+        lambda *a, **k: remote_cmds.append("NGINX_PORT"),
+    )
+    monkeypatch.setattr(
+        deploy,
         "_install_nginx_log_redaction",
         lambda *a, **k: remote_cmds.append("NGINX_REDACT"),
     )
@@ -158,12 +163,85 @@ def test_deploy_ships_static_rust_sbm_without_remote_pixi_or_postgres(
 
     joined = "\n".join(remote_cmds)
     assert REMOTE_SBM_BINARY_PATH in joined
+    assert f"{REMOTE_SBM_BINARY_PATH}.prev" in joined
+    assert "sync --no-reload --sing-box" in joined
+    assert "--config-file" in joined
     assert "systemctl restart sbm.service" in joined
     assert "http://127.0.0.1:47071/health/" in joined
+    assert "NGINX_PORT" in remote_cmds
+    assert "NGINX_REDACT" in remote_cmds
     assert "pixi install" not in joined
     assert "postgresql" not in joined
     assert "gunicorn" not in joined
     assert any(dest.endswith("/.sbm.bin.tmp") for dest in rsynced)
+
+    # Order invariants: runtime.yaml before sing-box install, and `releases/current`
+    # symlink flip AFTER `sbm.service` passes readiness + nginx sync.
+    idx_runtime_cfg = next(
+        i
+        for i, c in enumerate(remote_cmds)
+        if "runtime.yaml" in c and ".sbm-runtime-config.deploy.tmp" in c
+    )
+    idx_node_install = next(i for i, c in enumerate(remote_cmds) if "server-install.sh" in c)
+    idx_sbm_restart = next(i for i, c in enumerate(remote_cmds) if "systemctl restart sbm.service" in c)
+    idx_current_link = next(i for i, c in enumerate(remote_cmds) if "ln -sfn" in c)
+    assert idx_runtime_cfg < idx_node_install
+    assert idx_sbm_restart < idx_current_link
+
+
+def test_deploy_fails_closed_when_legacy_control_plane_is_not_migrated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, sbm_bin = _setup_release(tmp_path)
+    monkeypatch.setenv("SBM_RUST_BINARY", str(sbm_bin))
+
+    mutating_cmds: list[str] = []
+    monkeypatch.setattr(
+        deploy.ssh,
+        "multiplexed_session",
+        lambda host: _null_ctx(),
+    )
+    monkeypatch.setattr(
+        deploy,
+        "_run_remote_command",
+        lambda host, cmd, err, *, dry_run=False: mutating_cmds.append(cmd),
+    )
+    monkeypatch.setattr(
+        deploy,
+        "_run_remote_stdout",
+        lambda host, cmd, err: "NEED_MIGRATION",
+    )
+
+    with pytest.raises(DeploymentError, match="export-legacy-pg.sh"):
+        deploy_release(
+            hostname="vps-fixture",
+            protocols=None,
+            remote_root="/opt/sing-box-manager",
+            settings=settings,
+            options=DeployOptions(dry_run=False),
+        )
+    # Must stop before uploading binary or touching releases/current.
+    assert not any("ln -sfn" in cmd or REMOTE_SBM_BINARY_PATH in cmd for cmd in mutating_cmds)
+
+
+def test_resolve_local_rust_sbm_binary_rebuilds_default_even_if_stale_file_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SBM_RUST_BINARY", raising=False)
+    target = tmp_path / deploy.LOCAL_RUST_SBM_RELATIVE_PATH
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"stale-binary")
+
+    built: list[list[str]] = []
+    monkeypatch.setattr(
+        deploy,
+        "_run_command",
+        lambda argv, err: built.append(list(argv)),
+    )
+
+    resolved = deploy._resolve_local_rust_sbm_binary(tmp_path, DeployOptions(dry_run=False))
+    assert resolved == target
+    assert built == [["pixi", "run", "build-sbm-rust"]]
 
 
 def test_bootstrap_and_skip_code_are_mutually_exclusive(tmp_path: Path) -> None:

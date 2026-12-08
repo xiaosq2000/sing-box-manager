@@ -273,11 +273,68 @@ class WebSettings(StrictModel):
         return [_text(value, "web.allowed_hosts") for value in values]
 
 
+_RETIRED_CONTROL_PLANE_KEYS = (
+    "database_name",
+    "database_user",
+    "database_host",
+    "database_socket_dir",
+    "database_port",
+    "secret_key",
+    "debug",
+)
+_RETIRED_TRAFFIC_STATS_KEYS = ("api_listen",)
+_RETIRED_TOP_LEVEL_KEYS = ("vps_info",)
+
+
+def _reject_retired_v1_keys(
+    data: object, section: str, retired_keys: tuple[str, ...]
+) -> object:
+    if not isinstance(data, dict):
+        return data
+    found = [key for key in retired_keys if key in data]
+    if not found:
+        return data
+    prefix = f"{section}." if section else ""
+    names = ", ".join(f"{prefix}{key}" for key in found)
+    raise ValueError(
+        f"Retired 1.x configuration key(s) detected: {names}. "
+        "Rust 2.0 replaced Django/PostgreSQL, V2Ray stats, and KiwiVM with unified "
+        "SQLite (`sbm.db`) and native sing-box 1.14 API. Export legacy accounts first "
+        "with `scripts/export-legacy-pg.sh` and `sbm migrate-legacy`, then remove "
+        "these keys from your inventory YAML."
+    )
+
+
 class ControlPlaneSettings(StrictModel):
     """Loopback bind settings for the static Rust `sbm serve` daemon."""
 
     port: int = Field(default=47071, ge=1024, le=65535, strict=True)
     host: str = "127.0.0.1"
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_retired_v1_keys(cls, data: object) -> object:
+        return _reject_retired_v1_keys(
+            data, "control_plane", _RETIRED_CONTROL_PLANE_KEYS
+        )
+
+    @field_validator("host")
+    @classmethod
+    def validate_loopback_host(cls, value: str) -> str:
+        host = value.strip().removeprefix("[").removesuffix("]")
+        if host.lower() == "localhost":
+            return host
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(
+                "control_plane.host must be a loopback address (e.g. 127.0.0.1 or ::1)"
+            ) from exc
+        if not addr.is_loopback:
+            raise ValueError(
+                "control_plane.host must be a loopback address (expose publicly via nginx TLS)"
+            )
+        return host
 
 
 class ClientUpgradeSettings(StrictModel):
@@ -323,6 +380,13 @@ class TrafficStatsSettings(StrictModel):
     record_domains: bool = Field(default=False, strict=True)
     domain_top_n: int = Field(default=50, ge=1, strict=True)
     show_user_domains: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_retired_v1_keys(cls, data: object) -> object:
+        return _reject_retired_v1_keys(
+            data, "traffic_stats", _RETIRED_TRAFFIC_STATS_KEYS
+        )
 
     @field_validator("timezone")
     @classmethod
@@ -409,6 +473,11 @@ class Settings(StrictModel):
     default_protocol: str = Field(
         default_factory=lambda data: "snell" if data["snell"].psk else "trojan"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_retired_v1_keys(cls, data: object) -> object:
+        return _reject_retired_v1_keys(data, "", _RETIRED_TOP_LEVEL_KEYS)
 
     @field_validator("sing_box_version", "client_signing_key")
     @classmethod

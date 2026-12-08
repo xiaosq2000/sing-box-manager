@@ -153,6 +153,7 @@ def deploy_release(
 
         print("Checking remote host...")
         _preflight(remote, options, normalized_protocols)
+        _check_legacy_migration_guard(remote, settings, options)
 
         if options.skip_code:
             print("Skipping Rust sbm binary and support sync (--skip-code).")
@@ -191,15 +192,6 @@ def deploy_release(
                 description=f"Sync {release_dir.name}",
             ),
             options,
-        )
-
-        print("Updating active release symlink...")
-        current_link = shlex.quote(os.fspath(Path(remote.releases_root) / "current"))
-        _run_remote_command(
-            remote.hostname,
-            f"ln -sfn {shlex.quote(release_dir.name)} {current_link}",
-            f"Failed to update active release symlink on {remote.hostname}.",
-            dry_run=options.dry_run,
         )
 
         print("Uploading release metadata...")
@@ -341,6 +333,52 @@ def _preflight(
     )
 
 
+def _check_legacy_migration_guard(
+    remote: _Remote,
+    settings: Settings,
+    options: DeployOptions,
+) -> None:
+    """Fail closed if a legacy 1.x Django/PG deployment has not migrated into sbm.db yet."""
+    if options.dry_run or options.bootstrap:
+        return
+
+    db_path = str(settings.traffic_stats.database_path)
+    py_check = (
+        "import os, sqlite3, sys; "
+        "legacy = os.path.exists('/etc/systemd/system/sing-box-manager-control-plane.service'); "
+        "db = sys.argv[1]; "
+        "count = 0\n"
+        "if os.path.isfile(db):\n"
+        "    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)\n"
+        "    try:\n"
+        "        row = conn.execute(\"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='accounts'\").fetchone()\n"
+        "        if row and row[0]:\n"
+        "            count = conn.execute('SELECT COUNT(*) FROM accounts').fetchone()[0]\n"
+        "    finally:\n"
+        "        conn.close()\n"
+        "print('NEED_MIGRATION' if (legacy and count == 0) else 'OK')"
+    )
+    status = _run_remote_stdout(
+        remote.hostname,
+        f"sudo python3 -c {shlex.quote(py_check)} {shlex.quote(db_path)}",
+        f"Failed to check legacy 1.x migration state on {remote.hostname}.",
+    )
+    if status.strip() == "NEED_MIGRATION":
+        runtime_cfg = os.fspath(Path(remote.root) / REMOTE_CONFIG_RELATIVE_PATH)
+        raise DeploymentError(
+            f"Legacy 1.x control-plane unit detected on {remote.hostname}, but {db_path} "
+            "is missing or has 0 migrated accounts. Refusing blind cutover (would return 404 "
+            "for existing subscribers).\n"
+            "Migrate legacy accounts and traffic first:\n"
+            "  1. Export PostgreSQL accounts on the VPS:\n"
+            f"     sudo -u postgres bash {remote.root}/scripts/export-legacy-pg.sh /tmp/sbm-legacy-accounts.json\n"
+            "  2. Import into sbm.db (preserving subscription counters and exact traffic totals):\n"
+            f"     sudo -u {SERVICE_USER} {REMOTE_SBM_BINARY_PATH} --config {runtime_cfg} migrate-legacy "
+            "--accounts-json /tmp/sbm-legacy-accounts.json "
+            "--legacy-traffic-db /var/lib/sing-box-manager/traffic-stats.sqlite3"
+        )
+
+
 def _resolve_local_rust_sbm_binary(project_root: Path, options: DeployOptions) -> Path:
     explicit = os.environ.get("SBM_RUST_BINARY")
     if explicit:
@@ -349,7 +387,7 @@ def _resolve_local_rust_sbm_binary(project_root: Path, options: DeployOptions) -
         return path
 
     candidate = project_root / LOCAL_RUST_SBM_RELATIVE_PATH
-    if candidate.is_file() or options.dry_run:
+    if options.dry_run:
         return candidate
 
     print("Building static Linux musl `sbm` binary...")
@@ -381,9 +419,13 @@ def _sync_rust_server_and_support(
             ),
             options,
         )
+    backup_path = f"{REMOTE_SBM_BINARY_PATH}.prev"
     _run_remote_command(
         remote.hostname,
         (
+            f"if [ -f {shlex.quote(REMOTE_SBM_BINARY_PATH)} ]; then "
+            f"sudo cp -p {shlex.quote(REMOTE_SBM_BINARY_PATH)} {shlex.quote(backup_path)}; "
+            f"fi && "
             f"sudo install -o root -g root -m 0755 "
             f"{shlex.quote(staged_binary)} {shlex.quote(REMOTE_SBM_BINARY_PATH)} && "
             f"rm -f {shlex.quote(staged_binary)}"
@@ -576,8 +618,11 @@ def node_install_command(
     remote_root: str,
     server_dir: str,
     protocols: Sequence[str],
+    *,
+    runtime_config_path: str | None = None,
+    database_path: str | None = None,
 ) -> str:
-    """Install the sing-box binary, preserving an existing DB-synced config."""
+    """Install the sing-box binary and stage a DB-synced native-API config when sbm.db exists."""
     flags = "".join(f" -p {shlex.quote(protocol)}" for protocol in protocols)
     current_installer = shlex.quote(
         str(Path(remote_root) / "scripts/server-install.sh")
@@ -587,6 +632,31 @@ def node_install_command(
         "--preserve-config"
     )
     initial_cmd = f"cd {shlex.quote(server_dir)} && ./server-install.sh{flags}"
+
+    if runtime_config_path and database_path:
+        sb_candidate = shlex.quote(os.fspath(Path(server_dir) / "sing-box"))
+        sync_stage_cmd = (
+            "stage_dir=$($_sudo mktemp -d) || exit 1; "
+            "trap '$_sudo rm -rf \"$stage_dir\"' EXIT; "
+            'staged="$stage_dir/config.json"; '
+            f"$_sudo {shlex.quote(REMOTE_SBM_BINARY_PATH)} "
+            f"--config {shlex.quote(runtime_config_path)} "
+            f'sync --no-reload --sing-box {sb_candidate} --output "$staged" && '
+            f"$_sudo bash {current_installer} --package-dir {shlex.quote(server_dir)} "
+            '--config-file "$staged"'
+        )
+        return (
+            f"cd {shlex.quote(remote_root)} || exit 1; "
+            'if [ "$(id -u)" -eq 0 ]; then _sudo=""; else _sudo="sudo"; fi; '
+            f"if $_sudo test -f {shlex.quote(database_path)}; then "
+            f"{sync_stage_cmd}; "
+            "elif $_sudo test -f /usr/local/etc/sing-box/config.json; then "
+            f"$_sudo {preserve_cmd}; "
+            "else "
+            f"cd {shlex.quote(server_dir)} && $_sudo ./server-install.sh{flags}; "
+            "fi"
+        )
+
     return (
         f"cd {shlex.quote(remote_root)} || exit 1; "
         "if [ -f /usr/local/etc/sing-box/config.json ]; then "
@@ -604,11 +674,22 @@ def _apply_and_verify_remote(
     inventory: RuntimeInventory | None,
     options: DeployOptions,
 ) -> None:
-    _install_services(remote, protocols, options)
     _sync_remote_config(remote, settings, inventory, options)
+    _install_services(remote, protocols, settings, options)
     _install_managed_units(remote.hostname, remote.root, settings, options)
     _restart_and_verify_sbm(remote, settings, options)
+    _update_nginx_upstream_port(remote.hostname, settings.control_plane.port, options)
     _install_nginx_log_redaction(remote.hostname, options)
+
+    print("Updating active release symlink...")
+    release_dir_name = Path(remote.release_dir).name
+    current_link = shlex.quote(os.fspath(Path(remote.releases_root) / "current"))
+    _run_remote_command(
+        remote.hostname,
+        f"sudo ln -sfn {shlex.quote(release_dir_name)} {current_link}",
+        f"Failed to update active release symlink on {remote.hostname}.",
+        dry_run=options.dry_run,
+    )
     print("Publishing generated portal metadata...")
     _publish_metadata(remote, options)
 
@@ -616,13 +697,21 @@ def _apply_and_verify_remote(
 def _install_services(
     remote: _Remote,
     protocols: Sequence[str],
+    settings: Settings,
     options: DeployOptions,
 ) -> None:
     service_name = "sing-box.service"
+    runtime_config = os.fspath(Path(remote.root) / REMOTE_CONFIG_RELATIVE_PATH)
     print("Installing single sing-box node service...")
     _run_remote_command(
         remote.hostname,
-        node_install_command(remote.root, remote.server_dir, protocols),
+        node_install_command(
+            remote.root,
+            remote.server_dir,
+            protocols,
+            runtime_config_path=runtime_config,
+            database_path=str(settings.traffic_stats.database_path),
+        ),
         f"Failed to install sing-box on {remote.hostname}.",
         dry_run=options.dry_run,
     )
@@ -694,6 +783,14 @@ def _restart_and_verify_sbm(
         f"{SBM_SERVICE_NAME} failed readiness check on http://127.0.0.1:{port}/health/.",
         dry_run=options.dry_run,
     )
+
+
+def _update_nginx_upstream_port(
+    hostname: str, port: int, options: DeployOptions
+) -> None:
+    from sing_box_manager.provision import update_nginx_upstream_port
+
+    update_nginx_upstream_port(hostname, port, dry_run=options.dry_run)
 
 
 def _install_nginx_log_redaction(hostname: str, options: DeployOptions) -> None:

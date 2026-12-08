@@ -22,7 +22,7 @@ use sbm::config::{
     ControlPlaneSettings, DeploymentSettings, Hysteria2Settings, ServerSettings, SnellSettings,
     TlsSettings, TrafficStatsSettings, WebSettings,
 };
-use sbm::migrate::migrate_legacy;
+use sbm::migrate::{MigrateOptions, migrate_legacy};
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::server::{AppState, build_router};
 use sbm::store::{Store, TrafficBatch, UsageDelta};
@@ -71,6 +71,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
             record_domains: true,
             show_user_domains: true,
             domain_top_n: 20,
+            database_path: None,
         },
         deployment: DeploymentSettings {
             host: "vpn.example.com".to_string(),
@@ -177,7 +178,10 @@ fn migrate_legacy_preserves_counters_and_exact_traffic_bytes() {
         &mut store,
         Some(&accounts_path),
         Some(&legacy_db_path),
-        true,
+        MigrateOptions {
+            dry_run: true,
+            force: false,
+        },
     )
     .expect("dry run");
     assert!(dry.dry_run);
@@ -187,12 +191,15 @@ fn migrate_legacy_preserves_counters_and_exact_traffic_bytes() {
     assert_eq!(dry.domain_rows_imported, 1); // reserved sentinels excluded
     assert!(store.list_accounts().unwrap().is_empty());
 
-    // Real import + idempotency check.
+    // Real import + one-shot refusal + forced rerun idempotency check.
     let real = migrate_legacy(
         &mut store,
         Some(&accounts_path),
         Some(&legacy_db_path),
-        false,
+        MigrateOptions {
+            dry_run: false,
+            force: false,
+        },
     )
     .expect("real migrate");
     assert_eq!(real.accounts_imported, 2);
@@ -220,14 +227,30 @@ fn migrate_legacy_preserves_counters_and_exact_traffic_bytes() {
             .is_none()
     );
 
-    // Running migration a second time stays idempotent with identical totals.
+    // Second migration without --force must be refused to protect live state.
+    let rerun_err = migrate_legacy(
+        &mut store,
+        Some(&accounts_path),
+        Some(&legacy_db_path),
+        MigrateOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .expect_err("second migrate without force must fail");
+    assert!(rerun_err.contains("--force"));
+
+    // Forced rerun stays idempotent with identical totals.
     let _ = migrate_legacy(
         &mut store,
         Some(&accounts_path),
         Some(&legacy_db_path),
-        false,
+        MigrateOptions {
+            dry_run: false,
+            force: true,
+        },
     )
-    .expect("second idempotent migrate");
+    .expect("second forced migrate");
     let summary = store
         .operator_traffic_summary(
             chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
@@ -687,5 +710,305 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
 
     let _ = child.kill();
     let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist() {
+    let dir = env::temp_dir().join(format!("sbm-v1-compat-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let rel = dir.join("releases/current");
+    fs::create_dir_all(rel.join("client/sbc")).expect("mkdir client/sbc");
+    fs::create_dir_all(rel.join("rules")).expect("mkdir rules");
+
+    let sbc_bytes = b"fake-go-sbc-binary-payload";
+    let rule_bytes = b"fake-srs-rule-payload";
+    fs::write(rel.join("client/sbc/linux-amd64"), sbc_bytes).unwrap();
+    fs::write(rel.join("rules/geosite-cn.srs"), rule_bytes).unwrap();
+    fs::write(rel.join("client/unlisted.bin"), b"NOPE").unwrap();
+
+    // Exact Phase 1 Go sbc client/manifest.json format (files array + `sbc` commit hash).
+    let client_manifest = serde_json::json!({
+        "version": 1,
+        "sbc": "02466ad71a2b",
+        "sing_box": "1.14.3",
+        "files": [
+            {"path": "sbc/linux-amd64", "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
+            {"path": "rules/geosite-cn.srs", "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)}
+        ]
+    });
+    let client_manifest_bytes = serde_json::to_vec_pretty(&client_manifest).unwrap();
+    let client_manifest_sha = sbm_crypto::sha256_hex(&client_manifest_bytes);
+    fs::write(rel.join("client/manifest.json"), &client_manifest_bytes).unwrap();
+    fs::write(rel.join("client/manifest.json.sig"), b"sig-v1\n").unwrap();
+
+    // Release-level manifest.json mapping public arcnames to release-relative src paths.
+    let top_manifest = serde_json::json!({
+        "manifest_version": 3,
+        "upstream_version": "1.14.3",
+        "client_members": [
+            {"arcname": "manifest.json", "src": "client/manifest.json", "mode": 420, "size": client_manifest_bytes.len(), "sha256": client_manifest_sha},
+            {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-v1\n")},
+            {"arcname": "sbc/linux-amd64", "src": "client/sbc/linux-amd64", "mode": 493, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
+            {"arcname": "rules/geosite-cn.srs", "src": "rules/geosite-cn.srs", "mode": 420, "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)}
+        ]
+    });
+    fs::write(
+        rel.join("manifest.json"),
+        serde_json::to_vec_pretty(&top_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let settings = Arc::new(test_settings(&dir));
+    let mut store = Store::open(&settings.database_path).unwrap();
+    let acc = store
+        .create_account("alice", &[Protocol::Trojan, Protocol::Snell])
+        .unwrap();
+    let token = subscription_token("test-secret", &acc.username, acc.subscription_counter);
+
+    let app = build_router(AppState {
+        settings: Arc::clone(&settings),
+        store: Arc::new(Mutex::new(store)),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Go sbc binary and rules under <release>/rules/ must both resolve with Content-Length.
+    let (code, hdrs, body) = http_request(
+        port,
+        "GET",
+        &format!("/sub/{token}/files/sbc/linux-amd64"),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body.as_bytes(), sbc_bytes);
+    assert_eq!(
+        hdrs.get("content-length").map(String::as_str),
+        Some(sbc_bytes.len().to_string().as_str())
+    );
+
+    let (code, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/sub/{token}/files/rules/geosite-cn.srs"),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body.as_bytes(), rule_bytes);
+
+    let (code, _, _) = http_request(
+        port,
+        "GET",
+        &format!("/sub/{token}/files/unlisted.bin"),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 404);
+
+    // 2. EnvelopeV2 reflects the Go sbc commit hash and full 64-char manifest digest.
+    let (code, _, body) =
+        http_request(port, "GET", &format!("/sub/{token}?format=sbc-v2"), &[]).await;
+    assert_eq!(code, 200);
+    let env: EnvelopeV2 = serde_json::from_str(&body).unwrap();
+    assert_eq!(env.release.sbc_version, "02466ad71a2b");
+    assert_eq!(env.release.build_id, client_manifest_sha);
+
+    // 3. Portal page renders 1.x Go sbc commands (sbc desktop on / sbc tun on) for v1 releases
+    //    and ALWAYS uses canonical https://<deployment.host> even when accessed via 127.0.0.1 http.
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/sub/{token}/"))
+        .header("host", "127.0.0.1:47071")
+        .header("x-forwarded-proto", "http")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let html =
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(html.contains("sbc desktop on"));
+    assert!(html.contains("sbc tun on"));
+    assert!(!html.contains("sbc scope desktop on"));
+    assert!(html.contains("https://vpn.example.com/install.sh"));
+    assert!(!html.contains("http://127.0.0.1"));
+
+    // 4. Unexpected Host header must be rejected with 400 Bad Request.
+    let stream2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(stream2))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn2.await;
+    });
+    let evil_req = Request::builder()
+        .method("GET")
+        .uri(format!("/sub/{token}/"))
+        .header("host", "evil.attacker.example")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let evil_resp = sender2.send_request(evil_req).await.unwrap();
+    assert_eq!(evil_resp.status().as_u16(), 400);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
+    let dir = env::temp_dir().join(format!("sbm-store-guards-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // open_read_only must NOT create missing files.
+    let missing_db = dir.join("missing.db");
+    assert!(Store::open_read_only(&missing_db).is_err());
+    assert!(!missing_db.exists());
+
+    let db_path = dir.join("sbm.db");
+    let mut store = Store::open(&db_path).unwrap();
+    store.create_account("alice", &[Protocol::Trojan]).unwrap();
+
+    // Rotating a protocol not held by alice must fail instead of granting Snell.
+    let err = store
+        .rotate_credentials("alice", Some(Protocol::Snell))
+        .expect_err("must not grant unheld protocol via rotate");
+    assert!(err.contains("does not have"));
+    assert_eq!(
+        store.get_account("alice").unwrap().unwrap().protocols,
+        vec![Protocol::Trojan]
+    );
+
+    // Import historical monthly-only legacy cycle + verify summary fallback & purge_traffic.
+    let legacy_db = dir.join("legacy-monthly.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE monthly_usage (
+                cycle_month TEXT NOT NULL,
+                username TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                upload_bytes INTEGER NOT NULL,
+                download_bytes INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (cycle_month, username, protocol)
+             );
+             INSERT INTO monthly_usage VALUES ('2025-06', 'alice', 'trojan', 700, 1300, '2025-06-30T23:59:59Z');",
+        )
+        .unwrap();
+    }
+    migrate_legacy(
+        &mut store,
+        None,
+        Some(&legacy_db),
+        MigrateOptions {
+            dry_run: false,
+            force: true,
+        },
+    )
+    .expect("import monthly-only legacy db");
+
+    let hist_cycle = sbm::time::billing_cycle_for_month("2025-06", 1).unwrap();
+    let hist_summary = store
+        .operator_traffic_summary_for_cycle(&hist_cycle)
+        .unwrap();
+    assert_eq!(hist_summary.len(), 1);
+    assert_eq!(hist_summary[0].username, "alice");
+    assert_eq!(hist_summary[0].total_bytes, 2000);
+
+    // Read-only connection can read accounts and rejects mutations.
+    let ro = Store::open_read_only(&db_path).expect("open read-only");
+    assert_eq!(ro.list_accounts().unwrap().len(), 1);
+    assert!(ro.set_account_enabled("alice", false).is_err());
+    drop(ro);
+
+    // Deleting with purge_traffic = true removes historical rows cleanly.
+    assert!(store.delete_account("alice", true).unwrap());
+    assert!(
+        store
+            .operator_traffic_summary_for_cycle(&hist_cycle)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Dry-run catches duplicate Snell keys and unrecognized legacy DB schemas.
+    let dup_accounts = dir.join("dup-snell.json");
+    fs::write(
+        &dup_accounts,
+        serde_json::json!([
+            {
+                "username": "u1",
+                "enabled": true,
+                "subscription_counter": 1,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "credentials": [{"protocol": "snell", "secret": "shared-key", "enabled": true}]
+            },
+            {
+                "username": "u2",
+                "enabled": true,
+                "subscription_counter": 2,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "credentials": [{"protocol": "snell", "secret": "shared-key", "enabled": true}]
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut mem = Store::open_in_memory().unwrap();
+    assert!(
+        migrate_legacy(
+            &mut mem,
+            Some(&dup_accounts),
+            None,
+            MigrateOptions {
+                dry_run: true,
+                force: false,
+            },
+        )
+        .is_err()
+    );
+
+    let bogus_db = dir.join("bogus.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&bogus_db).unwrap();
+        conn.execute("CREATE TABLE unrelated (id INTEGER)", [])
+            .unwrap();
+    }
+    assert!(
+        migrate_legacy(
+            &mut mem,
+            None,
+            Some(&bogus_db),
+            MigrateOptions {
+                dry_run: true,
+                force: false,
+            },
+        )
+        .is_err()
+    );
+
+    // Sync dry-run redaction never leaks credential values.
+    let redacted = sbm::sync::redact_server_config_json(
+        r#"{"inbounds":[{"type":"snell","psk":"real-psk","users":[{"name":"u","userkey":"real-uk"}]}],"services":[{"type":"api","secret":"real-api-secret"}]}"#,
+    )
+    .unwrap();
+    assert!(!redacted.contains("real-psk"));
+    assert!(!redacted.contains("real-uk"));
+    assert!(!redacted.contains("real-api-secret"));
+    assert!(redacted.contains("[REDACTED]"));
+
     let _ = fs::remove_dir_all(&dir);
 }

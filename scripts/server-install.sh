@@ -19,11 +19,12 @@ _translate_zh() {
 protocols=()
 package_dir="$script_dir"
 preserve_config=false
+custom_config=""
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	-h | --help)
-		printf '%s\n' 'Usage: ./server-install.sh [-p trojan|hysteria2|naive|snell]... [-V] [--package-dir DIR] [--preserve-config]' 'Without -p, installs all packaged protocol inbounds in sing-box.service.' '--preserve-config requires an existing node config and rejects -p.'
+		printf '%s\n' 'Usage: ./server-install.sh [-p trojan|hysteria2|naive|snell]... [-V] [--package-dir DIR] [--preserve-config | --config-file PATH]' 'Without -p, installs all packaged protocol inbounds in sing-box.service.' '--preserve-config and --config-file reject -p.'
 		exit 0
 		;;
 	-p | --protocol)
@@ -45,6 +46,11 @@ while [[ $# -gt 0 ]]; do
 		preserve_config=true
 		shift
 		;;
+	--config-file)
+		[[ -n "${2:-}" ]] || exit 1
+		custom_config="$2"
+		shift 2
+		;;
 	-V | --verbose)
 		# shellcheck disable=SC2034
 		VERBOSE=true
@@ -63,8 +69,12 @@ fi
 command -v systemctl >/dev/null
 command -v python3 >/dev/null
 command -v flock >/dev/null
-if [[ "$preserve_config" == true && ${#protocols[@]} -gt 0 ]]; then
-	error 'Cannot select protocols while preserving a database-managed config.'
+if [[ "$preserve_config" == true && -n "$custom_config" ]]; then
+	error 'Cannot combine --preserve-config and --config-file.'
+	exit 1
+fi
+if [[ ("$preserve_config" == true || -n "$custom_config") && ${#protocols[@]} -gt 0 ]]; then
+	error 'Cannot select protocols while installing a database-managed config.'
 	exit 1
 fi
 # An override confines fixture tests to a scratch filesystem.
@@ -88,7 +98,11 @@ exec 9>"${config_dir}/.sync.lock"
 chmod 600 "${config_dir}/.sync.lock"
 flock -x 9
 config_source="${package_dir}/config.json"
-if [[ "$preserve_config" == true ]]; then config_source="${config_dir}/config.json"; fi
+if [[ "$preserve_config" == true ]]; then
+	config_source="${config_dir}/config.json"
+elif [[ -n "$custom_config" ]]; then
+	config_source="$custom_config"
+fi
 [[ -f "$config_source" ]] || {
 	error 'Node config missing; no services were changed.'
 	exit 1

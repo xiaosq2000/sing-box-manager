@@ -10,12 +10,15 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
-use sbm::config::{SERVICE_USER, ServerSettings};
-use sbm::migrate::migrate_legacy;
+use sbm::config::{DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings};
+use sbm::migrate::{MigrateOptions, check_migration_target_ready, migrate_legacy};
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::server::{AppState, build_router};
-use sbm::store::Store;
-use sbm::sync::{SyncOptions, request_node_sync, sync_node};
+use sbm::store::{Store, assert_safe_sqlite_version};
+use sbm::sync::{
+    SyncOptions, export_roster_json, redact_server_config_json, request_node_sync,
+    sync_node_from_settings,
+};
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
 use sbm_crypto::subscription_token;
@@ -55,6 +58,10 @@ enum Commands {
     /// Internal M0 SQLite + crypto smoke probe.
     #[command(name = "_m0-probe", hide = true)]
     M0Probe,
+
+    /// Internal read-only roster snapshot helper invoked via `runuser -u sbm`.
+    #[command(name = "_export-roster", hide = true)]
+    ExportRoster,
 
     /// Run the strictly GET-only HTTP portal and in-process gRPC traffic collector.
     Serve {
@@ -105,7 +112,7 @@ enum Commands {
 
     /// Render, validate (`sing-box check`), atomically install, and reload server config.
     Sync {
-        /// Print synthesized server JSON to stdout without writing or reloading.
+        /// Print redacted synthesized server JSON to stdout without writing or reloading.
         #[arg(long)]
         dry_run: bool,
         /// Override output path (default from config server_config_path).
@@ -126,7 +133,7 @@ enum Commands {
     Units {
         #[arg(long, default_value = "/usr/local/bin/sbm")]
         binary: String,
-        #[arg(long, default_value = "/etc/sing-box-manager/runtime.yaml")]
+        #[arg(long, default_value = DEFAULT_CONFIG_PATHS[0])]
         runtime_config: String,
         #[arg(long, default_value = "/var/lib/sing-box-manager")]
         state_dir: String,
@@ -156,8 +163,13 @@ enum AccountAction {
     Enable { username: String },
     /// Disable an existing account and trigger node sync.
     Disable { username: String },
-    /// Permanently delete an account and trigger node sync.
-    Delete { username: String },
+    /// Permanently delete an account (prefer `disable` to isolate history; pass `--purge-traffic` to clear usage rows).
+    Delete {
+        username: String,
+        /// Also delete historical traffic, domain, and checkpoint rows for this username.
+        #[arg(long)]
+        purge_traffic: bool,
+    },
     /// Rotate per-protocol credentials for an account and trigger node sync.
     Rotate {
         username: String,
@@ -216,9 +228,12 @@ struct MigrateArgs {
     /// Path to existing legacy `traffic-stats.sqlite3`.
     #[arg(long)]
     legacy_traffic_db: Option<PathBuf>,
-    /// Verify counts and byte sums without mutating the target DB.
+    /// Verify constraints, counts, and exact byte sums without touching the target DB.
     #[arg(long)]
     dry_run: bool,
+    /// Allow overwriting an existing non-empty or already-migrated database.
+    #[arg(long)]
+    force: bool,
     /// Emit machine-readable JSON report.
     #[arg(long)]
     json: bool,
@@ -296,9 +311,7 @@ fn run_m0_probe() -> Result<(), String> {
     store.ping()?;
     let conn =
         rusqlite::Connection::open_in_memory().map_err(|err| format!("open sqlite: {err}"))?;
-    let sqlite_ver: String = conn
-        .query_row("SELECT sqlite_version()", [], |r| r.get(0))
-        .map_err(|err| format!("query sqlite_version: {err}"))?;
+    let sqlite_ver = assert_safe_sqlite_version(&conn)?;
     let digest = sbm_crypto::sha256_hex(sqlite_ver.as_bytes());
     println!(
         "m0-ok version={} envelope={} sqlite={} digest={}",
@@ -308,6 +321,28 @@ fn run_m0_probe() -> Result<(), String> {
         &digest[..12],
     );
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn run_serve(
@@ -321,6 +356,11 @@ fn run_serve(
     let addr: SocketAddr = format!("{bind_host}:{bind_port}")
         .parse()
         .map_err(|err| format!("invalid bind address {bind_host}:{bind_port}: {err}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing to bind sbm serve on non-loopback address {addr}; expose only via local nginx TLS"
+        ));
+    }
 
     let store = Arc::new(Mutex::new(Store::open(&settings.database_path)?));
     let settings = Arc::new(settings);
@@ -367,7 +407,7 @@ fn run_serve(
         );
         let serve_result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                wait_for_shutdown_signal().await;
                 let _ = shutdown_tx.send(true);
             })
             .await;
@@ -376,6 +416,14 @@ fn run_serve(
             let _ = handle.await;
         }
         serve_result.map_err(|err| format!("axum serve error: {err}"))
+    })
+}
+
+fn trigger_sync_or_err(trigger_path: &std::path::Path, action_desc: &str) -> Result<(), String> {
+    request_node_sync(trigger_path).map_err(|err| {
+        format!(
+            "{action_desc} in database, but failed to request node sync ({err}); run `sudo /usr/local/bin/sbm sync` to apply on sing-box"
+        )
     })
 }
 
@@ -429,7 +477,10 @@ fn run_account_command(
         } => {
             let protos = parse_protocol_list(&protocols)?;
             let record = store.create_account(&username, &protos)?;
-            let _ = request_node_sync(&settings.sync_trigger_path);
+            trigger_sync_or_err(
+                &settings.sync_trigger_path,
+                &format!("created account {}", record.username),
+            )?;
             if json {
                 println!(
                     "{}",
@@ -451,7 +502,7 @@ fn run_account_command(
             if !store.set_account_enabled(&username, true)? {
                 return Err(format!("account not found: {username}"));
             }
-            let _ = request_node_sync(&settings.sync_trigger_path);
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("enabled {username}"))?;
             println!(
                 "{}",
                 ui.ok(&format!("enabled {username} and requested node sync"))
@@ -462,21 +513,31 @@ fn run_account_command(
             if !store.set_account_enabled(&username, false)? {
                 return Err(format!("account not found: {username}"));
             }
-            let _ = request_node_sync(&settings.sync_trigger_path);
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("disabled {username}"))?;
             println!(
                 "{}",
                 ui.ok(&format!("disabled {username} and requested node sync"))
             );
             Ok(())
         }
-        AccountAction::Delete { username } => {
-            if !store.delete_account(&username)? {
+        AccountAction::Delete {
+            username,
+            purge_traffic,
+        } => {
+            if !store.delete_account(&username, purge_traffic)? {
                 return Err(format!("account not found: {username}"));
             }
-            let _ = request_node_sync(&settings.sync_trigger_path);
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("deleted {username}"))?;
+            let extra = if purge_traffic {
+                " (traffic history purged)"
+            } else {
+                " (traffic history retained; prefer `disable` or pass `--purge-traffic` before reusing this username)"
+            };
             println!(
                 "{}",
-                ui.ok(&format!("deleted {username} and requested node sync"))
+                ui.ok(&format!(
+                    "deleted {username}{extra} and requested node sync"
+                ))
             );
             Ok(())
         }
@@ -486,7 +547,7 @@ fn run_account_command(
                 None => None,
             };
             let rotated = store.rotate_credentials(&username, parsed)?;
-            let _ = request_node_sync(&settings.sync_trigger_path);
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("rotated {username}"))?;
             let names = rotated
                 .iter()
                 .map(|p| p.as_str())
@@ -573,7 +634,7 @@ fn run_traffic_command(
                 Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
                 None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
             };
-            let list = store.operator_traffic_summary(bounds.start, bounds.end)?;
+            let list = store.operator_traffic_summary_for_cycle(&bounds)?;
             if json {
                 println!(
                     "{}",
@@ -768,6 +829,13 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Commands::M0Probe => run_m0_probe(),
+        Commands::ExportRoster => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let store = Store::open_read_only(&settings.database_path)?;
+            let json = export_roster_json(&settings, &store)?;
+            println!("{json}");
+            Ok(())
+        }
         Commands::Serve {
             host,
             port,
@@ -808,13 +876,13 @@ fn run() -> Result<(), String> {
             sing_box,
             no_reload,
         } => {
-            let settings = ServerSettings::load(cli.config.as_deref())?;
-            let store = Store::open(&settings.database_path)?;
+            let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
+            let settings = ServerSettings::load(Some(&resolved_cfg))?;
             let out_path = output.unwrap_or_else(|| settings.server_config_path.clone());
             let sb_bin = sing_box.unwrap_or_else(|| settings.sing_box_binary.clone());
-            let rendered = sync_node(
+            let rendered = sync_node_from_settings(
                 &settings,
-                &store,
+                Some(&resolved_cfg),
                 &SyncOptions {
                     output_path: &out_path,
                     sing_box_binary: &sb_bin,
@@ -824,7 +892,8 @@ fn run() -> Result<(), String> {
                 },
             )?;
             if dry_run {
-                println!("{rendered}");
+                let redacted = redact_server_config_json(&rendered)?;
+                println!("{redacted}");
             } else {
                 println!("{}", ui.ok(&format!("synchronized {}", out_path.display())));
             }
@@ -835,13 +904,31 @@ fn run() -> Result<(), String> {
                 Some(p) => p,
                 None => ServerSettings::load(cli.config.as_deref())?.database_path,
             };
-            let mut store = Store::open(&db_path)?;
-            let report = migrate_legacy(
-                &mut store,
-                args.accounts_json.as_deref(),
-                args.legacy_traffic_db.as_deref(),
-                args.dry_run,
-            )?;
+            let opts = MigrateOptions {
+                dry_run: args.dry_run,
+                force: args.force,
+            };
+            let report = if args.dry_run {
+                if db_path.is_file() {
+                    let existing = Store::open_read_only(&db_path)?;
+                    check_migration_target_ready(&existing, args.force)?;
+                }
+                let mut rehearsal = Store::open_in_memory()?;
+                migrate_legacy(
+                    &mut rehearsal,
+                    args.accounts_json.as_deref(),
+                    args.legacy_traffic_db.as_deref(),
+                    opts,
+                )?
+            } else {
+                let mut store = Store::open(&db_path)?;
+                migrate_legacy(
+                    &mut store,
+                    args.accounts_json.as_deref(),
+                    args.legacy_traffic_db.as_deref(),
+                    opts,
+                )?
+            };
             if args.json {
                 println!(
                     "{}",

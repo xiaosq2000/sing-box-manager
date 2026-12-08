@@ -47,6 +47,7 @@ fn base_model() -> PortalViewModel {
             download_bytes: 200,
             connections: 3,
         }],
+        is_legacy_sbc_v1: false,
     }
 }
 
@@ -127,4 +128,19 @@ fn empty_daily_series_renders_graceful_empty_chart_svg() {
     model.daily_series.clear();
     let html = render_portal_html(&model).expect("render empty chart");
     assert!(html.contains("当前周期暂无可展示的每日流量数据"));
+}
+
+#[test]
+fn quickstart_commands_match_v1_and_v2_release_cli_syntax() {
+    let mut model = base_model();
+    model.is_legacy_sbc_v1 = false;
+    let v2 = render_portal_html(&model).expect("render v2 portal");
+    assert!(v2.contains("sbc scope desktop on"));
+    assert!(v2.contains("sbc mode tun"));
+
+    model.is_legacy_sbc_v1 = true;
+    let v1 = render_portal_html(&model).expect("render v1 portal");
+    assert!(v1.contains("sbc desktop on"));
+    assert!(v1.contains("sbc tun on"));
+    assert!(!v1.contains("sbc scope desktop on"));
 }

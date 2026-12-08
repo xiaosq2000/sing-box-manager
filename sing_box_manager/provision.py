@@ -116,12 +116,11 @@ def install_managed_units(
     dry_run: bool = False,
 ) -> None:
     """Install and enable hardened Rust `sbm` and certbot systemd units."""
-    del settings
     print("Installing managed systemd services...")
 
     _install_unit(
         hostname,
-        _sbm_service_unit(remote_root),
+        _sbm_service_unit(remote_root, settings),
         SBM_SERVICE_NAME,
         dry_run=dry_run,
     )
@@ -357,6 +356,7 @@ def _derive_remote_config(settings: Settings, inventory: RuntimeInventory) -> st
     config: dict[str, object] = {
         "sing_box_version": settings.sing_box_version,
         "default_protocol": settings.default_protocol,
+        "releases_root": str(settings.releases_root),
         "web": {
             # A deploy creates the server's secret when unset; later deploys
             # keep whatever the server holds (see remote_config).
@@ -583,8 +583,13 @@ def _remote_config_path() -> str:
     return f"config/inventory/{REMOTE_INVENTORY_FILENAME}"
 
 
-def _sbm_service_unit(remote_root: str) -> str:
+def _sbm_service_unit(remote_root: str, settings: Settings | None = None) -> str:
     cfg = f"{remote_root}/{_remote_config_path()}"
+    rw_paths: list[str] = [str(STATE_ROOT)]
+    if settings is not None:
+        db_parent = str(settings.traffic_stats.database_path.parent)
+        if db_parent and db_parent != "." and db_parent not in rw_paths:
+            rw_paths.append(db_parent)
     return (
         "[Unit]\n"
         "Description=sing-box-manager read-only portal and stream collector\n"
@@ -604,7 +609,7 @@ def _sbm_service_unit(remote_root: str) -> str:
         "UMask=0077\n"
         "NoNewPrivileges=true\n"
         "ProtectSystem=strict\n"
-        f"ReadWritePaths={STATE_ROOT}\n"
+        f"ReadWritePaths={' '.join(rw_paths)}\n"
         "ProtectHome=true\n"
         "PrivateTmp=true\n"
         "ProtectKernelTunables=true\n"
@@ -715,6 +720,45 @@ def nginx_log_redaction_script(site_path: str, conf_path: str) -> str:
         "fi\n"
         'rm -rf "$work"\n'
         "exit $status\n"
+    )
+
+
+def nginx_upstream_port_script(site_path: str, port: int) -> str:
+    """Update the managed loopback proxy_pass port while preserving Certbot TLS blocks."""
+    site = shlex.quote(site_path)
+    py_code = (
+        "import re, sys; from pathlib import Path; "
+        "p = Path(sys.argv[1]); text = p.read_text(encoding='utf-8'); "
+        f"updated, n = re.subn(r'(proxy_pass\\s+http://127\\.0\\.0\\.1:)\\d+;', rf'\\g<1>{int(port)};', text); "
+        "assert n >= 1, 'no loopback proxy_pass directive found in nginx site'; "
+        "p.write_text(updated, encoding='utf-8')"
+    )
+    return (
+        f"[ -f {site} ] || {{ echo 'missing nginx site {site_path}' >&2; exit 1; }}\n"
+        "work=$(mktemp -d) || exit 1\n"
+        f'cp -p {site} "$work/site" || exit 1\n'
+        f"if python3 -c {shlex.quote(py_code)} {site} && nginx -t; then\n"
+        "    systemctl reload nginx; status=$?\n"
+        "else\n"
+        "    status=1\n"
+        f'    cp -p "$work/site" {site}\n'
+        "fi\n"
+        'rm -rf "$work"\n'
+        "exit $status\n"
+    )
+
+
+def update_nginx_upstream_port(
+    hostname: str, port: int, *, dry_run: bool = False
+) -> None:
+    """Keep the existing nginx site upstream port synced with `control_plane.port`."""
+    print(f"Syncing nginx upstream port to 127.0.0.1:{port}...")
+    script = nginx_upstream_port_script(NGINX_SITE_PATH, port)
+    _ssh(
+        hostname,
+        f"sudo sh -c {shlex.quote(script)}",
+        f"Failed to update nginx upstream port to {port}; previous site was restored.",
+        dry_run=dry_run,
     )
 
 
