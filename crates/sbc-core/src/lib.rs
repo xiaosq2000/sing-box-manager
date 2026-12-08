@@ -1,4 +1,26 @@
-//! Client core runtime for `sbc 2.0` (M0 cross-build verification payload).
+//! Client core runtime for `sbc 2.0`:
+//! - Consolidated 3-file typed storage (`config.toml`, `credentials.json`, `state.json`) & atomic writes
+//! - Cryptographic trust boundary (`ClientManifestV2` Ed25519 + SHA-256 verification)
+//! - Single-axis `CaptureMode` (`Off <-> Proxy <-> Tun`) transactional state machine
+//! - Thin single-unit `sbc run` supervisor (`PR_SET_PDEATHSIG` / Win32 Job Object + rotating logs)
+//! - Loopback Clash API REST + RFC 6455 WebSocket client
+//! - Pure-Rust `tokio` + `hyper` + `tokio-rustls` diagnostic engine
+//! - Portal v2 client & safe archive extractor
+//! - Cross-platform OS adapters (shell, GNOME/macOS/Windows desktop, Docker, Win32 native, Linux TUN)
+
+pub mod clash;
+pub mod diagnostic;
+pub mod paths;
+pub mod portal;
+pub mod scopes;
+pub mod service;
+pub mod shell;
+pub mod state_machine;
+pub mod storage;
+pub mod supervisor;
+pub mod trust;
+pub mod tun;
+pub mod win32;
 
 use std::sync::Arc;
 
@@ -19,8 +41,6 @@ pub struct M0ProbeSummary {
 /// Construct a `tokio-rustls` connector backed by the `ring` crypto provider and
 /// `webpki-roots`.
 pub fn build_tls_connector() -> Result<(TlsConnector, usize), String> {
-    // rustls 0.23 deprecates ring only for lacking PQ key exchange; we evaluate
-    // ring in M0 specifically to avoid aws-lc-rs's heavier CMake/NASM build chain.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();

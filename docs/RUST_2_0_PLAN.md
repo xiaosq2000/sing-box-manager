@@ -585,12 +585,12 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M2.1 — `sbc-core` Runtime, State Machine, Thin Supervisor, Win32, and Linux TUN
 
-- [ ] Implement 3-file typed storage (`config.toml`, `credentials.json`, `state.json`) and atomic file writer (`0600` + Windows `.old-*` retirement).
-- [ ] Implement single-axis `CaptureMode` state machine (`Off <-> Proxy <-> Tun`) with full transition and rollback tests.
-- [ ] Implement thin 1-unit `sbc run` supervisor (`PR_SET_PDEATHSIG` / Win32 Job Object, rotating `sing-box.log`, jittered `refresh`/`upgrade` timers, timer-only `Tun` mode, clean stop on `Off`) and file-lock coordination (`flock` / `LockFileEx`).
-- [ ] Implement loopback Clash API REST + WebSocket client (`/configs`, `/proxies`, `/connections`, `/logs`).
-- [ ] Implement `tokio` + `hyper` + `tokio-rustls` diagnostic engine (`ip`, `check`, `speed`) with `BeforeDial`, redirect blocking, exact TTFB timing, and injectable test `RootCertStore`.
-- [ ] Implement OS service managers (1 unit/plist/task per platform), Unix shell/GNOME/macOS/Docker adapters, native Win32 Registry/WinInet/Env/JobObject adapters (`windows-sys`), and Linux `SystemdTunBackend` (`cap-std`/`openat2` + typestate rollback).
+- [x] Implement 3-file typed storage (`config.toml`, `credentials.json`, `state.json`) and atomic file writer (`0600` + Windows `.old-*` retirement).
+- [x] Implement single-axis `CaptureMode` state machine (`Off <-> Proxy <-> Tun`) with full transition and rollback tests.
+- [x] Implement thin 1-unit `sbc run` supervisor (`PR_SET_PDEATHSIG` / Win32 Job Object, rotating `sing-box.log`, jittered `refresh`/`upgrade` timers, timer-only `Tun` mode, clean stop on `Off`) and file-lock coordination (`flock` / `LockFileEx`).
+- [x] Implement loopback Clash API REST + WebSocket client (`/configs`, `/proxies`, `/connections`, `/logs`).
+- [x] Implement `tokio` + `hyper` + `tokio-rustls` diagnostic engine (`ip`, `check`, `speed`) with `BeforeDial`, redirect blocking, exact TTFB timing, and injectable test `RootCertStore`.
+- [x] Implement OS service managers (1 unit/plist/task per platform), Unix shell/GNOME/macOS/Docker adapters, native Win32 Registry/WinInet/Env/JobObject adapters (`windows-sys`), and Linux `SystemdTunBackend` (`cap-std`/`openat2` + typestate rollback).
 - **Verification**: `cargo test -p sbc-core`, cross-compile checks, and Windows-hosted disposable Registry/JobObject tests.
 
 #### M2.2 — `sbc` Binary, 4-Tab Ratatui TUI, and Pure-English Installers
