@@ -1,8 +1,6 @@
 //! Single-unit user service managers across Linux (`systemd --user`), macOS (`launchd`),
-//! and Windows (Scheduled Task with `S4U` -> `InteractiveToken` fallback).
-//!
-//! Replaces 3 legacy 1.x units/plists/tasks per user with 1 thin supervisor unit (`sbc run`),
-//! cleaning up any retired 1.x maintenance units on install and removal.
+//! and Windows (Scheduled Task with `S4U` -> `InteractiveToken` fallback), running one
+//! thin supervisor unit (`sbc run`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,13 +23,6 @@ pub trait ServiceManager: Send + Sync {
 // ---------------------------------------------------------------------------
 
 pub const SYSTEMD_UNIT_NAME: &str = "sbc.service";
-
-const LEGACY_SYSTEMD_UNITS: [&str; 4] = [
-    "sbc-config-refresh.timer",
-    "sbc-config-refresh.service",
-    "sbc-upgrade.timer",
-    "sbc-upgrade.service",
-];
 
 /// Linux `systemd --user` service manager for `sbc.service`.
 pub struct SystemdUserService<R: CommandRunner> {
@@ -64,18 +55,10 @@ impl<R: CommandRunner> SystemdUserService<R> {
         full.extend_from_slice(args);
         self.runner.run("systemctl", &full, None)
     }
-
-    fn cleanup_legacy(&self) {
-        for legacy in LEGACY_SYSTEMD_UNITS {
-            let _ = self.systemctl(&["disable", "--now", legacy]);
-            let _ = remove_if_present(&self.unit_dir.join(legacy));
-        }
-    }
 }
 
 impl<R: CommandRunner> ServiceManager for SystemdUserService<R> {
     fn install(&self) -> Result<(), String> {
-        self.cleanup_legacy();
         fs::create_dir_all(&self.unit_dir)
             .map_err(|err| format!("create {}: {err}", self.unit_dir.display()))?;
         let unit_path = self.unit_dir.join(SYSTEMD_UNIT_NAME);
@@ -107,7 +90,6 @@ impl<R: CommandRunner> ServiceManager for SystemdUserService<R> {
 
     fn remove(&self) -> Result<(), String> {
         let _ = self.systemctl(&["disable", "--now", SYSTEMD_UNIT_NAME]);
-        self.cleanup_legacy();
         let _ = remove_if_present(&self.unit_dir.join(SYSTEMD_UNIT_NAME))?;
         let _ = self.systemctl(&["daemon-reload"]);
         Ok(())
@@ -124,13 +106,6 @@ fn systemd_quote_arg(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub const LAUNCHD_LABEL: &str = "io.sbc.service";
-
-const LEGACY_LAUNCHD_LABELS: [&str; 4] = [
-    "io.sbc.proxy",
-    "io.sbc.config.refresh",
-    "io.sbc.config-refresh",
-    "io.sbc.upgrade",
-];
 
 /// macOS `launchd` LaunchAgent manager for `io.sbc.service.plist`.
 pub struct LaunchdUserService<R: CommandRunner> {
@@ -180,23 +155,10 @@ impl<R: CommandRunner> LaunchdUserService<R> {
     fn domain(&self) -> String {
         format!("gui/{}", self.uid)
     }
-
-    fn cleanup_legacy(&self) {
-        let dom = self.domain();
-        for label in LEGACY_LAUNCHD_LABELS {
-            let path = self.agents_dir.join(format!("{label}.plist"));
-            let path_s = path.to_string_lossy().to_string();
-            let _ = self
-                .runner
-                .run("launchctl", &["bootout", &dom, &path_s], None);
-            let _ = remove_if_present(&path);
-        }
-    }
 }
 
 impl<R: CommandRunner> ServiceManager for LaunchdUserService<R> {
     fn install(&self) -> Result<(), String> {
-        self.cleanup_legacy();
         fs::create_dir_all(&self.agents_dir)
             .map_err(|err| format!("create {}: {err}", self.agents_dir.display()))?;
         write_file_atomic(&self.plist_path(), self.render_plist().as_bytes(), 0o644)
@@ -234,7 +196,6 @@ impl<R: CommandRunner> ServiceManager for LaunchdUserService<R> {
     }
 
     fn remove(&self) -> Result<(), String> {
-        self.cleanup_legacy();
         let dom = self.domain();
         let path = self.plist_path();
         let path_s = path.to_string_lossy().to_string();
@@ -251,8 +212,6 @@ impl<R: CommandRunner> ServiceManager for LaunchdUserService<R> {
 // ---------------------------------------------------------------------------
 
 pub const WINDOWS_TASK_NAME: &str = "sbc";
-
-const LEGACY_WINDOWS_TASKS: [&str; 3] = ["sbc-proxy", "sbc-config-refresh", "sbc-upgrade"];
 
 /// Windows Task Scheduler manager for the single `sbc` supervisor task.
 pub struct WindowsTaskService<R: CommandRunner> {
@@ -341,23 +300,10 @@ impl<R: CommandRunner> WindowsTaskService<R> {
         )?;
         Ok(())
     }
-
-    fn cleanup_legacy(&self) {
-        for task in LEGACY_WINDOWS_TASKS {
-            let _ = self
-                .runner
-                .run("schtasks.exe", &["/End", "/TN", task], None);
-            let _ = self
-                .runner
-                .run("schtasks.exe", &["/Delete", "/TN", task, "/F"], None);
-            let _ = remove_if_present(&self.tasks_dir.join(format!("{task}.xml")));
-        }
-    }
 }
 
 impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
     fn install(&self) -> Result<(), String> {
-        self.cleanup_legacy();
         match self.register_with_logon("S4U") {
             Ok(()) => Ok(()),
             Err(s4u_err) => self
@@ -418,7 +364,6 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
     }
 
     fn remove(&self) -> Result<(), String> {
-        self.cleanup_legacy();
         let _ = self
             .runner
             .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None);
@@ -481,11 +426,10 @@ mod tests {
     }
 
     #[test]
-    fn systemd_unit_is_single_sbc_run_and_cleans_legacy_units() {
+    fn systemd_unit_is_single_sbc_run() {
         let dir = std::env::temp_dir().join(format!("sbc-svc-linux-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("sbc-config-refresh.timer"), "legacy").unwrap();
 
         let runner = RecordingRunner::default();
         let svc = SystemdUserService {
@@ -496,7 +440,6 @@ mod tests {
         svc.install().unwrap();
         let text = fs::read_to_string(dir.join(SYSTEMD_UNIT_NAME)).unwrap();
         assert!(text.contains("ExecStart=\"/opt/sbc/cli/sbc\" run"));
-        assert!(!dir.join("sbc-config-refresh.timer").exists());
 
         svc.start().unwrap();
         assert!(svc.is_active());
@@ -506,12 +449,10 @@ mod tests {
     }
 
     #[test]
-    fn launchd_uses_crash_only_keepalive_and_cleans_go_legacy_refresh_plist() {
+    fn launchd_uses_crash_only_keepalive() {
         let dir = std::env::temp_dir().join(format!("sbc-svc-mac-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("io.sbc.config.refresh.plist"), "legacy").unwrap();
-        fs::write(dir.join("io.sbc.proxy.plist"), "legacy").unwrap();
 
         let svc = LaunchdUserService {
             agents_dir: dir.clone(),
@@ -524,8 +465,6 @@ mod tests {
         let plist = fs::read_to_string(svc.plist_path()).unwrap();
         assert!(plist.contains("<key>SuccessfulExit</key>"));
         assert!(plist.contains("<false/>"));
-        assert!(!dir.join("io.sbc.config.refresh.plist").exists());
-        assert!(!dir.join("io.sbc.proxy.plist").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -28,8 +28,8 @@ use hyper::body::{Body as HttpBody, Frame};
 use sbm_config::{default_rule_sets, direct_exceptions_from_host, synthesize_mobile_tun};
 use sbm_crypto::{canonical_etag, sha256_hex};
 use sbm_model::{
-    AccountSummary, ClientManifestV2, ENVELOPE_VERSION, EnvelopeV2, NodeSpec, NodeTlsSpec,
-    PortalOs, PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
+    AccountSummary, ClientManifest, ENVELOPE_VERSION, Envelope, NodeSpec, NodeTlsSpec, PortalOs,
+    PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
     minimum_sing_box_version,
 };
 use sbm_web::render_portal_html;
@@ -177,6 +177,7 @@ struct ReleaseMemberEntry {
 
 #[derive(Debug, Deserialize)]
 struct ReleaseManifestFile {
+    manifest_version: u64,
     #[serde(default)]
     client_members: Vec<ReleaseMemberEntry>,
 }
@@ -203,8 +204,8 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
     let manifest_bytes = fs::read(&manifest_path).ok()?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-    let v2: ClientManifestV2 = serde_json::from_slice(&manifest_bytes).ok()?;
-    if v2.version != sbm_model::MANIFEST_VERSION {
+    let manifest: ClientManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    if manifest.version != sbm_model::MANIFEST_VERSION {
         return None;
     }
 
@@ -216,12 +217,13 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
     );
 
     // Optional release-level `client_members` mapping (`arcname -> src`) for paths staged outside
-    // `client/` (such as shared `rules/<hash>.srs` snapshots), strictly allowlisted by `v2.artifacts`.
+    // `client/` (such as shared `rules/<hash>.srs` snapshots), strictly allowlisted by `manifest.artifacts`.
     let mut storage_map: HashMap<String, PathBuf> = HashMap::new();
     if has_client_subdir {
         let top_manifest_path = release_dir.join("manifest.json");
         if let Ok(top_bytes) = fs::read(&top_manifest_path)
             && let Ok(top) = serde_json::from_slice::<ReleaseManifestFile>(&top_bytes)
+            && top.manifest_version == u64::from(crate::release::RELEASE_MANIFEST_VERSION)
         {
             for member in top.client_members {
                 let src = if member.src.is_empty() {
@@ -237,7 +239,7 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
         }
     }
 
-    for art in &v2.artifacts {
+    for art in &manifest.artifacts {
         if !is_safe_relative_path(&art.path) {
             continue;
         }
@@ -256,8 +258,8 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
 
     Some(ClientReleaseInfo {
         manifest_sha256,
-        build_id: v2.build_id,
-        sbc_version: v2.sbc_version,
+        build_id: manifest.build_id,
+        sbc_version: manifest.sbc_version,
         files,
     })
 }
@@ -268,10 +270,10 @@ fn authenticate_token(state: &AppState, token: &str) -> Option<AccountRecord> {
     guard.find_account_by_token(&secret, token).ok().flatten()
 }
 
-fn build_account_envelope_v2(
+fn build_account_envelope(
     state: &AppState,
     account: &AccountRecord,
-) -> Option<(EnvelopeV2, Vec<Protocol>, Protocol)> {
+) -> Option<(Envelope, Vec<Protocol>, Protocol)> {
     let protocols = {
         let guard = state.store.lock().ok()?;
         guard.build_node_protocols(account, &state.settings).ok()?
@@ -290,7 +292,7 @@ fn build_account_envelope_v2(
     let min_sb = minimum_sing_box_version(&state.settings.sing_box_version)
         .unwrap_or_else(|_| state.settings.sing_box_version.clone());
 
-    let envelope = EnvelopeV2 {
+    let envelope = Envelope {
         version: ENVELOPE_VERSION,
         account: AccountSummary {
             username: account.username.clone(),
@@ -403,14 +405,14 @@ async fn subscription(
     let Some(account) = authenticate_token(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((envelope, _held, _default_protocol)) = build_account_envelope_v2(&state, &account)
+    let Some((envelope, _held, _default_protocol)) = build_account_envelope(&state, &account)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     let format = query.get("format").map(String::as_str);
     let (body_bytes, include_mobile_userinfo_header) = match format {
-        Some("sbc-v2") => {
+        Some("sbc") => {
             let bytes = match serde_json::to_vec(&envelope) {
                 Ok(b) => b,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -440,7 +442,7 @@ async fn subscription(
             return (
                 StatusCode::BAD_REQUEST,
                 private_headers(None),
-                axum::Json(json!({"detail": "format must be sbc-v2 or mobile"})),
+                axum::Json(json!({"detail": "format must be sbc or mobile"})),
             )
                 .into_response();
         }
@@ -451,7 +453,7 @@ async fn subscription(
     if include_mobile_userinfo_header
         && state.settings.traffic_stats.enabled
         && let Ok(guard) = state.store.lock()
-        && let Ok(usage) = guard.user_usage_v2(&account.username, &state.settings, Utc::now())
+        && let Ok(usage) = guard.user_usage(&account.username, &state.settings, Utc::now())
         && let Ok(val) = HeaderValue::from_str(&format!(
             "upload={}; download={}",
             usage.upload_bytes, usage.download_bytes
@@ -484,7 +486,7 @@ async fn subscription_usage(
         let Ok(guard) = state.store.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        match guard.user_usage_v2(&account.username, &state.settings, Utc::now()) {
+        match guard.user_usage(&account.username, &state.settings, Utc::now()) {
             Ok(u) => u,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -500,8 +502,7 @@ async fn subscription_page(
     let Some(account) = authenticate_token(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((_envelope, held, default_protocol)) = build_account_envelope_v2(&state, &account)
-    else {
+    let Some((_envelope, held, default_protocol)) = build_account_envelope(&state, &account) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
@@ -519,7 +520,7 @@ async fn subscription_page(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let usage = guard
-            .user_usage_v2(&account.username, &state.settings, now)
+            .user_usage(&account.username, &state.settings, now)
             .ok();
         let today = local_date(now, &state.settings.traffic_stats.timezone)
             .unwrap_or_else(|_| now.date_naive());

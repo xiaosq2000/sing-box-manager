@@ -13,8 +13,8 @@ use sbm_config::{ServerRoster, ServerUserCredential};
 use sbm_crypto::{constant_time_eq, subscription_token};
 use sbm_model::{
     DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, Hysteria2Endpoint, NaiveEndpoint,
-    NodeProtocols, Protocol, SUPPORTED_PROTOCOLS, Secret, SnellEndpoint, TrojanEndpoint, UsageV2,
-    is_valid_subscription_token, parse_version, validate_secret_value, validate_username,
+    NodeProtocols, Protocol, SUPPORTED_PROTOCOLS, Secret, SnellEndpoint, TrojanEndpoint, Usage,
+    is_valid_subscription_token, parse_version, validate_username,
 };
 use serde::Serialize;
 
@@ -306,34 +306,6 @@ impl Store {
         }
     }
 
-    /// Read a key from `stats_metadata`.
-    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
-        self.conn
-            .query_row(
-                "SELECT value FROM stats_metadata WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| format!("query stats_metadata {key}: {err}"))
-    }
-
-    /// Return true if accounts or traffic tables already hold any rows.
-    pub fn has_any_data(&self) -> Result<bool, String> {
-        for table in ["accounts", "daily_usage", "monthly_usage", "daily_domains"] {
-            let count: i64 = self
-                .conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .map_err(|err| format!("count {table}: {err}"))?;
-            if count > 0 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Clear any retained destination hostnames from `connection_checkpoints`
     /// (called on collector startup when `record_domains = false`).
     pub fn clear_checkpoint_domains(&self) -> Result<usize, String> {
@@ -381,70 +353,6 @@ impl Store {
             .map_err(|err| format!("commit create_account: {err}"))?;
         self.get_account(username)?
             .ok_or_else(|| "created account disappeared".to_string())
-    }
-
-    /// Insert or replace an account with explicit credentials (used by `migrate-legacy` and tests).
-    pub fn import_account(
-        &mut self,
-        username: &str,
-        enabled: bool,
-        subscription_counter: u64,
-        created_at: &str,
-        updated_at: &str,
-        credentials: &[CredentialRecord],
-    ) -> Result<i64, String> {
-        validate_username(username)?;
-        for cred in credentials {
-            validate_secret_value(cred.secret.expose_secret())?;
-        }
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|err| format!("begin import_account tx: {err}"))?;
-        tx.execute(
-            "INSERT INTO accounts (username, enabled, subscription_counter, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(username) DO UPDATE SET
-               enabled = excluded.enabled,
-               subscription_counter = excluded.subscription_counter,
-               updated_at = excluded.updated_at",
-            params![
-                username,
-                i64::from(enabled),
-                subscription_counter as i64,
-                created_at,
-                updated_at
-            ],
-        )
-        .map_err(|err| format!("upsert account {username}: {err}"))?;
-
-        let account_id: i64 = tx
-            .query_row(
-                "SELECT id FROM accounts WHERE username = ?1",
-                params![username],
-                |row| row.get(0),
-            )
-            .map_err(|err| format!("query account id {username}: {err}"))?;
-
-        for cred in credentials {
-            tx.execute(
-                "INSERT INTO credentials (account_id, protocol, secret, enabled)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(account_id, protocol) DO UPDATE SET
-                   secret = excluded.secret,
-                   enabled = excluded.enabled",
-                params![
-                    account_id,
-                    cred.protocol.as_str(),
-                    cred.secret.expose_secret(),
-                    i64::from(cred.enabled)
-                ],
-            )
-            .map_err(|err| format!("upsert credential {username}/{}: {err}", cred.protocol))?;
-        }
-        tx.commit()
-            .map_err(|err| format!("commit import_account: {err}"))?;
-        Ok(account_id)
     }
 
     /// Fetch a single account by username.
@@ -771,7 +679,7 @@ impl Store {
         Ok(roster)
     }
 
-    /// Project one enabled account's credentials into `NodeProtocols` for `EnvelopeV2`.
+    /// Project one enabled account's credentials into `NodeProtocols` for `Envelope`.
     pub fn build_node_protocols(
         &self,
         account: &AccountRecord,
@@ -989,13 +897,13 @@ impl Store {
         Ok(())
     }
 
-    /// Compute structured `UsageV2` for `username` in the current billing cycle.
-    pub fn user_usage_v2(
+    /// Compute structured `Usage` for `username` in the current billing cycle.
+    pub fn user_usage(
         &self,
         username: &str,
         settings: &ServerSettings,
         now_utc: DateTime<Utc>,
-    ) -> Result<UsageV2, String> {
+    ) -> Result<Usage, String> {
         let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
         let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
 
@@ -1008,11 +916,11 @@ impl Store {
                 params![username, cycle.start.to_string(), cycle.end.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .map_err(|err| format!("query user_usage_v2 {username}: {err}"))?;
+            .map_err(|err| format!("query user_usage {username}: {err}"))?;
 
         let upload_bytes = up.max(0) as u64;
         let download_bytes = down.max(0) as u64;
-        Ok(UsageV2 {
+        Ok(Usage {
             version: ENVELOPE_VERSION,
             cycle_start: cycle.start.to_string(),
             cycle_end: cycle.end.to_string(),
@@ -1261,10 +1169,5 @@ impl Store {
             .map_err(|err| format!("query operator_top_domains: {err}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("read global domain row: {err}"))
-    }
-
-    /// Access underlying SQLite connection inside the crate (used by `migrate-legacy`).
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
     }
 }

@@ -1,4 +1,4 @@
-"""Sign disposable ClientManifestV2 fixture downloads without changing production keys."""
+"""Sign disposable ClientManifest fixture downloads without changing production keys."""
 # ruff: noqa: INP001
 
 import argparse
@@ -61,7 +61,7 @@ def sign_release(
     manifest.write_text(
         json.dumps(
             {
-                "version": 2,
+                "version": 1,
                 "build_id": f"tun-{choice}-{sbc_version}",
                 "sbc_version": sbc_version,
                 "sing_box_version": sb_ver,

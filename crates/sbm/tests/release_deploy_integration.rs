@@ -28,7 +28,7 @@ use sbm_config::default_rule_sets;
 use sbm_crypto::{
     encode_key_b64, public_key_from_seed, sha256_hex, subscription_token, verify_manifest_b64,
 };
-use sbm_model::{ClientManifestV2, EnvelopeV2, Protocol, SUPPORTED_PROTOCOLS};
+use sbm_model::{ClientManifest, Envelope, MANIFEST_VERSION, Protocol, SUPPORTED_PROTOCOLS};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -320,7 +320,7 @@ snell:
     };
 
     // 1. First release build: fetches assets, validates server config with ephemeral TLS via `sing-box check`,
-    //    downloads & validates all 7 `.srs` rules, signs `ClientManifestV2`, and publishes `rel-<id[:12]>`.
+    //    downloads & validates all 7 `.srs` rules, signs `ClientManifest`, and publishes `rel-<id[:12]>`.
     let first = build_release(&settings, &opts).expect("first build_release");
     assert!(!first.reused_existing_release);
     assert!(first.has_client_downloads);
@@ -360,7 +360,7 @@ snell:
         );
     }
 
-    // Verify top-level release manifest + ReleaseInfo + Ed25519 ClientManifestV2.
+    // Verify top-level release manifest + ReleaseInfo + Ed25519 ClientManifest.
     let rel_manifest =
         ReleaseManifest::load_and_verify(&first.release_dir.join(MANIFEST_FILENAME)).unwrap();
     assert_eq!(rel_manifest.release_id, first.release_id);
@@ -389,8 +389,8 @@ snell:
         &cm_bytes,
         cm_sig.trim()
     ));
-    let parsed_cm: ClientManifestV2 = serde_json::from_slice(&cm_bytes).unwrap();
-    assert_eq!(parsed_cm.version, 2);
+    let parsed_cm: ClientManifest = serde_json::from_slice(&cm_bytes).unwrap();
+    assert_eq!(parsed_cm.version, MANIFEST_VERSION);
     assert_eq!(parsed_cm.minimum_sing_box_version, "1.14.0");
 
     // 2. Second release build reuses cached upstream archives (zero new release API hits) and identical release_id!
@@ -404,7 +404,7 @@ snell:
     );
 
     // 3. Wire the Rust-built release directly into live `sbm::server::build_router` and verify
-    //    `/sub/<token>?format=sbc-v2`, `/files/manifest.json`, `/files/sbc/linux-amd64/sbc`, and `/files/rules/*.srs`!
+    //    `/sub/<token>?format=sbc`, `/files/manifest.json`, `/files/sbc/linux-amd64/sbc`, and `/files/rules/*.srs`!
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -437,12 +437,12 @@ snell:
             let _ = axum::serve(listener, app).await;
         });
 
-        let (code, body) = http_get(srv_port, &format!("/sub/{token}?format=sbc-v2")).await;
+        let (code, body) = http_get(srv_port, &format!("/sub/{token}?format=sbc")).await;
         assert_eq!(code, 200);
-        let env_v2: EnvelopeV2 = serde_json::from_slice(&body).unwrap();
-        assert_eq!(env_v2.release.manifest_sha256, sha256_hex(&cm_bytes));
-        assert_eq!(env_v2.release.build_id, parsed_cm.build_id);
-        assert_eq!(env_v2.routing.default_protocol, Protocol::Snell);
+        let env: Envelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(env.release.manifest_sha256, sha256_hex(&cm_bytes));
+        assert_eq!(env.release.build_id, parsed_cm.build_id);
+        assert_eq!(env.routing.default_protocol, Protocol::Snell);
 
         let (code, fetched_cm) =
             http_get(srv_port, &format!("/sub/{token}/files/manifest.json")).await;

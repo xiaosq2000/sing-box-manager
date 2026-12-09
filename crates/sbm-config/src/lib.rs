@@ -11,7 +11,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use sbm_model::{
-    ClientOs, DirectExceptions, EnvelopeV2, Hysteria2Endpoint, MAX_BRUTAL_MBPS, NodeSpec, Protocol,
+    ClientOs, DirectExceptions, Envelope, Hysteria2Endpoint, MAX_BRUTAL_MBPS, NodeSpec, Protocol,
     RouteStrategy, RuleSetRef, Secret, SnellEndpoint, serialize_wire_secret,
 };
 use serde::Serialize;
@@ -162,7 +162,7 @@ impl BrutalBandwidth {
     }
 }
 
-/// Machine-local client synthesis options merged deterministically with `EnvelopeV2`.
+/// Machine-local client synthesis options merged deterministically with `Envelope`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalClientOptions {
     pub os: ClientOs,
@@ -668,9 +668,9 @@ enum ClientProfile {
     MobileTun,
 }
 
-/// Synthesize a desktop mixed-proxy `sing-box` config from `EnvelopeV2` + local options.
+/// Synthesize a desktop mixed-proxy `sing-box` config from `Envelope` + local options.
 pub fn synthesize_desktop_mixed(
-    envelope: &EnvelopeV2,
+    envelope: &Envelope,
     opts: &LocalClientOptions,
 ) -> Result<SingBoxConfig, ConfigError> {
     if opts.listen_port == 0 {
@@ -682,9 +682,9 @@ pub fn synthesize_desktop_mixed(
     synthesize_client(envelope, ClientProfile::DesktopMixed(opts.os), Some(opts))
 }
 
-/// Synthesize a Linux desktop TUN `sing-box` config from `EnvelopeV2` + local options.
+/// Synthesize a Linux desktop TUN `sing-box` config from `Envelope` + local options.
 pub fn synthesize_desktop_tun(
-    envelope: &EnvelopeV2,
+    envelope: &Envelope,
     opts: &LocalClientOptions,
 ) -> Result<SingBoxConfig, ConfigError> {
     if let Some(brutal) = opts.brutal_override {
@@ -694,11 +694,11 @@ pub fn synthesize_desktop_tun(
 }
 
 /// Synthesize a mobile TUN `sing-box` profile for official iOS/Android `sing-box` apps.
-pub fn synthesize_mobile_tun(envelope: &EnvelopeV2) -> Result<SingBoxConfig, ConfigError> {
+pub fn synthesize_mobile_tun(envelope: &Envelope) -> Result<SingBoxConfig, ConfigError> {
     synthesize_client(envelope, ClientProfile::MobileTun, None)
 }
 
-fn primary_node(envelope: &EnvelopeV2) -> Result<&NodeSpec, ConfigError> {
+fn primary_node(envelope: &Envelope) -> Result<&NodeSpec, ConfigError> {
     envelope
         .nodes
         .first()
@@ -771,7 +771,7 @@ fn build_snell_outbound(node: &NodeSpec, ep: &SnellEndpoint) -> Outbound {
 }
 
 fn synthesize_client(
-    envelope: &EnvelopeV2,
+    envelope: &Envelope,
     profile: ClientProfile,
     opts: Option<&LocalClientOptions>,
 ) -> Result<SingBoxConfig, ConfigError> {
@@ -1418,7 +1418,7 @@ fn server_tls(tls: &ServerTlsConfig) -> Result<TlsConfig, ConfigError> {
 /// Synthesize the single-node VPS `sing-box` 1.14 server config.
 ///
 /// Emits native `services: [{ type: "api" }]` when `api_service` is configured
-/// and deliberately omits legacy `experimental.v2ray_api` so official upstream
+/// and deliberately omits `experimental.v2ray_api` so official upstream
 /// prebuilt `sing-box` binaries run unmodified on the VPS.
 pub fn synthesize_server(input: &ServerConfigInput) -> Result<SingBoxConfig, ConfigError> {
     let mut inbounds = Vec::new();

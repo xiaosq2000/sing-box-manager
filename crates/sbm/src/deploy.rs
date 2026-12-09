@@ -5,20 +5,17 @@
 //! 1. Local preflight: bind `release-info.json` to `manifest.json` (`ReleaseManifest::load_and_verify`),
 //!    verify EVERY `server_members` & `client_members` file size/SHA-256 on disk, and constrain
 //!    all payload symlinks to canonical `releases/store/payload/`.
-//! 2. Legacy 1.x migration guard (strictly fail-closed via one checked remote probe, reading
-//!    `sbm.db` strictly as `sudo -u sbm` — zero root-owned WALs!) BEFORE bootstrap, binary upload,
-//!    or flipping `releases/current`.
-//! 3. Optional `--bootstrap` provisioning (preserving any existing Certbot HTTPS site).
-//! 4. Remote preflight (`rsync`, `systemctl`, `sudo`, plus `--rsync-path=sudo rsync` fallback for
+//! 2. Optional `--bootstrap` provisioning (preserving any existing Certbot HTTPS site).
+//! 3. Remote preflight (`rsync`, `systemctl`, `sudo`, plus `--rsync-path=sudo rsync` fallback for
 //!    non-root sudo-capable SSH users).
-//! 5. Binary & support scripts rsync (skipped on `--skip-code`) + content-addressed `store/`
+//! 4. Binary & support scripts rsync (skipped on `--skip-code`) + content-addressed `store/`
 //!    (`--exclude=upstream/`) + `rel-<id[:12]>/`.
-//! 6. Lock down `<root>` (`root:sbm`, `u+rwX,g+rX,g-w,o-rwx`) while preserving `sbm:sbm` ownership
+//! 5. Lock down `<root>` (`root:sbm`, `u+rwX,g+rX,g-w,o-rwx`) while preserving `sbm:sbm` ownership
 //!    on any custom in-tree `database_path.parent()`.
-//! 7. Apply & verify:
+//! 6. Apply & verify:
 //!    - Merge preserved remote `web.subscription_secret` (fail-closed; skipped on `--skip-code`/`--dry-run`) and atomically install `runtime.yaml` (`0640`).
 //!    - Install & verify `sing-box.service` (using `cd <root> && sbm sync --no-reload` when `sbm.db` exists).
-//!    - Install all 5 managed systemd units & disable (without deleting) legacy 1.x units.
+//!    - Install all 5 managed systemd units.
 //!    - Restart `sbm.service` and poll `/health/` with explicit `-H 'Host: localhost'` (20 × 0.5s).
 //!    - Update Nginx upstream port & install quoted `/sub/[token]` log redaction.
 //!    - Flip `releases/current` ONLY after `sbm.service` health + Nginx pass.
@@ -34,8 +31,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::config::{
-    DEFAULT_STATE_DIR, SERVICE_USER, ServerSettings, extract_preserved_subscription_secret,
-    resolve_env_var,
+    SERVICE_USER, ServerSettings, extract_preserved_subscription_secret, resolve_env_var,
 };
 use crate::provision::{
     DEFAULT_REMOTE_ROOT, ProvisionOptions, install_managed_units, install_nginx_log_redaction,
@@ -48,7 +44,6 @@ use crate::release::{
     write_file_with_mode,
 };
 use crate::ssh::{SshSession, shell_quote};
-use crate::systemd::LEGACY_V1_UNITS;
 
 pub const REMOTE_SBM_BINARY: &str = "/usr/local/bin/sbm";
 pub const REMOTE_SBM_BINARY_PREV: &str = "/usr/local/bin/sbm.prev";
@@ -131,12 +126,7 @@ pub fn deploy_remote(
         &opts.protocols,
     )?;
 
-    // 2. Legacy 1.x migration guard runs FIRST (even before `--bootstrap` touches Nginx/units!).
-    if !opts.dry_run {
-        check_legacy_migration_guard(session, settings, &remote_root)?;
-    }
-
-    // 3. Optional bootstrap provisioning.
+    // 2. Optional bootstrap provisioning.
     if opts.bootstrap {
         provision_remote(
             session,
@@ -223,7 +213,7 @@ pub fn deploy_remote(
         opts.dry_run,
     )?;
 
-    // 9c. Install all 5 managed systemd units & disable legacy 1.x units.
+    // 9c. Install all 5 managed systemd units.
     install_managed_units(session, settings, &remote_root, opts.dry_run)?;
 
     // 9d. Restart `sbm.service` and poll `/health/` (20 x 0.5s).
@@ -506,69 +496,6 @@ fn remote_preflight(
         session.run_remote(&mkdir_cmd, None)?;
     }
     Ok(rsync_path)
-}
-
-fn check_legacy_migration_guard(
-    session: &SshSession,
-    settings: &ServerSettings,
-    remote_root: &str,
-) -> Result<(), String> {
-    let legacy_unit = format!("/etc/systemd/system/{}", LEGACY_V1_UNITS[0]);
-    let db_path = resolve_remote_db_path(settings, remote_root);
-    let legacy_q = shell_quote(&legacy_unit);
-    let db_q = shell_quote(&db_path);
-    let user_q = shell_quote(SERVICE_USER);
-
-    // Single checked remote probe: fails closed on ANY SSH, sudo, or unexpected output.
-    // Inspects sbm.db strictly read-only as `sudo -u sbm` (never as root!).
-    let probe_cmd = format!(
-        "set -eu; \
-         if ! sudo test -e {legacy_q}; then \
-           echo ABSENT; \
-           exit 0; \
-         fi; \
-         if ! sudo -u {user_q} test -f {db_q}; then \
-           echo NEED_MIGRATION; \
-           exit 0; \
-         fi; \
-         val=''; \
-         if command -v sqlite3 >/dev/null 2>&1; then \
-           val=$(sudo -u {user_q} sqlite3 -readonly {db_q} \"SELECT value FROM stats_metadata WHERE key = 'legacy_migration_completed_at' LIMIT 1;\" 2>/dev/null || true); \
-         elif command -v python3 >/dev/null 2>&1; then \
-           val=$(sudo -u {user_q} python3 -c \"import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); r=c.execute(\\\"SELECT value FROM stats_metadata WHERE key='legacy_migration_completed_at' LIMIT 1\\\").fetchone(); print(r[0] if r and r[0] else '')\" {db_q} 2>/dev/null || true); \
-         else \
-           echo 'cannot inspect sbm.db: neither sqlite3 nor python3 found' >&2; \
-           exit 1; \
-         fi; \
-         if [ -n \"$val\" ]; then echo MIGRATED; else echo NEED_MIGRATION; fi"
-    );
-    let out = session.run_remote(&probe_cmd, None)?;
-    match out.stdout.trim() {
-        "ABSENT" | "MIGRATED" => Ok(()),
-        "NEED_MIGRATION" => {
-            let legacy_units = LEGACY_V1_UNITS.join(" ");
-            Err(format!(
-                "Legacy 1.x control-plane unit detected on {} ({legacy_unit}), and {db_path} \
-                 has no completed legacy migration marker. Refusing blind cutover.\n\
-                 Migrate legacy accounts and traffic first:\n\
-                   1. Quiesce legacy 1.x writers on the VPS:\n\
-                      sudo systemctl stop {legacy_units} || true\n\
-                   2. Copy scripts/export-legacy-pg.sh and the static Linux sbm binary to the VPS \
-                      (build locally with `pixi run -e rust-cross build-sbm-rust`), then export PostgreSQL accounts:\n\
-                      sudo -u postgres bash /tmp/export-legacy-pg.sh /tmp/sbm-legacy-accounts.json && \
-                      sudo chown {SERVICE_USER}:{SERVICE_USER} /tmp/sbm-legacy-accounts.json\n\
-                   3. Import into sbm.db explicitly via `--db` as user {SERVICE_USER}:\n\
-                      sudo -u {SERVICE_USER} /tmp/sbm migrate-legacy --db {db_path} \
-                      --accounts-json /tmp/sbm-legacy-accounts.json \
-                      --legacy-traffic-db {DEFAULT_STATE_DIR}/traffic-stats.sqlite3",
-                session.hostname(),
-            ))
-        }
-        other => Err(format!(
-            "unexpected legacy migration guard response on {}: {other:?}; aborting fail-closed",
-            session.hostname()
-        )),
-    }
 }
 
 fn resolve_remote_db_path(settings: &ServerSettings, remote_root: &str) -> String {
@@ -1095,9 +1022,7 @@ mod tests {
     use crate::ssh::{CmdOutput, CmdRunner};
 
     struct ScriptedDeployRunner {
-        migration_status: &'static str,
         existing_remote_yaml: Option<String>,
-        fail_migration_probe: bool,
         fail_runtime_read: bool,
         writable_root: bool,
         calls: Mutex<Vec<String>>,
@@ -1113,20 +1038,6 @@ mod tests {
             let line = format!("{program} {}", args.join(" "));
             self.calls.lock().unwrap().push(line.clone());
 
-            if line.contains("legacy_migration_completed_at") {
-                if self.fail_migration_probe {
-                    return Ok(CmdOutput {
-                        exit_code: 255,
-                        stdout: String::new(),
-                        stderr: "Permission denied\n".to_string(),
-                    });
-                }
-                return Ok(CmdOutput {
-                    exit_code: 0,
-                    stdout: format!("{}\n", self.migration_status),
-                    stderr: String::new(),
-                });
-            }
             if line.contains("echo WRITABLE; else echo SUDO_RSYNC") {
                 return Ok(CmdOutput {
                     exit_code: 0,
@@ -1167,7 +1078,7 @@ mod tests {
         fs::write(store_payload.join("sing-box"), b"fake-sb").unwrap();
 
         let cfg_bytes = br#"{"inbounds":[{"type":"trojan"},{"type":"hysteria2"}]}"#;
-        let manifest = ReleaseManifest::build_v3(
+        let manifest = ReleaseManifest::build(
             "1.14.3".to_string(),
             vec![ManifestMember {
                 arcname: "config.json".to_string(),
@@ -1225,7 +1136,7 @@ deployment:
     }
 
     #[test]
-    fn deploy_fails_closed_on_migration_probe_and_secret_read_and_preserves_order() {
+    fn deploy_fails_closed_on_secret_read_and_preserves_order() {
         let dir = std::env::temp_dir().join(format!("sbm-deploy-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1237,47 +1148,9 @@ deployment:
             ..DeployOptions::production(dir.clone(), BTreeMap::new())
         };
 
-        // 1. Legacy 1.x without migration marker fails BEFORE any rsync upload and cites positional export path.
-        let blocked_runner = Arc::new(ScriptedDeployRunner {
-            migration_status: "NEED_MIGRATION",
-            existing_remote_yaml: None,
-            fail_migration_probe: false,
-            fail_runtime_read: false,
-            writable_root: true,
-            calls: Mutex::new(Vec::new()),
-        });
-        let session_blocked =
-            SshSession::with_runner("vps.example.com", blocked_runner.clone()).unwrap();
-        let err = deploy_remote(&session_blocked, &settings, &opts).unwrap_err();
-        assert!(err.contains("legacy migration marker"));
-        assert!(err.contains("export-legacy-pg.sh /tmp/sbm-legacy-accounts.json"));
-        assert!(
-            blocked_runner
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|c| !c.starts_with("rsync ")),
-            "migration guard must fail before any rsync upload"
-        );
-
-        // 2. SSH failure during migration probe fails CLOSED (never returns Ok).
-        let ssh_err_runner = Arc::new(ScriptedDeployRunner {
-            migration_status: "ABSENT",
-            existing_remote_yaml: None,
-            fail_migration_probe: true,
-            fail_runtime_read: false,
-            writable_root: true,
-            calls: Mutex::new(Vec::new()),
-        });
-        let session_err = SshSession::with_runner("vps.example.com", ssh_err_runner).unwrap();
-        assert!(deploy_remote(&session_err, &settings, &opts).is_err());
-
-        // 3. SSH failure reading existing remote runtime.yaml fails CLOSED (never silently rotates secret).
+        // 1. SSH failure reading existing remote runtime.yaml fails CLOSED (never silently rotates secret).
         let read_err_runner = Arc::new(ScriptedDeployRunner {
-            migration_status: "MIGRATED",
             existing_remote_yaml: None,
-            fail_migration_probe: false,
             fail_runtime_read: true,
             writable_root: true,
             calls: Mutex::new(Vec::new()),
@@ -1285,11 +1158,9 @@ deployment:
         let session_read_err = SshSession::with_runner("vps.example.com", read_err_runner).unwrap();
         assert!(deploy_remote(&session_read_err, &settings, &opts).is_err());
 
-        // 4. Clean/migrated deploy via non-root sudo user uses `--rsync-path=sudo rsync` and executes in strict order.
+        // 2. Clean deploy via non-root sudo user uses `--rsync-path=sudo rsync` and executes in strict order.
         let ok_runner = Arc::new(ScriptedDeployRunner {
-            migration_status: "MIGRATED",
             existing_remote_yaml: Some("web:\n  subscription_secret: keep-me-secret\n".into()),
-            fail_migration_probe: false,
             fail_runtime_read: false,
             writable_root: false,
             calls: Mutex::new(Vec::new()),
@@ -1328,11 +1199,9 @@ deployment:
         assert!(idx_nginx < idx_flip);
         assert!(idx_flip < idx_commit);
 
-        // 5. `--skip-code` preserves live runtime.yaml (does not rewrite runtime.yaml).
+        // 3. `--skip-code` preserves live runtime.yaml (does not rewrite runtime.yaml).
         let skip_runner = Arc::new(ScriptedDeployRunner {
-            migration_status: "ABSENT",
             existing_remote_yaml: None,
-            fail_migration_probe: false,
             fail_runtime_read: false,
             writable_root: true,
             calls: Mutex::new(Vec::new()),
@@ -1351,7 +1220,7 @@ deployment:
             "--skip-code must not overwrite remote runtime.yaml"
         );
 
-        // 6. Tampered packaged file fails local preflight before SSH.
+        // 4. Tampered packaged file fails local preflight before SSH.
         let rel_dir_name = ReleaseInfo::read(&dir.join("config/generated/release-info.json"))
             .unwrap()
             .release_dir_name;
@@ -1363,9 +1232,7 @@ deployment:
         )
         .unwrap();
         let tampered_runner = Arc::new(ScriptedDeployRunner {
-            migration_status: "ABSENT",
             existing_remote_yaml: None,
-            fail_migration_probe: false,
             fail_runtime_read: false,
             writable_root: true,
             calls: Mutex::new(Vec::new()),

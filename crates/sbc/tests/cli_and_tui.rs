@@ -1,4 +1,4 @@
-//! End-to-end CLI fast-path, JSON v2 contract, and Ratatui `TestBackend` matrix tests.
+//! End-to-end CLI fast-path, JSON contract, and Ratatui `TestBackend` matrix tests.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use sbc_core::storage::{
 };
 use sbm_config::{default_rule_sets, direct_exceptions_from_host};
 use sbm_model::{
-    AccountSummary, ENVELOPE_VERSION, EnvelopeV2, Hysteria2Endpoint, NodeProtocols, NodeSpec,
+    AccountSummary, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NodeProtocols, NodeSpec,
     NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
 };
 use sbm_ui::{ColorPolicy, Glyphs, ThemeChoice};
@@ -89,7 +89,7 @@ impl IsolatedEnv {
             .unwrap();
         self.storage
             .save_state(&ClientState {
-                envelope: Some(EnvelopeV2 {
+                envelope: Some(Envelope {
                     version: ENVELOPE_VERSION,
                     account: AccountSummary {
                         username: "alice".to_string(),
@@ -178,18 +178,14 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
     let env = IsolatedEnv::new("fastpath");
     env.seed_installed();
 
-    // Version variants & M0 probe
+    // Version variants
     let ver = env.run(&["version"]);
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).starts_with("sbc "));
 
     let ver_json = env.run(&["version", "--json"]);
     assert!(ver_json.status.success());
-    assert_eq!(parse_json(&ver_json)["schema_version"], 2);
-
-    let probe = env.run(&["_m0-probe"]);
-    assert!(probe.status.success());
-    assert!(String::from_utf8_lossy(&probe.stdout).contains("m0-ok"));
+    assert_eq!(parse_json(&ver_json)["schema_version"], 1);
 
     // Bare `sbc` on non-TTY prints help and exits 0.
     let bare = env.run(&[]);
@@ -226,15 +222,15 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
 }
 
 #[test]
-fn cli_json_v2_mutations_and_logs_preserve_redaction() {
-    let env = IsolatedEnv::new("json-v2");
+fn cli_json_mutations_and_logs_preserve_redaction() {
+    let env = IsolatedEnv::new("json-cli");
     env.seed_installed();
 
     // Status & Mode
     let status = env.run(&["status", "--json"]);
     assert!(status.status.success());
     let sj = parse_json(&status);
-    assert_eq!(sj["schema_version"], 2);
+    assert_eq!(sj["schema_version"], 1);
     assert_eq!(sj["installed"], true);
     assert_eq!(sj["account"], "alice");
     assert_eq!(sj["capture_mode"], "off");
@@ -255,7 +251,7 @@ fn cli_json_v2_mutations_and_logs_preserve_redaction() {
     // Unsupported protocol fails cleanly
     let bad_proto = env.run(&["protocol", "snell", "--json"]);
     assert!(!bad_proto.status.success());
-    assert_eq!(parse_json(&bad_proto)["schema_version"], 2);
+    assert_eq!(parse_json(&bad_proto)["schema_version"], 1);
 
     // Config mutations: port, brutal, auth, schedule, theme, link redaction
     let port_set = env.run(&["config", "port", "10809", "--json"]);
@@ -301,11 +297,11 @@ fn cli_json_v2_mutations_and_logs_preserve_redaction() {
     assert!(!link_raw.contains(SUB_TOKEN));
     assert!(link_raw.contains("••••••••"));
 
-    // Diagnostics fail cleanly with JSON v2 error when capture mode is Off.
+    // Diagnostics fail cleanly with JSON error when capture mode is Off.
     let ip_off = env.run(&["ip", "--json"]);
     assert!(!ip_off.status.success());
     let ip_j = parse_json(&ip_off);
-    assert_eq!(ip_j["schema_version"], 2);
+    assert_eq!(ip_j["schema_version"], 1);
     assert!(
         ip_j["error"]
             .as_str()
@@ -335,7 +331,7 @@ fn cli_json_v2_mutations_and_logs_preserve_redaction() {
     let logs_json = env.run(&["logs", "--lines", "3", "--json"]);
     assert!(logs_json.status.success());
     let lj = parse_json(&logs_json);
-    assert_eq!(lj["schema_version"], 2);
+    assert_eq!(lj["schema_version"], 1);
     assert_eq!(lj["lines"].as_array().unwrap().len(), 3);
     assert!(!String::from_utf8_lossy(&logs_json.stdout).contains(SUB_TOKEN));
 

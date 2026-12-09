@@ -1,5 +1,5 @@
 //! Typed server & operator configuration loader with SOPS/age decryption, `.env` loading,
-//! strict schema & retired-1.x validation, and remote `runtime.yaml` derivation.
+//! strict schema validation, and remote `runtime.yaml` derivation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -27,18 +27,6 @@ pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
     "/opt/sing-box-manager/config/inventory/runtime.yaml",
     "/etc/sing-box-manager/runtime.yaml",
 ];
-
-const RETIRED_TOP_LEVEL_KEYS: &[&str] = &["vps_info"];
-const RETIRED_CONTROL_PLANE_KEYS: &[&str] = &[
-    "database_name",
-    "database_user",
-    "database_host",
-    "database_socket_dir",
-    "database_port",
-    "secret_key",
-    "debug",
-];
-const RETIRED_TRAFFIC_STATS_KEYS: &[&str] = &["api_listen"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -629,7 +617,6 @@ impl ServerSettings {
             ));
         };
 
-        check_retired_v1_keys(root_map)?;
         let default_protocol_explicit =
             root_map.contains_key(Value::String("default_protocol".into()));
 
@@ -1272,42 +1259,6 @@ fn redact_serde_error_values(msg: &str) -> String {
     out
 }
 
-fn check_retired_v1_keys(root: &Mapping) -> Result<(), String> {
-    let mut found = Vec::new();
-    for key in RETIRED_TOP_LEVEL_KEYS {
-        if root.contains_key(Value::String((*key).to_string())) {
-            found.push((*key).to_string());
-        }
-    }
-    if let Some(cp) = root
-        .get(Value::String("control_plane".into()))
-        .and_then(Value::as_mapping)
-    {
-        for key in RETIRED_CONTROL_PLANE_KEYS {
-            if cp.contains_key(Value::String((*key).to_string())) {
-                found.push(format!("control_plane.{key}"));
-            }
-        }
-    }
-    if let Some(ts) = root
-        .get(Value::String("traffic_stats".into()))
-        .and_then(Value::as_mapping)
-    {
-        for key in RETIRED_TRAFFIC_STATS_KEYS {
-            if ts.contains_key(Value::String((*key).to_string())) {
-                found.push(format!("traffic_stats.{key}"));
-            }
-        }
-    }
-    if !found.is_empty() {
-        return Err(format!(
-            "Retired 1.x configuration key(s) present: {}. Remove them after migrating legacy data with `scripts/export-legacy-pg.sh` and `sbm migrate-legacy`.",
-            found.join(", ")
-        ));
-    }
-    Ok(())
-}
-
 fn normalize_host(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1479,23 +1430,18 @@ deployment:
     }
 
     #[test]
-    fn rejects_retired_v1_keys_and_redacts_yaml_syntax_errors() {
-        let retired = r#"
-vps_info:
-  provider: kiwivm
-control_plane:
-  secret_key: super-secret
+    fn rejects_unknown_keys_and_redacts_yaml_syntax_errors() {
+        let unknown = r#"
+unknown_top_key: true
 deployment:
   host: vpn.example.com
   ip: 198.51.100.1
   tls:
     enabled: false
 "#;
-        let err = ServerSettings::load_from_yaml_str(retired, "legacy.sops.yaml", None)
-            .expect_err("retired keys must fail");
-        assert!(err.contains("vps_info"));
-        assert!(err.contains("control_plane.secret_key"));
-        assert!(err.contains("sbm migrate-legacy"));
+        let err = ServerSettings::load_from_yaml_str(unknown, "bad.sops.yaml", None)
+            .expect_err("unknown keys must fail");
+        assert!(err.contains("unknown_top_key"));
 
         let broken = "secret: [unterminated-super-secret-value\n";
         let syntax_err = ServerSettings::load_from_yaml_str(broken, "prod.sops.yaml", None)

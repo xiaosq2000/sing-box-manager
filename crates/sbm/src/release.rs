@@ -1,5 +1,5 @@
 //! Deterministic Rust release builder (`sbm release`) producing content-addressed
-//! `releases/rel-<id[:12]>/` bundles, Ed25519-signed `ClientManifestV2` client downloads,
+//! `releases/rel-<id[:12]>/` bundles, Ed25519-signed `ClientManifest` client downloads,
 //! validated `server/config.json`, and `config/generated/release-info.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ use sbm_config::{
 };
 use sbm_crypto::{sha256_hex, sign_manifest_b64};
 use sbm_model::{
-    ArtifactKind, ClientManifestV2, MANIFEST_VERSION as CLIENT_MANIFEST_VERSION, ManifestArtifact,
+    ArtifactKind, ClientManifest, MANIFEST_VERSION as CLIENT_MANIFEST_VERSION, ManifestArtifact,
     minimum_sing_box_version,
 };
 use serde::{Deserialize, Serialize};
@@ -27,8 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{ServerSettings, resolve_env_var};
 use crate::http_client::ReleaseHttpClient;
 
-pub const RELEASE_MANIFEST_VERSION: u32 = 3;
-pub const SUPPORTED_MANIFEST_VERSIONS: &[u32] = &[2, 3];
+pub const RELEASE_MANIFEST_VERSION: u32 = 1;
 pub const RELEASE_DIR_PREFIX: &str = "rel-";
 pub const RELEASE_ID_SHORT_LEN: usize = 12;
 pub const MANIFEST_FILENAME: &str = "manifest.json";
@@ -37,7 +36,6 @@ pub const SERVER_DIR_NAME: &str = "server";
 pub const STORE_DIR_NAME: &str = "store";
 pub const PAYLOAD_DIR_NAME: &str = "payload";
 pub const UPSTREAM_DIR_NAME: &str = "upstream";
-pub const LEGACY_PREFIX_DIR_NAME: &str = "prefix";
 pub const UPSTREAM_VERSION_MARKER: &str = ".upstream-version";
 pub const CLIENT_MANIFEST_NAME: &str = "manifest.json";
 pub const CLIENT_SIGNATURE_NAME: &str = "manifest.json.sig";
@@ -140,8 +138,8 @@ pub struct ReleaseManifest {
 }
 
 impl ReleaseManifest {
-    /// Construct a deterministic v3 release manifest and compute its canonical SHA-256 `release_id`.
-    pub fn build_v3(
+    /// Construct a deterministic release manifest and compute its canonical SHA-256 `release_id`.
+    pub fn build(
         upstream_version: String,
         mut server_members: Vec<ManifestMember>,
         mut client_members: Vec<ManifestMember>,
@@ -212,7 +210,7 @@ impl ReleaseManifest {
         Ok(format!("{pretty}\n"))
     }
 
-    /// Parse and cryptographically verify a v2 or v3 `manifest.json` file (fail-closed).
+    /// Parse and cryptographically verify a `manifest.json` file (fail-closed).
     pub fn load_and_verify(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|err| format!("read manifest {}: {err}", path.display()))?;
@@ -226,14 +224,14 @@ impl ReleaseManifest {
         let obj = value
             .as_object()
             .ok_or_else(|| "manifest.json must be a JSON object".to_string())?;
-        let version = obj
+        let version_u64 = obj
             .get("manifest_version")
             .and_then(Value::as_u64)
-            .ok_or_else(|| "manifest_version must be an integer".to_string())?
-            as u32;
-        if !SUPPORTED_MANIFEST_VERSIONS.contains(&version) {
-            return Err(format!("unsupported manifest_version: {version}"));
+            .ok_or_else(|| "manifest_version must be an integer".to_string())?;
+        if version_u64 != u64::from(RELEASE_MANIFEST_VERSION) {
+            return Err(format!("unsupported manifest_version: {version_u64}"));
         }
+        let version = RELEASE_MANIFEST_VERSION;
         let recorded_id = obj
             .get("release_id")
             .and_then(Value::as_str)
@@ -249,7 +247,6 @@ impl ReleaseManifest {
             .ok_or_else(|| "manifest missing upstream_version".to_string())?
             .to_string();
 
-        // Parse payload_digests, server_members, client_members (v2 may have prefixes/archives instead).
         let mut payload_digests: Vec<String> = match obj.get("payload_digests") {
             Some(v) => serde_json::from_value(v.clone())
                 .map_err(|err| format!("invalid payload_digests: {err}"))?,
@@ -273,28 +270,20 @@ impl ReleaseManifest {
         validate_member_list("server_members", &server_members)?;
         validate_member_list("client_members", &client_members)?;
 
-        // Verify canonical release_id: for v3 use normalized sorted payload (matching Python Manifest.build),
-        // and for legacy v2 fall back to raw sorted-key JSON minus `release_id`.
-        let computed_id = if version == RELEASE_MANIFEST_VERSION {
-            server_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
-            client_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
-            payload_digests.sort();
-            payload_digests.dedup();
-            let payload = ReleaseManifestPayload {
-                client_members: &client_members,
-                manifest_version: RELEASE_MANIFEST_VERSION,
-                payload_digests: &payload_digests,
-                server_members: &server_members,
-                upstream_version: &upstream_version,
-            };
-            let canonical_val = serde_json::to_value(&payload)
-                .map_err(|err| format!("canonical payload: {err}"))?;
-            sha256_hex(&canonical_json_bytes(&canonical_val)?)
-        } else {
-            let mut without_id = obj.clone();
-            without_id.remove("release_id");
-            sha256_hex(&canonical_json_bytes(&Value::Object(without_id))?)
+        server_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
+        client_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
+        payload_digests.sort();
+        payload_digests.dedup();
+        let payload = ReleaseManifestPayload {
+            client_members: &client_members,
+            manifest_version: RELEASE_MANIFEST_VERSION,
+            payload_digests: &payload_digests,
+            server_members: &server_members,
+            upstream_version: &upstream_version,
         };
+        let canonical_val =
+            serde_json::to_value(&payload).map_err(|err| format!("canonical payload: {err}"))?;
+        let computed_id = sha256_hex(&canonical_json_bytes(&canonical_val)?);
         if computed_id != recorded_id {
             return Err(format!(
                 "manifest release_id mismatch: recorded {recorded_id}, computed {computed_id}"
@@ -687,8 +676,8 @@ pub fn build_release(
         Vec::new()
     };
 
-    // 6. Compute deterministic v3 manifest and atomically publish `rel-<id[:12]>`.
-    let manifest = ReleaseManifest::build_v3(
+    // 6. Compute deterministic release manifest and atomically publish `rel-<id[:12]>`.
+    let manifest = ReleaseManifest::build(
         settings.sing_box_version.clone(),
         server_members,
         client_members,
@@ -784,9 +773,8 @@ pub fn compute_sbc_version(
     Ok(format!("{base}+{meta}"))
 }
 
-/// Assemble deterministic `ClientManifestV2` JSON bytes matching `sbm-model::ClientManifestV2`
-/// and Python `client_downloads.py:client_manifest`.
-pub fn build_client_manifest_v2_json(
+/// Assemble deterministic `ClientManifest` JSON bytes matching `sbm-model::ClientManifest`.
+pub fn build_client_manifest_json(
     artifacts: &[ManifestArtifact],
     sbc_version: &str,
     sing_box_version: &str,
@@ -808,7 +796,7 @@ pub fn build_client_manifest_v2_json(
     let build_id_canonical = canonical_json_bytes(&Value::Object(build_id_obj))?;
     let build_id = sha256_hex(&build_id_canonical)[..16].to_string();
 
-    let manifest = ClientManifestV2 {
+    let manifest = ClientManifest {
         version: CLIENT_MANIFEST_VERSION,
         build_id,
         sbc_version: sbc_version.to_string(),
@@ -818,7 +806,7 @@ pub fn build_client_manifest_v2_json(
     };
     let sorted = sort_json_value(&serde_json::to_value(&manifest).map_err(|e| e.to_string())?);
     let mut text = serde_json::to_string_pretty(&sorted)
-        .map_err(|e| format!("serialize ClientManifestV2: {e}"))?;
+        .map_err(|e| format!("serialize ClientManifest: {e}"))?;
     text.push('\n');
     Ok(text.into_bytes())
 }
@@ -1842,7 +1830,7 @@ fn build_client_downloads(
     }
 
     let manifest_bytes =
-        build_client_manifest_v2_json(&artifacts, sbc_ver, &settings.sing_box_version)?;
+        build_client_manifest_json(&artifacts, sbc_ver, &settings.sing_box_version)?;
     let sig_b64 = sign_manifest_b64(signing_key_b64, &manifest_bytes)?;
     let manifest_path = client_dir.join(CLIENT_MANIFEST_NAME);
     let sig_path = client_dir.join(CLIENT_SIGNATURE_NAME);
@@ -2243,7 +2231,7 @@ mod tests {
 
     #[test]
     fn release_manifest_id_is_deterministic_and_omits_empty_client_members() {
-        let m1 = ReleaseManifest::build_v3(
+        let m1 = ReleaseManifest::build(
             "1.14.3".to_string(),
             vec![ManifestMember {
                 arcname: "config.json".to_string(),
@@ -2267,7 +2255,7 @@ mod tests {
     }
 
     #[test]
-    fn client_manifest_v2_build_id_and_signature_verify_cleanly() {
+    fn client_manifest_build_id_and_signature_verify_cleanly() {
         let seed = [0x11u8; 32];
         let seed_b64 = sbm_crypto::encode_key_b64(&seed);
         let pub_b64 = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
@@ -2279,16 +2267,15 @@ mod tests {
             size: 1234,
             sha256: "c".repeat(64),
         };
-        let raw =
-            build_client_manifest_v2_json(&[art], "2.0.0-alpha.0+0123456789ab", "1.14.3").unwrap();
+        let raw = build_client_manifest_json(&[art], "1.0.0+0123456789ab", "1.14.3").unwrap();
         let sig = sign_manifest_b64(&seed_b64, &raw).unwrap();
         assert!(sbm_crypto::verify_manifest_b64(
             &[pub_b64.as_str()],
             &raw,
             &sig
         ));
-        let parsed: ClientManifestV2 = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(parsed.version, 2);
+        let parsed: ClientManifest = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed.version, CLIENT_MANIFEST_VERSION);
         assert_eq!(parsed.minimum_sing_box_version, "1.14.0");
         assert_eq!(parsed.build_id.len(), 16);
     }
@@ -2347,8 +2334,8 @@ mod tests {
     }
 
     #[test]
-    fn release_id_matches_python_manifest_golden_vector() {
-        let m = ReleaseManifest::build_v3(
+    fn release_manifest_is_deterministic_and_verifies_roundtrip() {
+        let m1 = ReleaseManifest::build(
             "1.14.3".to_string(),
             vec![ManifestMember {
                 arcname: "config.json".to_string(),
@@ -2361,9 +2348,15 @@ mod tests {
             vec!["b".repeat(64)],
         )
         .unwrap();
-        assert_eq!(
-            m.release_id,
-            "d7b94d86250754d68de7775b676fd61182026b517be00b58a07e2bae612f2e9f"
+        assert_eq!(m1.manifest_version, RELEASE_MANIFEST_VERSION);
+        let raw = m1.to_pretty_json().unwrap();
+        let m2 = ReleaseManifest::parse_and_verify(&raw).unwrap();
+        assert_eq!(m1, m2);
+        assert!(
+            ReleaseManifest::parse_and_verify(
+                &raw.replace("\"manifest_version\": 1", "\"manifest_version\": 2")
+            )
+            .is_err()
         );
     }
 }

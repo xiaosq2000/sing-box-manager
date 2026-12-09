@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use qrcode::{Color, EcLevel, QrCode};
-use sbm_model::{DailyTrafficPoint, UsageV2};
+use sbm_model::{DailyTrafficPoint, Usage};
 
 /// Format bytes cleanly with binary IEC units (`tabular-nums` friendly).
 pub fn format_bytes(bytes: u64) -> String {
@@ -102,7 +102,7 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
 }
 
 /// Render the segmented horizontal billing quota progress bar `<svg>`.
-pub fn render_quota_bar_svg(usage: &UsageV2) -> String {
+pub fn render_quota_bar_svg(usage: &Usage) -> String {
     let width = 600.0f64;
     let height = 14.0f64;
 

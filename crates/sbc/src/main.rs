@@ -1,6 +1,6 @@
-//! `sbc 2.0` client binary entrypoint with strict pre-Tokio synchronous fast path.
+//! `sbc` client binary entrypoint with strict pre-Tokio synchronous fast path.
 //!
-//! `version`/`--version`/`-V`, `_m0-probe`, `init`, `env`, `completion`, and `__complete`
+//! `version`/`--version`/`-V`, `init`, `env`, `completion`, and `__complete`
 //! finish synchronously BEFORE any Tokio runtime is constructed.
 
 use std::io::{self, IsTerminal};
@@ -14,7 +14,7 @@ use sbc::commands::{
     cmd_service, cmd_speed, cmd_status, cmd_upgrade,
 };
 use sbc::fast_path::{
-    dynamic_completions, render_completion, render_env, render_init, render_version, run_m0_probe,
+    dynamic_completions, render_completion, render_env, render_init, render_version,
 };
 use sbc::install_ops::{cmd_install, cmd_uninstall};
 use sbc::tui::run_tui;
@@ -58,18 +58,6 @@ fn main() -> ExitCode {
                 println!("{}", render_version());
             }
             return ExitCode::SUCCESS;
-        }
-        Some(Command::InternalM0Probe) => {
-            return match run_m0_probe() {
-                Ok(line) => {
-                    println!("{line}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("m0-error: {}", redact_subscription_tokens(&err));
-                    ExitCode::FAILURE
-                }
-            };
         }
         Some(Command::Completion { shell }) => {
             return match render_completion(*shell) {
@@ -186,8 +174,7 @@ fn main() -> ExitCode {
                 | Command::Env(_)
                 | Command::InternalComplete { .. }
                 | Command::InternalTunApply(_)
-                | Command::InternalTunOff
-                | Command::InternalM0Probe,
+                | Command::InternalTunOff,
             ) => unreachable!("handled by pre-Tokio synchronous fast path"),
         }
     });
@@ -213,7 +200,7 @@ fn report_error(err: &str, json_out: bool) -> ExitCode {
                 "schema_version": JSON_SCHEMA_VERSION,
                 "error": redacted,
             }))
-            .unwrap_or_else(|_| "{\"schema_version\":2,\"error\":\"error\"}".to_string())
+            .unwrap_or_else(|_| "{\"schema_version\":1,\"error\":\"error\"}".to_string())
         );
     } else {
         let ui = Ui::new(ThemeChoice::Auto, Glyphs::detect(), ColorPolicy::detect());

@@ -1,4 +1,4 @@
-//! `sbc 2.0` client library modules (pre-Tokio fast path, CLI, OS adapters, 4-tab Ratatui TUI).
+//! `sbc` client library modules (pre-Tokio fast path, CLI, OS adapters, 4-tab Ratatui TUI).
 
 pub mod cli;
 pub mod commands;

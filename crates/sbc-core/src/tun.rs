@@ -112,7 +112,7 @@ pub struct TunApplyResult {
     pub since: String,
 }
 
-/// Pluggable OS TUN backend abstraction (`SystemdTunBackend` in Phase 2).
+/// Pluggable OS TUN backend abstraction (`SystemdTunBackend` on Linux).
 pub trait TunBackend: Send + Sync {
     fn preflight(&self) -> Result<(), String>;
     fn is_active(&self) -> bool;

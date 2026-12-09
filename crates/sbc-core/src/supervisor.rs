@@ -210,9 +210,9 @@ impl MaintenanceRunner for PortalMaintenanceRunner {
         let (fetch_res, usage_res) = rt.block_on(async {
             let env_r = self
                 .portal
-                .fetch_envelope_v2(&link, state.etag.as_deref(), &self.local_sbc_version)
+                .fetch_envelope(&link, state.etag.as_deref(), &self.local_sbc_version)
                 .await;
-            let usage_r = self.portal.fetch_usage_v2(&link).await;
+            let usage_r = self.portal.fetch_usage(&link).await;
             (env_r, usage_r)
         });
 

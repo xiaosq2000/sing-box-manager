@@ -1,4 +1,4 @@
-//! Async command handlers for the `sbc 2.0` CLI surface.
+//! Async command handlers for the `sbc` CLI surface.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -29,7 +29,7 @@ use sbc_core::trust::{
 };
 use sbc_core::tun::TunBackend;
 use sbm_model::{
-    ClientOs, Protocol, ROUTE_STRATEGIES, RouteStrategy, SUPPORTED_PROTOCOLS, Secret, UsageV2,
+    ClientOs, Protocol, ROUTE_STRATEGIES, RouteStrategy, SUPPORTED_PROTOCOLS, Secret, Usage,
     redact_subscription_tokens,
 };
 use sbm_ui::{Ui, format_bytes, safe_text};
@@ -228,7 +228,7 @@ pub struct StatusSnapshot {
     pub sing_box_version: Option<String>,
     pub pending_upgrade: Option<sbc_core::storage::PendingUpgrade>,
     pub active_tun: Option<sbc_core::storage::ActiveTunState>,
-    pub usage: Option<UsageV2>,
+    pub usage: Option<Usage>,
     pub last_refresh_at: Option<String>,
 }
 
@@ -290,7 +290,7 @@ pub async fn collect_status(
             timeout: Duration::from_secs(3),
             ..PortalClient::default()
         };
-        if let Ok(Some(fresh)) = portal.fetch_usage_v2(&link).await {
+        if let Ok(Some(fresh)) = portal.fetch_usage(&link).await {
             usage = Some(fresh.clone());
             // Merge ONLY `usage` under a non-blocking lock after verifying subscription identity
             // so concurrent mutations (refresh/upgrade/mode) are never overwritten.
@@ -1335,7 +1335,7 @@ async fn perform_refresh_locked(
     let fetch = portal
         .fetch_envelope_and_manifest(&link, state.etag.as_deref(), &local_version, &keys, false)
         .await?;
-    let usage_opt = portal.fetch_usage_v2(&link).await.ok().flatten();
+    let usage_opt = portal.fetch_usage(&link).await.ok().flatten();
     if let Some(usage) = usage_opt {
         state.usage = Some(usage);
     }
@@ -2057,7 +2057,7 @@ pub async fn cmd_config(
                     return Err("unexpected 304 Not Modified for new subscription link".into());
                 }
             };
-            let usage = portal.fetch_usage_v2(&link).await.ok().flatten();
+            let usage = portal.fetch_usage(&link).await.ok().flatten();
             let staged_rules = if let Some(manifest) = manifest {
                 stage_rule_sets_from_manifest(
                     &portal,

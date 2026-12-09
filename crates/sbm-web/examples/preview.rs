@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use sbm_model::{
-    DailyTrafficPoint, DomainTrafficRow, PortalOs, PortalViewModel, Protocol, RouteStrategy,
-    Secret, UsageV2,
+    DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, PortalOs, PortalViewModel, Protocol,
+    RouteStrategy, Secret, Usage,
 };
 use sbm_web::render_portal_html;
 
@@ -48,8 +48,8 @@ fn main() {
                     Protocol::Naive,
                 ],
                 traffic_enabled: true,
-                usage: Some(UsageV2 {
-                    version: 2,
+                usage: Some(Usage {
+                    version: ENVELOPE_VERSION,
                     cycle_start: "2026-12-01".to_string(),
                     cycle_end: "2026-12-31".to_string(),
                     timezone: "Asia/Shanghai".to_string(),
@@ -79,8 +79,8 @@ fn main() {
                 default_protocol: Protocol::Hysteria2,
                 enabled_protocols: vec![Protocol::Snell, Protocol::Trojan, Protocol::Hysteria2],
                 traffic_enabled: true,
-                usage: Some(UsageV2 {
-                    version: 2,
+                usage: Some(Usage {
+                    version: ENVELOPE_VERSION,
                     cycle_start: "2026-12-01".to_string(),
                     cycle_end: "2026-12-31".to_string(),
                     timezone: "Asia/Shanghai".to_string(),
@@ -129,8 +129,8 @@ fn main() {
                 default_protocol: Protocol::Trojan,
                 enabled_protocols: vec![Protocol::Trojan],
                 traffic_enabled: true,
-                usage: Some(UsageV2 {
-                    version: 2,
+                usage: Some(Usage {
+                    version: ENVELOPE_VERSION,
                     cycle_start: "2026-12-01".to_string(),
                     cycle_end: "2026-12-31".to_string(),
                     timezone: "Asia/Shanghai".to_string(),

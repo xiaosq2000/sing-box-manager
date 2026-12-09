@@ -1268,7 +1268,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let lines = vec![
         Line::from(Span::styled(
-            " sbc 2.0 Keybindings (Esc or ? to close)",
+            " sbc Keybindings (Esc or ? to close)",
             title_style,
         )),
         Line::from(Span::styled(
@@ -1335,9 +1335,9 @@ mod tests {
     use sbc_core::diagnostic::DiagnosticSample;
     use sbc_core::storage::{ActiveTunState, ClientConfig, ClientState, PendingUpgrade};
     use sbm_model::{
-        AccountSummary, ENVELOPE_VERSION, EnvelopeV2, Hysteria2Endpoint, NodeProtocols, NodeSpec,
+        AccountSummary, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NodeProtocols, NodeSpec,
         NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
-        UsageV2,
+        Usage,
     };
     use sbm_ui::{ColorPolicy, Glyphs, ThemeChoice};
 
@@ -1356,7 +1356,7 @@ mod tests {
         };
 
         let state = ClientState {
-            envelope: Some(EnvelopeV2 {
+            envelope: Some(Envelope {
                 version: ENVELOPE_VERSION,
                 account: AccountSummary {
                     username: "alice".to_string(),
@@ -1419,7 +1419,7 @@ mod tests {
         };
 
         let snap = StatusSnapshot {
-            schema_version: 2,
+            schema_version: 1,
             installed: true,
             account: Some("alice".to_string()),
             capture_mode: "proxy".to_string(),
@@ -1440,8 +1440,8 @@ mod tests {
             sing_box_version: Some("1.14.3".to_string()),
             pending_upgrade: state.pending_upgrade.clone(),
             active_tun: state.active_tun.clone(),
-            usage: Some(UsageV2 {
-                version: 2,
+            usage: Some(Usage {
+                version: ENVELOPE_VERSION,
                 cycle_start: "2026-12-01".to_string(),
                 cycle_end: "2026-12-31".to_string(),
                 timezone: "UTC".to_string(),
@@ -1460,7 +1460,7 @@ mod tests {
         app.protocol_delays
             .insert("trojan".to_string(), Err("timeout".to_string()));
         app.diag_ip = Some(IpObservation {
-            schema_version: 2,
+            schema_version: 1,
             ipv4: Some("203.0.113.42".to_string()),
             ipv4_error: None,
             ipv4_ttfb_ms: Some(120.0),

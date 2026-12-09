@@ -196,7 +196,7 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
     let tok = "abcdefghijklmnopqrstuv";
     let link = format!("https://vpn.example.com/sub/{tok}");
 
-    // 1. curl happy path with v2 flags keeps token strictly on stdin.
+    // 1. curl happy path with CLI flags keeps token strictly on stdin.
     let (out, log) = run_install_sh_fixture(
         &work,
         &[
@@ -268,7 +268,7 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
         &format!("http://vpn.example.com/sub/{tok}"),
         &format!("http://localhost:8080@evil.com/sub/{tok}"),
         &format!("https://user:pass@vpn.example.com/sub/{tok}"),
-        &format!("https://vpn.example.com/sub/{tok}?format=sbc-v2"),
+        &format!("https://vpn.example.com/sub/{tok}?format=sbc"),
         "https://vpn.example.com/sub/short",
     ] {
         let (out, log) =
@@ -322,7 +322,7 @@ fn install_ps1_preserves_windows_powershell_51_compatibility() {
         "pure-ASCII install.ps1 must not carry UTF-8 BOM"
     );
     let text = String::from_utf8(raw).expect("install.ps1 UTF-8");
-    assert!(text.is_ascii(), "v2 install.ps1 must be pure-English ASCII");
+    assert!(text.is_ascii(), "install.ps1 must be pure-English ASCII");
     assert!(text.contains("credentials.json"));
     assert!(text.contains("--auth") && text.contains("--route") && text.contains("--protocol"));
 
@@ -404,10 +404,16 @@ fn server_install_sh_handles_stateful_rollback_filtering_and_config_file() {
     }
     fs::copy(root.join("scripts/lib/ui.sh"), pkg.join("lib/ui.sh")).unwrap();
     let inst_path = pkg.join("server-install.sh");
-    let patched = fs::read_to_string(&inst_path)
-        .unwrap()
-        .replace("if [[ $EUID -ne 0 ]]; then", "if false; then");
+    let inst_raw = fs::read_to_string(&inst_path).unwrap();
+    assert!(
+        !inst_raw.contains("python3"),
+        "server-install.sh must not depend on python3"
+    );
+    let patched = inst_raw.replace("if [[ $EUID -ne 0 ]]; then", "if false; then");
     write_executable(&inst_path, &patched);
+
+    // Trap any accidental python3 invocation in PATH.
+    write_executable(&tools.join("python3"), "#!/usr/bin/env bash\nexit 99\n");
 
     fs::write(
         pkg.join("config.json"),
@@ -479,6 +485,7 @@ esac
         cmd.arg(&inst_path)
             .args(args)
             .env("PATH", &path_env)
+            .env("SBM_BIN", env!("CARGO_BIN_EXE_sbm"))
             .env("SBM_SERVER_ROOT", &sysroot)
             .env("ACTIVE_FLAG", &active_flag)
             .env("ENABLED_FLAG", &enabled_flag)
@@ -540,14 +547,38 @@ esac
     );
     assert!(sysroot.join("usr/local/etc/sing-box/.sync.lock").is_file());
 
-    // 4. `-p trojan` filters packaged inbounds strictly to trojan; `--config-file` installs custom DB config.
+    // 4. `-p trojan` filters packaged inbounds strictly to trojan via `sbm _filter-config`;
+    //    missing protocol (`-p snell`) fails closed without modifying live config.
     let ok_proto = run_inst(
         &["--package-dir", pkg.to_str().unwrap(), "-p", "trojan"],
         &[],
     );
-    assert!(ok_proto.status.success());
+    assert!(
+        ok_proto.status.success(),
+        "server-install.sh -p trojan failed: {}",
+        String::from_utf8_lossy(&ok_proto.stderr)
+    );
     let filtered = fs::read_to_string(&live_cfg).unwrap();
     assert!(filtered.contains("\"trojan\"") && !filtered.contains("\"hysteria2\""));
+    assert_eq!(
+        fs::metadata(&live_cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let bad_proto = run_inst(
+        &["--package-dir", pkg.to_str().unwrap(), "-p", "snell"],
+        &[],
+    );
+    assert!(!bad_proto.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_proto.stderr)
+            .contains("Selected protocol missing from server config: snell")
+    );
+    assert!(
+        fs::read_to_string(&live_cfg)
+            .unwrap()
+            .contains("\"trojan\"")
+    );
 
     let custom = work.join("db-synced.json");
     fs::write(&custom, r#"{"inbounds":[{"type":"naive","tag":"naive"}]}"#).unwrap();

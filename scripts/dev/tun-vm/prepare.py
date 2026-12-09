@@ -1,4 +1,4 @@
-"""Prepare v2 EnvelopeV2, UsageV2, compiled .srs rules, and 3-file sbc 2.0 fixtures."""
+"""Prepare Envelope, Usage, compiled .srs rules, and 3-file sbc fixtures."""
 # ruff: noqa: INP001
 
 import argparse
@@ -58,7 +58,7 @@ def make_envelope(
     parts = sb_ver.lstrip("v").split(".")
     min_sb = f"{parts[0]}.{parts[1]}.0" if len(parts) >= 2 else sb_ver
     return {
-        "version": 2,
+        "version": 1,
         "account": {"username": "tun-fixture"},
         "release": {
             "build_id": build_id,
@@ -183,7 +183,7 @@ def prepare(assets: Path, binary: Path) -> None:
     (assets / "failed-sub.json").write_text(json.dumps(failed_env))
 
     usage = {
-        "version": 2,
+        "version": 1,
         "cycle_start": "2026-12-01",
         "cycle_end": "2026-12-31",
         "timezone": "UTC",
@@ -196,11 +196,11 @@ def prepare(assets: Path, binary: Path) -> None:
     }
     (assets / "usage.json").write_text(json.dumps(usage))
 
-    # Write sbc 2.0 3-file seeded client store for the guest.
+    # Write 3-file seeded client store for the guest.
     portal_link = f"http://127.0.0.1:{ports['portal']}/sub/{TOKEN}"
     (assets / "subscription").write_text(portal_link + "\n")
     (assets / "config.toml").write_text(
-        "version = 2\n"
+        "version = 1\n"
         "listen_port = 1080\n"
         'auth_mode = "off"\n'
         'capture_mode = "off"\n'

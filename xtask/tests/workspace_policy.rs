@@ -134,7 +134,7 @@ fn workspace_crate_dag_matches_architecture_plan() {
         .collect();
     assert_eq!(
         workspace_names, expected_names,
-        "workspace crate topology drifted from docs/RUST_2_0_PLAN.md"
+        "workspace crate topology drifted from expected 9-crate DAG"
     );
 
     for pkg in packages {

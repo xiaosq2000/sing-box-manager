@@ -1,4 +1,4 @@
-//! Cryptographic trust boundary (`ClientManifestV2` Ed25519 verification + SHA-256 checks),
+//! Cryptographic trust boundary (`ClientManifest` Ed25519 verification + SHA-256 checks),
 //! credential-safe [`SubscriptionLink`] parsing, and shared-host detection.
 
 use std::fmt;
@@ -7,13 +7,13 @@ use std::path::{Component, Path};
 
 use sbm_crypto::{verify_manifest_b64, verify_sha256_hex};
 use sbm_model::{
-    ClientManifestV2, MANIFEST_VERSION, ManifestArtifact, is_valid_subscription_token,
+    ClientManifest, MANIFEST_VERSION, ManifestArtifact, is_valid_subscription_token,
     mask_subscription_url, redact_subscription_tokens,
 };
 
 use crate::storage::AuthMode;
 
-/// Embedded Base64-encoded Ed25519 public keys trusted to sign `ClientManifestV2`.
+/// Embedded Base64-encoded Ed25519 public keys trusted to sign `ClientManifest`.
 ///
 /// New signing keys ship here before a release first signs with them.
 pub const TRUSTED_PUBLIC_KEYS: &[&str] = &["eaDFZO3F8e1HG1pfCT03lKZts2R1fe9817b6qsyjCmw="];
@@ -38,17 +38,17 @@ pub fn trusted_public_keys() -> Vec<&'static str> {
 }
 
 /// Verify `signature_b64` over raw `manifest_bytes` against `trusted_keys` and parse
-/// [`ClientManifestV2`]. Rejects untrusted signatures, wrong schema versions, and
+/// [`ClientManifest`]. Rejects untrusted signatures, wrong schema versions, and
 /// unsafe artifact paths.
-pub fn verify_client_manifest_v2(
+pub fn verify_client_manifest(
     manifest_bytes: &[u8],
     signature_b64: &str,
     trusted_keys: &[&str],
-) -> Result<ClientManifestV2, String> {
+) -> Result<ClientManifest, String> {
     if !verify_manifest_b64(trusted_keys, manifest_bytes, signature_b64) {
         return Err("the download manifest is not signed by a trusted key".to_string());
     }
-    let manifest: ClientManifestV2 = serde_json::from_slice(manifest_bytes)
+    let manifest: ClientManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|err| format!("parse signed download manifest: {err}"))?;
     if manifest.version != MANIFEST_VERSION {
         return Err(format!(
@@ -155,13 +155,13 @@ impl SubscriptionLink {
         mask_subscription_url(&self.base_url())
     }
 
-    /// Endpoint for `EnvelopeV2` (`GET /sub/<token>?format=sbc-v2`).
-    pub fn envelope_v2_url(&self) -> String {
-        format!("{}?format=sbc-v2", self.base_url())
+    /// Endpoint for `Envelope` (`GET /sub/<token>?format=sbc`).
+    pub fn envelope_url(&self) -> String {
+        format!("{}?format=sbc", self.base_url())
     }
 
-    /// Endpoint for `UsageV2` (`GET /sub/<token>/usage`).
-    pub fn usage_v2_url(&self) -> String {
+    /// Endpoint for `Usage` (`GET /sub/<token>/usage`).
+    pub fn usage_url(&self) -> String {
         format!("{}/usage", self.base_url())
     }
 
@@ -293,16 +293,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verifies_signed_client_manifest_v2_and_rejects_tampering() {
+    fn verifies_signed_client_manifest_and_rejects_tampering() {
         let seed = [0x33u8; 32];
         let seed_b64 = encode_key_b64(&seed);
         let pub_b64 = encode_key_b64(&public_key_from_seed(&seed));
 
         let payload_bytes = b"binary-content";
-        let manifest = ClientManifestV2 {
+        let manifest = ClientManifest {
             version: MANIFEST_VERSION,
             build_id: "b1".to_string(),
-            sbc_version: "2.0.0".to_string(),
+            sbc_version: "1.0.0".to_string(),
             sing_box_version: "1.14.3".to_string(),
             minimum_sing_box_version: "1.14.0".to_string(),
             artifacts: vec![ManifestArtifact {
@@ -317,13 +317,13 @@ mod tests {
         let raw = serde_json::to_vec(&manifest).unwrap();
         let sig = sign_manifest_b64(&seed_b64, &raw).unwrap();
 
-        let verified = verify_client_manifest_v2(&raw, &sig, &[pub_b64.as_str()]).unwrap();
+        let verified = verify_client_manifest(&raw, &sig, &[pub_b64.as_str()]).unwrap();
         assert_eq!(verified, manifest);
         assert!(verify_artifact_bytes(&verified.artifacts[0], payload_bytes).is_ok());
         assert!(verify_artifact_bytes(&verified.artifacts[0], b"tampered").is_err());
 
         // Wrong key must fail.
-        assert!(verify_client_manifest_v2(&raw, &sig, TRUSTED_PUBLIC_KEYS).is_err());
+        assert!(verify_client_manifest(&raw, &sig, TRUSTED_PUBLIC_KEYS).is_err());
     }
 
     #[test]
@@ -333,11 +333,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            link.envelope_v2_url(),
-            "https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w?format=sbc-v2"
+            link.envelope_url(),
+            "https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w?format=sbc"
         );
         assert_eq!(
-            link.usage_v2_url(),
+            link.usage_url(),
             "https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w/usage"
         );
         assert!(!format!("{link:?}").contains("Gs7Ne0JyRFlItsrdAAky8w"));

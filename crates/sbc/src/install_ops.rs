@@ -26,7 +26,7 @@ use sbc_core::tun::TunBackend;
 #[cfg(windows)]
 use sbc_core::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
 use sbm_model::{
-    ArtifactKind, ClientManifestV2, ClientOs, EnvelopeV2, Protocol, RouteStrategy, Secret,
+    ArtifactKind, ClientManifest, ClientOs, Envelope, Protocol, RouteStrategy, Secret,
 };
 use sbm_ui::Ui;
 use serde_json::json;
@@ -52,8 +52,8 @@ pub struct StagedRuleSet {
 pub async fn stage_rule_sets_from_manifest(
     portal: &PortalClient,
     link: &SubscriptionLink,
-    manifest: &ClientManifestV2,
-    envelope: &EnvelopeV2,
+    manifest: &ClientManifest,
+    envelope: &Envelope,
     rules_dir: &Path,
 ) -> Result<Vec<StagedRuleSet>, String> {
     let mut staged = Vec::with_capacity(envelope.routing.rule_sets.len());
@@ -137,7 +137,7 @@ pub fn commit_staged_rule_sets(
 pub async fn download_sing_box_from_manifest(
     portal: &PortalClient,
     link: &SubscriptionLink,
-    manifest: &ClientManifestV2,
+    manifest: &ClientManifest,
     platform_tag: &str,
 ) -> Result<(Vec<u8>, bool), String> {
     let artifact = manifest
@@ -166,7 +166,7 @@ pub fn commit_sing_box_archive(
 pub async fn download_sbc_from_manifest(
     portal: &PortalClient,
     link: &SubscriptionLink,
-    manifest: &ClientManifestV2,
+    manifest: &ClientManifest,
     platform_tag: &str,
 ) -> Result<Vec<u8>, String> {
     let artifact = manifest
@@ -231,7 +231,7 @@ pub async fn cmd_install(
             return Err("unexpected 304 Not Modified during initial install".to_string());
         }
     };
-    let usage = portal.fetch_usage_v2(&link).await.ok().flatten();
+    let usage = portal.fetch_usage(&link).await.ok().flatten();
 
     let route_override = match &args.route {
         Some(raw) => Some(RouteStrategy::parse_with_alias(raw)?),

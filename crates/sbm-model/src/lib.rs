@@ -1,4 +1,4 @@
-//! Pure semantic domain types for Rust 2.0 (`EnvelopeV2`, `UsageV2`, `ClientManifestV2`,
+//! Pure semantic domain types (`Envelope`, `Usage`, `ClientManifest`,
 //! routing strategies, protocols, validation helpers, and portal view models).
 
 use std::fmt;
@@ -6,11 +6,11 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-/// Wire protocol version for `EnvelopeV2` and `UsageV2`.
-pub const ENVELOPE_VERSION: u32 = 2;
+/// Wire protocol version for `Envelope` and `Usage`.
+pub const ENVELOPE_VERSION: u32 = 1;
 
 /// Signed client download manifest schema version.
-pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 1;
 
 /// Maximum local Hysteria2 Brutal bandwidth override (Mbps).
 pub const MAX_BRUTAL_MBPS: u32 = 10_000;
@@ -175,7 +175,7 @@ impl RouteStrategy {
         }
     }
 
-    /// Legacy short alias accepted on desktop Clash modes, if any.
+    /// Short CLI/Clash alias for this routing strategy, if any.
     pub const fn alias(self) -> Option<&'static str> {
         match self {
             Self::AiOnly => Some("ai"),
@@ -451,7 +451,7 @@ pub fn build_mobile_import_links(subscription_url: &str, username: &str) -> Mobi
     }
 }
 
-/// Kind of artifact tracked inside [`ClientManifestV2`].
+/// Kind of artifact tracked inside [`ClientManifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArtifactKind {
     #[serde(rename = "sbc")]
@@ -462,7 +462,7 @@ pub enum ArtifactKind {
     RuleSet,
 }
 
-/// Single downloadable file verified by [`ClientManifestV2`].
+/// Single downloadable file verified by [`ClientManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestArtifact {
     pub kind: ArtifactKind,
@@ -475,9 +475,9 @@ pub struct ManifestArtifact {
     pub sha256: String,
 }
 
-/// Offline Ed25519-signed release manifest (`ClientManifestV2`) — sole digest authority.
+/// Offline Ed25519-signed release manifest (`ClientManifest`) — sole digest authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientManifestV2 {
+pub struct ClientManifest {
     pub version: u32,
     pub build_id: String,
     pub sbc_version: String,
@@ -486,7 +486,7 @@ pub struct ClientManifestV2 {
     pub artifacts: Vec<ManifestArtifact>,
 }
 
-impl ClientManifestV2 {
+impl ClientManifest {
     /// Locate a platform binary artifact (`sbc` or `sing-box`).
     pub fn find_binary(&self, kind: ArtifactKind, platform: &str) -> Option<&ManifestArtifact> {
         self.artifacts
@@ -502,13 +502,13 @@ impl ClientManifestV2 {
     }
 }
 
-/// Account identifier inside [`EnvelopeV2`].
+/// Account identifier inside [`Envelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSummary {
     pub username: String,
 }
 
-/// Release pointer metadata inside [`EnvelopeV2`].
+/// Release pointer metadata inside [`Envelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasePointer {
     pub build_id: String,
@@ -530,7 +530,7 @@ pub struct DirectExceptions {
     pub ip_cidrs: Vec<String>,
 }
 
-/// Remote rule-set reference inside [`EnvelopeV2`] (digests verified exclusively via `ClientManifestV2`).
+/// Remote rule-set reference inside [`Envelope`] (digests verified exclusively via `ClientManifest`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleSetRef {
     pub tag: String,
@@ -538,7 +538,7 @@ pub struct RuleSetRef {
     pub path: String,
 }
 
-/// Routing policy inputs inside [`EnvelopeV2`].
+/// Routing policy inputs inside [`Envelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingSpec {
     pub default_route: RouteStrategy,
@@ -641,7 +641,7 @@ impl NodeProtocols {
     }
 }
 
-/// Single proxy server node entry inside [`EnvelopeV2`].
+/// Single proxy server node entry inside [`Envelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub name: String,
@@ -651,12 +651,12 @@ pub struct NodeSpec {
     pub protocols: NodeProtocols,
 }
 
-/// Pure cacheable semantic subscription envelope (`GET /sub/<token>?format=sbc-v2`).
+/// Pure cacheable semantic subscription envelope (`GET /sub/<token>?format=sbc`).
 ///
-/// Volatile traffic counters live in [`UsageV2`] (`GET /sub/<token>/usage`) so
-/// `EnvelopeV2` supports true HTTP `ETag` / `304 Not Modified` caching.
+/// Volatile traffic counters live in [`Usage`] (`GET /sub/<token>/usage`) so
+/// `Envelope` supports true HTTP `ETag` / `304 Not Modified` caching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvelopeV2 {
+pub struct Envelope {
     pub version: u32,
     pub account: AccountSummary,
     pub release: ReleasePointer,
@@ -666,7 +666,7 @@ pub struct EnvelopeV2 {
 
 /// Structured traffic and billing quota payload (`GET /sub/<token>/usage`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UsageV2 {
+pub struct Usage {
     pub version: u32,
     pub cycle_start: String,
     pub cycle_end: String,
@@ -680,7 +680,7 @@ pub struct UsageV2 {
     pub updated_at: String,
 }
 
-impl UsageV2 {
+impl Usage {
     /// Effective billed bytes after applying `relay_multiplier`.
     pub fn billed_bytes(&self) -> u64 {
         let multiplier = if self.relay_multiplier.is_finite() && self.relay_multiplier > 0.0 {
@@ -742,7 +742,7 @@ pub struct PortalViewModel {
     pub default_protocol: Protocol,
     pub enabled_protocols: Vec<Protocol>,
     pub traffic_enabled: bool,
-    pub usage: Option<UsageV2>,
+    pub usage: Option<Usage>,
     pub daily_series: Vec<DailyTrafficPoint>,
     pub show_user_domains: bool,
     pub top_domains: Vec<DomainTrafficRow>,

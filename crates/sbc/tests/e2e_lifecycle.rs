@@ -1,4 +1,4 @@
-//! Cross-platform disposable-host E2E lifecycle test for Rust `sbc 2.0`.
+//! Cross-platform disposable-host E2E lifecycle test for `sbc`.
 //!
 //! Runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` when `SBC_E2E=1`:
 //! - Drives the real hosted installer (`install.sh` on Unix, `install.ps1` on Windows PS 5.1 & 7)
@@ -24,9 +24,9 @@ use sbc_core::paths::{Layout, current_platform_tag};
 use sbm_config::{default_rule_sets, direct_exceptions_from_host};
 use sbm_crypto::{encode_key_b64, public_key_from_seed, sha256_hex, sign_manifest_b64};
 use sbm_model::{
-    AccountSummary, ArtifactKind, ClientManifestV2, ENVELOPE_VERSION, EnvelopeV2, MANIFEST_VERSION,
+    AccountSummary, ArtifactKind, ClientManifest, ENVELOPE_VERSION, Envelope, MANIFEST_VERSION,
     ManifestArtifact, NodeProtocols, NodeSpec, NodeTlsSpec, Protocol, ReleasePointer,
-    RouteStrategy, RoutingSpec, RuleSetRef, Secret, SnellEndpoint, TrojanEndpoint, UsageV2,
+    RouteStrategy, RoutingSpec, RuleSetRef, Secret, SnellEndpoint, TrojanEndpoint, Usage,
     minimum_sing_box_version,
 };
 use serde_json::{Value, json};
@@ -299,9 +299,9 @@ fn start_upstream_sing_box(
 }
 
 struct PortalState {
-    envelope: EnvelopeV2,
+    envelope: Envelope,
     etag: String,
-    usage: UsageV2,
+    usage: Usage,
     manifest_bytes: Vec<u8>,
     manifest_sig: String,
     files: HashMap<String, Vec<u8>>,
@@ -347,7 +347,7 @@ fn build_signed_manifest(
             sha256: sha256_hex(bytes),
         });
     }
-    let manifest = ClientManifestV2 {
+    let manifest = ClientManifest {
         version: MANIFEST_VERSION,
         build_id: format!("e2e-{sbc_ver}"),
         sbc_version: sbc_ver.to_string(),
@@ -399,7 +399,7 @@ fn handle_portal_conn(mut stream: TcpStream, state: Arc<Mutex<PortalState>>) {
                 String::new(),
                 guard.install_ps1.clone(),
             )
-        } else if path_and_query == format!("{sub_prefix}?format=sbc-v2") {
+        } else if path_and_query == format!("{sub_prefix}?format=sbc") {
             if if_none_match.as_deref() == Some(guard.etag.as_str()) {
                 (
                     "304 Not Modified",
@@ -673,7 +673,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         &compiled_rules,
     );
 
-    let make_envelope = |sbc_ver: &str, digest: &str| EnvelopeV2 {
+    let make_envelope = |sbc_ver: &str, digest: &str| Envelope {
         version: ENVELOPE_VERSION,
         account: AccountSummary {
             username: "e2e-alice".to_string(),
@@ -732,8 +732,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     let portal_state = Arc::new(Mutex::new(PortalState {
         envelope: make_envelope(E2E_VER_OLD, &digest_old),
         etag: "\"etag-1\"".to_string(),
-        usage: UsageV2 {
-            version: 2,
+        usage: Usage {
+            version: ENVELOPE_VERSION,
             cycle_start: "2026-12-01".to_string(),
             cycle_end: "2026-12-31".to_string(),
             timezone: "UTC".to_string(),
@@ -805,7 +805,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
 
     let st = run_sbc_json(&sbc_bin, &["status", "--json"]);
-    assert_eq!(st["schema_version"], 2);
+    assert_eq!(st["schema_version"], 1);
     assert_eq!(st["installed"], true);
     assert_eq!(st["capture_mode"], "proxy");
     assert_eq!(st["service_active"], true);
@@ -860,7 +860,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     wait_for_proxy_page(proxy_port, "reached-snell");
 
-    // 5. Publish valid signed v2 upgrade (`2.0.0-e2e.2`) and verify atomic self-replacement.
+    // 5. Publish valid signed upgrade (`2.0.0-e2e.2`) and verify atomic self-replacement.
     {
         let mut g = portal_state.lock().unwrap();
         g.files

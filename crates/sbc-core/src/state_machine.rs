@@ -551,8 +551,8 @@ mod tests {
 
     use sbm_config::{default_rule_sets, direct_exceptions_from_host};
     use sbm_model::{
-        AccountSummary, ENVELOPE_VERSION, EnvelopeV2, NodeProtocols, NodeSpec, NodeTlsSpec,
-        Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
+        AccountSummary, ENVELOPE_VERSION, Envelope, NodeProtocols, NodeSpec, NodeTlsSpec, Protocol,
+        ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
     };
 
     use super::*;
@@ -681,7 +681,7 @@ mod tests {
             .unwrap();
         storage
             .save_state(&ClientState {
-                envelope: Some(EnvelopeV2 {
+                envelope: Some(Envelope {
                     version: ENVELOPE_VERSION,
                     account: AccountSummary {
                         username: "alice".to_string(),

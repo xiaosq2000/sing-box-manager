@@ -7,16 +7,6 @@ use std::path::Path;
 
 use crate::config::{DEFAULT_CONFIG_PATHS, DEFAULT_STATE_DIR, SERVICE_USER};
 
-/// Legacy 1.x systemd units retired automatically during 2.0 provisioning & deployment.
-pub const LEGACY_V1_UNITS: &[&str] = &[
-    "sing-box-manager-control-plane.service",
-    "sing-box-manager-sync.path",
-    "sing-box-manager-sync.service",
-    "sing-box-manager-traffic-stats.timer",
-    "sing-box-manager-traffic-stats.service",
-    "sing-box-manager-traffic-stream.service",
-];
-
 /// Rendered hardened systemd unit files for a single VPS deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedSystemdUnits {
