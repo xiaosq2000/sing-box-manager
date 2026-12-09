@@ -53,7 +53,7 @@ def make_envelope(
     *,
     build_id: str,
     sbc_ver: str,
-    min_sbc_ver: str = "2.0.0-alpha.0",
+    min_sbc_ver: str = "1.0.0-alpha.0",
 ) -> dict:
     parts = sb_ver.lstrip("v").split(".")
     min_sb = f"{parts[0]}.{parts[1]}.0" if len(parts) >= 2 else sb_ver
@@ -162,10 +162,10 @@ def prepare(assets: Path, binary: Path) -> None:
             shutil.copy2(target, changed_dir / target.name)
 
     good_env = make_envelope(
-        ports, sb_ver, build_id="tun-build-1", sbc_ver="2.0.0-tun.1"
+        ports, sb_ver, build_id="tun-build-1", sbc_ver="1.0.0-tun.1"
     )
     changed_env = make_envelope(
-        ports, sb_ver, build_id="tun-build-2", sbc_ver="2.0.0-tun.2"
+        ports, sb_ver, build_id="tun-build-2", sbc_ver="1.0.0-tun.2"
     )
     failed_env = make_envelope(
         ports,
@@ -236,7 +236,7 @@ def prepare(assets: Path, binary: Path) -> None:
                 "envelope": good_env,
                 "etag": None,
                 "usage": usage,
-                "installed_sbc_version": "2.0.0-tun.1",
+                "installed_sbc_version": "1.0.0-tun.1",
                 "installed_sing_box_version": sb_ver,
                 "pending_upgrade": None,
                 "active_tun": None,

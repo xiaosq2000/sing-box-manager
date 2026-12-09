@@ -41,6 +41,10 @@ pub const CLIENT_MANIFEST_NAME: &str = "manifest.json";
 pub const CLIENT_SIGNATURE_NAME: &str = "manifest.json.sig";
 pub const RULE_FILES_MANIFEST: &str = "files.txt";
 
+pub const DEFAULT_RELEASE_REPO: &str = "xiaosq2000/sing-box-manager";
+pub const SERVER_SBM_FILENAME: &str = "sbm";
+pub const SHA256SUMS_FILENAME: &str = "SHA256SUMS";
+
 pub const REGULAR_ARCHIVE_MODE: u32 = 0o644;
 pub const EXECUTABLE_ARCHIVE_MODE: u32 = 0o755;
 pub const RENDERED_CONFIG_MODE: u32 = 0o600;
@@ -66,6 +70,14 @@ impl PlatformSpec {
 
     pub fn extracted_dir_name(&self, version: &str) -> String {
         format!("sing-box-{version}-{}", self.name)
+    }
+
+    pub fn sbc_release_asset_name(&self) -> String {
+        if self.name.starts_with("windows-") {
+            format!("sbc-{}.exe", self.name)
+        } else {
+            format!("sbc-{}", self.name)
+        }
     }
 }
 
@@ -403,6 +415,8 @@ pub struct ReleaseInfo {
     pub date: String,
     pub upstream_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbm_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<String>,
@@ -467,6 +481,7 @@ pub struct ReleaseResult {
     pub server_package_dir: PathBuf,
     pub reused_existing_release: bool,
     pub has_client_downloads: bool,
+    pub sbm_version: String,
     pub upstream_version: String,
     pub elapsed_secs: f64,
 }
@@ -474,6 +489,9 @@ pub struct ReleaseResult {
 /// Injectable `sbc` cross-compiler callback `(project_root, platform, version, dest_path)`.
 pub type SbcBuilderFn =
     Arc<dyn Fn(&Path, &PlatformSpec, &str, &Path) -> Result<(), String> + Send + Sync>;
+
+/// Injectable static Linux `sbm` builder callback `(project_root, version, dest_path)`.
+pub type SbmReleaseBuilderFn = Arc<dyn Fn(&Path, &str, &Path) -> Result<(), String> + Send + Sync>;
 
 /// Options controlling [`build_release`] (supporting full offline integration tests).
 pub struct ReleaseBuilderOptions {
@@ -484,6 +502,11 @@ pub struct ReleaseBuilderOptions {
     pub raw_github_base: String,
     pub platforms: Vec<PlatformSpec>,
     pub sbc_builder: SbcBuilderFn,
+    pub sbm_builder: SbmReleaseBuilderFn,
+    /// Optional GitHub Release tag (e.g. `v1.0.0` or `latest`) to fetch prebuilt binaries from.
+    pub from_release: Option<String>,
+    /// GitHub `owner/repo` hosting `sbm`/`sbc` releases when `from_release` is set.
+    pub release_repo: String,
 }
 
 impl ReleaseBuilderOptions {
@@ -496,12 +519,17 @@ impl ReleaseBuilderOptions {
             raw_github_base: "https://raw.githubusercontent.com".to_string(),
             platforms: PLATFORMS.to_vec(),
             sbc_builder: Arc::new(default_build_sbc),
+            sbm_builder: Arc::new(default_build_sbm),
+            from_release: None,
+            release_repo: DEFAULT_RELEASE_REPO.to_string(),
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct GithubReleaseResponse {
+    #[serde(default)]
+    tag_name: String,
     #[serde(default)]
     assets: Vec<GithubReleaseAsset>,
 }
@@ -645,7 +673,35 @@ pub fn build_release(
 
     let mut payload_digests: BTreeSet<String> = BTreeSet::new();
 
-    // 4. Build and validate server package (`server/`).
+    // 3b. Resolve `sbm` & `sbc` binaries: either download & SHA-256 verify from a tagged
+    //     GitHub Release (`--from-release`), or compile locally via `xtask`.
+    let (release_ver, sbm_binary_path, prebuilt_sbc) = if let Some(ref tag_spec) = opts.from_release
+    {
+        let prebuilt = resolve_sbm_release_assets(
+            &rt,
+            &opts.http,
+            &opts.github_api_base,
+            github_token.as_deref(),
+            &upstream_cache_root,
+            &opts.release_repo,
+            tag_spec,
+            &opts.platforms,
+        )?;
+        (
+            prebuilt.version,
+            prebuilt.sbm_binary,
+            Some(prebuilt.sbc_binaries),
+        )
+    } else {
+        let local_ver =
+            compute_sbc_version(&opts.project_root, &git_meta.commit_sha, git_meta.dirty)?;
+        let staged_sbm = staging_dir.join(".built-sbm");
+        (opts.sbm_builder)(&opts.project_root, &local_ver, &staged_sbm)?;
+        set_unix_mode(&staged_sbm, EXECUTABLE_ARCHIVE_MODE)?;
+        (local_ver, staged_sbm, None)
+    };
+
+    // 4. Build and validate server package (`server/`, bundling verified `server/sbm`).
     let server_members = build_server_package(
         settings,
         &opts.project_root,
@@ -653,14 +709,13 @@ pub fn build_release(
         &store_root,
         linux_amd64_dir,
         &linux_sing_box,
+        &sbm_binary_path,
         &mut payload_digests,
     )?;
 
     // 5. Build and Ed25519-sign client downloads (`client/`) when `client_signing_key` is set.
-    let client_members = if let Some(ref key) = settings.client_signing_key {
-        let sbc_ver =
-            compute_sbc_version(&opts.project_root, &git_meta.commit_sha, git_meta.dirty)?;
-        build_client_downloads(
+    let (client_members, client_build_id) = if let Some(ref key) = settings.client_signing_key {
+        let (members, build_id) = build_client_downloads(
             settings,
             opts,
             &staging_dir,
@@ -668,13 +723,21 @@ pub fn build_release(
             &download_paths,
             &rule_snapshot_paths,
             key.expose_secret().trim(),
-            &sbc_ver,
+            &release_ver,
+            prebuilt_sbc.as_ref(),
             &mut payload_digests,
-        )?
+        )?;
+        (members, Some(build_id))
     } else {
         eprintln!("warning: client_signing_key is unset, so the release carries no sbc downloads.");
-        Vec::new()
+        (Vec::new(), None)
     };
+
+    // Clean temporary local sbm staging file before publishing `staging_dir` -> `release_dir`.
+    let temp_built_sbm = staging_dir.join(".built-sbm");
+    if temp_built_sbm.exists() {
+        let _ = fs::remove_file(&temp_built_sbm);
+    }
 
     // 6. Compute deterministic release manifest and atomically publish `rel-<id[:12]>`.
     let manifest = ReleaseManifest::build(
@@ -718,9 +781,10 @@ pub fn build_release(
         dirty: git_meta.dirty,
         date: git_meta.date,
         upstream_version: settings.sing_box_version.clone(),
+        sbm_version: Some(release_ver.clone()),
         deployment_host: Some(settings.deployment.host.clone()),
         release_id: Some(manifest.release_id.clone()),
-        client_build_id: None,
+        client_build_id,
     };
     release_info.write(&release_info_path)?;
 
@@ -730,6 +794,7 @@ pub fn build_release(
         release_dir,
         reused_existing_release,
         has_client_downloads: has_signing_key,
+        sbm_version: release_ver,
         upstream_version: settings.sing_box_version.clone(),
         elapsed_secs: started.elapsed().as_secs_f64(),
     })
@@ -1500,6 +1565,7 @@ fn validate_srs_file(sing_box: &Path, srs_path: &Path) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_server_package(
     settings: &ServerSettings,
     project_root: &Path,
@@ -1507,11 +1573,16 @@ fn build_server_package(
     store_root: &Path,
     linux_amd64_dir: &Path,
     linux_sing_box: &Path,
+    sbm_binary: &Path,
     payload_digests: &mut BTreeSet<String>,
 ) -> Result<Vec<ManifestMember>, String> {
     let server_dir = staging_dir.join(SERVER_DIR_NAME);
     fs::create_dir_all(&server_dir)
         .map_err(|err| format!("create server staging dir {}: {err}", server_dir.display()))?;
+
+    // Bundle the verified static Linux `sbm` binary via content-addressed payload storage.
+    let sbm_digest = link_payload_into(store_root, &server_dir, sbm_binary, SERVER_SBM_FILENAME)?;
+    payload_digests.insert(sbm_digest);
 
     // Symlink every regular file from the linux-amd64 upstream directory (`sing-box`, `libcronet.so`, etc.)
     // through content-addressed `releases/store/payload/<sha256>/<filename>`.
@@ -1715,8 +1786,9 @@ fn build_client_downloads(
     rule_snapshot_paths: &[PathBuf],
     signing_key_b64: &str,
     sbc_ver: &str,
+    prebuilt_sbc: Option<&BTreeMap<String, PathBuf>>,
     payload_digests: &mut BTreeSet<String>,
-) -> Result<Vec<ManifestMember>, String> {
+) -> Result<(Vec<ManifestMember>, String), String> {
     let client_dir = staging_dir.join(CLIENT_DIR_NAME);
     fs::create_dir_all(&client_dir)
         .map_err(|err| format!("create client dir {}: {err}", client_dir.display()))?;
@@ -1762,7 +1834,24 @@ fn build_client_downloads(
 
     for platform in &opts.platforms {
         let sbc_out = client_dir.join("sbc").join(platform.name).join("sbc");
-        (opts.sbc_builder)(&opts.project_root, platform, sbc_ver, &sbc_out)?;
+        if let Some(prebuilt_map) = prebuilt_sbc {
+            let src = prebuilt_map
+                .get(platform.name)
+                .ok_or_else(|| format!("missing prebuilt sbc binary for {}", platform.name))?;
+            if let Some(parent) = sbc_out.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("create {}: {err}", parent.display()))?;
+            }
+            fs::copy(src, &sbc_out).map_err(|err| {
+                format!(
+                    "copy prebuilt sbc {} -> {}: {err}",
+                    src.display(),
+                    sbc_out.display()
+                )
+            })?;
+        } else {
+            (opts.sbc_builder)(&opts.project_root, platform, sbc_ver, &sbc_out)?;
+        }
         set_unix_mode(&sbc_out, EXECUTABLE_ARCHIVE_MODE)?;
         let sbc_member = record_member(
             &sbc_out,
@@ -1831,6 +1920,8 @@ fn build_client_downloads(
 
     let manifest_bytes =
         build_client_manifest_json(&artifacts, sbc_ver, &settings.sing_box_version)?;
+    let parsed_manifest: ClientManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse generated ClientManifest: {e}"))?;
     let sig_b64 = sign_manifest_b64(signing_key_b64, &manifest_bytes)?;
     let manifest_path = client_dir.join(CLIENT_MANIFEST_NAME);
     let sig_path = client_dir.join(CLIENT_SIGNATURE_NAME);
@@ -1852,7 +1943,362 @@ fn build_client_downloads(
         REGULAR_ARCHIVE_MODE,
         None,
     )?;
-    Ok(members)
+    Ok((members, parsed_manifest.build_id))
+}
+
+struct PrebuiltSbmRelease {
+    version: String,
+    sbm_binary: PathBuf,
+    sbc_binaries: BTreeMap<String, PathBuf>,
+}
+
+/// Parse standard `SHA256SUMS` lines (`<64-hex>  <filename>`) strictly (fail-closed).
+pub fn parse_sha256sums(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((digest_raw, rest)) = trimmed.split_once(char::is_whitespace) else {
+            return Err(format!(
+                "SHA256SUMS line {} is malformed (missing filename)",
+                idx + 1
+            ));
+        };
+        let digest = digest_raw.to_ascii_lowercase();
+        if !is_sha256_hex(&digest) {
+            return Err(format!(
+                "SHA256SUMS line {} has invalid sha256 digest {digest_raw:?}",
+                idx + 1
+            ));
+        }
+        let filename = rest.trim_start().trim_start_matches('*');
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename == "."
+            || filename == ".."
+        {
+            return Err(format!(
+                "SHA256SUMS line {} has unsafe filename {filename:?}",
+                idx + 1
+            ));
+        }
+        if out.insert(filename.to_string(), digest).is_some() {
+            return Err(format!(
+                "SHA256SUMS contains duplicate entry for {filename:?}"
+            ));
+        }
+    }
+    if out.is_empty() {
+        return Err("SHA256SUMS is empty".to_string());
+    }
+    Ok(out)
+}
+
+fn validate_release_repo(repo: &str) -> Result<(&str, &str), String> {
+    let Some((owner, name)) = repo.trim().split_once('/') else {
+        return Err(format!(
+            "invalid --release-repo {repo:?}: expected OWNER/REPO"
+        ));
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_part(owner) || !valid_part(name) || name.contains('/') {
+        return Err(format!(
+            "invalid --release-repo {repo:?}: expected OWNER/REPO"
+        ));
+    }
+    Ok((owner, name))
+}
+
+fn validate_release_semver_strict(ver: &str) -> Result<(), String> {
+    if ver.is_empty() || ver.starts_with('v') || ver.contains('+') {
+        return Err(format!("invalid release version {ver:?}"));
+    }
+    let (core, pre) = match ver.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (ver, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || (p.len() > 1 && p.starts_with('0'))
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || p.parse::<u64>().is_err()
+        })
+    {
+        return Err(format!("invalid release version {ver:?}"));
+    }
+    if let Some(pre) = pre
+        && (pre.is_empty()
+            || pre.split('.').any(|id| {
+                id.is_empty()
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || (id.bytes().all(|b| b.is_ascii_digit())
+                        && id.len() > 1
+                        && id.starts_with('0'))
+            }))
+    {
+        return Err(format!("invalid release prerelease version {ver:?}"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_sbm_release_assets(
+    rt: &tokio::runtime::Runtime,
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    github_token: Option<&str>,
+    cache_root: &Path,
+    release_repo: &str,
+    tag_spec: &str,
+    platforms: &[PlatformSpec],
+) -> Result<PrebuiltSbmRelease, String> {
+    let (owner, repo_name) = validate_release_repo(release_repo)?;
+    let trimmed = tag_spec.trim();
+    let (api_url, requested_tag) = if trimmed.eq_ignore_ascii_case("latest") {
+        (
+            format!(
+                "{}/repos/{owner}/{repo_name}/releases/latest",
+                github_api_base.trim_end_matches('/')
+            ),
+            None,
+        )
+    } else {
+        let normalized_tag = if let Some(bare) = trimmed.strip_prefix('v') {
+            validate_release_semver_strict(bare)?;
+            trimmed.to_string()
+        } else {
+            validate_release_semver_strict(trimmed)?;
+            format!("v{trimmed}")
+        };
+        (
+            format!(
+                "{}/repos/{owner}/{repo_name}/releases/tags/{normalized_tag}",
+                github_api_base.trim_end_matches('/')
+            ),
+            Some(normalized_tag),
+        )
+    };
+
+    let resp = rt.block_on(http.get_bytes(
+        &api_url,
+        github_token,
+        Some("application/vnd.github+json"),
+        MAX_GITHUB_API_BYTES,
+    ))?;
+    if resp.status != 200 {
+        return Err(format!(
+            "GitHub release API {api_url} returned HTTP {}",
+            resp.status
+        ));
+    }
+    let parsed: GithubReleaseResponse = serde_json::from_slice(&resp.body)
+        .map_err(|err| format!("parse GitHub release response for {release_repo}: {err}"))?;
+    let tag_name = parsed.tag_name.trim().to_string();
+    let Some(clean_ver) = tag_name.strip_prefix('v') else {
+        return Err(format!(
+            "GitHub release tag {tag_name:?} does not start with 'v'"
+        ));
+    };
+    validate_release_semver_strict(clean_ver)?;
+    if let Some(ref req) = requested_tag
+        && tag_name != *req
+    {
+        return Err(format!(
+            "GitHub release returned tag {tag_name:?} instead of requested {req:?}"
+        ));
+    }
+
+    let assets_by_name: BTreeMap<String, GithubReleaseAsset> = parsed
+        .assets
+        .into_iter()
+        .map(|a| (a.name.clone(), a))
+        .collect();
+
+    let sums_asset = assets_by_name
+        .get(SHA256SUMS_FILENAME)
+        .ok_or_else(|| format!("GitHub release {tag_name} is missing {SHA256SUMS_FILENAME}"))?;
+    let sums_resp = rt.block_on(http.get_bytes(
+        &sums_asset.browser_download_url,
+        github_token,
+        None,
+        1024 * 1024,
+    ))?;
+    if !(200..300).contains(&sums_resp.status) {
+        return Err(format!(
+            "downloading {SHA256SUMS_FILENAME} for {tag_name} failed with HTTP {}",
+            sums_resp.status
+        ));
+    }
+    let sums_text = String::from_utf8(sums_resp.body)
+        .map_err(|_| format!("{SHA256SUMS_FILENAME} for {tag_name} is not valid UTF-8"))?;
+    let expected_sums = parse_sha256sums(&sums_text)?;
+
+    let tag_cache_dir = cache_root
+        .join("sbm-releases")
+        .join(owner)
+        .join(repo_name)
+        .join(&tag_name);
+    fs::create_dir_all(&tag_cache_dir).map_err(|err| {
+        format!(
+            "create release cache dir {}: {err}",
+            tag_cache_dir.display()
+        )
+    })?;
+
+    let fetch_verified_asset = |asset_name: &str| -> Result<PathBuf, String> {
+        let expected_sha = expected_sums.get(asset_name).ok_or_else(|| {
+            format!("{SHA256SUMS_FILENAME} for {tag_name} is missing checksum for {asset_name}")
+        })?;
+        let asset = assets_by_name
+            .get(asset_name)
+            .ok_or_else(|| format!("GitHub release {tag_name} is missing asset {asset_name}"))?;
+        if let Some(ref gh_digest) = asset.digest {
+            let normalized = gh_digest
+                .strip_prefix("sha256:")
+                .unwrap_or(gh_digest)
+                .to_ascii_lowercase();
+            if is_sha256_hex(&normalized) && normalized != *expected_sha {
+                return Err(format!(
+                    "asset {asset_name} GitHub digest ({normalized}) disagrees with {SHA256SUMS_FILENAME} ({expected_sha})"
+                ));
+            }
+        }
+
+        let cached_path = tag_cache_dir.join(asset_name);
+        if cached_path.is_file() {
+            let actual = sha256_file(&cached_path)?;
+            if actual == *expected_sha {
+                set_unix_mode(&cached_path, EXECUTABLE_ARCHIVE_MODE)?;
+                return Ok(cached_path);
+            }
+            let _ = fs::remove_file(&cached_path);
+        }
+
+        let tmp_path = tag_cache_dir.join(format!(".{asset_name}.{}.tmp", std::process::id()));
+        let dl = rt.block_on(http.download_to_file(
+            &asset.browser_download_url,
+            github_token,
+            &tmp_path,
+            MAX_ARCHIVE_BYTES,
+        ));
+        match dl {
+            Ok((status, _, actual_digest)) if (200..300).contains(&status) => {
+                if actual_digest != *expected_sha {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "release asset {asset_name} failed sha256 verification (expected {expected_sha}, got {actual_digest})"
+                    ));
+                }
+                set_unix_mode(&tmp_path, EXECUTABLE_ARCHIVE_MODE)?;
+                fs::rename(&tmp_path, &cached_path).map_err(|err| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!(
+                        "commit cached release asset {}: {err}",
+                        cached_path.display()
+                    )
+                })?;
+                Ok(cached_path)
+            }
+            Ok((status, _, _)) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(format!(
+                    "downloading release asset {asset_name} failed with HTTP {status}"
+                ))
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(format!("downloading release asset {asset_name}: {err}"))
+            }
+        }
+    };
+
+    let sbm_binary = fetch_verified_asset("sbm-linux-amd64")?;
+    let mut sbc_binaries = BTreeMap::new();
+    for platform in platforms {
+        let asset_name = platform.sbc_release_asset_name();
+        let path = fetch_verified_asset(&asset_name)?;
+        sbc_binaries.insert(platform.name.to_string(), path);
+    }
+
+    Ok(PrebuiltSbmRelease {
+        version: clean_ver.to_string(),
+        sbm_binary,
+        sbc_binaries,
+    })
+}
+
+/// Default production static Linux `sbm` builder invoking `cargo xtask build-sbm`.
+pub fn default_build_sbm(project_root: &Path, version: &str, output: &Path) -> Result<(), String> {
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sbm-xtask-sbm-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|err| format!("create xtask temp dir {}: {err}", tmp_dir.display()))?;
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(tmp_dir.clone());
+
+    let use_pixi = command_exists("pixi") && !command_exists("cargo-zigbuild");
+    let mut cmd = if use_pixi {
+        let mut c = Command::new("pixi");
+        c.args(["run", "-e", "rust-cross", "cargo"]);
+        c
+    } else {
+        Command::new("cargo")
+    };
+    cmd.current_dir(project_root)
+        .args(["xtask", "build-sbm", "--version", version, "--out-dir"])
+        .arg(&tmp_dir);
+
+    let out = cmd
+        .output()
+        .map_err(|err| format!("spawn xtask build-sbm: {err}"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let fallback = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "Rust sbm build failed: {}",
+            if detail.trim().is_empty() {
+                fallback.trim()
+            } else {
+                detail.trim()
+            }
+        ));
+    }
+
+    let built = tmp_dir
+        .join("sbm")
+        .join("x86_64-unknown-linux-musl")
+        .join("sbm");
+    fs::copy(&built, output).map_err(|err| {
+        format!(
+            "copy built sbm {} -> {}: {err}",
+            built.display(),
+            output.display()
+        )
+    })?;
+    set_unix_mode(output, EXECUTABLE_ARCHIVE_MODE)?;
+    Ok(())
 }
 
 /// Default production `sbc` cross-compiler invoking `cargo xtask build-sbc` (via `pixi run -e rust-cross`
@@ -1955,7 +2401,9 @@ pub fn link_payload_into(
     fs::create_dir_all(&stored_dir)
         .map_err(|err| format!("create payload store dir {}: {err}", stored_dir.display()))?;
     let stored = stored_dir.join(filename);
-    if !stored.is_file() {
+    let already_valid =
+        stored.is_file() && sha256_file(&stored).is_ok_and(|existing| existing == digest);
+    if !already_valid {
         let tmp = stored_dir.join(format!(".{filename}.{}.tmp", std::process::id()));
         fs::copy(source, &tmp).map_err(|err| {
             format!(

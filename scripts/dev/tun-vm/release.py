@@ -17,7 +17,7 @@ def sign_release(
     choice: str = "good",
     *,
     release: Path | None = None,
-    sbc_version: str = "2.0.0-tun.2",
+    sbc_version: str = "1.0.0-tun.2",
     engine_version: str | None = None,
 ) -> None:
     release = release or assets / "release"

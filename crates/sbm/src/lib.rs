@@ -11,6 +11,7 @@ pub mod operator;
 pub mod proto;
 pub mod provision;
 pub mod release;
+pub mod rollback;
 pub mod server;
 pub mod ssh;
 pub mod store;

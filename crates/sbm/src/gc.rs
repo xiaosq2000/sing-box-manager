@@ -19,6 +19,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use crate::config::ServerSettings;
+use crate::deploy::DEPLOY_SNAPSHOTS_DIR;
 use crate::release::{
     MANIFEST_FILENAME, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, ReleaseInfo, ReleaseManifest,
     STORE_DIR_NAME, UPSTREAM_DIR_NAME, UPSTREAM_VERSION_MARKER, acquire_release_lock,
@@ -285,8 +286,32 @@ pub fn collect_releases(
     }
 
     // Compute exact reclaimed bytes across all regular files to be removed.
+    let snapshots_root = releases_root.join(DEPLOY_SNAPSHOTS_DIR);
+    let mut removed_snapshot_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(meta) = fs::symlink_metadata(&snapshots_root) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to garbage-collect symlinked deploy snapshots dir {}",
+                snapshots_root.display()
+            ));
+        }
+        if meta.is_dir() {
+            for (name, _) in &removed_dirs {
+                let snap_dir = snapshots_root.join(name);
+                if fs::symlink_metadata(&snap_dir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    removed_snapshot_dirs.push(snap_dir);
+                }
+            }
+        }
+    }
+
     let mut reclaimed_bytes: u64 = 0;
     for (_, path) in &removed_dirs {
+        reclaimed_bytes = reclaimed_bytes.saturating_add(dir_regular_file_bytes(path));
+    }
+    for path in &removed_snapshot_dirs {
         reclaimed_bytes = reclaimed_bytes.saturating_add(dir_regular_file_bytes(path));
     }
     for path in &unreferenced_payload_dirs {
@@ -300,7 +325,7 @@ pub fn collect_releases(
     let removed_upstream_trees = unreferenced_upstream_dirs.len();
 
     if !dry_run {
-        // Delete unreferenced store entries, upstream trees, then removable release dirs.
+        // Delete unreferenced store entries, upstream trees, deploy snapshots, then removable release dirs.
         for path in &unreferenced_payload_dirs {
             fs::remove_dir_all(path)
                 .map_err(|err| format!("remove payload {}: {err}", path.display()))?;
@@ -308,6 +333,10 @@ pub fn collect_releases(
         for path in &unreferenced_upstream_dirs {
             fs::remove_dir_all(path)
                 .map_err(|err| format!("remove upstream tree {}: {err}", path.display()))?;
+        }
+        for path in &removed_snapshot_dirs {
+            fs::remove_dir_all(path)
+                .map_err(|err| format!("remove deploy snapshot {}: {err}", path.display()))?;
         }
         for (_, path) in &removed_dirs {
             fs::remove_dir_all(path)
@@ -461,6 +490,7 @@ mod tests {
             dirty: false,
             date: "20261209".to_string(),
             upstream_version: "1.14.1".to_string(),
+            sbm_version: Some("1.0.0".to_string()),
             deployment_host: Some("vpn.example.com".to_string()),
             release_id: Some(id1),
             client_build_id: None,

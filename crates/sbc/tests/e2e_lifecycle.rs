@@ -35,8 +35,8 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 const E2E_TOKEN: &str = "e2eToken-e2eToken-e2eT";
-const E2E_VER_OLD: &str = "2.0.0-e2e.1";
-const E2E_VER_NEW: &str = "2.0.0-e2e.2";
+const E2E_VER_OLD: &str = "1.0.0-e2e.1";
+const E2E_VER_NEW: &str = "1.0.0-e2e.2";
 const E2E_SEED: [u8; 32] = [0x5au8; 32];
 
 fn repo_root() -> PathBuf {
@@ -860,7 +860,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     wait_for_proxy_page(proxy_port, "reached-snell");
 
-    // 5. Publish valid signed upgrade (`2.0.0-e2e.2`) and verify atomic self-replacement.
+    // 5. Publish valid signed upgrade (`1.0.0-e2e.2`) and verify atomic self-replacement.
     {
         let mut g = portal_state.lock().unwrap();
         g.files

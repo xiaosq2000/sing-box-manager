@@ -98,6 +98,7 @@ fn compile_valid_srs(sing_box: &Path, work_dir: &Path) -> Vec<u8> {
 #[derive(Default)]
 struct MockGithubStats {
     release_api_hits: usize,
+    sbm_release_api_hits: usize,
     commit_api_hits: usize,
     raw_file_hits: usize,
     saw_auth_on_raw: bool,
@@ -107,6 +108,7 @@ struct MockGithubStats {
 fn start_mock_github_server(
     version: &str,
     assets: HashMap<String, Vec<u8>>,
+    sbm_releases: HashMap<String, (String, HashMap<String, Vec<u8>>)>,
     srs_bytes: Vec<u8>,
 ) -> (u16, Arc<Mutex<MockGithubStats>>) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -127,6 +129,26 @@ fn start_mock_github_server(
         }
         let release_json = serde_json::to_vec(&json!({ "assets": asset_entries })).unwrap();
         let commit_json = serde_json::to_vec(&json!({ "sha": commit_sha })).unwrap();
+
+        let mut sbm_release_jsons: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut sbm_downloads: HashMap<String, Vec<u8>> = HashMap::new();
+        for (route_key, (tag_name, files)) in &sbm_releases {
+            let mut entries = Vec::new();
+            for (name, bytes) in files {
+                let dl_key = format!("{route_key}/{name}");
+                entries.push(json!({
+                    "name": name,
+                    "browser_download_url": format!("http://127.0.0.1:{port}/sbm-dl/{dl_key}"),
+                }));
+                sbm_downloads.insert(dl_key, bytes.clone());
+            }
+            let payload = serde_json::to_vec(&json!({
+                "tag_name": tag_name,
+                "assets": entries,
+            }))
+            .unwrap();
+            sbm_release_jsons.insert(route_key.clone(), payload);
+        }
 
         for stream in listener.incoming().flatten() {
             let mut s = stream;
@@ -152,6 +174,25 @@ fn start_mock_github_server(
                         g.saw_auth_on_api = true;
                     }
                     ("200 OK", release_json.clone())
+                } else if let Some(rest) =
+                    path.strip_prefix("/api/repos/xiaosq2000/sing-box-manager/releases/")
+                {
+                    let mut g = stats_bg.lock().unwrap();
+                    g.sbm_release_api_hits += 1;
+                    if has_auth {
+                        g.saw_auth_on_api = true;
+                    }
+                    if let Some(payload) = sbm_release_jsons.get(rest) {
+                        ("200 OK", payload.clone())
+                    } else {
+                        ("404 Not Found", b"not found".to_vec())
+                    }
+                } else if let Some(dl_key) = path.strip_prefix("/sbm-dl/") {
+                    if let Some(bytes) = sbm_downloads.get(dl_key) {
+                        ("200 OK", bytes.clone())
+                    } else {
+                        ("404 Not Found", b"missing".to_vec())
+                    }
                 } else if path.starts_with("/api/repos/") && path.contains("/commits/") {
                     let mut g = stats_bg.lock().unwrap();
                     g.commit_api_hits += 1;
@@ -215,7 +256,7 @@ async fn http_get(port: u16, path: &str) -> (u16, Vec<u8>) {
 }
 
 #[test]
-fn rust_release_builder_produces_verified_v3_release_served_by_sbm_serve() {
+fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
     let sing_box = find_sing_box();
     let sb_bytes = fs::read(&sing_box).unwrap();
 
@@ -257,7 +298,39 @@ fn rust_release_builder_produces_verified_v3_release_served_by_sbm_serve() {
         ),
     );
 
-    let (mock_port, stats) = start_mock_github_server(version, assets, srs_bytes);
+    // Prepare prebuilt GitHub Release fixtures (`v1.0.0` valid, `v1.0.1` tampered checksum).
+    let pre_sbm = b"prebuilt-sbm-linux-amd64-1.0.0".to_vec();
+    let pre_sbc_linux = b"prebuilt-sbc-linux-amd64-1.0.0".to_vec();
+    let pre_sbc_win = b"prebuilt-sbc-windows-amd64-1.0.0".to_vec();
+    let valid_sums = format!(
+        "{}  sbc-linux-amd64\n{}  sbc-windows-amd64.exe\n{}  sbm-linux-amd64\n",
+        sha256_hex(&pre_sbc_linux),
+        sha256_hex(&pre_sbc_win),
+        sha256_hex(&pre_sbm),
+    );
+    let mut good_sbm_files = HashMap::new();
+    good_sbm_files.insert("sbm-linux-amd64".to_string(), pre_sbm.clone());
+    good_sbm_files.insert("sbc-linux-amd64".to_string(), pre_sbc_linux.clone());
+    good_sbm_files.insert("sbc-windows-amd64.exe".to_string(), pre_sbc_win.clone());
+    good_sbm_files.insert("SHA256SUMS".to_string(), valid_sums.into_bytes());
+
+    let mut bad_sbm_files = good_sbm_files.clone();
+    bad_sbm_files.insert(
+        "sbm-linux-amd64".to_string(),
+        b"tampered-sbm-binary".to_vec(),
+    );
+
+    let mut sbm_releases = HashMap::new();
+    sbm_releases.insert(
+        "tags/v1.0.0".to_string(),
+        ("v1.0.0".to_string(), good_sbm_files),
+    );
+    sbm_releases.insert(
+        "tags/v1.0.1".to_string(),
+        ("v1.0.1".to_string(), bad_sbm_files),
+    );
+
+    let (mock_port, stats) = start_mock_github_server(version, assets, sbm_releases, srs_bytes);
 
     let seed = [0x77u8; 32];
     let seed_b64 = encode_key_b64(&seed);
@@ -302,14 +375,14 @@ snell:
 
     let opts = ReleaseBuilderOptions {
         project_root: work.clone(),
-        dotenv,
+        dotenv: dotenv.clone(),
         http: ReleaseHttpClient {
             allow_bearer_on_loopback: true,
             ..ReleaseHttpClient::default()
         },
         github_api_base: format!("http://127.0.0.1:{mock_port}/api"),
         raw_github_base: format!("http://127.0.0.1:{mock_port}/raw"),
-        platforms,
+        platforms: platforms.clone(),
         sbc_builder: Arc::new(|_, plat, ver, out| {
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent).unwrap();
@@ -317,14 +390,24 @@ snell:
             fs::write(out, format!("fake-sbc-{}-{ver}", plat.name)).unwrap();
             Ok(())
         }),
+        sbm_builder: Arc::new(|_, ver, out| {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(out, format!("fake-sbm-{ver}")).unwrap();
+            Ok(())
+        }),
+        from_release: None,
+        release_repo: sbm::release::DEFAULT_RELEASE_REPO.to_string(),
     };
 
     // 1. First release build: fetches assets, validates server config with ephemeral TLS via `sing-box check`,
-    //    downloads & validates all 7 `.srs` rules, signs `ClientManifest`, and publishes `rel-<id[:12]>`.
+    //    bundles `server/sbm`, downloads & validates all 7 `.srs` rules, signs `ClientManifest`, and publishes `rel-<id[:12]>`.
     let first = build_release(&settings, &opts).expect("first build_release");
     assert!(!first.reused_existing_release);
     assert!(first.has_client_downloads);
     assert!(first.release_dir.join(MANIFEST_FILENAME).is_file());
+    assert!(first.server_package_dir.join("sbm").is_file());
     assert!(first.server_package_dir.join("config.json").is_file());
     assert!(first.server_package_dir.join("lib/ui.sh").is_file());
     assert!(first.release_dir.join("rules/files.txt").is_file());
@@ -519,6 +602,57 @@ snell:
             .iter()
             .all(|c| !c.contains("ln -sfn") && !c.contains("systemctl restart")),
         "dry-run must not mutate remote services or current symlink"
+    );
+
+    // 6. `--from-release v1.0.0` downloads & SHA-256 verifies prebuilt binaries from GitHub Release,
+    //    signs locally with clean SemVer `1.0.0`, and never invokes local `sbc_builder`/`sbm_builder`.
+    let from_rel_opts = ReleaseBuilderOptions {
+        project_root: work.clone(),
+        dotenv,
+        http: ReleaseHttpClient {
+            allow_bearer_on_loopback: true,
+            ..ReleaseHttpClient::default()
+        },
+        github_api_base: format!("http://127.0.0.1:{mock_port}/api"),
+        raw_github_base: format!("http://127.0.0.1:{mock_port}/raw"),
+        platforms,
+        sbc_builder: Arc::new(|_, _, _, _| {
+            Err("sbc_builder must not be called when --from-release is set".to_string())
+        }),
+        sbm_builder: Arc::new(|_, _, _| {
+            Err("sbm_builder must not be called when --from-release is set".to_string())
+        }),
+        from_release: Some("v1.0.0".to_string()),
+        release_repo: sbm::release::DEFAULT_RELEASE_REPO.to_string(),
+    };
+    let tagged_rel = build_release(&settings, &from_rel_opts).expect("from-release v1.0.0");
+    assert_eq!(tagged_rel.sbm_version, "1.0.0");
+    assert_eq!(
+        fs::read(tagged_rel.server_package_dir.join("sbm")).unwrap(),
+        pre_sbm
+    );
+    let tagged_cm: ClientManifest = serde_json::from_slice(
+        &fs::read(
+            tagged_rel
+                .release_dir
+                .join(CLIENT_DIR_NAME)
+                .join(CLIENT_MANIFEST_NAME),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tagged_cm.sbc_version, "1.0.0");
+    assert_eq!(stats.lock().unwrap().sbm_release_api_hits, 1);
+
+    // 7. Tampered binary in `--from-release v1.0.1` fails SHA256SUMS verification fail-closed.
+    let bad_rel_opts = ReleaseBuilderOptions {
+        from_release: Some("v1.0.1".to_string()),
+        ..from_rel_opts
+    };
+    let bad_err = build_release(&settings, &bad_rel_opts).unwrap_err();
+    assert!(
+        bad_err.contains("failed sha256 verification"),
+        "expected sha256 mismatch error, got: {bad_err}"
     );
 
     let _ = fs::remove_dir_all(&work);

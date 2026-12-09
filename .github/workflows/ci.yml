@@ -79,6 +79,8 @@ jobs:
         run: pixi run fetch-sing-box
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      - name: Verify Cargo.toml and pixi.toml versions match
+        run: cargo run --locked --package xtask -- check-version
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy

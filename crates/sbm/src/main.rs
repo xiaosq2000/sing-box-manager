@@ -24,7 +24,8 @@ use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::provision::{
     DEFAULT_REMOTE_ROOT, ProvisionOptions, provision_remote, validate_remote_root,
 };
-use sbm::release::{ReleaseBuilderOptions, build_release};
+use sbm::release::{DEFAULT_RELEASE_REPO, ReleaseBuilderOptions, build_release};
+use sbm::rollback::{RollbackOptions, list_remote_releases, rollback_remote};
 use sbm::server::{AppState, build_router};
 use sbm::ssh::SshSession;
 use sbm::store::Store;
@@ -92,6 +93,15 @@ enum Commands {
         protocols: Vec<String>,
     },
 
+    /// Internal WAL-safe SQLite hot backup helper invoked as `sudo -u sbm` before deploy/rollback.
+    #[command(name = "_backup-db", hide = true)]
+    BackupDb {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+    },
+
     /// Run the strictly GET-only HTTP portal and in-process gRPC traffic collector.
     Serve {
         /// Override bind host (default from config control_plane.host).
@@ -157,6 +167,12 @@ enum Commands {
 
     /// Build a deterministic content-addressed release (`releases/rel-<id[:12]>/`) and signed client downloads.
     Release {
+        /// Fetch & SHA-256 verify prebuilt `sbm`/`sbc` binaries from a GitHub Release tag (e.g. `v1.0.0` or `latest`).
+        #[arg(long)]
+        from_release: Option<String>,
+        /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
+        #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
+        release_repo: String,
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -218,6 +234,26 @@ enum Commands {
         /// Optional email address for Certbot when combined with `--bootstrap`.
         #[arg(long)]
         certbot_email: Option<String>,
+    },
+
+    /// Atomically roll back a deployed VPS to the previous or a chosen retained release.
+    Rollback {
+        /// SSH host alias or user@host target.
+        hostname: String,
+        /// Optional release directory (`rel-<id>` or 12-char hex prefix); defaults to the previous release.
+        release: Option<String>,
+        /// List retained releases and rollback readiness on the VPS without mutating anything.
+        #[arg(long)]
+        list: bool,
+        /// Remote deploy root directory.
+        #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
+        remote_root: String,
+        /// Print rollback plan without mutating the VPS.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Render hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`, `certbot-renew.{service,timer}`).
@@ -1088,6 +1124,10 @@ fn run() -> Result<(), String> {
                 .collect();
             filter_server_config_inbounds(&input, &output, &parsed?)
         }
+        Commands::BackupDb { output, keep } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            Store::backup_database_file(&settings.database_path, &output, Some(keep))
+        }
         Commands::Serve {
             host,
             port,
@@ -1211,7 +1251,11 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Release { json } => {
+        Commands::Release {
+            from_release,
+            release_repo,
+            json,
+        } => {
             if cli.remote.is_some() {
                 return Err(
                     "`sbm release` always runs locally on the build host; omit --remote"
@@ -1222,7 +1266,9 @@ fn run() -> Result<(), String> {
             let dotenv = load_local_env(&project_root);
             let settings =
                 ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
-            let opts = ReleaseBuilderOptions::production(project_root, dotenv);
+            let mut opts = ReleaseBuilderOptions::production(project_root, dotenv);
+            opts.from_release = from_release;
+            opts.release_repo = release_repo;
             let res = build_release(&settings, &opts)?;
             if json {
                 println!(
@@ -1236,6 +1282,7 @@ fn run() -> Result<(), String> {
                     ""
                 };
                 println!("{}", ui.ok(&format!("Release complete{status_note}.")));
+                println!("{}", ui.kv("Version", &res.sbm_version, 16));
                 println!("{}", ui.kv("Release ID", &res.release_id, 16));
                 println!(
                     "{}",
@@ -1390,6 +1437,100 @@ fn run() -> Result<(), String> {
                     if res.dry_run { " [dry-run]" } else { "" }
                 ))
             );
+            Ok(())
+        }
+        Commands::Rollback {
+            hostname,
+            release,
+            list,
+            remote_root,
+            dry_run,
+            json,
+        } => {
+            if cli.remote.is_some() {
+                return Err(
+                    "`sbm rollback <hostname>` takes the target host directly; omit --remote"
+                        .to_string(),
+                );
+            }
+            let session = SshSession::connect(&hostname)?;
+            if list {
+                let inv = list_remote_releases(&session, &remote_root)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?
+                    );
+                } else if inv.releases.is_empty() {
+                    println!(
+                        "{}",
+                        ui.warn(&format!("no retained releases found on {hostname}"))
+                    );
+                } else {
+                    let rows: Vec<Vec<String>> = inv
+                        .releases
+                        .iter()
+                        .map(|r| {
+                            vec![
+                                if r.active {
+                                    format!("* {}", r.release_dir_name)
+                                } else {
+                                    r.release_dir_name.clone()
+                                },
+                                r.sbm_version.clone().unwrap_or_else(|| "-".to_string()),
+                                r.upstream_version
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string()),
+                                r.deployed_at.clone().unwrap_or_else(|| "-".to_string()),
+                                if r.rollback_ready {
+                                    "ready".to_string()
+                                } else {
+                                    "incomplete".to_string()
+                                },
+                            ]
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        ui.table(
+                            &["Release", "sbm", "sing-box", "Deployed (UTC)", "Status"],
+                            &rows
+                        )
+                    );
+                }
+                return Ok(());
+            }
+
+            let res = rollback_remote(
+                &session,
+                &RollbackOptions {
+                    remote_root,
+                    target: release,
+                    dry_run,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                let ver_note = res
+                    .sbm_version
+                    .as_deref()
+                    .map(|v| format!(" (sbm {v})"))
+                    .unwrap_or_default();
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "Rolled back {} from {} to {}{ver_note}{}",
+                        res.hostname,
+                        res.from_release.as_deref().unwrap_or("(none)"),
+                        res.to_release,
+                        if res.dry_run { " [dry-run]" } else { "" }
+                    ))
+                );
+            }
             Ok(())
         }
         Commands::Units {

@@ -46,7 +46,7 @@ fn free_loopback_port() -> u16 {
 fn test_settings(dir: &Path) -> ServerSettings {
     let mut s = ServerSettings {
         sing_box_version: "1.14.3".to_string(),
-        minimum_sbc_version: "2.0.0".to_string(),
+        minimum_sbc_version: "1.0.0".to_string(),
         default_protocol: Protocol::Snell,
         config_root: dir.join("config"),
         releases_root: dir.join("releases"),
@@ -240,7 +240,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(env.version, ENVELOPE_VERSION);
     assert_eq!(env.account.username, "alice");
     assert_eq!(env.nodes[0].ip, "127.0.0.1");
-    assert_eq!(env.release.minimum_sbc_version, "2.0.0");
+    assert_eq!(env.release.minimum_sbc_version, "1.0.0");
 
     // Mutate traffic usage -> /usage reflects new bytes, while Envelope ETag STILL hits 304!
     {
