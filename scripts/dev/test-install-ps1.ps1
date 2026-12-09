@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 # Fixture-only bootstrapper tests: no real registry, tasks or client installation.
 $ErrorActionPreference = 'Stop'
-$installer = Join-Path $PSScriptRoot '..\..\sing_box_manager\web\client\install.ps1'
+$installer = Join-Path $PSScriptRoot '..\..\scripts\client\install.ps1'
 $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors)

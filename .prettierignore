@@ -8,6 +8,5 @@ pixi.lock
 # Rewritten by sops on every edit, with its own indentation.
 config/inventory/*.sops.yaml
 
-# Prettier's HTML parser cannot preserve Django or Askama template tags/attributes.
-sing_box_manager/control_plane/templates/
+# Prettier's HTML parser cannot preserve Askama template tags/attributes.
 crates/sbm-web/templates/

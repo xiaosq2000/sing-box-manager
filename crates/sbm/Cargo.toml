@@ -55,3 +55,6 @@ tokio = { workspace = true, features = [
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+toml.workspace = true

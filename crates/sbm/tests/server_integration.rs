@@ -105,7 +105,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
         server_config_path: dir.join("server-config.json"),
         sing_box_binary: PathBuf::from("/usr/local/bin/sing-box"),
         sing_box_service: "sing-box.service".to_string(),
-        install_script_dir: Some(workspace_root().join("sing_box_manager/web/client")),
+        install_script_dir: Some(workspace_root().join("scripts/client")),
         config_path: None,
     };
     s.validate().expect("valid test settings");
@@ -1174,4 +1174,178 @@ fn default_minimum_sbc_version_matches_workspace_package_version() {
         serde_yaml_ng::from_str("deployment:\n  host: vpn.example.com\n  ip: 203.0.113.10\n")
             .expect("parse minimal ServerSettings");
     assert_eq!(parsed.minimum_sbc_version, env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn snell_runtime_rejects_wrong_psk_wrong_userkey_and_disabled_user() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream as StdTcpStream;
+    use std::thread;
+
+    let sb_bin = workspace_root().join(".cache/sing-box-manager/bin/sing-box");
+    if !sb_bin.is_file() {
+        assert!(
+            env::var("SBM_REQUIRE_SING_BOX").as_deref() != Ok("1"),
+            "missing pinned sing-box binary at {}",
+            sb_bin.display()
+        );
+        return;
+    }
+
+    let dir = env::temp_dir().join(format!("sbm-snell-neg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Start a tiny local HTTP origin returning "snell-ok".
+    let origin = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in origin.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nsnell-ok",
+            );
+        }
+    });
+
+    // Build a real sing-box Snell v6 server with only `alice` enabled (`bob` disabled & omitted).
+    let snell_port = free_loopback_port();
+    let srv_cfg = serde_json::json!({
+        "log": { "level": "error" },
+        "inbounds": [{
+            "type": "snell",
+            "tag": "snell-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "version": 6,
+            "mode": "default",
+            "psk": "valid-snell-shared-psk",
+            "users": [{ "name": "snell:alice", "userkey": "alice-valid-userkey" }]
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "rules": [
+                {
+                    "action": "route-options",
+                    "override_address": "127.0.0.1",
+                    "override_port": origin_port
+                },
+                { "network": "tcp", "ip_cidr": ["127.0.0.1/32"], "port": [origin_port], "action": "route", "outbound": "direct" },
+                { "action": "reject" }
+            ]
+        }
+    });
+    let srv_path = dir.join("server.json");
+    fs::write(&srv_path, serde_json::to_vec(&srv_cfg).unwrap()).unwrap();
+    let mut srv_child = Command::new(&sb_bin)
+        .args(["run", "-c", srv_path.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn snell server");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if StdTcpStream::connect(("127.0.0.1", snell_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let probe_client = |label: &str, psk: &str, userkey: Option<&str>| -> bool {
+        let proxy_port = free_loopback_port();
+        let mut out_obj = serde_json::json!({
+            "type": "snell",
+            "tag": "proxy",
+            "server": "127.0.0.1",
+            "server_port": snell_port,
+            "version": 6,
+            "mode": "default",
+            "psk": psk
+        });
+        if let Some(uk) = userkey {
+            out_obj["userkey"] = serde_json::Value::String(uk.to_string());
+        }
+        let cli_cfg = serde_json::json!({
+            "log": { "level": "error" },
+            "inbounds": [{ "type": "http", "listen": "127.0.0.1", "listen_port": proxy_port }],
+            "outbounds": [out_obj],
+            "route": { "final": "proxy" }
+        });
+        let cli_path = dir.join(format!("client-{label}.json"));
+        fs::write(&cli_path, serde_json::to_vec(&cli_cfg).unwrap()).unwrap();
+        let mut child = Command::new(&sb_bin)
+            .args(["run", "-c", cli_path.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn snell client");
+
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < ready_deadline {
+            if StdTcpStream::connect(("127.0.0.1", proxy_port)).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut reached = false;
+        if let Ok(mut s) = StdTcpStream::connect(("127.0.0.1", proxy_port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(
+                b"GET http://snell.invalid/ HTTP/1.1\r\nHost: snell.invalid\r\nConnection: close\r\n\r\n",
+            );
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            reached = String::from_utf8_lossy(&resp).ends_with("snell-ok");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        reached
+    };
+
+    assert!(
+        probe_client(
+            "valid",
+            "valid-snell-shared-psk",
+            Some("alice-valid-userkey")
+        ),
+        "valid Snell v6 credentials must reach origin"
+    );
+    assert!(
+        !probe_client(
+            "wrong-psk",
+            "wrong-snell-shared-psk",
+            Some("alice-valid-userkey")
+        ),
+        "wrong Snell PSK must be rejected"
+    );
+    assert!(
+        !probe_client(
+            "wrong-uk",
+            "valid-snell-shared-psk",
+            Some("wrong-userkey-value")
+        ),
+        "wrong Snell userkey must be rejected"
+    );
+    assert!(
+        !probe_client("missing-uk", "valid-snell-shared-psk", None),
+        "missing Snell userkey must be rejected"
+    );
+    assert!(
+        !probe_client(
+            "disabled-user",
+            "valid-snell-shared-psk",
+            Some("bob-disabled-userkey")
+        ),
+        "disabled user key must be rejected"
+    );
+
+    let _ = srv_child.kill();
+    let _ = srv_child.wait();
+    let _ = fs::remove_dir_all(&dir);
 }
