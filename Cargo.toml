@@ -16,7 +16,7 @@ resolver = "2"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/xiaosq2000/sing-box-manager"
-version = "2.0.0-alpha.0"
+version = "1.0.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

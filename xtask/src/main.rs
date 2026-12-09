@@ -295,7 +295,14 @@ fn build_once(
             deterministic_encoded_rustflags(root, target),
         );
     if let Some(ver) = version_override {
-        cmd.env("SBC_VERSION", ver);
+        match package {
+            "sbm" => {
+                cmd.env("SBM_VERSION", ver);
+            }
+            _ => {
+                cmd.env("SBC_VERSION", ver);
+            }
+        }
     }
 
     if target.contains("linux-musl") {
@@ -342,7 +349,7 @@ fn build_target(
     repro_check: bool,
     out_dir: Option<&Path>,
     version_override: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(PathBuf, String, u64), String> {
     let target = resolve_target_triple(target_spec);
     let base_target_dir = root.join("target").join("xtask-build");
     let (bin_a, sha_a, size_a) =
@@ -380,6 +387,229 @@ fn build_target(
     println!(
         "OK package={package} target={target} size={size_a} sha256={sha_a} repro={repro_status}"
     );
+    Ok((bin_a, sha_a, size_a))
+}
+
+/// Validate strict SemVer `MAJOR.MINOR.PATCH[-PRERELEASE]` (no leading `v`, no `+build`).
+fn validate_semver(ver: &str) -> Result<(), String> {
+    if ver.is_empty() || ver.starts_with('v') || ver.contains('+') {
+        return Err(format!(
+            "invalid SemVer {ver:?}: expected MAJOR.MINOR.PATCH[-PRERELEASE] without leading 'v' or '+build'"
+        ));
+    }
+    let (core, pre) = match ver.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (ver, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid SemVer {ver:?}: expected three numeric core components"
+        ));
+    }
+    for part in parts {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.parse::<u64>().is_err()
+        {
+            return Err(format!(
+                "invalid SemVer {ver:?}: invalid numeric component {part:?}"
+            ));
+        }
+    }
+    if let Some(pre) = pre {
+        if pre.is_empty() {
+            return Err(format!("invalid SemVer {ver:?}: empty prerelease"));
+        }
+        for ident in pre.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(format!(
+                    "invalid SemVer {ver:?}: invalid prerelease identifier {ident:?}"
+                ));
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit())
+                && ident.len() > 1
+                && ident.starts_with('0')
+            {
+                return Err(format!(
+                    "invalid SemVer {ver:?}: numeric prerelease identifier has leading zero: {ident:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_toml_section_version(path: &Path, section_header: &str) -> Result<String, String> {
+    let raw = fs::read_to_string(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let mut in_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == section_header;
+            continue;
+        }
+        if in_section && let Some(rest) = trimmed.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return Ok(val.to_string());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "could not find `version = \"...\"` under {section_header} in {}",
+        path.display()
+    ))
+}
+
+fn replace_toml_section_version(
+    path: &Path,
+    section_header: &str,
+    new_version: &str,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let mut in_section = false;
+    let mut replaced = false;
+    let mut out = String::with_capacity(raw.len() + 16);
+    for segment in raw.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix("\r\n") {
+            Some(l) => (l, "\r\n"),
+            None => match segment.strip_suffix('\n') {
+                Some(l) => (l, "\n"),
+                None => (segment, ""),
+            },
+        };
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == section_header;
+            out.push_str(line);
+            out.push_str(nl);
+            continue;
+        }
+        if in_section
+            && !replaced
+            && let Some(rest) = trimmed.strip_prefix("version")
+            && rest.trim_start().starts_with('=')
+        {
+            out.push_str(&format!("version = \"{new_version}\"{nl}"));
+            replaced = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push_str(nl);
+    }
+    if !replaced {
+        return Err(format!(
+            "could not replace `version` under {section_header} in {}",
+            path.display()
+        ));
+    }
+    fs::write(path, out).map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+fn check_version(root: &Path, expected_tag: Option<&str>) -> Result<String, String> {
+    let cargo_ver = read_toml_section_version(&root.join("Cargo.toml"), "[workspace.package]")?;
+    let pixi_ver = read_toml_section_version(&root.join("pixi.toml"), "[workspace]")?;
+    validate_semver(&cargo_ver)?;
+    validate_semver(&pixi_ver)?;
+    if cargo_ver != pixi_ver {
+        return Err(format!(
+            "version mismatch: Cargo.toml has {cargo_ver:?} while pixi.toml has {pixi_ver:?}"
+        ));
+    }
+    if let Some(tag) = expected_tag {
+        let expected = format!("v{cargo_ver}");
+        if tag != expected {
+            return Err(format!(
+                "tag mismatch: git tag {tag:?} does not match workspace version {expected:?}"
+            ));
+        }
+    }
+    Ok(cargo_ver)
+}
+
+fn bump_version(root: &Path, new_version: &str, update_lock: bool) -> Result<(), String> {
+    validate_semver(new_version)?;
+    replace_toml_section_version(&root.join("Cargo.toml"), "[workspace.package]", new_version)?;
+    replace_toml_section_version(&root.join("pixi.toml"), "[workspace]", new_version)?;
+    if update_lock {
+        let status = Command::new("cargo")
+            .current_dir(root)
+            .args(["update", "--workspace", "--offline"])
+            .status()
+            .map_err(|err| format!("run cargo update --workspace --offline: {err}"))?;
+        if !status.success() {
+            return Err(format!(
+                "cargo update --workspace --offline failed with status {status}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn release_asset_filename(package: &str, platform: &str) -> String {
+    if platform.starts_with("windows-") {
+        format!("{package}-{platform}.exe")
+    } else {
+        format!("{package}-{platform}")
+    }
+}
+
+fn format_sha256sums(entries: &[(String, String)]) -> String {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (name, sha256) in sorted {
+        out.push_str(&format!("{sha256}  {name}\n"));
+    }
+    out
+}
+
+fn build_release_assets(root: &Path, out_dir: &Path, repro_check: bool) -> Result<(), String> {
+    let version = check_version(root, None)?;
+    fs::create_dir_all(out_dir).map_err(|err| format!("create {}: {err}", out_dir.display()))?;
+
+    let mut sums: Vec<(String, String)> = Vec::new();
+    for (platform, triple) in CLIENT_TARGETS {
+        let (bin_path, sha, _size) =
+            build_target(root, "sbc", triple, repro_check, None, Some(&version))?;
+        let asset_name = release_asset_filename("sbc", platform);
+        let dest = out_dir.join(&asset_name);
+        fs::copy(&bin_path, &dest).map_err(|err| format!("copy to {}: {err}", dest.display()))?;
+        sums.push((asset_name, sha));
+    }
+
+    let (sbm_path, sbm_sha, _size) = build_target(
+        root,
+        "sbm",
+        SERVER_DEFAULT_TARGET,
+        repro_check,
+        None,
+        Some(&version),
+    )?;
+    let sbm_asset = release_asset_filename("sbm", "linux-amd64");
+    let sbm_dest = out_dir.join(&sbm_asset);
+    fs::copy(&sbm_path, &sbm_dest)
+        .map_err(|err| format!("copy to {}: {err}", sbm_dest.display()))?;
+    sums.push((sbm_asset, sbm_sha));
+
+    let sums_text = format_sha256sums(&sums);
+    let sums_path = out_dir.join("SHA256SUMS");
+    fs::write(&sums_path, sums_text)
+        .map_err(|err| format!("write {}: {err}", sums_path.display()))?;
+    println!(
+        "OK release-assets version={version} dir={} assets={}",
+        out_dir.display(),
+        sums.len()
+    );
     Ok(())
 }
 
@@ -387,8 +617,11 @@ fn print_usage() {
     eprintln!(
         "Usage:\n\
          \x20 cargo xtask build-sbc [--target <triple|platform> | --all] [--version <ver>] [--repro-check] [--out-dir <dir>]\n\
-         \x20 cargo xtask build-sbm [--target <triple>] [--repro-check] [--out-dir <dir>]\n\
-         \x20 cargo xtask check-cross [--repro-check] [--targets <csv>]"
+         \x20 cargo xtask build-sbm [--target <triple>] [--version <ver>] [--repro-check] [--out-dir <dir>]\n\
+         \x20 cargo xtask check-cross [--repro-check] [--targets <csv>] [--out-dir <dir>]\n\
+         \x20 cargo xtask release-assets --out-dir <dir> [--repro-check]\n\
+         \x20 cargo xtask bump-version <X.Y.Z[-prerelease]>\n\
+         \x20 cargo xtask check-version [--tag vX.Y.Z]"
     );
 }
 
@@ -399,6 +632,42 @@ fn run() -> Result<(), String> {
         print_usage();
         return Err("missing subcommand".to_string());
     };
+
+    if subcommand == "bump-version" {
+        let Some(new_version) = args.next() else {
+            return Err("bump-version requires <X.Y.Z[-prerelease]>".to_string());
+        };
+        if let Some(extra) = args.next() {
+            return Err(format!("unexpected argument to bump-version: {extra}"));
+        }
+        bump_version(&root, &new_version, true)?;
+        println!(
+            "OK bumped workspace version (Cargo.toml, pixi.toml, Cargo.lock) to {new_version}"
+        );
+        return Ok(());
+    }
+
+    if subcommand == "check-version" {
+        let mut expected_tag: Option<String> = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--tag" => {
+                    expected_tag = Some(
+                        args.next()
+                            .ok_or_else(|| "--tag requires a value (e.g. v1.0.0)".to_string())?,
+                    );
+                }
+                "-h" | "--help" => {
+                    print_usage();
+                    return Ok(());
+                }
+                other => return Err(format!("unknown argument to check-version: {other}")),
+            }
+        }
+        let ver = check_version(&root, expected_tag.as_deref())?;
+        println!("OK version={ver}");
+        return Ok(());
+    }
 
     let mut targets: Vec<String> = Vec::new();
     let mut build_all = false;
@@ -507,6 +776,11 @@ fn run() -> Result<(), String> {
             )?;
             Ok(())
         }
+        "release-assets" => {
+            let dest =
+                out_dir.ok_or_else(|| "release-assets requires --out-dir <dir>".to_string())?;
+            build_release_assets(&root, &dest, repro_check)
+        }
         other => {
             print_usage();
             Err(format!("unknown subcommand: {other}"))
@@ -592,5 +866,55 @@ mod tests {
         normalize_macho_determinism(&mut a).expect("normalize a");
         normalize_macho_determinism(&mut b).expect("normalize b");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn validates_bumps_and_checks_workspace_versions() {
+        assert!(validate_semver("1.0.0").is_ok());
+        assert!(validate_semver("1.2.3-rc.1").is_ok());
+        assert!(validate_semver("v1.0.0").is_err());
+        assert!(validate_semver("1.0.0+deadbeef").is_err());
+        assert!(validate_semver("01.0.0").is_err());
+        assert!(validate_semver("1.0").is_err());
+
+        let dir = env::temp_dir().join(format!("xtask-ver-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nedition = \"2024\"\nversion = \"0.1.0\"\n\n[workspace.dependencies]\nserde = \"1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("pixi.toml"),
+            "[workspace]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nage = \">=1\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(check_version(&dir, Some("v0.1.0")).unwrap(), "0.1.0");
+        assert!(check_version(&dir, Some("v0.2.0")).is_err());
+
+        bump_version(&dir, "1.0.0", false).unwrap();
+        assert_eq!(check_version(&dir, Some("v1.0.0")).unwrap(), "1.0.0");
+        assert!(
+            fs::read_to_string(dir.join("Cargo.toml"))
+                .unwrap()
+                .contains("serde = \"1.0\"")
+        );
+
+        let sums = format_sha256sums(&[
+            ("sbm-linux-amd64".to_string(), "b".repeat(64)),
+            ("sbc-darwin-arm64".to_string(), "a".repeat(64)),
+        ]);
+        assert_eq!(
+            sums,
+            format!(
+                "{}  sbc-darwin-arm64\n{}  sbm-linux-amd64\n",
+                "a".repeat(64),
+                "b".repeat(64)
+            )
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

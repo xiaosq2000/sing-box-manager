@@ -97,8 +97,8 @@ impl IsolatedEnv {
                     release: ReleasePointer {
                         build_id: "b1".to_string(),
                         manifest_sha256: "a".repeat(64),
-                        sbc_version: "2.0.0".to_string(),
-                        minimum_sbc_version: "2.0.0-alpha.0".to_string(),
+                        sbc_version: "1.0.0".to_string(),
+                        minimum_sbc_version: "1.0.0".to_string(),
                         sing_box_version: "1.14.3".to_string(),
                         minimum_sing_box_version: "1.14.0".to_string(),
                     },
@@ -135,7 +135,7 @@ impl IsolatedEnv {
                         },
                     }],
                 }),
-                installed_sbc_version: Some("2.0.0-alpha.0".to_string()),
+                installed_sbc_version: Some("1.0.0".to_string()),
                 installed_sing_box_version: Some("1.14.3".to_string()),
                 ..ClientState::default()
             })

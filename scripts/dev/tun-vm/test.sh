@@ -290,8 +290,8 @@ absent sbc upgrade --json
 [ "$(/usr/bin/systemctl show -p MainPID --value sbc-tun.service)" = "$switch_pid" ]
 
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/valid"
-sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sbc_version"]=="2.0.0-tun.2" and d["tun_reapply_needed"], d'
-[ "$(sbc version)" = 'sbc 2.0.0-tun.2' ]
+sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sbc_version"]=="1.0.0-tun.2" and d["tun_reapply_needed"], d'
+[ "$(sbc version)" = 'sbc 1.0.0-tun.2' ]
 sbc mode tun --json >/dev/null
 assert_modes
 assert_path gfw.fixture.test proxy-alt

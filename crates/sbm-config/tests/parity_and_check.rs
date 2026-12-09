@@ -73,8 +73,8 @@ fn sample_envelope(include_snell: bool) -> Envelope {
         release: ReleasePointer {
             build_id: "0000000000000000".to_string(),
             manifest_sha256: "1111111111111111".to_string(),
-            sbc_version: "2.0.0-alpha.0".to_string(),
-            minimum_sbc_version: "2.0.0".to_string(),
+            sbc_version: "1.0.0".to_string(),
+            minimum_sbc_version: "1.0.0".to_string(),
             sing_box_version: "1.14.3".to_string(),
             minimum_sing_box_version: "1.14.0".to_string(),
         },

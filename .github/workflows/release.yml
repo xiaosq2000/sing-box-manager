@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
+        with:
+          locked: true
+          environments: default rust-cross
+          cache: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, x86_64-apple-darwin, aarch64-apple-darwin, x86_64-pc-windows-gnu
+      - name: Restore Rust cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-rust-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-v1-
+      - name: Verify tag matches Cargo.toml and pixi.toml versions
+        run: cargo run --locked --package xtask -- check-version --tag "${GITHUB_REF_NAME}"
+      - name: Fetch pinned sing-box binary for sbm-config validation
+        run: pixi run fetch-sing-box
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Run Rust formatting, Clippy, and workspace tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+        env:
+          SBM_REQUIRE_SING_BOX: "1"
+      - name: Build deterministic release binaries and SHA256SUMS
+        run: pixi run -e rust-cross cargo xtask release-assets --repro-check --out-dir "$RUNNER_TEMP/release-assets"
+      - name: Verify SHA256SUMS and Linux musl binaries
+        run: |
+          cd "$RUNNER_TEMP/release-assets"
+          sha256sum -c SHA256SUMS
+          ver="${GITHUB_REF_NAME#v}"
+          chmod +x sbm-linux-amd64 sbc-linux-amd64
+          test "$(./sbm-linux-amd64 version)" = "sbm $ver"
+          ./sbm-linux-amd64 --help >/dev/null
+          test "$(./sbc-linux-amd64 version)" = "sbc $ver"
+          ./sbc-linux-amd64 --help >/dev/null
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets/*
+          retention-days: 1
+
+  verify-native:
+    needs: verify-and-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+          path: release-assets
+      - name: Verify macOS arm64 binary, SHA256SUMS, and ad-hoc code signature
+        if: runner.os == 'macOS'
+        run: |
+          cd release-assets
+          shasum -a 256 -c SHA256SUMS
+          ver="${GITHUB_REF_NAME#v}"
+          chmod +x sbc-darwin-arm64
+          codesign --verify --deep --strict sbc-darwin-arm64
+          test "$(./sbc-darwin-arm64 version)" = "sbc $ver"
+          ./sbc-darwin-arm64 --help >/dev/null
+      - name: Verify Windows amd64 binary and SHA256SUMS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Location release-assets
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          $expected = (Select-String -Path SHA256SUMS -Pattern '  sbc-windows-amd64\.exe$').Line.Split(' ')[0]
+          $actual = (Get-FileHash -Algorithm SHA256 sbc-windows-amd64.exe).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+          $out = & .\sbc-windows-amd64.exe version
+          if ($LASTEXITCODE -ne 0 -or $out -ne "sbc $ver") { throw "unexpected version: $out (expected sbc $ver, exit $LASTEXITCODE)" }
+          & .\sbc-windows-amd64.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    needs: [verify-and-build, verify-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+          path: release-assets
+      - name: Verify SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release-assets
+          sha256sum -c SHA256SUMS
+          extra_flags=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            extra_flags+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            sbm-linux-amd64 \
+            sbc-linux-amd64 \
+            sbc-linux-arm64 \
+            sbc-darwin-amd64 \
+            sbc-darwin-arm64 \
+            sbc-windows-amd64.exe \
+            SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            "${extra_flags[@]}"

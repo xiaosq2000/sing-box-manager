@@ -706,16 +706,32 @@ fn public_repository_and_clean_slate_invariants_hold() {
             .or_else(|| doc.get(YamlValue::Bool(true)))
             .and_then(YamlValue::as_mapping)
             .expect("workflow on mapping");
-        for trigger in ["push", "pull_request"] {
-            let branches: Vec<&str> = on_map
-                .get(YamlValue::String(trigger.into()))
-                .and_then(|t| t.get("branches"))
+        if name == "release.yml" {
+            let tags: Vec<&str> = on_map
+                .get(YamlValue::String("push".into()))
+                .and_then(|t| t.get("tags"))
                 .and_then(YamlValue::as_sequence)
-                .expect("branches")
+                .expect("release.yml push.tags")
                 .iter()
                 .filter_map(YamlValue::as_str)
                 .collect();
-            assert_eq!(branches, vec!["main"], "{name}:{trigger} branches");
+            assert_eq!(tags, vec!["v*"], "{name}:push tags");
+            assert!(
+                !on_map.contains_key(YamlValue::String("pull_request".into())),
+                "{name} must not trigger on pull_request"
+            );
+        } else {
+            for trigger in ["push", "pull_request"] {
+                let branches: Vec<&str> = on_map
+                    .get(YamlValue::String(trigger.into()))
+                    .and_then(|t| t.get("branches"))
+                    .and_then(YamlValue::as_sequence)
+                    .expect("branches")
+                    .iter()
+                    .filter_map(YamlValue::as_str)
+                    .collect();
+                assert_eq!(branches, vec!["main"], "{name}:{trigger} branches");
+            }
         }
 
         let jobs = doc["jobs"].as_mapping().expect("jobs mapping");

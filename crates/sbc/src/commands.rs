@@ -11,8 +11,10 @@ use sbc_core::diagnostic::{
     CheckPreset, CheckTarget, DiagnosticSample, DiagnosticSites, MAX_CHECK_TARGETS,
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
-use sbc_core::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
-use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient};
+use sbc_core::paths::{
+    FileLock, Layout, current_platform_tag, ensure_private_dir, now_utc_rfc3339, write_file_atomic,
+};
+use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient, extract_sing_box_archive};
 use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
@@ -1536,6 +1538,16 @@ async fn perform_upgrade_locked(
         None
     };
 
+    // 2b. Validate candidate `sing-box` binary + staged rule-sets + config via `sing-box check`
+    //     BEFORE committing ANY live file to disk.
+    let has_rule_updates = staged_rules.iter().any(|r| r.bytes.is_some());
+    if let Some(ref cfg_out) = rendered
+        && (staged_sb.is_some() || has_rule_updates)
+    {
+        let cfg_json = cfg_out.to_json_pretty().map_err(|e| e.to_string())?;
+        validate_staged_upgrade(layout, staged_sb.as_ref(), &staged_rules, &cfg_json)?;
+    }
+
     // 3. Commit verified files atomically.
     if let Some((sb_bytes, is_zip)) = staged_sb {
         commit_sing_box_archive(&sb_bytes, is_zip, &layout.bin_dir())?;
@@ -1575,6 +1587,82 @@ async fn perform_upgrade_locked(
         sing_box_version: manifest.sing_box_version,
         tun_reapply_needed: cfg.capture_mode == CaptureMode::Tun && any_changed,
     })
+}
+
+/// Validate a staged `sing-box` binary + staged rule-sets + synthesized config inside an
+/// isolated temporary directory via `sing-box check -D <tmp> -c <tmp/config.json>` BEFORE
+/// committing any file to the live installation.
+fn validate_staged_upgrade(
+    layout: &Layout,
+    staged_sb: Option<&(Vec<u8>, bool)>,
+    staged_rules: &[crate::install_ops::StagedRuleSet],
+    cfg_json: &str,
+) -> Result<(), String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // Stage inside `layout.data` (same executable filesystem as `bin/sing-box`) so hardened
+    // hosts mounting `/tmp` with `noexec` can still execute the candidate binary.
+    let tmp_root = layout
+        .data
+        .join(format!(".upgrade-check-{}-{nonce}", std::process::id()));
+    ensure_private_dir(&tmp_root)?;
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_root.clone());
+
+    let tmp_rules = tmp_root.join("rules");
+    ensure_private_dir(&tmp_rules)?;
+    if let Ok(entries) = std::fs::read_dir(layout.rules_dir()) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if src.is_file()
+                && src.extension().and_then(|e| e.to_str()) == Some("srs")
+                && let Some(name) = src.file_name()
+            {
+                std::fs::copy(&src, tmp_rules.join(name))
+                    .map_err(|err| format!("stage existing rule {}: {err}", src.display()))?;
+            }
+        }
+    }
+    for rule in staged_rules {
+        if let Some(ref bytes) = rule.bytes {
+            write_file_atomic(&tmp_rules.join(&rule.leaf), bytes, 0o600)?;
+        }
+    }
+
+    let tmp_cfg = tmp_root.join("config.json");
+    write_file_atomic(&tmp_cfg, cfg_json.as_bytes(), 0o600)?;
+
+    let check_bin = if let Some((sb_bytes, is_zip)) = staged_sb {
+        let tmp_bin_dir = tmp_root.join("bin");
+        ensure_private_dir(&tmp_bin_dir)?;
+        extract_sing_box_archive(sb_bytes, *is_zip, &tmp_bin_dir)?
+    } else {
+        layout.sing_box_binary()
+    };
+
+    let status = std::process::Command::new(&check_bin)
+        .args(["check", "-D"])
+        .arg(&tmp_root)
+        .arg("-c")
+        .arg(&tmp_cfg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|err| format!("run candidate sing-box check: {err}"))?;
+    if !status.success() {
+        return Err(
+            "candidate sing-box check failed; keeping current installation unchanged".to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Execute `sbc upgrade [--json]`.
@@ -2630,5 +2718,48 @@ mod tests {
         assert_eq!(summary.median_ttfb_ms, Some(180.0));
         assert_eq!(summary.issue, "timeout");
         assert!(!summary.url.contains("Gs7Ne0JyRFlItsrdAAky8w"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn validate_staged_upgrade_aborts_on_failing_check_without_touching_live_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("sbc-upg-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layout = Layout {
+            config: dir.join("config"),
+            data: dir.join("data"),
+            exe_suffix: String::new(),
+        };
+        std::fs::create_dir_all(layout.bin_dir()).unwrap();
+        std::fs::create_dir_all(layout.rules_dir()).unwrap();
+
+        let fake_sb = layout.sing_box_binary();
+        std::fs::write(&fake_sb, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_sb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(layout.rules_dir().join("existing.srs"), b"live-rule").unwrap();
+
+        let cfg_json = r#"{"inbounds":[]}"#;
+        let staged = vec![crate::install_ops::StagedRuleSet {
+            leaf: "existing.srs".to_string(),
+            bytes: Some(b"new-bad-rule".to_vec()),
+        }];
+        let err = validate_staged_upgrade(&layout, None, &staged, cfg_json).unwrap_err();
+        assert!(err.contains("keeping current installation unchanged"));
+        assert_eq!(
+            std::fs::read(layout.rules_dir().join("existing.srs")).unwrap(),
+            b"live-rule"
+        );
+
+        // Passing check succeeds and still never touches live files.
+        std::fs::write(&fake_sb, "#!/bin/sh\nexit 0\n").unwrap();
+        validate_staged_upgrade(&layout, None, &staged, cfg_json).unwrap();
+        assert_eq!(
+            std::fs::read(layout.rules_dir().join("existing.srs")).unwrap(),
+            b"live-rule"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

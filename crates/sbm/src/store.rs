@@ -1170,4 +1170,151 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("read global domain row: {err}"))
     }
+
+    /// Open an existing `sbm.db` (refusing to create missing files) and write a transactional
+    /// WAL-safe hot backup at `dest_path` (`0600`) via `VACUUM INTO`, optionally pruning older
+    /// `sbm-pre-*.db` backups in the same directory to `keep_latest`.
+    pub fn backup_database_file(
+        db_path: &Path,
+        dest_path: &Path,
+        keep_latest: Option<usize>,
+    ) -> Result<(), String> {
+        if !db_path.is_file() {
+            return Err(format!(
+                "refusing to back up missing database {}",
+                db_path.display()
+            ));
+        }
+        let store = Self::open(db_path)?;
+        store.hot_backup_to(dest_path, keep_latest)
+    }
+
+    /// Create a transactional WAL-safe hot backup at `dest_path` (`0600`) via `VACUUM INTO`,
+    /// optionally pruning older `sbm-pre-*.db` backups in the same directory to `keep_latest`.
+    pub fn hot_backup_to(
+        &self,
+        dest_path: &Path,
+        keep_latest: Option<usize>,
+    ) -> Result<(), String> {
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create backup dir {}: {err}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o750));
+        }
+
+        let leaf = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid backup destination path: {}", dest_path.display()))?;
+        let tmp_path = parent.join(format!(
+            ".{leaf}.{}.{}.tmp",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        if tmp_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 backup path: {}", tmp_path.display()))?;
+
+        if let Err(err) = self.conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("VACUUM INTO backup {}: {err}", dest_path.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("chmod 0600 {}: {err}", tmp_path.display()));
+            }
+        }
+        fs::rename(&tmp_path, dest_path).map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "commit backup {} -> {}: {err}",
+                tmp_path.display(),
+                dest_path.display()
+            )
+        })?;
+
+        if let Some(keep) = keep_latest.filter(|&k| k > 0) {
+            prune_old_db_backups(parent, keep);
+        }
+        Ok(())
+    }
+}
+
+fn prune_old_db_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("sbm-pre-") && name.ends_with(".db")) {
+                return None;
+            }
+            let path = e.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((mtime, name, path))
+        })
+        .collect();
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_backup_works_on_live_wal_db_and_prunes_old_backups() {
+        let dir = std::env::temp_dir().join(format!("sbm-backup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sbm.db");
+        let mut store = Store::open(&db_path).unwrap();
+        store.create_account("alice", &[Protocol::Trojan]).unwrap();
+
+        let backups = dir.join("backups");
+        for i in 1..=4 {
+            let dst = backups.join(format!("sbm-pre-rel-000{i}-20261209T00000{i}Z.db"));
+            Store::backup_database_file(&db_path, &dst, Some(2)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        // Missing source DB fails closed without creating a file.
+        let missing = dir.join("does-not-exist.db");
+        assert!(Store::backup_database_file(&missing, &backups.join("x.db"), Some(2)).is_err());
+        assert!(!missing.exists());
+
+        let remaining: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining.len(), 2);
+
+        // Verify the retained backup opens cleanly and holds alice.
+        let restored = Store::open_read_only(&backups.join(&remaining[0])).unwrap();
+        assert_eq!(restored.list_accounts().unwrap().len(), 1);
+        assert_eq!(restored.list_accounts().unwrap()[0].username, "alice");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
