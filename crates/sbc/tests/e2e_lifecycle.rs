@@ -568,13 +568,14 @@ fn run_installer_unix(root: &Path, work_dir: &Path, link: &str) {
 
 #[cfg(windows)]
 fn run_installer_windows(engine: &str, portal_port: u16, link: &str) {
-    // Override Read-SbcLink in-memory before invoking Install-Sbc so we test the real
-    // hosted install.ps1 flow without an interactive console prompt.
+    // Substitute the interactive Read-SbcLink call in-memory before invoking Install-Sbc so we
+    // test the real hosted install.ps1 under -ExecutionPolicy Restricted without triggering
+    // ConvertTo-SecureString module autoloading.
     let ps = format!(
         "$ErrorActionPreference='Stop'; \
          $src = Invoke-RestMethod 'http://127.0.0.1:{portal_port}/install.ps1'; \
-         $patched = $src.Replace('Read-Host ''Subscription link'' -AsSecureString', \
-             'ConvertTo-SecureString ''{link}'' -AsPlainText -Force'); \
+         $patched = $src.Replace('$link = Read-SbcLink', '$link = ''{link}'''); \
+         if ($patched -eq $src) {{ throw 'install.ps1 prompt hook not found' }}; \
          & ([scriptblock]::Create($patched)) -Auth off"
     );
     let out = Command::new(engine)
@@ -771,6 +772,18 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             if !self.armed {
                 return;
             }
+            if thread::panicking()
+                && let Ok(log_text) = fs::read_to_string(self.layout.log_file())
+            {
+                let tail: Vec<&str> = log_text.lines().rev().take(40).collect();
+                eprintln!(
+                    "--- sing-box.log tail ({}) ---",
+                    self.layout.log_file().display()
+                );
+                for line in tail.into_iter().rev() {
+                    eprintln!("{line}");
+                }
+            }
             let sbc = self.layout.sbc_binary();
             if sbc.is_file() {
                 let _ = Command::new(&sbc).args(["uninstall", "--yes"]).status();
@@ -913,7 +926,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     // 8. On Windows, also verify real install.ps1 bootstrap + status + uninstall under PowerShell 7 (`pwsh`).
     #[cfg(windows)]
     if Command::new("pwsh")
-        .arg("-Version")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

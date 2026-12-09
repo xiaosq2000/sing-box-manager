@@ -346,7 +346,7 @@ pub fn build_controller(storage: &ClientStorage) -> Result<HostCaptureController
             rt.block_on(async move {
                 let client = ClashClient::new(port, Secret::new(secret_owned));
                 client
-                    .wait_ready(Duration::from_secs(12))
+                    .wait_ready(Duration::from_secs(20))
                     .await
                     .map_err(|err| format!("sing-box did not become ready: {err}"))
             })

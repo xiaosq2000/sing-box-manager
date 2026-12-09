@@ -454,6 +454,10 @@ pub async fn run_supervisor(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        cmd.env("LD_LIBRARY_PATH", storage.layout().bin_dir());
+        #[cfg(target_os = "macos")]
+        cmd.env("DYLD_LIBRARY_PATH", storage.layout().bin_dir());
 
         #[cfg(target_os = "linux")]
         #[allow(unsafe_code)]

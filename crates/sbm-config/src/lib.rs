@@ -473,7 +473,8 @@ pub enum Outbound {
         server_port: u16,
         #[serde(serialize_with = "serialize_wire_secret")]
         password: Secret<String>,
-        tls: TlsConfig,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
         domain_resolver: DomainResolver,
     },
     #[serde(rename = "hysteria2")]
@@ -786,7 +787,8 @@ fn synthesize_client(
             server: node.ip.clone(),
             server_port: ep.port,
             password: ep.password.clone(),
-            tls: client_tls(node),
+            // Omit `tls` when disabled to avoid an upstream sing-box 1.14 nil-pointer panic in Trojan dialer.
+            tls: node.tls.enabled.then(|| client_tls(node)),
             domain_resolver: DomainResolver { server: "google" },
         });
     }
