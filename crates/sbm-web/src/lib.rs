@@ -83,10 +83,9 @@ struct PortalTemplate<'a> {
     daily_chart_svg: String,
     show_domains_table: bool,
     domain_rows: Vec<DomainRowView>,
-    is_legacy_sbc_v1: bool,
 }
 
-fn protocol_card(proto: Protocol, is_default: bool, is_legacy_v1: bool) -> ProtocolCardView {
+fn protocol_card(proto: Protocol, is_default: bool) -> ProtocolCardView {
     let (title, guidance) = match proto {
         Protocol::Snell => (
             "Snell v6",
@@ -98,11 +97,7 @@ fn protocol_card(proto: Protocol, is_default: bool, is_legacy_v1: bool) -> Proto
         ),
         Protocol::Hysteria2 => (
             "Hysteria2 + Brutal",
-            if is_legacy_v1 {
-                "基于 QUIC / UDP，高丢包 Wi-Fi 或蜂窝网络下吞吐表现最佳；桌面端可用 sbc brutal 微调带宽。"
-            } else {
-                "基于 QUIC / UDP，高丢包 Wi-Fi 或蜂窝网络下吞吐表现最佳；桌面端可用 sbc config brutal 微调带宽。"
-            },
+            "基于 QUIC / UDP，高丢包 Wi-Fi 或蜂窝网络下吞吐表现最佳；桌面端可用 sbc config brutal 微调带宽。",
         ),
         Protocol::Naive => (
             "Naive",
@@ -130,7 +125,7 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
     let protocol_cards: Vec<ProtocolCardView> = model
         .enabled_protocols
         .iter()
-        .map(|&p| protocol_card(p, p == model.default_protocol, model.is_legacy_sbc_v1))
+        .map(|&p| protocol_card(p, p == model.default_protocol))
         .collect();
 
     let (
@@ -284,7 +279,6 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
         daily_chart_svg,
         show_domains_table,
         domain_rows,
-        is_legacy_sbc_v1: model.is_legacy_sbc_v1,
     };
 
     template

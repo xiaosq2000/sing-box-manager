@@ -14,6 +14,39 @@ import httpx
 
 RULE_FILES_MANIFEST = "files.txt"
 
+AI_ANTHROPIC_RULE_SET_TAG = "AI-Anthropic"
+AI_GEOSITE_RULE_SET_TAG = "AI-Geosite"
+ADGUARD_RULE_SET_TAG = "AdGuard-DNS-Filter"
+ADGUARD_RULE_SET_URL = (
+    "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/"
+    "rule-set/filter.txt.srs"
+)
+AI_GEOSITE_RULE_SET_URL = (
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/"
+    "rule-set/geosite-category-ai-!cn.srs"
+)
+AI_ANTHROPIC_RULE_SET_URL = (
+    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
+    "sing/geo/geosite/anthropic.srs"
+)
+AI_RULE_SET_URLS = {
+    AI_ANTHROPIC_RULE_SET_TAG: AI_ANTHROPIC_RULE_SET_URL,
+    AI_GEOSITE_RULE_SET_TAG: AI_GEOSITE_RULE_SET_URL,
+}
+
+RULE_SET_URLS: dict[str, str] = {
+    ADGUARD_RULE_SET_TAG: ADGUARD_RULE_SET_URL,
+    **AI_RULE_SET_URLS,
+    "GFWList": "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/"
+    "rule-set/gfwlist.txt.srs",
+    "GeoSite-CN": "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/"
+    "rule-set/accelerated-domains.china.conf.srs",
+    "GeoSite-Apple-CN": "https://raw.githubusercontent.com/Dreista/"
+    "sing-box-rule-set-cn/rule-set/apple.china.conf.srs",
+    "GeoIP-CN": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
+    "sing/geo/geoip/cn.srs",
+}
+
 
 def snapshot_filename(rule_set: dict) -> str:
     """Use the URL as the identity, independently of a rule's display tag."""

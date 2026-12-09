@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use crate::paths::{FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present};
 use crate::portal::{EnvelopeFetch, PortalClient};
 use crate::storage::{CaptureMode, ClientStorage, PendingUpgrade, UpgradeMode};
-use crate::trust::{SubscriptionLink, TRUSTED_PUBLIC_KEYS};
+use crate::trust::{SubscriptionLink, trusted_public_keys};
 
 /// Default per-file log size cap (2 MiB × 2 files = 4 MiB total).
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -184,9 +184,9 @@ impl PortalMaintenanceRunner {
             storage,
             portal: PortalClient::default(),
             local_sbc_version: local_sbc_version.into(),
-            trusted_keys: TRUSTED_PUBLIC_KEYS
-                .iter()
-                .map(|s| (*s).to_string())
+            trusted_keys: trusted_public_keys()
+                .into_iter()
+                .map(str::to_string)
                 .collect(),
         }
     }

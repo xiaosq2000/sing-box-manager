@@ -64,7 +64,7 @@ fn default_sing_box_version() -> String {
 }
 
 fn default_minimum_sbc_version() -> String {
-    "2.0.0".to_string()
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 const fn default_protocol() -> Protocol {

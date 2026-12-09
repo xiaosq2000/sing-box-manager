@@ -1328,6 +1328,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
+ "flate2",
  "ratatui",
  "sbc-core",
  "sbm-config",
@@ -1336,7 +1337,9 @@ dependencies = [
  "sbm-ui",
  "serde",
  "serde_json",
+ "tar",
  "tokio",
+ "zip",
 ]
 
 [[package]]

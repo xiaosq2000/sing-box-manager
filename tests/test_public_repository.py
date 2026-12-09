@@ -56,13 +56,13 @@ def test_policy_rejects_operational_files(path: str) -> None:
     "path",
     [
         "config/inventory/example.yaml",
-        "sing_box_manager/desktop_config.py",
+        "crates/sbm-config/src/lib.rs",
         ".sops.example.yaml",
         ".env.example",
         "nested/.env.example",
         "tests/fixtures/profiles/server-stats-true.json",
         "tests/fixtures/traffic-v2.sql",
-        "internal/trust/trust.go",
+        "crates/sbc-core/src/trust.rs",
         "sing_box_manager/web/static/fonts/OFL.txt",
     ],
 )
@@ -264,21 +264,13 @@ def test_workflow_actions_are_pinned_to_commit_hashes() -> None:
                     )
 
 
-def test_go_build_enforces_cgo_disabled() -> None:
+def test_phase2_contains_zero_go_sources() -> None:
     pixi = tomllib.loads((ROOT / "pixi.toml").read_text())
-    go_env = pixi["feature"]["go"]["activation"]["env"]
-    assert go_env["CGO_ENABLED"] == "0"
-    assert go_env["GOTOOLCHAIN"] == "local"
-
-    sbc_workflow = yaml.load(
-        (ROOT / ".github/workflows/sbc.yml").read_text(), Loader=yaml.BaseLoader
-    )
-    for job_name in ("macos", "e2e"):
-        assert sbc_workflow["jobs"][job_name]["env"]["CGO_ENABLED"] == "0"
-        assert sbc_workflow["jobs"][job_name]["env"]["GOTOOLCHAIN"] == "local"
-
-    client_downloads = (ROOT / "sing_box_manager/release/client_downloads.py").read_text()
-    assert '"CGO_ENABLED": "0"' in client_downloads
+    assert "go" not in pixi.get("feature", {})
+    assert not (ROOT / "go.mod").exists()
+    assert not (ROOT / "go.sum").exists()
+    go_files = [p for p in policy.tracked_paths() if p.endswith(".go")]
+    assert not go_files, f"retired Go files remain tracked: {go_files}"
 
 
 def test_release_package_never_resets_git_working_tree() -> None:

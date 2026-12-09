@@ -1,83 +1,118 @@
-"""Render product client configs with synthetic external dependencies."""
+"""Prepare v2 EnvelopeV2, UsageV2, compiled .srs rules, and 3-file sbc 2.0 fixtures."""
 # ruff: noqa: INP001
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
 from pathlib import Path
 
-from sing_box_manager.desktop_config import (
-    UserProtocols,
-    build_desktop_config,
-    build_linux_tun_config,
-)
-from sing_box_manager.settings import DeploymentConfig, NaiveUser, TlsConfig, TrojanUser
-
 TOKEN = "e2eToken-e2eToken-e2eT"
 
+# Must match `crates/sbm-config/src/lib.rs::default_rule_sets()` verbatim.
+RULE_SET_SPECS: list[tuple[str, str]] = [
+    (
+        "AdGuard-DNS-Filter",
+        "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/filter.txt.srs",
+    ),
+    (
+        "AI-Anthropic",
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/anthropic.srs",
+    ),
+    (
+        "AI-Geosite",
+        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ai-!cn.srs",
+    ),
+    (
+        "GFWList",
+        "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/gfwlist.txt.srs",
+    ),
+    (
+        "GeoSite-CN",
+        "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/accelerated-domains.china.conf.srs",
+    ),
+    (
+        "GeoSite-Apple-CN",
+        "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/apple.china.conf.srs",
+    ),
+    (
+        "GeoIP-CN",
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+    ),
+]
 
-def external_dependencies(config: dict, ports: dict, ca: list[str]) -> None:
-    """Replace transports, resolvers and clock input, not product policy rules."""
-    for outbound in config["outbounds"]:
-        if outbound["tag"] in {"trojan", "naive"}:
-            tag = outbound["tag"]
-            outbound.clear()
-            outbound.update(
-                type="socks",
-                tag=tag,
-                server="10.0.2.100",
-                server_port=ports["socks"]
-                if tag == "trojan"
-                else ports.get("socks_alt", ports["socks"]),
-            )
-    for server in config["dns"]["servers"]:
-        if server["tag"] == "google":
-            server.update(
-                server="198.18.0.53",
-                server_port=853,
-                tls={"server_name": "dns.fixture.test", "certificate": ca},
-            )
-        else:
-            server.update(server="127.0.0.1", server_port=5353)
-    config.pop("ntp")
+
+def rule_path_for(url: str) -> str:
+    return "rules/" + hashlib.sha256(url.encode("utf-8")).hexdigest() + ".srs"
 
 
-def prepare(assets: Path, binary: Path) -> dict:
+def make_envelope(
+    ports: dict,
+    sb_ver: str,
+    *,
+    build_id: str,
+    sbc_ver: str,
+    min_sbc_ver: str = "2.0.0-alpha.0",
+) -> dict:
+    parts = sb_ver.lstrip("v").split(".")
+    min_sb = f"{parts[0]}.{parts[1]}.0" if len(parts) >= 2 else sb_ver
+    return {
+        "version": 2,
+        "account": {"username": "tun-fixture"},
+        "release": {
+            "build_id": build_id,
+            "manifest_sha256": "0" * 64,
+            "sbc_version": sbc_ver,
+            "minimum_sbc_version": min_sbc_ver,
+            "sing_box_version": sb_ver,
+            "minimum_sing_box_version": min_sb,
+        },
+        "routing": {
+            "default_route": "china-direct",
+            "default_protocol": "trojan",
+            "direct_exceptions": {
+                "domains": ["portal.fixture.test"],
+                "domain_suffixes": [],
+                "ip_cidrs": ["10.0.2.100/32"],
+            },
+            "rule_sets": [
+                {"tag": tag, "url": url, "path": rule_path_for(url)}
+                for tag, url in RULE_SET_SPECS
+            ],
+        },
+        "nodes": [
+            {
+                "name": "portal.fixture.test",
+                "host": "portal.fixture.test",
+                "ip": "10.0.2.100",
+                "tls": {
+                    "enabled": True,
+                    "server_name": "portal.fixture.test",
+                },
+                "protocols": {
+                    "trojan": {
+                        "port": ports["trojan"],
+                        "password": "fixture-trojan-password",
+                    },
+                    "snell": {
+                        "port": ports["snell"],
+                        "psk": "fixture-snell-psk-value",
+                        "userkey": "fixture-snell-user-key",
+                        "version": 6,
+                    },
+                },
+            }
+        ],
+    }
+
+
+def prepare(assets: Path, binary: Path) -> None:
     ports = json.loads((assets / "ports.json").read_text())
-    deployment = DeploymentConfig(
-        host="portal.fixture.test",
-        ip="203.0.113.42",
-        trojan_port=8443,
-        hysteria2_port=4443,
-        naive_port=9443,
-        tls=TlsConfig(enabled=False),
-    )
-    protocols = UserProtocols(
-        trojan=TrojanUser(username="fixture", password="fixture-password"),  # noqa: S106 -- synthetic account
-        naive=NaiveUser(username="fixture-alt", password="fixture-alt-password"),  # noqa: S106 -- selector tag only, not Naive acceptance
-    )
-    config = build_linux_tun_config(
-        deployment, protocols, default_protocol="trojan", default_route="china-direct"
-    )
-    mixed = build_desktop_config(
-        deployment,
-        protocols,
-        os_name="linux",
-        default_protocol="trojan",
-        default_route="china-direct",
-    )
-    ca = (assets / "ca.crt").read_text().splitlines()
-    for current in (config, mixed):
-        external_dependencies(current, ports, ca)
-    config["experimental"]["cache_file"]["cache_id"] = "fixture-good"
-    mixed["experimental"]["clash_api"].update(
-        external_controller="127.0.0.1:19091",
-        secret="fixture-local-api",  # noqa: S106 -- synthetic API state
-    )
-    (assets / "mixed.json").write_text(json.dumps(mixed))
-    rules = {
-        "AdGuard": [{"domain": ["blocked.fixture.test"]}],
+    sb_ver = (assets / "sing-box.version").read_text().strip()
+
+    rules_content = {
+        "AdGuard-DNS-Filter": [{"domain": ["blocked.fixture.test"]}],
         "AI-Anthropic": [{"domain": ["ai.fixture.test"]}],
         "AI-Geosite": [{"domain": ["other-ai.fixture.test"]}],
         "GFWList": [{"domain": ["gfw.fixture.test"]}],
@@ -85,22 +120,24 @@ def prepare(assets: Path, binary: Path) -> dict:
         "GeoSite-Apple-CN": [{"domain": ["apple-cn.fixture.test"]}],
         "GeoIP-CN": [{"ip_cidr": ["198.18.0.10/32"]}],
     }
-    changed = assets / "changed-rules"
-    changed.mkdir(exist_ok=True)
-    for rule_set in config["route"]["rule_set"]:
-        tag = rule_set["tag"]
-        content = rules["AdGuard"] if "adguard" in tag.lower() else rules[tag]
-        target = assets / rule_set["initial_path"]
-        target.parent.mkdir(parents=True, exist_ok=True)
+
+    rules_dir = assets / "rules"
+    changed_dir = assets / "changed-rules"
+    rules_dir.mkdir(exist_ok=True)
+    changed_dir.mkdir(exist_ok=True)
+
+    for tag, url in RULE_SET_SPECS:
+        rel = rule_path_for(url)
+        target = assets / rel
         source = target.with_suffix(".json")
-        source.write_text(json.dumps({"version": 3, "rules": content}))
+        source.write_text(json.dumps({"version": 3, "rules": rules_content[tag]}))
         subprocess.run(
             [str(binary), "rule-set", "compile", "--output", str(target), str(source)],
             check=True,
         )
         if tag == "GFWList":
-            source = changed / "gfw.json"
-            source.write_text(
+            changed_src = changed_dir / "gfw.json"
+            changed_src.write_text(
                 json.dumps(
                     {
                         "version": 3,
@@ -116,36 +153,99 @@ def prepare(assets: Path, binary: Path) -> dict:
                     "rule-set",
                     "compile",
                     "--output",
-                    str(changed / target.name),
-                    str(source),
+                    str(changed_dir / target.name),
+                    str(changed_src),
                 ],
                 check=True,
             )
         else:
-            shutil.copy2(target, changed / target.name)
-    (assets / "tun.json").write_text(json.dumps(config))
-    sub = assets / "sub" / TOKEN
-    sub.parent.mkdir(parents=True, exist_ok=True)
-    sub.write_text(json.dumps({"version": 1, "config": mixed, "config_tun": config}))
-    (assets / "good-sub.json").write_text(sub.read_text())
-    failed = json.loads(json.dumps(config))
-    for outbound in failed["outbounds"]:
-        if outbound["tag"] in {"trojan", "naive"}:
-            outbound["server_port"] = 9
-    failed["experimental"]["clash_api"]["default_mode"] = "global"
-    failed["experimental"]["cache_file"]["cache_id"] = "fixture-bad"
-    (assets / "failed-sub.json").write_text(
-        json.dumps({"version": 1, "config": mixed, "config_tun": failed})
+            shutil.copy2(target, changed_dir / target.name)
+
+    good_env = make_envelope(
+        ports, sb_ver, build_id="tun-build-1", sbc_ver="2.0.0-tun.1"
     )
-    failed["experimental"]["clash_api"]["default_mode"] = "direct"
-    failed["experimental"]["cache_file"]["cache_id"] = "fixture-direct-bad"
-    (assets / "direct-failed-sub.json").write_text(
-        json.dumps({"version": 1, "config": mixed, "config_tun": failed})
+    changed_env = make_envelope(
+        ports, sb_ver, build_id="tun-build-2", sbc_ver="2.0.0-tun.2"
     )
-    (assets / "subscription").write_text(
-        f"http://127.0.0.1:{ports['portal']}/sub/{TOKEN}\n"
+    failed_env = make_envelope(
+        ports,
+        sb_ver,
+        build_id="tun-build-bad",
+        sbc_ver="99.0.0",
+        min_sbc_ver="99.0.0",
     )
-    return config
+
+    sub_dir = assets / "sub"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    (sub_dir / TOKEN).write_text(json.dumps(good_env))
+    (assets / "good-sub.json").write_text(json.dumps(good_env))
+    (assets / "changed-sub.json").write_text(json.dumps(changed_env))
+    (assets / "failed-sub.json").write_text(json.dumps(failed_env))
+
+    usage = {
+        "version": 2,
+        "cycle_start": "2026-12-01",
+        "cycle_end": "2026-12-31",
+        "timezone": "UTC",
+        "upload_bytes": 1_000_000,
+        "download_bytes": 4_000_000,
+        "total_bytes": 5_000_000,
+        "relay_multiplier": 1.0,
+        "plan_total_bytes": 100_000_000_000,
+        "updated_at": "2026-12-09T00:00:00Z",
+    }
+    (assets / "usage.json").write_text(json.dumps(usage))
+
+    # Write sbc 2.0 3-file seeded client store for the guest.
+    portal_link = f"http://127.0.0.1:{ports['portal']}/sub/{TOKEN}"
+    (assets / "subscription").write_text(portal_link + "\n")
+    (assets / "config.toml").write_text(
+        "version = 2\n"
+        "listen_port = 1080\n"
+        'auth_mode = "off"\n'
+        'capture_mode = "off"\n'
+        'active_route = "china-direct"\n'
+        'active_protocol = "trojan"\n'
+        'theme = "auto"\n\n'
+        "[proxy_scopes]\n"
+        "shell = true\n"
+        "desktop = false\n"
+        "docker = false\n\n"
+        "[schedules]\n"
+        "refresh_enabled = false\n"
+        "refresh_interval_secs = 21600\n"
+        'upgrade_mode = "off"\n'
+        "upgrade_interval_secs = 86400\n"
+    )
+    (assets / "credentials.json").write_text(
+        json.dumps(
+            {
+                "subscription_link": portal_link,
+                "local_proxy_auth": None,
+                "clash_api_port": 19091,
+                "clash_api_secret": "fixture-local-clash-secret",
+                "tun_api_secret": "fixture-local-tun-secret",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    (assets / "state.json").write_text(
+        json.dumps(
+            {
+                "envelope": good_env,
+                "etag": None,
+                "usage": usage,
+                "installed_sbc_version": "2.0.0-tun.1",
+                "installed_sing_box_version": sb_ver,
+                "pending_upgrade": None,
+                "active_tun": None,
+                "last_refresh_at": "2026-12-09T00:00:00Z",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 def main() -> None:

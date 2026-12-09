@@ -30,7 +30,6 @@ use sbm::sync::{SyncOptions, sync_node};
 use sbm::time::{billing_cycle_for_date, local_date};
 use sbm_crypto::subscription_token;
 use sbm_model::{EnvelopeV2, Protocol, Secret, UsageV2};
-use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 
 fn workspace_root() -> PathBuf {
@@ -437,54 +436,15 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(usage.download_bytes, 4096);
     assert_eq!(usage.total_bytes, 5120);
 
-    // 3. Temporary Phase 1 v1 adapter (?format=sbc) + 409 version floor
-    let (code_v1, hdrs_v1, body_v1) = http_request(
+    // 3. Retired Phase 1 v1 adapter (?format=sbc) is cleanly rejected with 400 Bad Request.
+    let (code_v1, _, _) = http_request(
         port,
         "GET",
         &format!("/sub/{token}?format=sbc&os=linux&sing-box=1.14.3"),
         &[],
     )
     .await;
-    assert_eq!(code_v1, 200);
-    assert_eq!(
-        hdrs_v1.get("subscription-userinfo").map(String::as_str),
-        Some("upload=1024; download=4096")
-    );
-    let v1_json: Value = serde_json::from_str(&body_v1).unwrap();
-    assert_eq!(v1_json["version"], 1);
-    assert!(v1_json["config"]["inbounds"].is_array());
-    assert!(v1_json["config_tun"]["inbounds"].is_array());
-
-    // When the pinned sing-box binary is available, prove the temporary v1 adapter
-    // produces real check-passing configs for existing Go sbc 1.x devices.
-    if let Some(sb_bin) = find_sing_box_binary() {
-        for (label, cfg_val) in [
-            ("v1-mixed", &v1_json["config"]),
-            ("v1-tun", &v1_json["config_tun"]),
-        ] {
-            let p = dir.join(format!("{label}.json"));
-            fs::write(&p, serde_json::to_vec_pretty(cfg_val).unwrap()).unwrap();
-            let out = Command::new(&sb_bin)
-                .args(["check", "-c"])
-                .arg(&p)
-                .output()
-                .expect("run sing-box check on v1 payload");
-            assert!(
-                out.status.success(),
-                "sing-box check failed for {label}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-
-    let (code_old, _, _) = http_request(
-        port,
-        "GET",
-        &format!("/sub/{token}?format=sbc&os=linux&sing-box=1.13.0"),
-        &[],
-    )
-    .await;
-    assert_eq!(code_old, 409);
+    assert_eq!(code_v1, 400);
 
     // 4. Mobile profile + reject legacy ?protocol=
     let (code_mob, _, body_mob) =
@@ -714,33 +674,35 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
 }
 
 #[tokio::test]
-async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist() {
-    let dir = env::temp_dir().join(format!("sbm-v1-compat-test-{}", std::process::id()));
+async fn sbm_serve_supports_v2_release_layout_and_enforces_host_allowlist() {
+    let dir = env::temp_dir().join(format!("sbm-v2-layout-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let rel = dir.join("releases/current");
-    fs::create_dir_all(rel.join("client/sbc")).expect("mkdir client/sbc");
+    fs::create_dir_all(rel.join("client/sbc/linux-amd64")).expect("mkdir client/sbc");
     fs::create_dir_all(rel.join("rules")).expect("mkdir rules");
 
-    let sbc_bytes = b"fake-go-sbc-binary-payload";
+    let sbc_bytes = b"fake-rust-sbc-binary-payload";
     let rule_bytes = b"fake-srs-rule-payload";
-    fs::write(rel.join("client/sbc/linux-amd64"), sbc_bytes).unwrap();
+    fs::write(rel.join("client/sbc/linux-amd64/sbc"), sbc_bytes).unwrap();
     fs::write(rel.join("rules/geosite-cn.srs"), rule_bytes).unwrap();
     fs::write(rel.join("client/unlisted.bin"), b"NOPE").unwrap();
 
-    // Exact Phase 1 Go sbc client/manifest.json format (files array + `sbc` commit hash).
+    // Signed Phase 2 ClientManifestV2 (`version: 2`, `artifacts` allowlist).
     let client_manifest = serde_json::json!({
-        "version": 1,
-        "sbc": "02466ad71a2b",
-        "sing_box": "1.14.3",
-        "files": [
-            {"path": "sbc/linux-amd64", "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
-            {"path": "rules/geosite-cn.srs", "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)}
+        "version": 2,
+        "build_id": "build-v2-layout",
+        "sbc_version": "2.0.0-alpha.0+02466ad71a2b",
+        "sing_box_version": "1.14.3",
+        "minimum_sing_box_version": "1.14.0",
+        "artifacts": [
+            {"kind": "sbc", "platform": "linux-amd64", "path": "sbc/linux-amd64/sbc", "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
+            {"kind": "rule-set", "tag": "GeoSite-CN", "path": "rules/geosite-cn.srs", "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)}
         ]
     });
     let client_manifest_bytes = serde_json::to_vec_pretty(&client_manifest).unwrap();
     let client_manifest_sha = sbm_crypto::sha256_hex(&client_manifest_bytes);
     fs::write(rel.join("client/manifest.json"), &client_manifest_bytes).unwrap();
-    fs::write(rel.join("client/manifest.json.sig"), b"sig-v1\n").unwrap();
+    fs::write(rel.join("client/manifest.json.sig"), b"sig-v2\n").unwrap();
 
     // Release-level manifest.json mapping public arcnames to release-relative src paths,
     // including an extra member NOT listed in signed client/manifest.json (must stay blocked!).
@@ -750,8 +712,8 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
         "upstream_version": "1.14.3",
         "client_members": [
             {"arcname": "manifest.json", "src": "client/manifest.json", "mode": 420, "size": client_manifest_bytes.len(), "sha256": client_manifest_sha},
-            {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-v1\n")},
-            {"arcname": "sbc/linux-amd64", "src": "client/sbc/linux-amd64", "mode": 493, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
+            {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-v2\n")},
+            {"arcname": "sbc/linux-amd64/sbc", "src": "client/sbc/linux-amd64/sbc", "mode": 493, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
             {"arcname": "rules/geosite-cn.srs", "src": "rules/geosite-cn.srs", "mode": 420, "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)},
             {"arcname": "unsigned-extra.bin", "src": "client/unsigned-extra.bin", "mode": 420, "size": 8, "sha256": sbm_crypto::sha256_hex(b"UNSIGNED")}
         ]
@@ -779,11 +741,11 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
         let _ = axum::serve(listener, app).await;
     });
 
-    // 1. Go sbc binary and rules under <release>/rules/ must both resolve with Content-Length.
+    // 1. Rust sbc binary and rules under <release>/rules/ must both resolve with Content-Length.
     let (code, hdrs, body) = http_request(
         port,
         "GET",
-        &format!("/sub/{token}/files/sbc/linux-amd64"),
+        &format!("/sub/{token}/files/sbc/linux-amd64/sbc"),
         &[],
     )
     .await;
@@ -821,16 +783,16 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
     .await;
     assert_eq!(code, 404);
 
-    // 2. EnvelopeV2 reflects the Go sbc commit hash and full 64-char manifest digest.
+    // 2. EnvelopeV2 reflects the Rust sbc SemVer and v2 build_id + 64-char manifest digest.
     let (code, _, body) =
         http_request(port, "GET", &format!("/sub/{token}?format=sbc-v2"), &[]).await;
     assert_eq!(code, 200);
     let env: EnvelopeV2 = serde_json::from_str(&body).unwrap();
-    assert_eq!(env.release.sbc_version, "02466ad71a2b");
-    assert_eq!(env.release.build_id, client_manifest_sha);
+    assert_eq!(env.release.sbc_version, "2.0.0-alpha.0+02466ad71a2b");
+    assert_eq!(env.release.build_id, "build-v2-layout");
+    assert_eq!(env.release.manifest_sha256, client_manifest_sha);
 
-    // 3. Portal page renders 1.x Go sbc commands (sbc desktop on / sbc tun on) for v1 releases
-    //    and ALWAYS uses canonical https://<deployment.host> even when accessed via 127.0.0.1 http.
+    // 3. Portal page renders sbc 2.0 commands and ALWAYS uses canonical https://<deployment.host>.
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -849,9 +811,8 @@ async fn sbm_serve_supports_v1_go_sbc_release_layout_and_enforces_host_allowlist
     assert_eq!(resp.status().as_u16(), 200);
     let html =
         String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
-    assert!(html.contains("sbc desktop on"));
-    assert!(html.contains("sbc tun on"));
-    assert!(!html.contains("sbc scope desktop on"));
+    assert!(html.contains("sbc scope desktop on"));
+    assert!(html.contains("sbc mode tun"));
     assert!(html.contains("https://vpn.example.com/install.sh"));
     assert!(!html.contains("http://127.0.0.1"));
 
@@ -1200,4 +1161,12 @@ snell:
     assert!(!xdg_dir.join("sbm/config.toml").exists());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_minimum_sbc_version_matches_workspace_package_version() {
+    let parsed: ServerSettings =
+        serde_yaml_ng::from_str("deployment:\n  host: vpn.example.com\n  ip: 203.0.113.10\n")
+            .expect("parse minimal ServerSettings");
+    assert_eq!(parsed.minimum_sbc_version, env!("CARGO_PKG_VERSION"));
 }

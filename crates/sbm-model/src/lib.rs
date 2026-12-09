@@ -746,8 +746,6 @@ pub struct PortalViewModel {
     pub daily_series: Vec<DailyTrafficPoint>,
     pub show_user_domains: bool,
     pub top_domains: Vec<DomainTrafficRow>,
-    /// True during Phase 1 rollout when the published release ships Go `sbc 1.x` CLI syntax.
-    pub is_legacy_sbc_v1: bool,
 }
 
 #[cfg(test)]

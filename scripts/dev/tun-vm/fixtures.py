@@ -1,15 +1,21 @@
-"""Bounded, allowlisted network fixtures for disposable TUN tests.
+"""Bounded, allowlisted offline network fixtures for disposable Rust `sbc 2.0` TUN tests.
 
-Host mode serves a SOCKS proxy, TLS targets, proxied DNS, and test assets.
-Guest mode serves direct DNS. Direct mode runs in a guest network namespace.
-No fixture forwards a request to the internet.
+Host mode serves:
+- Two real upstream `sing-box` servers (`trojan` -> `"proxy"`, `snell` v6 -> `"proxy-alt"`)
+- Offline TLS HTTPS targets + offline DoT (`8.8.8.8:853`) server
+- Offline v2 Portal HTTP server (`/sub/<token>?format=sbc-v2`, `/usage`, `/files/...`)
+
+Guest mode serves offline direct DNS (`223.5.5.5:53` & baseline `10.77.0.2:53`).
+Direct mode runs inside the isolated `sbc-fixture` guest namespace.
+Zero traffic ever leaves to the public internet.
 """
 # ruff: noqa: INP001
 
 import argparse
+import hashlib
 import http.server
 import json
-import select
+import signal
 import socket
 import socketserver
 import ssl
@@ -41,6 +47,12 @@ NAMES = {
     "ipwho.is",
     "speed.cloudflare.com",
 }
+
+
+def pick_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def dns_answer(query: bytes, *, proxied: bool, baseline: bool = False) -> bytes:
@@ -86,26 +98,6 @@ def exact(stream: socket.socket, size: int) -> bytes:
     return data
 
 
-def socks_destination(stream: socket.socket) -> tuple[str, int]:
-    version, count = exact(stream, 2)
-    methods = exact(stream, count)
-    if version != 5 or 0 not in methods:
-        raise ValueError("unsupported SOCKS authentication")
-    stream.sendall(b"\x05\x00")
-    version, command, _, atyp = exact(stream, 4)
-    if version != 5 or command != 1:
-        raise ValueError("only CONNECT is supported")
-    if atyp == 1:
-        address = socket.inet_ntoa(exact(stream, 4))
-    elif atyp == 3:
-        address = exact(stream, exact(stream, 1)[0]).decode("ascii")
-    elif atyp == 4:
-        address = socket.inet_ntop(socket.AF_INET6, exact(stream, 16))
-    else:
-        raise ValueError("unsupported address type")
-    return address, struct.unpack(">H", exact(stream, 2))[0]
-
-
 class TCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -117,7 +109,7 @@ def start(server: socketserver.BaseServer) -> None:
 
 def context(assets: Path) -> ssl.SSLContext:
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(assets / "ca.crt", assets / "ca.key")
+    tls.load_cert_chain(assets / "server.crt", assets / "server.key")
     return tls
 
 
@@ -156,7 +148,9 @@ def target(
             if name in {"api.ipify.org", "4.ident.me"}:
                 time.sleep(0.05)
                 body = (
-                    b"203.0.113.7" if identity.startswith("proxy") else b"198.51.100.7"
+                    b"93.184.216.34"
+                    if identity.startswith("proxy")
+                    else b"93.184.216.35"
                 )
             elif name in {"api6.ipify.org", "6.ident.me"}:
                 body = b"2001:db8::7"
@@ -189,7 +183,65 @@ def target(
     return server
 
 
-def host(assets: Path) -> None:  # noqa: C901 -- nested fixture server handlers
+def start_upstream_sing_box(
+    sing_box: Path,
+    cfg_path: Path,
+    inbound: dict,
+    site_port: int,
+    dot_port: int,
+) -> subprocess.Popen[bytes]:
+    config = {
+        "log": {"level": "info"},
+        "inbounds": [inbound],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {
+            "rules": [
+                {
+                    "ip_cidr": ["8.8.8.8/32"],
+                    "port": [853],
+                    "action": "route-options",
+                    "override_address": "127.0.0.1",
+                    "override_port": dot_port,
+                },
+                {
+                    "port": [443],
+                    "action": "route-options",
+                    "override_address": "127.0.0.1",
+                    "override_port": site_port,
+                },
+                {
+                    "network": "tcp",
+                    "ip_cidr": ["127.0.0.1/32"],
+                    "port": [site_port, dot_port],
+                    "action": "route",
+                    "outbound": "direct",
+                },
+                {"action": "reject"},
+            ],
+        },
+    }
+    cfg_path.write_text(json.dumps(config, indent=2))
+    log_file = cfg_path.with_suffix(".log").open("wb")
+    proc = subprocess.Popen(
+        [str(sing_box), "run", "-c", str(cfg_path)],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    listen_port = int(inbound["listen_port"])
+    for _ in range(100):
+        try:
+            with socket.create_connection(("127.0.0.1", listen_port), timeout=0.5):
+                return proc
+        except OSError as exc:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"upstream sing-box exited ({proc.returncode})"
+                ) from exc
+            time.sleep(0.1)
+    raise RuntimeError(f"upstream sing-box did not listen on {listen_port}")
+
+
+def host(assets: Path, sing_box: Path) -> None:  # noqa: C901 -- nested fixture handlers
     site = target(assets, "127.0.0.1", "proxy")
     alternate = target(assets, "127.0.0.1", "proxy-alt")
     tls = context(assets)
@@ -206,133 +258,184 @@ def host(assets: Path) -> None:  # noqa: C901 -- nested fixture server handlers
             except (EOFError, OSError, ValueError, IndexError):
                 return
 
-    dns = TCPServer(("127.0.0.1", 0), TLSStream)
-    start(dns)
+    dot = TCPServer(("127.0.0.1", 0), TLSStream)
+    start(dot)
+    dot_port = int(dot.server_address[1])
 
-    class SOCKS(socketserver.BaseRequestHandler):
-        site_port = site.server_address[1]
+    trojan_port = pick_port()
+    snell_port = pick_port()
+    procs: list[subprocess.Popen[bytes]] = []
 
-        def handle(self) -> None:
-            stream = self.request
-            stream.settimeout(20)
-            try:
-                address, port = socks_destination(stream)
-                if address == "198.18.0.53" and port == 853:
-                    destination = ("127.0.0.1", dns.server_address[1])
-                elif (
-                    address in NAMES | {DIRECT, PROXY, DIRECT_V6, PROXY_V6}
-                    and port == 443
-                ):
-                    destination = ("127.0.0.1", self.site_port)
-                else:
-                    stream.sendall(b"\x05\x02\x00\x01" + bytes(6))
-                    return
-                with socket.create_connection(destination, timeout=5) as upstream:
-                    stream.sendall(b"\x05\x00\x00\x01" + bytes(6))
-                    while True:
-                        ready, _, _ = select.select([stream, upstream], [], [], 15)
-                        if not ready:
+    def _stop_on_signal(_signum: int, _frame: object) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _stop_on_signal)
+    signal.signal(signal.SIGINT, _stop_on_signal)
+
+    try:
+        procs.append(
+            start_upstream_sing_box(
+                sing_box,
+                assets.parent / "upstream-trojan.json",
+                {
+                    "type": "trojan",
+                    "tag": "trojan-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": trojan_port,
+                    "users": [
+                        {"name": "fixture", "password": "fixture-trojan-password"}
+                    ],
+                    "tls": {
+                        "enabled": True,
+                        "certificate_path": str(assets / "server.crt"),
+                        "key_path": str(assets / "server.key"),
+                    },
+                },
+                int(site.server_address[1]),
+                dot_port,
+            )
+        )
+        procs.append(
+            start_upstream_sing_box(
+                sing_box,
+                assets.parent / "upstream-snell.json",
+                {
+                    "type": "snell",
+                    "tag": "snell-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": snell_port,
+                    "version": 6,
+                    "mode": "default",
+                    "psk": "fixture-snell-psk-value",
+                    "users": [{"name": "fixture", "userkey": "fixture-snell-user-key"}],
+                },
+                int(alternate.server_address[1]),
+                dot_port,
+            )
+        )
+
+        class Assets(http.server.SimpleHTTPRequestHandler):
+            release_choice = "good"
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                query = parse_qs(parsed.query)
+                if path.startswith("/sub/"):
+                    subscription = next((assets / "sub").iterdir())
+                    prefix = "/sub/" + subscription.name
+                    if path == prefix and query.get("format") == ["sbc-v2"]:
+                        body = subscription.read_bytes()
+                        etag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
+                        if self.headers.get("If-None-Match") == etag:
+                            self.send_response(304)
+                            self.send_header("ETag", etag)
+                            self.end_headers()
                             return
-                        for source in ready:
-                            data = source.recv(65536)
-                            if not data:
-                                return
-                            (upstream if source is stream else stream).sendall(data)
-            except (EOFError, OSError, ValueError):
-                return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("ETag", etag)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if path == prefix + "/usage":
+                        body = (assets / "usage.json").read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if path.startswith(prefix + "/files/"):
+                        relative = path[len(prefix + "/files/") :]
+                        allowed = {
+                            "manifest.json",
+                            "manifest.json.sig",
+                            "sbc/linux-amd64/sbc",
+                        }
+                        allowed.update(
+                            "rules/" + p.name
+                            for p in (assets / "release/rules").glob("*.srs")
+                        )
+                        allowed.update(
+                            "sing-box/" + p.name
+                            for p in (assets / "release/sing-box").glob(
+                                "sing-box-*-linux-amd64.tar.gz"
+                            )
+                        )
+                        if relative not in allowed:
+                            self.send_error(404)
+                            return
+                        self.path = "/release/" + relative
+                super().do_GET()
 
-    class AlternateSOCKS(SOCKS):
-        site_port = alternate.server_address[1]
-
-    socks = TCPServer(("127.0.0.1", 0), SOCKS)
-    socks_alt = TCPServer(("127.0.0.1", 0), AlternateSOCKS)
-    start(socks)
-    start(socks_alt)
-
-    class Assets(http.server.SimpleHTTPRequestHandler):
-        release_choice = "good"
-
-        def do_GET(self) -> None:
-            # Keep the subscription endpoint a file, with authenticated-style
-            # download paths below it, as the real portal exposes them.
-            if "/files/" in self.path and self.path.startswith("/sub/"):
-                prefix, relative = self.path.split("/files/", 1)
-                subscription = next((assets / "sub").iterdir())
-                allowed = {"manifest.json", "manifest.json.sig", "sbc/linux-amd64/sbc"}
-                allowed.update(
-                    "rules/" + path.name
-                    for path in (assets / "release/rules").glob("*.srs")
-                )
-                allowed.update(
-                    "sing-box/" + path.name
-                    for path in (assets / "release/sing-box").glob(
-                        "sing-box-*-linux-amd64.tar.gz"
+            def do_POST(self) -> None:
+                choices = {
+                    "/fixture/sub/good": "good-sub.json",
+                    "/fixture/sub/failed": "failed-sub.json",
+                    "/fixture/sub/changed": "changed-sub.json",
+                }
+                if self.path in choices:
+                    type(self).release_choice = (
+                        "changed" if self.path.endswith("/changed") else "good"
                     )
-                )
-                if prefix != "/sub/" + subscription.name or relative not in allowed:
+                elif self.path not in {
+                    "/fixture/manifest/tampered",
+                    "/fixture/manifest/valid",
+                }:
                     self.send_error(404)
                     return
-                self.path = "/release/" + relative
-            super().do_GET()
-
-        def do_POST(self) -> None:
-            choices = {
-                "/fixture/sub/good": "good-sub.json",
-                "/fixture/sub/failed": "failed-sub.json",
-                "/fixture/sub/direct-failed": "direct-failed-sub.json",
-                "/fixture/sub/changed": "good-sub.json",
-            }
-            if self.path in choices:
-                target = next((assets / "sub").iterdir())
-                target.write_bytes((assets / choices[self.path]).read_bytes())
-                type(self).release_choice = (
-                    "changed" if self.path.endswith("/changed") else "good"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("release.py")),
+                        str(assets),
+                        "--choice",
+                        self.release_choice,
+                    ],
+                    check=True,
                 )
-            elif self.path not in {
-                "/fixture/manifest/tampered",
-                "/fixture/manifest/valid",
-            }:
-                self.send_error(404)
-                return
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).with_name("release.py")),
-                    str(assets),
-                    "--choice",
-                    self.release_choice,
-                ],
-                check=True,
+                if self.path in choices:
+                    target_sub = next((assets / "sub").iterdir())
+                    target_sub.write_bytes((assets / choices[self.path]).read_bytes())
+                if self.path.endswith("/tampered"):
+                    (assets / "release/manifest.json.sig").write_text(
+                        "invalid-fixture-signature\n"
+                    )
+                self.send_response(204)
+                self.end_headers()
+
+            def __init__(
+                self,
+                request: socket.socket,
+                client_address: tuple[str, int],
+                server: socketserver.BaseServer,
+            ) -> None:
+                super().__init__(request, client_address, server, directory=str(assets))
+
+            def log_message(self, format: str, *_args: object) -> None:  # noqa: A002
+                pass
+
+        portal = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Assets)
+        (assets / "ports.json").write_text(
+            json.dumps(
+                {
+                    "trojan": trojan_port,
+                    "snell": snell_port,
+                    "portal": int(portal.server_address[1]),
+                }
             )
-            if self.path.endswith("/tampered"):
-                (assets / "release/manifest.json.sig").write_text(
-                    "invalid-fixture-signature\n"
-                )
-            self.send_response(204)
-            self.end_headers()
-
-        def __init__(
-            self,
-            request: socket.socket,
-            client_address: tuple[str, int],
-            server: socketserver.BaseServer,
-        ) -> None:
-            super().__init__(request, client_address, server, directory=str(assets))
-
-        def log_message(self, format: str, *_args: object) -> None:  # noqa: A002
-            pass
-
-    portal = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Assets)
-    (assets / "ports.json").write_text(
-        json.dumps(
-            {
-                "socks": socks.server_address[1],
-                "socks_alt": socks_alt.server_address[1],
-                "portal": portal.server_address[1],
-            }
         )
-    )
-    portal.serve_forever()
+        portal.serve_forever()
+    finally:
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def guest_dns(address: str, port: int, baseline: bool) -> None:
@@ -350,13 +453,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["host", "guest-dns", "direct"])
     parser.add_argument("assets", type=Path)
+    parser.add_argument("--sing-box", type=Path, default=None)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5353)
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--ipv6", action="store_true")
     args = parser.parse_args()
     if args.mode == "host":
-        host(args.assets)
+        if args.sing_box is None:
+            raise SystemExit("--sing-box is required in host mode")
+        host(args.assets, args.sing_box.resolve())
     elif args.mode == "guest-dns":
         guest_dns(args.bind, args.port, args.baseline)
     else:

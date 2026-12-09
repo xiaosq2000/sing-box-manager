@@ -39,15 +39,12 @@ jobs:
           RUST_LOG=warn taplo fmt --check
           prettier --check --ignore-unknown .
           bash scripts/dev/run-on-tracked-shell-files.sh shfmt -d
-          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
-          if [ -n "$unformatted" ]; then echo "gofmt would change: $unformatted"; exit 1; fi
         shell: pixi run bash -e {0}
       - name: Run linters
         run: |
           ruff check .
           git ls-files | grep -v '^third_party/' | xargs codespell --config .codespellrc
           bash scripts/dev/run-on-tracked-shell-files.sh shellcheck
-          go vet ./...
         shell: pixi run bash -e {0}
       - name: Typecheck
         run: pixi run typecheck
@@ -64,16 +61,6 @@ jobs:
           locked: true
           cache: true
           cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
-      - name: Restore test build cache
-        id: build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-test-build-v2-${{ hashFiles('pixi.lock') }}-${{ hashFiles('go.sum', 'config/inventory/example.yaml', 'cmd/**/*.go', 'internal/**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-test-build-v2-${{ hashFiles('pixi.lock') }}-
       # Fetch pinned official sing-box build; real-binary tests must not skip in CI.
       - run: pixi run fetch-sing-box
         env:
@@ -81,24 +68,6 @@ jobs:
       - run: pixi run test
         env:
           SBM_REQUIRE_SING_BOX: "1"
-      # Reuse compilation, not cached test outcomes.
-      - run: pixi run go test -count=1 ./...
-      - name: Build sbc for each release platform
-        run: |
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/sbc
-          done
-          go build -ldflags "-X main.version=ci" -o "$RUNNER_TEMP/sbc" ./cmd/sbc
-          test "$("$RUNNER_TEMP/sbc" version)" = "sbc ci"
-        shell: pixi run bash -e {0}
-      - name: Save test build cache
-        if: github.event_name == 'push' && github.ref_name == 'main' && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ steps.build-cache.outputs.cache-primary-key }}
 
   rust:
     runs-on: ubuntu-latest
@@ -176,7 +145,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Download Linux-cross-compiled binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -206,6 +175,6 @@ jobs:
         if: runner.os == 'Windows'
         with:
           toolchain: "1.97.1"
-      - name: Run native Windows sbc-core tests (disposable HKCU Registry & JobObject)
+      - name: Run native Windows sbc-core and sbc tests (disposable HKCU Registry & JobObject)
         if: runner.os == 'Windows'
-        run: cargo test -p sbc-core --locked
+        run: cargo test -p sbc-core -p sbc --locked

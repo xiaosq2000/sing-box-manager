@@ -10,7 +10,7 @@ use sbc_core::paths::{
     current_platform_tag, ensure_private_dir, now_utc_rfc3339, remove_if_present,
     write_file_atomic,
 };
-use sbc_core::portal::{EnvelopeFetch, PortalClient, extract_sing_box_archive};
+use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient, extract_sing_box_archive};
 use sbc_core::service::ServiceManager;
 #[cfg(not(windows))]
 use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
@@ -19,7 +19,7 @@ use sbc_core::storage::{
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret,
 };
 use sbc_core::trust::{
-    SubscriptionLink, TRUSTED_PUBLIC_KEYS, is_shared_host, should_enable_local_auth,
+    SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
     verify_artifact_bytes,
 };
 use sbc_core::tun::TunBackend;
@@ -214,19 +214,24 @@ pub async fn cmd_install(
     let local_version = build_version().to_string();
 
     // 1. Fetch & verify all remote inputs and binaries BEFORE mutating live disk state.
-    let (envelope, etag) = match portal
-        .fetch_envelope_v2(&link, None, &local_version)
+    let keys = trusted_public_keys();
+    let (envelope, etag, manifest) = match portal
+        .fetch_envelope_and_manifest(&link, None, &local_version, &keys, true)
         .await?
     {
-        EnvelopeFetch::Updated { envelope, etag } => (*envelope, etag),
-        EnvelopeFetch::NotModified => {
+        EnvelopeAndManifestFetch::Updated {
+            envelope,
+            etag,
+            manifest: Some(manifest),
+        } => (*envelope, etag, manifest),
+        EnvelopeAndManifestFetch::Updated { manifest: None, .. } => {
+            return Err("signed manifest was missing during initial install".to_string());
+        }
+        EnvelopeAndManifestFetch::NotModified => {
             return Err("unexpected 304 Not Modified during initial install".to_string());
         }
     };
     let usage = portal.fetch_usage_v2(&link).await.ok().flatten();
-    let manifest = portal
-        .fetch_verified_manifest(&link, TRUSTED_PUBLIC_KEYS)
-        .await?;
 
     let route_override = match &args.route {
         Some(raw) => Some(RouteStrategy::parse_with_alias(raw)?),

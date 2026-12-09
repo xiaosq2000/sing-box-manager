@@ -249,11 +249,19 @@ fn normalize_macho_determinism(bytes: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_target_triple(spec: &str) -> &str {
+    CLIENT_TARGETS
+        .iter()
+        .find(|(short, _)| *short == spec)
+        .map_or(spec, |(_, triple)| *triple)
+}
+
 fn build_once(
     root: &Path,
     package: &str,
     target: &str,
     target_dir: &Path,
+    version_override: Option<&str>,
 ) -> Result<(PathBuf, String, u64), String> {
     let builder = select_builder(target);
     let mut cmd = Command::new("cargo");
@@ -280,10 +288,15 @@ fn build_once(
         .env("CARGO_INCREMENTAL", "0")
         .env("SOURCE_DATE_EPOCH", "0")
         .env_remove("RUSTFLAGS")
+        .env_remove("SBC_E2E_TRUSTED_PUBLIC_KEY")
+        .env_remove("SBC_E2E_CA_CERT_PATH")
         .env(
             "CARGO_ENCODED_RUSTFLAGS",
             deterministic_encoded_rustflags(root, target),
         );
+    if let Some(ver) = version_override {
+        cmd.env("SBC_VERSION", ver);
+    }
 
     if target.contains("linux-musl") {
         // Ensure C build scripts (ring, bundled sqlite) do not inherit stray host
@@ -325,12 +338,15 @@ fn build_once(
 fn build_target(
     root: &Path,
     package: &str,
-    target: &str,
+    target_spec: &str,
     repro_check: bool,
     out_dir: Option<&Path>,
+    version_override: Option<&str>,
 ) -> Result<(), String> {
+    let target = resolve_target_triple(target_spec);
     let base_target_dir = root.join("target").join("xtask-build");
-    let (bin_a, sha_a, size_a) = build_once(root, package, target, &base_target_dir)?;
+    let (bin_a, sha_a, size_a) =
+        build_once(root, package, target, &base_target_dir, version_override)?;
 
     let repro_status = if repro_check {
         let second_dir = root
@@ -340,7 +356,8 @@ fn build_target(
             fs::remove_dir_all(&second_dir)
                 .map_err(|err| format!("clean {}: {err}", second_dir.display()))?;
         }
-        let (_bin_b, sha_b, size_b) = build_once(root, package, target, &second_dir)?;
+        let (_bin_b, sha_b, size_b) =
+            build_once(root, package, target, &second_dir, version_override)?;
         let _ = fs::remove_dir_all(&second_dir);
         if sha_a != sha_b || size_a != size_b {
             return Err(format!(
@@ -369,7 +386,7 @@ fn build_target(
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 cargo xtask build-sbc [--target <triple> | --all] [--repro-check] [--out-dir <dir>]\n\
+         \x20 cargo xtask build-sbc [--target <triple|platform> | --all] [--version <ver>] [--repro-check] [--out-dir <dir>]\n\
          \x20 cargo xtask build-sbm [--target <triple>] [--repro-check] [--out-dir <dir>]\n\
          \x20 cargo xtask check-cross [--repro-check] [--targets <csv>]"
     );
@@ -387,15 +404,16 @@ fn run() -> Result<(), String> {
     let mut build_all = false;
     let mut repro_check = false;
     let mut out_dir: Option<PathBuf> = None;
+    let mut version_override: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--all" => build_all = true,
             "--repro-check" => repro_check = true,
             "--target" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--target requires a target triple".to_string())?;
+                let value = args.next().ok_or_else(|| {
+                    "--target requires a target triple or platform name".to_string()
+                })?;
                 targets.push(value);
             }
             "--targets" => {
@@ -411,6 +429,12 @@ fn run() -> Result<(), String> {
                     .next()
                     .ok_or_else(|| "--out-dir requires a directory path".to_string())?;
                 out_dir = Some(PathBuf::from(value));
+            }
+            "--version" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--version requires a version string".to_string())?;
+                version_override = Some(value);
             }
             "-h" | "--help" => {
                 print_usage();
@@ -429,7 +453,14 @@ fn run() -> Result<(), String> {
                     .collect();
             }
             for target in &targets {
-                build_target(&root, "sbc", target, repro_check, out_dir.as_deref())?;
+                build_target(
+                    &root,
+                    "sbc",
+                    target,
+                    repro_check,
+                    out_dir.as_deref(),
+                    version_override.as_deref(),
+                )?;
             }
             Ok(())
         }
@@ -438,7 +469,14 @@ fn run() -> Result<(), String> {
                 targets.push(SERVER_DEFAULT_TARGET.to_string());
             }
             for target in &targets {
-                build_target(&root, "sbm", target, repro_check, out_dir.as_deref())?;
+                build_target(
+                    &root,
+                    "sbm",
+                    target,
+                    repro_check,
+                    out_dir.as_deref(),
+                    version_override.as_deref(),
+                )?;
             }
             Ok(())
         }
@@ -450,7 +488,14 @@ fn run() -> Result<(), String> {
                     .collect();
             }
             for target in &targets {
-                build_target(&root, "sbc", target, repro_check, out_dir.as_deref())?;
+                build_target(
+                    &root,
+                    "sbc",
+                    target,
+                    repro_check,
+                    out_dir.as_deref(),
+                    version_override.as_deref(),
+                )?;
             }
             build_target(
                 &root,
@@ -458,6 +503,7 @@ fn run() -> Result<(), String> {
                 SERVER_DEFAULT_TARGET,
                 repro_check,
                 out_dir.as_deref(),
+                None,
             )?;
             Ok(())
         }

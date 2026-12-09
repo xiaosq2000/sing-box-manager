@@ -126,7 +126,7 @@
                   <span class="step-num">3</span>
                   <div>
                     <div class="step-title">常用控制命令</div>
-                    <div class="meta">安装完成后重新打开终端即可使用：{% if is_legacy_sbc_v1 %}<code>sbc status</code>（查看状态）、{% else %}<code>sbc</code>（打开交互 TUI）、{% endif %}<code>sbc on</code> / <code>sbc off</code>、{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}（同步接管 macOS 系统代理）。</div>
+                    <div class="meta">安装完成后重新打开终端即可使用：<code>sbc</code>（打开交互 TUI）、<code>sbc on</code> / <code>sbc off</code>、<code>sbc scope desktop on</code>（同步接管 macOS 系统代理）。</div>
                   </div>
                 </li>
               </ol>
@@ -158,7 +158,7 @@
                   <span class="step-num">3</span>
                   <div>
                     <div class="step-title">常用控制与全局 TUN 接管</div>
-                    <div class="meta">{% if is_legacy_sbc_v1 %}运行 <code>sbc status</code> 查看状态，或{% else %}运行 <code>sbc</code> 打开交互面板，或{% endif %}执行 <code>sbc on</code> / <code>sbc off</code>、{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}；本机桌面 Linux 可按需执行 {% if is_legacy_sbc_v1 %}<code>sbc tun on</code>{% else %}<code>sbc mode tun</code>{% endif %} 开启全系统 TUN（仅本机独享环境可用，无需手动停代理）。</div>
+                    <div class="meta">运行 <code>sbc</code> 打开交互面板，或执行 <code>sbc on</code> / <code>sbc off</code>、<code>sbc scope desktop on</code>；本机桌面 Linux 可按需执行 <code>sbc mode tun</code> 开启全系统 TUN（仅本机独享环境可用，无需手动停代理）。</div>
                   </div>
                 </li>
               </ol>
@@ -190,7 +190,7 @@
                   <span class="step-num">3</span>
                   <div>
                     <div class="step-title">常用控制命令</div>
-                    <div class="meta">重开 PowerShell 窗口后执行 {% if is_legacy_sbc_v1 %}<code>sbc status</code>（查看状态）、{% else %}<code>sbc</code>（交互面板）、{% endif %}<code>sbc on</code> / <code>sbc off</code>，以及 {% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %}（写入 Windows 系统代理并即时生效）。</div>
+                    <div class="meta">重开 PowerShell 窗口后执行 <code>sbc</code>（交互面板）、<code>sbc on</code> / <code>sbc off</code>，以及 <code>sbc scope desktop on</code>（写入 Windows 系统代理并即时生效）。</div>
                   </div>
                 </li>
               </ol>
@@ -335,11 +335,11 @@
           {% endfor %}
         </div>
 
-        <h3>{% if is_legacy_sbc_v1 %}sbc{% else %}sbc 2.0{% endif %} 常用英文命令对照</h3>
+        <h3>sbc 2.0 常用英文命令对照</h3>
         <div class="cheat-grid">
-          <div class="cheat-item"><code>{% if is_legacy_sbc_v1 %}sbc --help{% else %}sbc{% endif %}</code><span class="meta">{% if is_legacy_sbc_v1 %}查看全部命令与参数说明{% else %}打开 4 标签交互 TUI 面板{% endif %}</span></div>
+          <div class="cheat-item"><code>sbc</code><span class="meta">打开 4 标签交互 TUI 面板</span></div>
           <div class="cheat-item"><code>sbc on / sbc off</code><span class="meta">开启或彻底关闭代理服务</span></div>
-          <div class="cheat-item"><code>{% if is_legacy_sbc_v1 %}sbc tun on{% else %}sbc mode tun{% endif %}</code><span class="meta">切换本机 Linux 全局 TUN 模式</span></div>
+          <div class="cheat-item"><code>sbc mode tun</code><span class="meta">切换本机 Linux 全局 TUN 模式</span></div>
           <div class="cheat-item"><code>sbc route ai-only</code><span class="meta">热切换分流策略（免重启）</span></div>
           <div class="cheat-item"><code>sbc protocol hysteria2</code><span class="meta">热切换出口协议（免重启）</span></div>
           <div class="cheat-item"><code>sbc check / sbc status</code><span class="meta">检测连通性与查看配额状态</span></div>
@@ -408,11 +408,11 @@
           </details>
           <details>
             <summary>桌面应用、Docker 或 Linux TUN 模式有什么区别？</summary>
-            <p>{% if is_legacy_sbc_v1 %}<code>sbc desktop on</code>{% else %}<code>sbc scope desktop on</code>{% endif %} 将浏览器等桌面软件指向本机代理；Linux 上 {% if is_legacy_sbc_v1 %}<code>sbc docker on</code>{% else %}<code>sbc scope docker on</code>{% endif %} 单独接管 Docker 守护进程；若需要全系统无感接管，本机独享 Linux 可使用 {% if is_legacy_sbc_v1 %}<code>sbc tun on</code>{% else %}<code>sbc mode tun</code>{% endif %}（无需先关代理，自动无缝切换）。</p>
+            <p><code>sbc scope desktop on</code> 将浏览器等桌面软件指向本机代理；Linux 上 <code>sbc scope docker on</code> 单独接管 Docker 守护进程；若需要全系统无感接管，本机独享 Linux 可使用 <code>sbc mode tun</code>（无需先关代理，自动无缝切换）。</p>
           </details>
           <details>
             <summary>订阅链接或二维码不慎泄露如何处理？</summary>
-            <p>请联系管理员执行 <code>sbm account reset-link &lt;用户名&gt;</code>，旧链接会立即失效并签发新链接，随后使用新链接重新导入或执行 {% if is_legacy_sbc_v1 %}<code>sbc link set</code>{% else %}<code>sbc config link set</code>{% endif %}。</p>
+            <p>请联系管理员执行 <code>sbm account reset-link &lt;用户名&gt;</code>，旧链接会立即失效并签发新链接，随后使用新链接重新导入或执行 <code>sbc config link set</code>。</p>
           </details>
         </div>
       </section>

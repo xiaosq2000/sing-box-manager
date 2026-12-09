@@ -7,6 +7,11 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Opt-in compile-time E2E trust/CA hooks for disposable test binaries only.
+e2e-test-hooks = ["sbc-core/e2e-test-hooks"]
+
 [lib]
 name = "sbc"
 path = "src/lib.rs"
@@ -35,3 +40,8 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+
+[dev-dependencies]
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
