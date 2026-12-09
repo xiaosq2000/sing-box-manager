@@ -197,6 +197,8 @@ pub struct ClientConfig {
     #[serde(default = "default_route")]
     pub active_route: RouteStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_protocol: Option<Protocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brutal_override: Option<BrutalOverride>,
@@ -215,6 +217,7 @@ impl Default for ClientConfig {
             capture_mode: CaptureMode::Off,
             proxy_scopes: ProxyScopes::default(),
             active_route: RouteStrategy::DEFAULT,
+            active_node: None,
             active_protocol: None,
             brutal_override: None,
             theme: ThemeSetting::Auto,
@@ -634,13 +637,17 @@ mod tests {
             routing: RoutingSpec {
                 default_route: RouteStrategy::ChinaDirect,
                 default_protocol: Protocol::Trojan,
+                default_node: Some("main".to_string()),
+                node_selection_mode: sbm_model::NodeSelectionMode::Manual,
                 direct_exceptions: direct_exceptions_from_host("vpn.example.com", &[]),
                 rule_sets: default_rule_sets(),
             },
             nodes: vec![NodeSpec {
+                id: "main".to_string(),
                 name: "vpn.example.com".to_string(),
                 host: "vpn.example.com".to_string(),
                 ip: "198.51.100.1".to_string(),
+                billing_multiplier: 1.0,
                 tls: NodeTlsSpec {
                     enabled: true,
                     server_name: Some("vpn.example.com".to_string()),

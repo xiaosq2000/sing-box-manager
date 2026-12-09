@@ -241,8 +241,7 @@ pub async fn cmd_install(
         Some(raw) => {
             let proto = Protocol::from_str(raw)?;
             let offered = envelope
-                .nodes
-                .first()
+                .primary_node()
                 .is_some_and(|n| n.protocols.enabled_protocols().contains(&proto));
             if !offered {
                 return Err(format!(

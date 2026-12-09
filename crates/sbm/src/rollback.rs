@@ -654,7 +654,7 @@ mod tests {
 
     fn sample_runtime_yaml(port: u16, secret: &str) -> String {
         format!(
-            "sing_box_version: 1.14.3\nweb:\n  subscription_secret: {secret}\ncontrol_plane:\n  host: 127.0.0.1\n  port: {port}\ndeployment:\n  host: vpn.example.com\n  ip: 198.51.100.1\n  tls:\n    enabled: false\n"
+            "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  subscription_secret: {secret}\n  health_host: 127.0.0.1\n  health_port: {port}\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
         )
     }
 
@@ -743,7 +743,7 @@ mod tests {
             .expect("runtime.yaml payload");
         assert!(written_rt.contains("live-kept-secret"));
         assert!(!written_rt.contains("stale-old-secret"));
-        assert!(written_rt.contains("port: 47071"));
+        assert!(written_rt.contains("health_port: 47071"));
 
         let calls = runner.calls.lock().unwrap();
         let pos = |needle: &str| {

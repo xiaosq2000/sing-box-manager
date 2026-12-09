@@ -74,10 +74,10 @@ pub fn provision_remote(
     opts: &ProvisionOptions,
 ) -> Result<(), String> {
     let remote_root = validate_remote_root(&opts.remote_root)?;
-    if settings.control_plane.port < 1024 {
+    if settings.portal.health_port < 1024 {
         return Err(format!(
-            "control_plane.port must be 1024..=65535 for VPS provisioning (got {})",
-            settings.control_plane.port
+            "portal.health_port must be 1024..=65535 for VPS provisioning (got {})",
+            settings.portal.health_port
         ));
     }
 
@@ -102,7 +102,7 @@ pub fn provision_remote(
     // 7. Issue/refresh Let's Encrypt TLS certificate via certbot --nginx.
     run_certbot(
         session,
-        &settings.deployment.host,
+        &settings.portal.host,
         opts.certbot_email.as_deref(),
         opts.dry_run,
     )?;
@@ -240,33 +240,28 @@ fn ship_initial_config(
 
 /// Build the single batched UFW + optional Hysteria2 NAT redirect shell command.
 pub fn render_ufw_command(settings: &ServerSettings) -> String {
+    let node = settings.portal_node();
     let mut rules = vec![
         "sudo ufw allow 80/tcp comment 'HTTP'".to_string(),
         "sudo ufw allow 443/tcp comment 'HTTPS'".to_string(),
-        format!(
-            "sudo ufw allow {}/tcp comment 'Trojan'",
-            settings.deployment.trojan_port
-        ),
+        format!("sudo ufw allow {}/tcp comment 'Trojan'", node.trojan_port),
         format!(
             "sudo ufw allow {}/udp comment 'Hysteria2'",
-            settings.deployment.hysteria2_port
+            node.hysteria2_port
         ),
-        format!(
-            "sudo ufw allow {}/tcp comment 'Naive'",
-            settings.deployment.naive_port
-        ),
+        format!("sudo ufw allow {}/tcp comment 'Naive'", node.naive_port),
     ];
-    if let Some(sp) = settings.deployment.snell_port {
+    if let Some(sp) = node.snell_port {
         rules.push(format!("sudo ufw allow {sp}/tcp comment 'Snell'"));
     }
-    if let Some(ref range) = settings.deployment.hysteria2_port_range {
+    if let Some(ref range) = node.hysteria2_port_range {
         rules.push(format!(
             "sudo ufw allow {range}/udp comment 'Hysteria2 port hopping'"
         ));
     }
 
-    let nat_snippet = if let Some(ref range) = settings.deployment.hysteria2_port_range {
-        let port = settings.deployment.hysteria2_port;
+    let nat_snippet = if let Some(ref range) = node.hysteria2_port_range {
+        let port = node.hysteria2_port;
         format!(
             "for rfile in /etc/ufw/before.rules /etc/ufw/before6.rules; do \
                if [ -f \"$rfile\" ]; then \
@@ -319,9 +314,9 @@ fn configure_ufw(
 
 /// Render the initial HTTP Nginx reverse-proxy vhost (Certbot subsequently adds TLS blocks).
 pub fn render_nginx_site(settings: &ServerSettings) -> String {
-    let url_host = loopback_url_host(&settings.control_plane.host);
-    let port = settings.control_plane.port;
-    let domain = &settings.deployment.host;
+    let url_host = loopback_url_host(&settings.portal.health_host);
+    let port = settings.portal.health_port;
+    let domain = &settings.portal.host;
     format!(
         r#"server {{
     listen 80;
@@ -467,8 +462,8 @@ pub fn update_nginx_upstream_port(
     settings: &ServerSettings,
     dry_run: bool,
 ) -> Result<(), String> {
-    let url_host = loopback_url_host(&settings.control_plane.host);
-    let port = settings.control_plane.port;
+    let url_host = loopback_url_host(&settings.portal.health_host);
+    let port = settings.portal.health_port;
     let site_q = shell_quote(NGINX_SITE_PATH);
     let replacement = format!("proxy_pass http://{url_host}:{port};");
     let repl_q = shell_quote(&replacement);
@@ -603,21 +598,23 @@ mod tests {
     fn provision_configures_ufw_tcp_only_snell_and_hy2_nat_without_python() {
         let yaml = r#"
 sing_box_version: 1.14.3
-control_plane:
-  host: 127.0.0.1
-  port: 47071
-deployment:
+portal:
   host: vpn.example.com
-  ip: 198.51.100.1
-  trojan_port: 8443
-  hysteria2_port: 58080
-  hysteria2_port_range: 20000:50000
-  naive_port: 9443
-  snell_port: 10443
-  tls:
-    enabled: false
-snell:
-  psk: synthetic-private-snell-psk
+  health_host: 127.0.0.1
+  health_port: 47071
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    trojan_port: 8443
+    hysteria2_port: 58080
+    hysteria2_port_range: 20000:50000
+    naive_port: 9443
+    snell_port: 10443
+    tls:
+      enabled: false
+    snell:
+      psk: synthetic-private-snell-psk
 "#;
         let settings = ServerSettings::load_from_yaml_str(yaml, "test.yaml", None).unwrap();
         let ufw = render_ufw_command(&settings);

@@ -768,7 +768,7 @@ fn render_routes_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 .client_state
                 .envelope
                 .as_ref()
-                .and_then(|e| e.nodes.first())
+                .and_then(|e| e.primary_node())
             {
                 lines.push(Line::from(""));
                 lines.push(kv_line(state, "Server", &node.host));
@@ -1372,13 +1372,17 @@ mod tests {
                 routing: RoutingSpec {
                     default_route: RouteStrategy::ChinaDirect,
                     default_protocol: Protocol::Hysteria2,
+                    default_node: Some("main".to_string()),
+                    node_selection_mode: sbm_model::NodeSelectionMode::Manual,
                     direct_exceptions: Default::default(),
                     rule_sets: Vec::new(),
                 },
                 nodes: vec![NodeSpec {
+                    id: "main".to_string(),
                     name: "vpn.example.com".to_string(),
                     host: "vpn.example.com".to_string(),
                     ip: "198.51.100.1".to_string(),
+                    billing_multiplier: 1.0,
                     tls: NodeTlsSpec {
                         enabled: true,
                         server_name: Some("vpn.example.com".to_string()),
@@ -1448,9 +1452,11 @@ mod tests {
                 upload_bytes: 1_000_000_000,
                 download_bytes: 9_000_000_000,
                 total_bytes: 10_000_000_000,
+                billed_bytes: 10_000_000_000,
                 relay_multiplier: 1.0,
                 plan_total_bytes: Some(100_000_000_000),
                 updated_at: "2026-12-08T14:00:00Z".to_string(),
+                nodes: Vec::new(),
             }),
             last_refresh_at: Some("2026-12-08T14:00:00Z".to_string()),
         };

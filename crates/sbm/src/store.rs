@@ -10,15 +10,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sbm_config::{ServerRoster, ServerUserCredential};
-use sbm_crypto::{constant_time_eq, subscription_token};
+use sbm_crypto::{constant_time_eq, derive_node_credential, subscription_token};
 use sbm_model::{
     DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, Hysteria2Endpoint, NaiveEndpoint,
-    NodeProtocols, Protocol, SUPPORTED_PROTOCOLS, Secret, SnellEndpoint, TrojanEndpoint, Usage,
-    is_valid_subscription_token, parse_version, validate_username,
+    NodeProtocols, NodeSelectionMode, NodeUsageSummary, Protocol, SUPPORTED_PROTOCOLS, Secret,
+    SnellEndpoint, TrojanEndpoint, Usage, is_valid_subscription_token, parse_version,
+    validate_username,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::config::ServerSettings;
+use crate::config::{NodeSettings, ServerSettings};
 use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dates};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     username TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1,
     subscription_counter INTEGER NOT NULL,
+    node_policy TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -51,40 +53,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_snell_secret
     WHERE protocol = 'snell';
 
 CREATE TABLE IF NOT EXISTS connection_checkpoints (
-    connection_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
     username TEXT NOT NULL,
     protocol TEXT NOT NULL,
     domain TEXT NOT NULL,
     accounted_upload INTEGER NOT NULL,
     accounted_download INTEGER NOT NULL,
     closed INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (node_id, connection_id)
 );
 
 CREATE TABLE IF NOT EXISTS daily_usage (
+    node_id TEXT NOT NULL,
     usage_date TEXT NOT NULL,
     username TEXT NOT NULL,
     protocol TEXT NOT NULL,
     upload_bytes INTEGER NOT NULL,
     download_bytes INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (usage_date, username, protocol)
+    PRIMARY KEY (node_id, usage_date, username, protocol)
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_usage_user_date
     ON daily_usage (username, usage_date);
 
-CREATE TABLE IF NOT EXISTS monthly_usage (
-    cycle_month TEXT NOT NULL,
-    username TEXT NOT NULL,
-    protocol TEXT NOT NULL,
-    upload_bytes INTEGER NOT NULL,
-    download_bytes INTEGER NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (cycle_month, username, protocol)
-);
-
 CREATE TABLE IF NOT EXISTS daily_domains (
+    node_id TEXT NOT NULL,
     usage_date TEXT NOT NULL,
     username TEXT NOT NULL,
     protocol TEXT NOT NULL,
@@ -93,7 +89,7 @@ CREATE TABLE IF NOT EXISTS daily_domains (
     download_bytes INTEGER NOT NULL,
     connections INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (usage_date, username, protocol, domain)
+    PRIMARY KEY (node_id, usage_date, username, protocol, domain)
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_domains_user_date
@@ -106,6 +102,41 @@ CREATE TABLE IF NOT EXISTS stats_metadata (
 );
 "#;
 
+/// Per-account node authorization & selection policy persisted as JSON in `accounts.node_policy`.
+///
+/// Empty `allowed_nodes` authorizes all configured nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountNodePolicy {
+    #[serde(default)]
+    pub mode: NodeSelectionMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_node: Option<String>,
+}
+
+impl AccountNodePolicy {
+    pub fn allows_node(&self, node_id: &str) -> bool {
+        if self.mode == NodeSelectionMode::Pinned {
+            return match (&self.preferred_node, self.allowed_nodes.as_slice()) {
+                (Some(pref), []) => pref == node_id,
+                (Some(pref), allowed) => pref == node_id && allowed.iter().any(|n| n == pref),
+                (None, [only]) => only == node_id,
+                (None, _) => false,
+            };
+        }
+        self.allowed_nodes.is_empty() || self.allowed_nodes.iter().any(|n| n == node_id)
+    }
+}
+
+fn parse_node_policy(raw: &str) -> Result<AccountNodePolicy, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(AccountNodePolicy::default());
+    }
+    serde_json::from_str(trimmed).map_err(|err| format!("invalid stored node_policy JSON: {err}"))
+}
+
 /// Stored proxy account metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccountRecord {
@@ -113,12 +144,13 @@ pub struct AccountRecord {
     pub username: String,
     pub enabled: bool,
     pub subscription_counter: u64,
+    pub node_policy: AccountNodePolicy,
     pub created_at: String,
     pub updated_at: String,
     pub protocols: Vec<Protocol>,
 }
 
-/// Stored per-protocol credential.
+/// Stored per-protocol credential (master seed; per-node credentials are derived via HMAC).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialRecord {
     pub protocol: Protocol,
@@ -129,6 +161,7 @@ pub struct CredentialRecord {
 /// Persisted checkpoint for one connection in the `sing-box` replay ring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionCheckpoint {
+    pub node_id: String,
     pub connection_id: String,
     pub username: String,
     pub protocol: String,
@@ -141,8 +174,8 @@ pub struct ConnectionCheckpoint {
 /// One incremental traffic delta produced by `ConnectionAggregator`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageDelta {
+    pub node_id: String,
     pub usage_date: NaiveDate,
-    pub cycle_month: String,
     pub username: String,
     pub protocol: String,
     pub domain: Option<String>,
@@ -154,6 +187,7 @@ pub struct UsageDelta {
 /// Atomic batch written by the in-process traffic collector.
 #[derive(Debug, Clone, Default)]
 pub struct TrafficBatch {
+    pub node_id: String,
     pub deltas: Vec<UsageDelta>,
     pub upsert_checkpoints: Vec<ConnectionCheckpoint>,
     pub remove_checkpoints: Vec<String>,
@@ -360,7 +394,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, username, enabled, subscription_counter, created_at, updated_at
+                "SELECT id, username, enabled, subscription_counter, node_policy, created_at, updated_at
                  FROM accounts WHERE username = ?1",
                 params![username],
                 |r| {
@@ -371,13 +405,14 @@ impl Store {
                         r.get::<_, i64>(3)? as u64,
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )
             .optional()
             .map_err(|err| format!("query account {username}: {err}"))?;
 
-        let Some((id, uname, enabled, counter, created_at, updated_at)) = row else {
+        let Some((id, uname, enabled, counter, policy_raw, created_at, updated_at)) = row else {
             return Ok(None);
         };
         let creds = self.account_credentials(id)?;
@@ -391,6 +426,7 @@ impl Store {
             username: uname,
             enabled,
             subscription_counter: counter,
+            node_policy: parse_node_policy(&policy_raw)?,
             created_at,
             updated_at,
             protocols,
@@ -402,7 +438,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, username, enabled, subscription_counter, created_at, updated_at
+                "SELECT id, username, enabled, subscription_counter, node_policy, created_at, updated_at
                  FROM accounts ORDER BY id ASC",
             )
             .map_err(|err| format!("prepare list_accounts: {err}"))?;
@@ -416,13 +452,14 @@ impl Store {
                     r.get::<_, i64>(3)? as u64,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })
             .map_err(|err| format!("query list_accounts: {err}"))?;
 
         let mut out = Vec::new();
         for item in rows {
-            let (id, username, enabled, subscription_counter, created_at, updated_at) =
+            let (id, username, enabled, subscription_counter, policy_raw, created_at, updated_at) =
                 item.map_err(|err| format!("read account row: {err}"))?;
             let creds = self.account_credentials(id)?;
             let protocols = creds
@@ -435,12 +472,71 @@ impl Store {
                 username,
                 enabled,
                 subscription_counter,
+                node_policy: parse_node_policy(&policy_raw)?,
                 created_at,
                 updated_at,
                 protocols,
             });
         }
         Ok(out)
+    }
+
+    /// Update per-account node authorization & selection policy.
+    pub fn set_account_node_policy(
+        &self,
+        username: &str,
+        policy: &AccountNodePolicy,
+    ) -> Result<bool, String> {
+        let encoded = serde_json::to_string(policy)
+            .map_err(|err| format!("serialize node_policy for {username}: {err}"))?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE accounts SET node_policy = ?1, updated_at = ?2 WHERE username = ?3",
+                params![encoded, now_rfc3339(), username],
+            )
+            .map_err(|err| format!("update node_policy for {username}: {err}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically read-modify-write an account's `node_policy` inside a `BEGIN IMMEDIATE` transaction.
+    pub fn update_account_node_policy<F>(
+        &mut self,
+        username: &str,
+        mutator: F,
+    ) -> Result<(AccountNodePolicy, bool), String>
+    where
+        F: FnOnce(&mut AccountNodePolicy) -> Result<bool, String>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin node_policy tx for {username}: {err}"))?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT node_policy FROM accounts WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("read node_policy for {username}: {err}"))?;
+        let Some(policy_raw) = raw else {
+            return Err(format!("account not found: {username}"));
+        };
+        let mut policy = parse_node_policy(&policy_raw)?;
+        let changed = mutator(&mut policy)?;
+        if changed {
+            let encoded = serde_json::to_string(&policy)
+                .map_err(|err| format!("serialize node_policy for {username}: {err}"))?;
+            tx.execute(
+                "UPDATE accounts SET node_policy = ?1, updated_at = ?2 WHERE username = ?3",
+                params![encoded, now_rfc3339(), username],
+            )
+            .map_err(|err| format!("update node_policy for {username}: {err}"))?;
+        }
+        tx.commit()
+            .map_err(|err| format!("commit node_policy tx for {username}: {err}"))?;
+        Ok((policy, changed))
     }
 
     /// Return all credentials for `account_id` in canonical protocol order.
@@ -508,12 +604,7 @@ impl Store {
             )
             .map_err(|err| format!("delete account {username}: {err}"))?;
         if changed > 0 && purge_traffic {
-            for table in [
-                "daily_usage",
-                "monthly_usage",
-                "daily_domains",
-                "connection_checkpoints",
-            ] {
+            for table in ["daily_usage", "daily_domains", "connection_checkpoints"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE username = ?1"),
                     params![username],
@@ -607,7 +698,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, username, enabled, subscription_counter, created_at, updated_at
+                "SELECT id, username, enabled, subscription_counter, node_policy, created_at, updated_at
                  FROM accounts
                  WHERE enabled = 1
                  ORDER BY id ASC",
@@ -622,11 +713,12 @@ impl Store {
                     r.get::<_, i64>(3)? as u64,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })
             .map_err(|err| format!("query find_account_by_token: {err}"))?;
 
-        let mut matched: Option<(i64, String, bool, u64, String, String)> = None;
+        let mut matched: Option<(i64, String, bool, u64, String, String, String)> = None;
         for item in rows {
             let row = item.map_err(|err| format!("read enabled account row: {err}"))?;
             let expected = subscription_token(secret, &row.1, row.3);
@@ -634,7 +726,8 @@ impl Store {
                 matched = Some(row);
             }
         }
-        let Some((id, username, enabled, subscription_counter, created_at, updated_at)) = matched
+        let Some((id, username, enabled, subscription_counter, policy_raw, created_at, updated_at)) =
+            matched
         else {
             return Ok(None);
         };
@@ -649,22 +742,36 @@ impl Store {
             username,
             enabled,
             subscription_counter,
+            node_policy: parse_node_policy(&policy_raw)?,
             created_at,
             updated_at,
             protocols,
         }))
     }
 
-    /// Project all accounts into a `ServerRoster` for `sbm_config::synthesize_server`.
-    pub fn build_server_roster(&self, snell_enabled: bool) -> Result<ServerRoster, String> {
+    /// Project accounts authorized for `node_id` into a `ServerRoster` using per-node
+    /// HMAC-derived credentials (`sbm-cred-v1`) so compromising one node never exposes master seeds.
+    pub fn build_server_roster(
+        &self,
+        node_id: &str,
+        snell_enabled: bool,
+    ) -> Result<ServerRoster, String> {
         let accounts = self.list_accounts()?;
         let mut roster = ServerRoster::default();
         for account in accounts {
+            if !account.node_policy.allows_node(node_id) {
+                continue;
+            }
             let creds = self.account_credentials(account.id)?;
             for cred in creds {
+                let derived = derive_node_credential(
+                    cred.secret.expose_secret(),
+                    node_id,
+                    cred.protocol.as_str(),
+                );
                 let entry = ServerUserCredential {
                     username: account.username.clone(),
-                    secret: cred.secret,
+                    secret: Secret::new(derived),
                     enabled: account.enabled && cred.enabled,
                 };
                 match cred.protocol {
@@ -679,13 +786,15 @@ impl Store {
         Ok(roster)
     }
 
-    /// Project one enabled account's credentials into `NodeProtocols` for `Envelope`.
+    /// Project one enabled account's per-node HMAC-derived credentials into `NodeProtocols`
+    /// for `node_id` / `node` inside `Envelope`.
     pub fn build_node_protocols(
         &self,
         account: &AccountRecord,
-        settings: &ServerSettings,
+        node_id: &str,
+        node: &NodeSettings,
     ) -> Result<NodeProtocols, String> {
-        if !account.enabled {
+        if !account.enabled || !account.node_policy.allows_node(node_id) {
             return Ok(NodeProtocols::default());
         }
         let creds = self.account_credentials(account.id)?;
@@ -694,45 +803,48 @@ impl Store {
             if !cred.enabled {
                 continue;
             }
+            let derived = Secret::new(derive_node_credential(
+                cred.secret.expose_secret(),
+                node_id,
+                cred.protocol.as_str(),
+            ));
             match cred.protocol {
                 Protocol::Trojan => {
                     out.trojan = Some(TrojanEndpoint {
-                        port: settings.deployment.trojan_port,
-                        password: cred.secret,
+                        port: node.trojan_port,
+                        password: derived,
                     });
                 }
                 Protocol::Hysteria2 => {
                     out.hysteria2 = Some(Hysteria2Endpoint {
-                        port: settings.deployment.hysteria2_port,
-                        port_range: settings.deployment.hysteria2_port_range.clone(),
-                        hop_interval: settings
-                            .deployment
+                        port: node.hysteria2_port,
+                        port_range: node.hysteria2_port_range.clone(),
+                        hop_interval: node
                             .hysteria2_port_range
                             .as_ref()
                             .map(|_| "30s".to_string()),
-                        password: cred.secret,
+                        password: derived,
                         obfs_type: "salamander".to_string(),
-                        obfs_password: settings.hysteria2.obfs_password.clone(),
-                        up_mbps: settings.hysteria2.up_mbps,
-                        down_mbps: settings.hysteria2.down_mbps,
+                        obfs_password: node.hysteria2.obfs_password.clone(),
+                        up_mbps: node.hysteria2.up_mbps,
+                        down_mbps: node.hysteria2.down_mbps,
                     });
                 }
                 Protocol::Naive => {
                     out.naive = Some(NaiveEndpoint {
-                        port: settings.deployment.naive_port,
+                        port: node.naive_port,
                         username: account.username.clone(),
-                        password: cred.secret,
+                        password: derived,
                     });
                 }
                 Protocol::Snell => {
-                    if let (Some(port), Some(psk)) =
-                        (settings.deployment.snell_port, settings.snell.psk.as_ref())
+                    if let (Some(port), Some(psk)) = (node.snell_port, node.snell.psk.as_ref())
                         && !psk.expose_secret().is_empty()
                     {
                         out.snell = Some(SnellEndpoint {
                             port,
                             psk: psk.clone(),
-                            userkey: cred.secret,
+                            userkey: derived,
                             version: 6,
                         });
                     }
@@ -742,25 +854,30 @@ impl Store {
         Ok(out)
     }
 
-    /// Load all persisted connection replay checkpoints for `ConnectionAggregator`.
-    pub fn load_checkpoints(&self) -> Result<HashMap<String, ConnectionCheckpoint>, String> {
+    /// Load all persisted connection replay checkpoints for `node_id`.
+    pub fn load_checkpoints(
+        &self,
+        node_id: &str,
+    ) -> Result<HashMap<String, ConnectionCheckpoint>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT connection_id, username, protocol, domain, accounted_upload, accounted_download, closed
-                 FROM connection_checkpoints",
+                "SELECT node_id, connection_id, username, protocol, domain, accounted_upload, accounted_download, closed
+                 FROM connection_checkpoints
+                 WHERE node_id = ?1",
             )
             .map_err(|err| format!("prepare load_checkpoints: {err}"))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![node_id], |r| {
                 Ok(ConnectionCheckpoint {
-                    connection_id: r.get(0)?,
-                    username: r.get(1)?,
-                    protocol: r.get(2)?,
-                    domain: r.get(3)?,
-                    accounted_upload: r.get::<_, i64>(4)?.max(0) as u64,
-                    accounted_download: r.get::<_, i64>(5)?.max(0) as u64,
-                    closed: r.get::<_, i64>(6)? != 0,
+                    node_id: r.get(0)?,
+                    connection_id: r.get(1)?,
+                    username: r.get(2)?,
+                    protocol: r.get(3)?,
+                    domain: r.get(4)?,
+                    accounted_upload: r.get::<_, i64>(5)?.max(0) as u64,
+                    accounted_download: r.get::<_, i64>(6)?.max(0) as u64,
+                    closed: r.get::<_, i64>(7)? != 0,
                 })
             })
             .map_err(|err| format!("query load_checkpoints: {err}"))?;
@@ -781,6 +898,26 @@ impl Store {
         {
             return Ok(());
         }
+        if batch.node_id.trim().is_empty() {
+            return Err("traffic batch node_id must not be empty".to_string());
+        }
+        for delta in &batch.deltas {
+            if !delta.node_id.is_empty() && delta.node_id != batch.node_id {
+                return Err(format!(
+                    "traffic batch node_id mismatch: batch={}, delta={}",
+                    batch.node_id, delta.node_id
+                ));
+            }
+        }
+        for cp in &batch.upsert_checkpoints {
+            if !cp.node_id.is_empty() && cp.node_id != batch.node_id {
+                return Err(format!(
+                    "traffic batch node_id mismatch: batch={}, checkpoint={}",
+                    batch.node_id, cp.node_id
+                ));
+            }
+        }
+
         let tx = self
             .conn
             .transaction()
@@ -791,14 +928,16 @@ impl Store {
                 continue;
             }
             let date_str = delta.usage_date.to_string();
+            let node_id = batch.node_id.as_str();
             tx.execute(
-                "INSERT INTO daily_usage (usage_date, username, protocol, upload_bytes, download_bytes, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(usage_date, username, protocol) DO UPDATE SET
+                "INSERT INTO daily_usage (node_id, usage_date, username, protocol, upload_bytes, download_bytes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(node_id, usage_date, username, protocol) DO UPDATE SET
                    upload_bytes = upload_bytes + excluded.upload_bytes,
                    download_bytes = download_bytes + excluded.download_bytes,
                    updated_at = excluded.updated_at",
                 params![
+                    node_id,
                     &date_str,
                     &delta.username,
                     &delta.protocol,
@@ -809,37 +948,20 @@ impl Store {
             )
             .map_err(|err| format!("upsert daily_usage: {err}"))?;
 
-            tx.execute(
-                "INSERT INTO monthly_usage (cycle_month, username, protocol, upload_bytes, download_bytes, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(cycle_month, username, protocol) DO UPDATE SET
-                   upload_bytes = upload_bytes + excluded.upload_bytes,
-                   download_bytes = download_bytes + excluded.download_bytes,
-                   updated_at = excluded.updated_at",
-                params![
-                    &delta.cycle_month,
-                    &delta.username,
-                    &delta.protocol,
-                    delta.upload_bytes as i64,
-                    delta.download_bytes as i64,
-                    &batch.recorded_at
-                ],
-            )
-            .map_err(|err| format!("upsert monthly_usage: {err}"))?;
-
             if batch.record_domains
                 && let Some(domain) = &delta.domain
                 && !domain.is_empty()
             {
                 tx.execute(
-                    "INSERT INTO daily_domains (usage_date, username, protocol, domain, upload_bytes, download_bytes, connections, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(usage_date, username, protocol, domain) DO UPDATE SET
+                    "INSERT INTO daily_domains (node_id, usage_date, username, protocol, domain, upload_bytes, download_bytes, connections, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(node_id, usage_date, username, protocol, domain) DO UPDATE SET
                        upload_bytes = upload_bytes + excluded.upload_bytes,
                        download_bytes = download_bytes + excluded.download_bytes,
                        connections = connections + excluded.connections,
                        updated_at = excluded.updated_at",
                     params![
+                        node_id,
                         &date_str,
                         &delta.username,
                         &delta.protocol,
@@ -860,17 +982,19 @@ impl Store {
             } else {
                 ""
             };
+            let node_id = batch.node_id.as_str();
             tx.execute(
                 "INSERT INTO connection_checkpoints
-                    (connection_id, username, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(connection_id) DO UPDATE SET
+                    (node_id, connection_id, username, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(node_id, connection_id) DO UPDATE SET
                    domain = excluded.domain,
                    accounted_upload = excluded.accounted_upload,
                    accounted_download = excluded.accounted_download,
                    closed = excluded.closed,
                    updated_at = excluded.updated_at",
                 params![
+                    node_id,
                     &cp.connection_id,
                     &cp.username,
                     &cp.protocol,
@@ -886,8 +1010,8 @@ impl Store {
 
         for conn_id in &batch.remove_checkpoints {
             tx.execute(
-                "DELETE FROM connection_checkpoints WHERE connection_id = ?1",
-                params![conn_id],
+                "DELETE FROM connection_checkpoints WHERE node_id = ?1 AND connection_id = ?2",
+                params![&batch.node_id, conn_id],
             )
             .map_err(|err| format!("delete checkpoint {conn_id}: {err}"))?;
         }
@@ -897,7 +1021,8 @@ impl Store {
         Ok(())
     }
 
-    /// Compute structured `Usage` for `username` in the current billing cycle.
+    /// Compute structured `Usage` for `username` in the current billing cycle, aggregating
+    /// per-node `billing_multiplier` into server-authoritative `billed_bytes`.
     pub fn user_usage(
         &self,
         username: &str,
@@ -907,19 +1032,71 @@ impl Store {
         let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
         let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
 
-        let (up, down, updated_at): (i64, i64, Option<String>) = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(updated_at)
+            .prepare(
+                "SELECT node_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(updated_at)
                  FROM daily_usage
-                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
+                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
+                 GROUP BY node_id
+                 ORDER BY node_id ASC",
+            )
+            .map_err(|err| format!("prepare user_usage {username}: {err}"))?;
+        let rows = stmt
+            .query_map(
                 params![username, cycle.start.to_string(), cycle.end.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
             )
             .map_err(|err| format!("query user_usage {username}: {err}"))?;
 
-        let upload_bytes = up.max(0) as u64;
-        let download_bytes = down.max(0) as u64;
+        let mut upload_bytes: u64 = 0;
+        let mut download_bytes: u64 = 0;
+        let mut billed_bytes: u64 = 0;
+        let mut latest_updated: Option<String> = None;
+        let mut nodes = Vec::new();
+
+        for row in rows {
+            let (node_id, up, down, updated) =
+                row.map_err(|err| format!("read user_usage row {username}: {err}"))?;
+            let total = up.saturating_add(down);
+            let multiplier = settings
+                .node(&node_id)
+                .map(|n| n.billing_multiplier)
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .unwrap_or(1.0);
+            let node_billed = ((total as f64) * multiplier).round() as u64;
+            upload_bytes = upload_bytes.saturating_add(up);
+            download_bytes = download_bytes.saturating_add(down);
+            billed_bytes = billed_bytes.saturating_add(node_billed);
+            if let Some(ts) = updated
+                && latest_updated.as_ref().is_none_or(|cur| ts > *cur)
+            {
+                latest_updated = Some(ts);
+            }
+            nodes.push(NodeUsageSummary {
+                node_id,
+                upload_bytes: up,
+                download_bytes: down,
+                total_bytes: total,
+                billing_multiplier: multiplier,
+                billed_bytes: node_billed,
+            });
+        }
+
+        let total_bytes = upload_bytes.saturating_add(download_bytes);
+        let effective_multiplier = if total_bytes > 0 {
+            (billed_bytes as f64) / (total_bytes as f64)
+        } else {
+            settings.portal_node().billing_multiplier
+        };
+
         Ok(Usage {
             version: ENVELOPE_VERSION,
             cycle_start: cycle.start.to_string(),
@@ -927,10 +1104,12 @@ impl Store {
             timezone: settings.traffic_stats.timezone.clone(),
             upload_bytes,
             download_bytes,
-            total_bytes: upload_bytes.saturating_add(download_bytes),
-            relay_multiplier: settings.traffic_stats.relay_multiplier,
+            total_bytes,
+            billed_bytes,
+            relay_multiplier: effective_multiplier,
+            nodes,
             plan_total_bytes: settings.traffic_stats.plan_total_bytes,
-            updated_at: updated_at
+            updated_at: latest_updated
                 .unwrap_or_else(|| now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         })
     }
@@ -1078,62 +1257,12 @@ impl Store {
         Ok(list)
     }
 
-    /// Operator summary for a billing cycle: uses `daily_usage` when rows exist in
-    /// `[cycle.start, cycle.end]`, falling back to `monthly_usage` for pre-daily historical cycles.
+    /// Operator summary for a billing cycle (aggregated directly from `daily_usage`).
     pub fn operator_traffic_summary_for_cycle(
         &self,
         cycle: &BillingCycle,
     ) -> Result<Vec<UserCycleTotals>, String> {
-        let daily = self.operator_traffic_summary(cycle.start, cycle.end)?;
-        if !daily.is_empty() {
-            return Ok(daily);
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT username, protocol, SUM(upload_bytes), SUM(download_bytes)
-                 FROM monthly_usage
-                 WHERE cycle_month = ?1
-                 GROUP BY username, protocol",
-            )
-            .map_err(|err| format!("prepare monthly fallback summary: {err}"))?;
-        let rows = stmt
-            .query_map(params![&cycle.cycle_month], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                    r.get::<_, i64>(3)?.max(0) as u64,
-                ))
-            })
-            .map_err(|err| format!("query monthly fallback summary: {err}"))?;
-
-        let mut acc: BTreeMap<String, UserCycleTotals> = BTreeMap::new();
-        for item in rows {
-            let (username, protocol, up, down) =
-                item.map_err(|err| format!("read monthly fallback row: {err}"))?;
-            let entry = acc
-                .entry(username.clone())
-                .or_insert_with(|| UserCycleTotals {
-                    username,
-                    upload_bytes: 0,
-                    download_bytes: 0,
-                    total_bytes: 0,
-                    by_protocol: BTreeMap::new(),
-                });
-            entry.upload_bytes = entry.upload_bytes.saturating_add(up);
-            entry.download_bytes = entry.download_bytes.saturating_add(down);
-            entry.total_bytes = entry.upload_bytes.saturating_add(entry.download_bytes);
-            *entry.by_protocol.entry(protocol).or_insert(0) += up.saturating_add(down);
-        }
-
-        let mut list: Vec<UserCycleTotals> = acc.into_values().collect();
-        list.sort_by(|a, b| {
-            b.total_bytes
-                .cmp(&a.total_bytes)
-                .then_with(|| a.username.cmp(&b.username))
-        });
-        Ok(list)
+        self.operator_traffic_summary(cycle.start, cycle.end)
     }
 
     /// Operator global top domains across all users within `[start, end]`.

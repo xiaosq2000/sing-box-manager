@@ -340,32 +340,33 @@ fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
         r#"
 sing_box_version: 1.14.3
 client_signing_key: "{seed_b64}"
-web:
+portal:
+  host: vpn.example.com
   subscription_secret: test-secret
   allowed_hosts:
     - localhost
     - 127.0.0.1
-control_plane:
-  host: 127.0.0.1
-  port: 47071
+  health_host: 127.0.0.1
+  health_port: 47071
 traffic_stats:
   enabled: true
-  connection_api_listen: 127.0.0.1:19090
-deployment:
-  host: vpn.example.com
-  ip: 198.51.100.10
-  trojan_port: 8443
-  hysteria2_port: 58080
-  naive_port: 9443
-  snell_port: 10443
-  tls:
-    enabled: true
-    key_path: /nonexistent/privkey.pem
-    certificate_path: /nonexistent/fullchain.pem
-hysteria2:
-  obfs_password: change-me-obfs
-snell:
-  psk: synthetic-private-snell-psk
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.10
+    trojan_port: 8443
+    hysteria2_port: 58080
+    naive_port: 9443
+    snell_port: 10443
+    connection_api_listen: 127.0.0.1:19090
+    tls:
+      enabled: true
+      key_path: /nonexistent/privkey.pem
+      certificate_path: /nonexistent/fullchain.pem
+    hysteria2:
+      obfs_password: change-me-obfs
+    snell:
+      psk: synthetic-private-snell-psk
 "#
     );
     let settings = ServerSettings::load_from_yaml_str(&inv_yaml, "fixture.yaml", None).unwrap();

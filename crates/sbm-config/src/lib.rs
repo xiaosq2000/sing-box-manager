@@ -88,20 +88,42 @@ pub fn default_rule_sets() -> Vec<RuleSetRef> {
     ]
 }
 
-/// Build direct bypass matchers from a portal host (domain or IP literal) and optional suffixes.
-pub fn direct_exceptions_from_host(host: &str, suffixes: &[String]) -> DirectExceptions {
+/// Build direct bypass matchers from one or more portal/node hosts (domains or IP literals)
+/// and optional suffixes, deduplicating in order so TUN mode never deadlocks resolving node hosts.
+pub fn direct_exceptions_from_hosts(hosts: &[&str], suffixes: &[String]) -> DirectExceptions {
     let mut exceptions = DirectExceptions::default();
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let prefix = match ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        exceptions.ip_cidrs.push(format!("{ip}/{prefix}"));
-    } else if !host.is_empty() {
-        exceptions.domains.push(host.to_string());
+    for &raw in hosts {
+        let host = raw.trim();
+        if host.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            let prefix = match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            let cidr = format!("{ip}/{prefix}");
+            if !exceptions.ip_cidrs.contains(&cidr) {
+                exceptions.ip_cidrs.push(cidr);
+            }
+        } else {
+            let domain = host.to_string();
+            if !exceptions.domains.contains(&domain) {
+                exceptions.domains.push(domain);
+            }
+        }
     }
-    exceptions.domain_suffixes.extend(suffixes.iter().cloned());
+    for suffix in suffixes {
+        if !suffix.is_empty() && !exceptions.domain_suffixes.contains(suffix) {
+            exceptions.domain_suffixes.push(suffix.clone());
+        }
+    }
     exceptions
+}
+
+/// Build direct bypass matchers from a single host (domain or IP literal) and optional suffixes.
+pub fn direct_exceptions_from_host(host: &str, suffixes: &[String]) -> DirectExceptions {
+    direct_exceptions_from_hosts(&[host], suffixes)
 }
 
 /// Format the internal `sing-box` inbound user name used for traffic attribution.
@@ -700,8 +722,7 @@ pub fn synthesize_mobile_tun(envelope: &Envelope) -> Result<SingBoxConfig, Confi
 
 fn primary_node(envelope: &Envelope) -> Result<&NodeSpec, ConfigError> {
     envelope
-        .nodes
-        .first()
+        .primary_node()
         .ok_or_else(|| ConfigError("envelope contains no proxy nodes".to_string()))
 }
 

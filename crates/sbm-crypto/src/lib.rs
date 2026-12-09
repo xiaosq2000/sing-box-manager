@@ -46,6 +46,19 @@ pub fn subscription_token(secret: &str, username: &str, counter: u64) -> String 
     URL_SAFE_NO_PAD.encode(&digest[..SUBSCRIPTION_TOKEN_BYTES])
 }
 
+/// Deterministically derive a node-scoped 32-char URL-safe proxy credential from an account's
+/// master protocol seed so compromising one edge VPS never exposes master seeds or other nodes.
+pub fn derive_node_credential(master_secret: &str, node_id: &str, protocol: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(master_secret.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    mac.update(b"sbm-cred-v1\n");
+    mac.update(node_id.as_bytes());
+    mac.update(b"\n");
+    mac.update(protocol.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    URL_SAFE_NO_PAD.encode(&digest[..24])
+}
+
 /// Constant-time byte-slice equality check (prevents timing leaks on token/secret checks).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -188,5 +201,20 @@ mod tests {
         assert!(constant_time_eq(b"abcdef", b"abcdef"));
         assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn derive_node_credential_isolates_nodes_and_protocols() {
+        let a = derive_node_credential("master-seed-1", "hk-01", "trojan");
+        let b = derive_node_credential("master-seed-1", "jp-01", "trojan");
+        let c = derive_node_credential("master-seed-1", "hk-01", "snell");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        assert_eq!(
+            a,
+            derive_node_credential("master-seed-1", "hk-01", "trojan")
+        );
     }
 }
