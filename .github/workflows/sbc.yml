@@ -15,8 +15,8 @@ on:
       - "crates/sbm-crypto/**"
       - "crates/sbm-model/**"
       - "crates/sbm-ui/**"
-      - "sing_box_manager/web/client/install.sh"
-      - "sing_box_manager/web/client/install.ps1"
+      - "scripts/client/install.sh"
+      - "scripts/client/install.ps1"
       - "scripts/dev/test-install-ps1.ps1"
       - "scripts/dev/test-tun-vm.sh"
       - "scripts/dev/fetch-tun-image.sh"
@@ -34,8 +34,8 @@ on:
       - "crates/sbm-crypto/**"
       - "crates/sbm-model/**"
       - "crates/sbm-ui/**"
-      - "sing_box_manager/web/client/install.sh"
-      - "sing_box_manager/web/client/install.ps1"
+      - "scripts/client/install.sh"
+      - "scripts/client/install.ps1"
       - "scripts/dev/test-install-ps1.ps1"
       - "scripts/dev/test-tun-vm.sh"
       - "scripts/dev/fetch-tun-image.sh"
@@ -159,7 +159,7 @@ jobs:
           if [ -c /dev/kvm ]; then
             sudo chown "$(id -u)" /dev/kvm || echo "Could not grant KVM access; testing existing access." >&2
           fi
-          accel=$(pixi run python scripts/dev/tun-vm/select-accel.py)
+          accel=$(python3 scripts/dev/tun-vm/select-accel.py)
           echo "SBC_TUN_E2E_ACCEL=$accel" >> "$GITHUB_ENV"
           echo "TUN acceptance: accelerator=$accel" >> "$GITHUB_STEP_SUMMARY"
       - name: Prepare the verified binaries and cloud image

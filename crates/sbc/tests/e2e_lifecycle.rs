@@ -541,11 +541,7 @@ fn read_pid(layout: &Layout) -> Option<String> {
 fn run_installer_unix(root: &Path, work_dir: &Path, link: &str) {
     let tty_file = work_dir.join("tty-link");
     fs::write(&tty_file, format!("{link}\n")).expect("write tty link file");
-    let installer = root
-        .join("sing_box_manager")
-        .join("web")
-        .join("client")
-        .join("install.sh");
+    let installer = root.join("scripts").join("client").join("install.sh");
     let out = Command::new("sh")
         .arg(&installer)
         .args(["--no-rc", "--shell", "bash", "--auth", "off"])
@@ -730,13 +726,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         files.insert(rule.path.clone(), bytes.clone());
     }
 
-    let install_ps1 = fs::read(
-        root.join("sing_box_manager")
-            .join("web")
-            .join("client")
-            .join("install.ps1"),
-    )
-    .expect("read install.ps1");
+    let install_ps1 = fs::read(root.join("scripts").join("client").join("install.ps1"))
+        .expect("read install.ps1");
 
     let portal_state = Arc::new(Mutex::new(PortalState {
         envelope: make_envelope(E2E_VER_OLD, &digest_old),

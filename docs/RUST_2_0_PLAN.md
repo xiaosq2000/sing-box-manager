@@ -621,8 +621,8 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M3.2 — Final End-to-End Acceptance and Phase 3 Cutover (100% Python Removal)
 
-- [ ] Rehearse full native lifecycle (`sbm release` -> `sbm deploy` -> `sbm serve` -> `sbc install` / `sbc upgrade` / `sbc mode tun` / `/sub/<token>/` / `/usage` -> `sbm account` / `sbm traffic` / `sbm live`).
-- [ ] Execute **Phase 3 Clean-Slate Cut List** (Section 9.3): delete `sing_box_manager/`, `tests/*.py`, `pyproject.toml`, and Python tooling.
+- [x] Rehearse full native lifecycle across automated Rust integration suites (`sbm release` → `sbm serve` → `sbm gc` → `sbm deploy --dry-run`, 3-OS `sbc` E2E lifecycle, real KVM Linux TUN VM acceptance, and live `sbm sync` / gRPC `SubscribeConnections` stream).
+- [x] Execute **Phase 3 Clean-Slate Cut List** (Section 10.3): delete `sing_box_manager/`, `tests/*.py`, `pyproject.toml`, and Python tooling.
 - **Verification**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, 5-target release build determinism check, secret & public-tree scans, and full GitHub Actions matrix green.
 
 ---

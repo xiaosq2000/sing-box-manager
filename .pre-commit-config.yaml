@@ -22,7 +22,7 @@ repos:
     hooks:
       - id: public-files
         name: reject operational files in public source control
-        entry: pixi run python scripts/dev/check-public-tree.py
+        entry: python3 scripts/dev/check-public-tree.py
         language: system
         pass_filenames: false
         always_run: true
@@ -34,18 +34,13 @@ repos:
         pass_filenames: false
         always_run: true
       - id: format
-        name: format (ruff, taplo, prettier, shfmt, rustfmt)
+        name: format (taplo, prettier, shfmt, rustfmt)
         entry: pixi run -e style format
         language: system
         pass_filenames: false
-        files: \.(py|toml|json|md|ya?ml|sh|js|jsx|ts|tsx|css|scss|less|html|graphql|vue|rs)$
+        files: \.(toml|json|md|ya?ml|sh|js|jsx|ts|tsx|css|scss|less|html|graphql|vue|rs)$
       - id: lint
-        name: lint (ruff, codespell, shellcheck, clippy)
+        name: lint (codespell, shellcheck, clippy)
         entry: pixi run -e style lint
-        language: system
-        pass_filenames: false
-      - id: typecheck
-        name: typecheck (ty)
-        entry: pixi run typecheck
         language: system
         pass_filenames: false

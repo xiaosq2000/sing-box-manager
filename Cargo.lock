@@ -1403,6 +1403,7 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-rustls",
+ "toml",
  "webpki-roots",
  "zip",
 ]

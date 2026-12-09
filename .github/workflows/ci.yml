@@ -30,44 +30,20 @@ jobs:
           cache: true
           cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - name: Check public-file policy
-        run: pixi run python scripts/dev/check-public-tree.py --history
+        run: python3 scripts/dev/check-public-tree.py --history
       - name: Scan Git history for secrets
         run: bash scripts/dev/check-secrets.sh
       - name: Check formatting
         run: |
-          ruff format --check
           RUST_LOG=warn taplo fmt --check
           prettier --check --ignore-unknown .
           bash scripts/dev/run-on-tracked-shell-files.sh shfmt -d
         shell: pixi run bash -e {0}
       - name: Run linters
         run: |
-          ruff check .
           git ls-files | grep -v '^third_party/' | xargs codespell --config .codespellrc
           bash scripts/dev/run-on-tracked-shell-files.sh shellcheck
         shell: pixi run bash -e {0}
-      - name: Typecheck
-        run: pixi run typecheck
-
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
-        with:
-          locked: true
-          cache: true
-          cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
-      # Fetch pinned official sing-box build; real-binary tests must not skip in CI.
-      - run: pixi run fetch-sing-box
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - run: pixi run test
-        env:
-          SBM_REQUIRE_SING_BOX: "1"
 
   rust:
     runs-on: ubuntu-latest

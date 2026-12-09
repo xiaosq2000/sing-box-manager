@@ -674,8 +674,8 @@ fn sync_sbm_binary_and_support_tree(
         }
     }
 
-    // Sync support scripts (`scripts/` and `sing_box_manager/web/client/` if present locally).
-    for rel in ["scripts", "sing_box_manager/web/client"] {
+    // Sync support scripts (`scripts/`, which includes server installers and `scripts/client/`).
+    for rel in ["scripts"] {
         let local_dir = opts.project_root.join(rel);
         if !local_dir.is_dir() {
             continue;

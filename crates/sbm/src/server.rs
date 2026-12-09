@@ -41,8 +41,8 @@ use crate::config::ServerSettings;
 use crate::store::{AccountRecord, Store};
 use crate::time::{billing_cycle_for_date, local_date};
 
-const FALLBACK_INSTALL_SH: &str = include_str!("../../../sing_box_manager/web/client/install.sh");
-const FALLBACK_INSTALL_PS1: &str = include_str!("../../../sing_box_manager/web/client/install.ps1");
+const FALLBACK_INSTALL_SH: &str = include_str!("../../../scripts/client/install.sh");
+const FALLBACK_INSTALL_PS1: &str = include_str!("../../../scripts/client/install.ps1");
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Shared application state for `sbm serve`.
@@ -366,7 +366,7 @@ fn read_install_script(settings: &ServerSettings, filename: &str, fallback: &str
     {
         return text;
     }
-    let repo_candidate = Path::new("sing_box_manager/web/client").join(filename);
+    let repo_candidate = Path::new("scripts/client").join(filename);
     fs::read_to_string(repo_candidate).unwrap_or_else(|_| fallback.to_string())
 }
 
