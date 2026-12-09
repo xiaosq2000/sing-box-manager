@@ -1,12 +1,12 @@
 //! Atomic VPS deployment (`sbm deploy <host>`) shipping the static Rust `sbm` binary,
-//! content-addressed `releases/` store, hardened systemd units, and zero-Python Nginx config,
-//! with pre-deploy SQLite hot backups, per-release snapshots, and automatic rollback on failure.
+//! content-addressed `releases/` store, and 3 hardened systemd units (zero Nginx, zero Certbot,
+//! zero Python), with pre-deploy SQLite hot backups, per-release snapshots, and automatic rollback.
 //!
 //! Strict safety & ordering invariants:
 //! 1. Local preflight: bind `release-info.json` to `manifest.json` (`ReleaseManifest::load_and_verify`),
 //!    verify EVERY `server_members` & `client_members` file size/SHA-256 on disk, and constrain
 //!    all payload symlinks to canonical `releases/store/payload/`.
-//! 2. Optional `--bootstrap` provisioning (preserving any existing Certbot HTTPS site).
+//! 2. Optional `--bootstrap` provisioning (Ubuntu/Debian check, `sbm` user, initial `runtime.yaml`, UFW).
 //! 3. Remote preflight (`rsync`, `systemctl`, `sudo`, plus `--rsync-path=sudo rsync` fallback for
 //!    non-root sudo-capable SSH users).
 //! 4. Probe live state (`releases/current`, existing `sbm` binary, `runtime.yaml`, `sbm.db`) and
@@ -16,11 +16,11 @@
 //! 6. Transactional live cutover (with automatic rollback on failure if a previous deployment existed):
 //!    - Back up live `/usr/local/bin/sbm` -> `sbm.prev` and `runtime.yaml` -> `runtime.yaml.prev`.
 //!    - Install `/usr/local/bin/sbm` from verified `rel-<id[:12]>/server/sbm` (skipped on `--skip-code`).
-//!    - Merge preserved remote `web.subscription_secret` (fail-closed) and atomically install `runtime.yaml` (`0640`).
+//!    - Merge preserved remote `portal.subscription_secret` (fail-closed) and atomically install `runtime.yaml` (`0640`).
+//!    - Install the 3 managed systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+//!    - Restart `sbm.service` and poll loopback `/health/` (waiting for `tls_ready: true` when TLS is enabled,
+//!      ensuring ACME issues/loads certificates BEFORE `sing-box` runs `sing-box check`).
 //!    - Install & verify `sing-box.service` (using `cd <root> && sbm sync --no-reload` when `sbm.db` exists).
-//!    - Install all 5 managed systemd units.
-//!    - Restart `sbm.service` and poll `/health/` with explicit `-H 'Host: localhost'` (20 × 0.5s).
-//!    - Update Nginx upstream port & install quoted `/sub/[token]` log redaction.
 //! 7. Commit (only after all cutover checks pass):
 //!    - Flip `releases/current` symlink.
 //!    - Commit `release-info.json`, `VERSION`, and `deployment-info.json` (`0640`).
@@ -37,11 +37,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{
-    SERVICE_USER, ServerSettings, extract_preserved_subscription_secret, resolve_env_var,
+    HttpsMode, SERVICE_USER, ServerSettings, extract_preserved_subscription_secret, resolve_env_var,
 };
 use crate::provision::{
-    DEFAULT_REMOTE_ROOT, ProvisionOptions, install_managed_units, install_nginx_log_redaction,
-    loopback_url_host, provision_remote, update_nginx_upstream_port, validate_remote_root,
+    DEFAULT_REMOTE_ROOT, ProvisionOptions, install_managed_units, loopback_url_host,
+    provision_remote, validate_remote_root,
 };
 use crate::release::{
     DeploymentInfo, MANIFEST_FILENAME, ManifestMember, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX,
@@ -81,9 +81,9 @@ pub struct DeployOptions {
     pub remote_root: String,
     pub protocols: Vec<String>,
     pub bootstrap: bool,
+    pub acme_staging: bool,
     pub skip_code: bool,
     pub dry_run: bool,
-    pub certbot_email: Option<String>,
     pub project_root: PathBuf,
     pub dotenv: BTreeMap<String, String>,
     pub sbm_builder: SbmBinaryBuilderFn,
@@ -95,9 +95,9 @@ impl DeployOptions {
             remote_root: DEFAULT_REMOTE_ROOT.to_string(),
             protocols: Vec::new(),
             bootstrap: false,
+            acme_staging: false,
             skip_code: false,
             dry_run: false,
-            certbot_email: None,
             project_root,
             dotenv,
             sbm_builder: Arc::new(default_resolve_or_build_sbm_binary),
@@ -153,6 +153,12 @@ pub fn deploy_remote(
         .iter()
         .any(|m| m.arcname == SERVER_SBM_FILENAME);
 
+    let mut effective_settings = settings.clone();
+    if opts.acme_staging {
+        effective_settings.portal.https.staging = true;
+    }
+    let settings = &effective_settings;
+
     // 2. Optional bootstrap provisioning.
     if opts.bootstrap {
         provision_remote(
@@ -160,7 +166,7 @@ pub fn deploy_remote(
             settings,
             &ProvisionOptions {
                 remote_root: remote_root.clone(),
-                certbot_email: opts.certbot_email.clone(),
+                acme_staging: opts.acme_staging,
                 dry_run: opts.dry_run,
             },
         )?;
@@ -641,12 +647,11 @@ pub(crate) struct CutoverMutations {
     pub runtime_yaml: bool,
     pub sing_box: bool,
     pub units: bool,
-    pub nginx: bool,
 }
 
 impl CutoverMutations {
     pub fn any(&self) -> bool {
-        self.sbm_binary || self.runtime_yaml || self.sing_box || self.units || self.nginx
+        self.sbm_binary || self.runtime_yaml || self.sing_box || self.units
     }
 }
 
@@ -874,6 +879,13 @@ fn run_live_cutover(
         mutated.runtime_yaml = true;
     }
 
+    // Start & verify `sbm.service` (including TLS readiness) BEFORE `sing-box` so cold-boot ACME
+    // issues `/var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem` before `sing-box check`.
+    install_managed_units(session, settings, remote_root, opts.dry_run)?;
+    mutated.units = true;
+
+    restart_and_verify_sbm(session, settings, opts.dry_run)?;
+
     install_and_verify_sing_box(
         session,
         settings,
@@ -883,15 +895,6 @@ fn run_live_cutover(
         opts.dry_run,
     )?;
     mutated.sing_box = true;
-
-    install_managed_units(session, settings, remote_root, opts.dry_run)?;
-    mutated.units = true;
-
-    restart_and_verify_sbm(session, settings, opts.dry_run)?;
-
-    update_nginx_upstream_port(session, settings, opts.dry_run)?;
-    mutated.nginx = true;
-    install_nginx_log_redaction(session, opts.dry_run)?;
 
     Ok(())
 }
@@ -934,7 +937,13 @@ pub(crate) fn auto_rollback_live_cutover(
         .as_ref()
         .unwrap_or(fallback_settings);
 
-    if mutated.sing_box
+    if mutated.units || mutated.sbm_binary || mutated.runtime_yaml {
+        install_managed_units(session, restore_settings, remote_root, false)?;
+        restart_and_verify_sbm(session, restore_settings, false)?;
+        notes.push("restarted healthy sbm.service");
+    }
+
+    if (mutated.sing_box || mutated.runtime_yaml || mutated.units)
         && let Some(ref prev_rel) = live_before.current_release
     {
         let prev_rel_dir = format!("{remote_releases_root}/{prev_rel}");
@@ -947,17 +956,6 @@ pub(crate) fn auto_rollback_live_cutover(
             false,
         )?;
         notes.push("restored sing-box.service");
-    }
-
-    if mutated.units || mutated.sbm_binary || mutated.runtime_yaml {
-        install_managed_units(session, restore_settings, remote_root, false)?;
-        restart_and_verify_sbm(session, restore_settings, false)?;
-        notes.push("restarted healthy sbm.service");
-    }
-
-    if mutated.nginx {
-        update_nginx_upstream_port(session, restore_settings, false)?;
-        notes.push("restored nginx upstream");
     }
 
     if let Some(ref prev_rel) = live_before.current_release {
@@ -1266,6 +1264,15 @@ pub fn build_node_install_command(
         )
     };
 
+    let db_filter_step = if proto_flags.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "sudo {sbm} _filter-config --input \"$staged\" --output \"$staged\" {proto_flags}; ",
+            sbm = shell_quote(REMOTE_SBM_BINARY),
+        )
+    };
+
     format!(
         "set -eu; \
          cd {root}; \
@@ -1274,6 +1281,7 @@ pub fn build_node_install_command(
            trap 'sudo rm -rf \"$tmp\"' EXIT; \
            staged=\"$tmp/config.json\"; \
            sudo {sbm} --config {cfg} sync --no-reload --sing-box {sb} --output \"$staged\"; \
+           {db_filter}\
            sudo bash {inst} --package-dir {srv} --config-file \"$staged\"; \
          elif sudo test -f /usr/local/etc/sing-box/config.json; then \
            sudo bash {inst} --package-dir {srv} --preserve-config; \
@@ -1286,6 +1294,7 @@ pub fn build_node_install_command(
         sbm = shell_quote(REMOTE_SBM_BINARY),
         cfg = shell_quote(&runtime_cfg),
         sb = shell_quote(&format!("{server_dir}/sing-box")),
+        db_filter = db_filter_step,
         inst = shell_quote(&installer),
         srv = shell_quote(&server_dir),
         fresh = fresh_cmd,
@@ -1318,17 +1327,33 @@ pub(crate) fn restart_and_verify_sbm(
     let url_host = loopback_url_host(&settings.portal.health_host);
     let port = settings.portal.health_port;
     let health_url = format!("http://{url_host}:{port}/health/");
-    let cmd = format!(
-        "set -eu; \
-         sudo systemctl restart sbm.service; \
-         for _ in $(seq 1 20); do \
-           if curl -fsS -g -H 'Host: localhost' --max-time 2 {url} >/dev/null 2>&1; then exit 0; fi; \
-           sleep 0.5; \
-         done; \
-         sudo systemctl status sbm.service --no-pager >&2 || true; \
-         exit 1",
-        url = shell_quote(&health_url),
-    );
+    let require_tls_ready = settings.portal.https.mode != HttpsMode::Off;
+    let cmd = if require_tls_ready {
+        format!(
+            "set -eu; \
+             sudo systemctl restart sbm.service; \
+             for _ in $(seq 1 240); do \
+               body=$(curl -fsS -g --max-time 2 {url} 2>/dev/null || true); \
+               if printf '%s' \"$body\" | grep -q '\"status\":\"ok\"' && printf '%s' \"$body\" | grep -q '\"tls_ready\":true'; then exit 0; fi; \
+               sleep 0.5; \
+             done; \
+             sudo systemctl status sbm.service --no-pager >&2 || true; \
+             exit 1",
+            url = shell_quote(&health_url),
+        )
+    } else {
+        format!(
+            "set -eu; \
+             sudo systemctl restart sbm.service; \
+             for _ in $(seq 1 20); do \
+               if curl -fsS -g --max-time 2 {url} >/dev/null 2>&1; then exit 0; fi; \
+               sleep 0.5; \
+             done; \
+             sudo systemctl status sbm.service --no-pager >&2 || true; \
+             exit 1",
+            url = shell_quote(&health_url),
+        )
+    };
     if dry_run {
         println!("[dry-run] ssh {} {cmd}", session.hostname());
     } else {
@@ -1633,10 +1658,9 @@ nodes:
         let idx_chown = pos("chown -R root:'sbm'");
         let idx_sbm = pos("/server/sbm");
         let idx_runtime = pos(".runtime.yaml.deploy.tmp");
-        let idx_singbox = pos("server-install.sh");
         let idx_units = pos("systemctl enable --now sbm.service");
         let idx_health = pos("/health/");
-        let idx_nginx = pos("sing-box-manager-log.conf");
+        let idx_singbox = pos("server-install.sh");
         let idx_flip = pos("ln -sfn");
         let idx_commit = pos("deployment-info.json");
         let idx_snap = pos(DEPLOY_SNAPSHOTS_DIR);
@@ -1645,13 +1669,18 @@ nodes:
         assert!(idx_store < idx_chown);
         assert!(idx_chown < idx_sbm);
         assert!(idx_sbm < idx_runtime);
-        assert!(idx_runtime < idx_singbox);
-        assert!(idx_singbox < idx_units);
+        assert!(idx_runtime < idx_units);
         assert!(idx_units < idx_health);
-        assert!(idx_health < idx_nginx);
-        assert!(idx_nginx < idx_flip);
+        assert!(idx_health < idx_singbox);
+        assert!(idx_singbox < idx_flip);
         assert!(idx_flip < idx_commit);
         assert!(idx_commit < idx_snap);
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("nginx") && !c.contains("certbot")),
+            "deploy must not reference nginx or certbot"
+        );
 
         // 3. Failing `/health/` during live cutover triggers automatic rollback and never flips `current`.
         let mut fail_raw = ScriptedDeployRunner::new(
@@ -1686,14 +1715,8 @@ nodes:
         assert!(
             fail_calls
                 .iter()
-                .any(|c| c.contains("rel-111111111111/server")),
-            "auto-rollback must restore previous sing-box release"
-        );
-        assert!(
-            fail_calls
-                .iter()
                 .any(|c| c.contains("127.0.0.1:47070/health/")),
-            "auto-rollback must verify health on previous control_plane port 47070"
+            "auto-rollback must verify health on previous portal.health_port 47070"
         );
         assert!(
             fail_calls.iter().all(|c| !c.contains("ln -sfn")),

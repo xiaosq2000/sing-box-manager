@@ -30,17 +30,21 @@ hyper.workspace = true
 hyper-util.workspace = true
 prost.workspace = true
 qrcode.workspace = true
+rcgen.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
+rustls-pki-types.workspace = true
 sbm-config.workspace = true
 sbm-crypto.workspace = true
 sbm-model.workspace = true
 sbm-ui.workspace = true
 sbm-web.workspace = true
-serde.workspace = true
+serde = { workspace = true }
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 tar.workspace = true
 tokio = { workspace = true, features = [
   "fs",
