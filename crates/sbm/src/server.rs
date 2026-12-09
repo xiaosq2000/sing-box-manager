@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -37,9 +37,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::config::ServerSettings;
+use crate::config::{HttpsMode, ServerSettings};
 use crate::store::{AccountRecord, Store};
 use crate::time::{billing_cycle_for_date, local_date};
+use crate::tls::TlsRuntime;
 
 const FALLBACK_INSTALL_SH: &str = include_str!("../../../scripts/client/install.sh");
 const FALLBACK_INSTALL_PS1: &str = include_str!("../../../scripts/client/install.ps1");
@@ -50,9 +51,36 @@ const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub struct AppState {
     pub settings: Arc<ServerSettings>,
     pub store: Arc<Mutex<Store>>,
+    pub tls: Option<TlsRuntime>,
 }
 
-/// Build the strictly `GET`-only `axum` router for `sbm serve`.
+/// Build the public-facing strictly `GET`-only `axum` router (NO `/health/` route).
+///
+/// Unmatched paths return silent `404` unless `portal.static_dir` is configured.
+pub fn build_public_router(state: AppState) -> Router {
+    Router::new()
+        .route("/install.sh", get(install_sh))
+        .route("/install.ps1", get(install_ps1))
+        .route("/sub/{token}", get(subscription))
+        .route("/sub/{token}/", get(subscription_page))
+        .route("/sub/{token}/usage", get(subscription_usage))
+        .route("/sub/{token}/files/{*path}", get(subscription_file))
+        .fallback(static_or_silent_404)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_allowed_host,
+        ))
+        .with_state(state)
+}
+
+/// Build the loopback-only health router (`GET /health/`).
+pub fn build_health_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health/", get(health))
+        .with_state(state)
+}
+
+/// Build the combined router for loopback-only `https.mode: off` / test deployments.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health/", get(health))
@@ -62,6 +90,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sub/{token}/", get(subscription_page))
         .route("/sub/{token}/usage", get(subscription_usage))
         .route("/sub/{token}/files/{*path}", get(subscription_file))
+        .fallback(static_or_silent_404)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_allowed_host,
@@ -69,22 +98,41 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn extract_host_name(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::HOST)?.to_str().ok()?.trim();
-    if raw.is_empty() {
+fn normalize_authority_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let host = if let Some(rest) = raw.strip_prefix('[') {
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
         rest.split(']').next()?
-    } else if let Some((h, _port)) = raw.rsplit_once(':')
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':')
         && !h.contains(':')
     {
         h
     } else {
-        raw
+        trimmed
     };
     let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
     (!normalized.is_empty()).then_some(normalized)
+}
+
+fn extract_request_host(req: &Request) -> Option<String> {
+    let header_host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(normalize_authority_host);
+    let authority_host = req
+        .uri()
+        .authority()
+        .and_then(|a| normalize_authority_host(a.as_str()));
+    match (header_host, authority_host) {
+        (Some(h), Some(a)) if h == a => Some(h),
+        (Some(_), Some(_)) => None,
+        (Some(h), None) => Some(h),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 fn is_allowed_host(host: &str, settings: &ServerSettings) -> bool {
@@ -108,7 +156,7 @@ fn is_allowed_host(host: &str, settings: &ServerSettings) -> bool {
 }
 
 async fn enforce_allowed_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(host) = extract_host_name(req.headers()) else {
+    let Some(host) = extract_request_host(&req) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if !is_allowed_host(&host, &state.settings) {
@@ -118,7 +166,7 @@ async fn enforce_allowed_host(State(state): State<AppState>, req: Request, next:
 }
 
 fn canonical_public_origin(settings: &ServerSettings) -> String {
-    format!("https://{}", settings.portal.host.trim())
+    settings.canonical_public_origin()
 }
 
 fn private_headers(extra_etag: Option<&str>) -> HeaderMap {
@@ -398,26 +446,122 @@ fn build_account_envelope(
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    let ok = state
+    let db_ok = state
         .store
         .lock()
         .ok()
         .and_then(|s| s.ping().ok())
         .is_some();
-    if ok {
-        (
-            StatusCode::OK,
-            private_headers(None),
-            axum::Json(json!({"status": "ok"})),
-        )
-            .into_response()
+    let tls_status = state
+        .tls
+        .as_ref()
+        .map(TlsRuntime::health_status)
+        .unwrap_or_else(|| crate::tls::TlsHealthStatus {
+            mode: state.settings.portal.https.mode.as_str().to_string(),
+            ready: state.settings.portal.https.mode == HttpsMode::Off,
+            cert_not_after: None,
+            last_error: None,
+        });
+    let payload = json!({
+        "status": if db_ok { "ok" } else { "not-ready" },
+        "db": db_ok,
+        "tls_mode": tls_status.mode,
+        "tls_ready": tls_status.ready,
+        "cert_not_after": tls_status.cert_not_after,
+        "tls_last_error": tls_status.last_error,
+    });
+    if db_ok {
+        (StatusCode::OK, private_headers(None), axum::Json(payload)).into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             private_headers(None),
-            axum::Json(json!({"status": "not-ready"})),
+            axum::Json(payload),
         )
             .into_response()
+    }
+}
+
+fn static_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("txt" | "xml") => "text/plain; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn static_or_silent_404(State(state): State<AppState>, method: Method, uri: Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some(static_root) = state.settings.portal.static_dir.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(canon_root) = fs::canonicalize(static_root) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let rel = uri.path().trim_start_matches('/');
+    let rel_path = if rel.is_empty() {
+        "index.html"
+    } else if rel.ends_with('/') {
+        return serve_static_candidate(
+            &canon_root,
+            &format!("{rel}index.html"),
+            method == Method::HEAD,
+        )
+        .await;
+    } else {
+        rel
+    };
+    serve_static_candidate(&canon_root, rel_path, method == Method::HEAD).await
+}
+
+async fn serve_static_candidate(canon_root: &Path, rel_path: &str, head_only: bool) -> Response {
+    if !is_safe_relative_path(rel_path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut candidate = canon_root.join(rel_path);
+    if candidate.is_dir() {
+        candidate = candidate.join("index.html");
+    }
+    let Ok(canon_file) = fs::canonicalize(&candidate) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_file.starts_with(canon_root) || !canon_file.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(file) = tokio::fs::File::open(&canon_file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let content_length = file.metadata().await.ok().map(|m| m.len());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(static_content_type(&canon_file)),
+    );
+    if let Some(len) = content_length
+        && let Ok(val) = HeaderValue::from_str(&len.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    if head_only {
+        (StatusCode::OK, headers).into_response()
+    } else {
+        (StatusCode::OK, headers, Body::new(AsyncFileBody::new(file))).into_response()
     }
 }
 

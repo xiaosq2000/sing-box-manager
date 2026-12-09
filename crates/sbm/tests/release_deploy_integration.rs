@@ -514,6 +514,7 @@ nodes:
         let app = build_router(AppState {
             settings: Arc::new(srv_settings),
             store: Arc::new(Mutex::new(store)),
+            tls: None,
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let srv_port = listener.local_addr().unwrap().port();
@@ -670,15 +671,11 @@ fn sbm_cli_units_and_reject_remote_flag_on_local_operator_commands() {
         .output()
         .expect("run sbm units");
     assert!(out.status.success(), "sbm units failed");
-    for unit in [
-        "sbm.service",
-        "sbm-sync.path",
-        "sbm-sync.service",
-        "certbot-renew.service",
-        "certbot-renew.timer",
-    ] {
+    for unit in ["sbm.service", "sbm-sync.path", "sbm-sync.service"] {
         assert!(out_dir.join(unit).is_file(), "missing rendered unit {unit}");
     }
+    assert!(!out_dir.join("certbot-renew.service").exists());
+    assert!(!out_dir.join("certbot-renew.timer").exists());
 
     // Passing --remote to `sbm release` or `sbm deploy` must fail with a clear hint.
     let bad_rel = Command::new(sbm_bin)

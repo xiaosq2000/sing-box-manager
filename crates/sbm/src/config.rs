@@ -17,7 +17,7 @@ use serde_yaml_ng::{Mapping, Value};
 /// Default unprivileged Linux service user for `sbm.service` and SQLite WAL ownership.
 pub const SERVICE_USER: &str = "sbm";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/sing-box-manager";
-pub const DEFAULT_TLS_DIR: &str = "/etc/letsencrypt/live";
+pub const DEFAULT_TLS_DIR: &str = "/var/lib/sing-box-manager/tls";
 pub const DEFAULT_DB_PATH: &str = "/var/lib/sing-box-manager/sbm.db";
 pub const DEFAULT_SYNC_TRIGGER_PATH: &str = "/var/lib/sing-box-manager/node-sync.trigger";
 pub const DEFAULT_SERVER_CONFIG_PATH: &str = "/usr/local/etc/sing-box/config.json";
@@ -867,6 +867,13 @@ impl ServerSettings {
                         "portal.https.https_port must be 1..=65535 in acme mode".to_string()
                     );
                 }
+                if self.portal.https.http_port != 0
+                    && self.portal.https.http_port == self.portal.https.https_port
+                {
+                    return Err(
+                        "portal.https.http_port and https_port must not be equal".to_string()
+                    );
+                }
                 if self.portal.https.challenge == AcmeChallengeMode::Http
                     && self.portal.https.http_port == 0
                 {
@@ -957,6 +964,7 @@ impl ServerSettings {
         let sing_box_version = self.sing_box_version.clone();
         let default_protocol = self.default_protocol;
         let portal_host_raw = self.portal.host.trim().to_string();
+        let managed_tls_dir = self.tls_storage_dir();
 
         for (node_id, node) in &mut self.nodes {
             node.name = node.name.trim().to_string();
@@ -1023,7 +1031,14 @@ impl ServerSettings {
                         portal_https.key_path.clone().unwrap_or_default(),
                     )
                 } else {
-                    Self::default_tls_paths(&node.host)
+                    let host_dir = managed_tls_dir.join(&node.host);
+                    (
+                        host_dir
+                            .join("fullchain.pem")
+                            .to_string_lossy()
+                            .into_owned(),
+                        host_dir.join("privkey.pem").to_string_lossy().into_owned(),
+                    )
                 };
                 if node
                     .tls
@@ -1151,8 +1166,57 @@ impl ServerSettings {
         } else {
             self.portal.host = normalize_host(&self.portal.host)?;
         }
+        if self.portal.https.mode == HttpsMode::Acme && self.portal.host.parse::<IpAddr>().is_ok() {
+            return Err(format!(
+                "portal.host must be a DNS domain (not an IP address) when portal.https.mode is acme (got '{}')",
+                self.portal.host
+            ));
+        }
 
         Ok(())
+    }
+
+    /// Canonical public HTTPS origin (`https://<portal.host>` or `https://<portal.host>:<port>`).
+    pub fn canonical_public_origin(&self) -> String {
+        let host = self.portal.host.trim();
+        if self.portal.https.mode != HttpsMode::Off && self.portal.https.https_port != 443 {
+            format!("https://{host}:{}", self.portal.https.https_port)
+        } else {
+            format!("https://{host}")
+        }
+    }
+
+    /// Directory storing ACME account metadata and managed PEM certificates.
+    pub fn tls_storage_dir(&self) -> PathBuf {
+        if self.database_path == Path::new(DEFAULT_DB_PATH) {
+            return PathBuf::from(DEFAULT_TLS_DIR);
+        }
+        match self.database_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("tls"),
+            _ => PathBuf::from(DEFAULT_TLS_DIR),
+        }
+    }
+
+    /// Certificate and private key paths for the portal HTTPS listener (`(fullchain, privkey)`).
+    pub fn portal_tls_paths(&self) -> (PathBuf, PathBuf) {
+        if let (Some(cert), Some(key)) = (
+            self.portal
+                .https
+                .cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.portal
+                .https
+                .key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            return (PathBuf::from(cert), PathBuf::from(key));
+        }
+        let dir = self.tls_storage_dir().join(&self.portal.host);
+        (dir.join("fullchain.pem"), dir.join("privkey.pem"))
     }
 
     /// Portal node identifier (always present after [`Self::validate`]).
@@ -1709,7 +1773,7 @@ mod tests {
         assert_eq!(settings.portal_node().hysteria2_port, 443);
         assert_eq!(
             settings.portal_node().tls.certificate_path.as_deref(),
-            Some("/etc/letsencrypt/live/vpn.example.com/fullchain.pem")
+            Some("/var/lib/sing-box-manager/tls/vpn.example.com/fullchain.pem")
         );
         assert_eq!(
             settings.connection_api_host_port().expect("host port"),

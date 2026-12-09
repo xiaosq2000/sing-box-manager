@@ -225,6 +225,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
         store: Arc::clone(&shared_store),
+        tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().unwrap().port();
@@ -590,6 +591,7 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
         store: Arc::new(Mutex::new(store)),
+        tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -929,6 +931,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     let app = build_router(AppState {
         settings: Arc::new(settings),
         store: Arc::clone(&shared_store),
+        tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

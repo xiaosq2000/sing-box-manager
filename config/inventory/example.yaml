@@ -67,9 +67,9 @@ nodes:
     # connection_api_secret: change-me
     tls:
       enabled: true
-      # Defaults to /etc/letsencrypt/live/<host>/{fullchain,privkey}.pem
-      # key_path: /etc/letsencrypt/live/vpn.example.com/privkey.pem
-      # certificate_path: /etc/letsencrypt/live/vpn.example.com/fullchain.pem
+      # Defaults to /var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem
+      # key_path: /var/lib/sing-box-manager/tls/vpn.example.com/privkey.pem
+      # certificate_path: /var/lib/sing-box-manager/tls/vpn.example.com/fullchain.pem
     hysteria2:
       obfs_password: change-me-obfs
       # Optional bandwidth (Mbps) to switch congestion control from BBR to Brutal.

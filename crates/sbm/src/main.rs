@@ -11,7 +11,8 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
 use sbm::config::{
-    DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings, load_local_env, resolve_project_root,
+    DEFAULT_CONFIG_PATHS, HttpsMode, SERVICE_USER, ServerSettings, load_local_env,
+    resolve_project_root,
 };
 use sbm::deploy::{DeployOptions, REMOTE_SBM_BINARY, deploy_remote};
 use sbm::gc::{format_gc_summary, run_local_gc};
@@ -26,7 +27,7 @@ use sbm::provision::{
 };
 use sbm::release::{DEFAULT_RELEASE_REPO, ReleaseBuilderOptions, build_release};
 use sbm::rollback::{RollbackOptions, list_remote_releases, rollback_remote};
-use sbm::server::{AppState, build_router};
+use sbm::server::{AppState, build_health_router, build_public_router, build_router};
 use sbm::ssh::SshSession;
 use sbm::store::{AccountNodePolicy, Store};
 use sbm::sync::{
@@ -35,6 +36,12 @@ use sbm::sync::{
 };
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
+use sbm::tls::{
+    AcmeEnsureOptions, RENEWAL_WINDOW_DAYS, TlsRuntime, acme_cert_is_usable,
+    acme_cert_needs_renewal, acme_directory_url, bind_dual_stack, ensure_target_certificate,
+    inspect_cert_expiry, resolve_acme_targets, run_acme_manager, run_manual_cert_watcher,
+    serve_http_redirect, serve_https,
+};
 use sbm_crypto::subscription_token;
 use sbm_model::{
     NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
@@ -199,22 +206,22 @@ enum Commands {
         json: bool,
     },
 
-    /// Idempotently bootstrap an Ubuntu/Debian VPS (user, Nginx, UFW, Certbot, initial runtime.yaml).
+    /// Idempotently bootstrap an Ubuntu/Debian VPS (user, UFW, initial runtime.yaml; zero Nginx/Certbot).
     Provision {
         /// SSH host alias or user@host target.
         hostname: String,
         /// Remote deploy root directory.
         #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
         remote_root: String,
-        /// Optional email address for Let's Encrypt Certbot registration.
+        /// Write `portal.https.staging: true` (Let's Encrypt staging CA) into initial runtime.yaml.
         #[arg(long)]
-        certbot_email: Option<String>,
+        acme_staging: bool,
         /// Print remote actions without mutating the target host.
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Atomically deploy the built release, static Rust `sbm` binary, and hardened units to a VPS.
+    /// Atomically deploy the built release, static Rust `sbm` binary, and 3 hardened units to a VPS.
     Deploy {
         /// SSH host alias or user@host target.
         hostname: String,
@@ -227,15 +234,21 @@ enum Commands {
         /// Run idempotent VPS provisioning before deploying.
         #[arg(long)]
         bootstrap: bool,
+        /// Use Let's Encrypt staging CA for ACME issuance during rehearsal deploys.
+        #[arg(long)]
+        acme_staging: bool,
         /// Skip building and uploading the `sbm` binary and support scripts.
         #[arg(long)]
         skip_code: bool,
         /// Rehearse transfers (`rsync --dry-run`) and print remote commands without mutating the VPS.
         #[arg(long)]
         dry_run: bool,
-        /// Optional email address for Certbot when combined with `--bootstrap`.
-        #[arg(long)]
-        certbot_email: Option<String>,
+    },
+
+    /// Inspect or issue built-in ACME TLS certificates (`sbm tls status|ensure`).
+    Tls {
+        #[command(subcommand)]
+        action: TlsAction,
     },
 
     /// Atomically roll back a deployed VPS to the previous or a chosen retained release.
@@ -258,7 +271,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Render hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`, `certbot-renew.{service,timer}`).
+    /// Render the 3 hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
     Units {
         #[arg(long, default_value = "/usr/local/bin/sbm")]
         binary: String,
@@ -271,6 +284,24 @@ enum Commands {
         /// Write rendered unit files into this directory instead of printing to stdout.
         #[arg(long)]
         out_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsAction {
+    /// Inspect managed TLS certificates on disk and their remaining validity.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ensure valid ACME certificates exist on disk (no-op if >30 days remain unless `--force`).
+    Ensure {
+        /// Use Let's Encrypt staging directory instead of production.
+        #[arg(long)]
+        staging: bool,
+        /// Force immediate re-issuance even if the existing certificate is still valid.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -458,7 +489,7 @@ fn build_account_links(
         .subscription_secret()
         .ok_or_else(|| "portal.subscription_secret is not configured".to_string())?;
     let token = subscription_token(&secret, username, subscription_counter);
-    let subscription_url = format!("https://{}/sub/{token}", settings.portal.host.trim());
+    let subscription_url = format!("{}/sub/{token}", settings.canonical_public_origin());
     let portal_url = format!("{subscription_url}/");
     let mobile = build_mobile_import_links(&subscription_url, username);
     Ok(AccountLinks {
@@ -515,7 +546,7 @@ fn parse_loopback_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String>
     };
     if !ip.is_loopback() {
         return Err(format!(
-            "refusing to bind sbm serve on non-loopback address {ip}:{port}; expose only via local nginx TLS"
+            "refusing to bind loopback health listener on non-loopback address {ip}:{port}"
         ));
     }
     Ok(SocketAddr::new(ip, port))
@@ -529,14 +560,55 @@ fn run_serve(
 ) -> Result<(), String> {
     let bind_host = host_override.unwrap_or_else(|| settings.portal.health_host.clone());
     let bind_port = port_override.unwrap_or(settings.portal.health_port);
-    let addr = parse_loopback_bind_addr(&bind_host, bind_port)?;
+    let health_addr = parse_loopback_bind_addr(&bind_host, bind_port)?;
 
     let store = Arc::new(Mutex::new(Store::open(&settings.database_path)?));
+    let tls_mode = settings.portal.https.mode;
+    let tls_runtime = TlsRuntime::new(tls_mode);
+    let (portal_cert_path, portal_key_path) = settings.portal_tls_paths();
+
+    match tls_mode {
+        HttpsMode::Manual => {
+            let not_after =
+                tls_runtime.load_live_from_disk(&portal_cert_path, &portal_key_path, true)?;
+            eprintln!(
+                "sbm tls: loaded manual certificate {} (valid until {})",
+                portal_cert_path.display(),
+                not_after.to_rfc3339()
+            );
+        }
+        HttpsMode::Acme => {
+            let dir_url = acme_directory_url(settings.portal.https.staging);
+            let now = Utc::now();
+            let targets = resolve_acme_targets(&settings);
+            let all_usable = targets
+                .iter()
+                .all(|t| acme_cert_is_usable(&t.cert_path, &t.key_path, dir_url, &t.domain, now));
+            if acme_cert_is_usable(
+                &portal_cert_path,
+                &portal_key_path,
+                dir_url,
+                &settings.portal.host,
+                now,
+            ) && let Ok(not_after) =
+                tls_runtime.load_live_from_disk(&portal_cert_path, &portal_key_path, all_usable)
+            {
+                eprintln!(
+                    "sbm tls: preloaded cached certificate for {} (valid until {})",
+                    settings.portal.host,
+                    not_after.to_rfc3339()
+                );
+            }
+        }
+        HttpsMode::Off => {}
+    }
+
     let settings = Arc::new(settings);
-    let app = build_router(AppState {
+    let app_state = AppState {
         settings: Arc::clone(&settings),
         store: Arc::clone(&store),
-    });
+        tls: Some(tls_runtime.clone()),
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -544,12 +616,24 @@ fn run_serve(
         .map_err(|err| format!("build tokio runtime: {err}"))?;
 
     rt.block_on(async move {
-        let listener = TcpListener::bind(addr)
+        let health_listener = TcpListener::bind(health_addr)
             .await
-            .map_err(|err| format!("bind {addr}: {err}"))?;
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            .map_err(|err| format!("bind health listener {health_addr}: {err}"))?;
+        let https_listener = if tls_mode != HttpsMode::Off {
+            Some(bind_dual_stack(settings.portal.https.https_port)?)
+        } else {
+            None
+        };
+        let http_listener = if tls_mode != HttpsMode::Off && settings.portal.https.http_port > 0 {
+            Some(bind_dual_stack(settings.portal.https.http_port)?)
+        } else {
+            None
+        };
 
-        let collector_handle = if !no_collector && settings.traffic_stats.enabled {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut bg_handles = Vec::new();
+
+        if !no_collector && settings.traffic_stats.enabled {
             let node = settings.portal_node();
             let cfg = CollectorConfig {
                 node_id: settings.portal_node_id().to_string(),
@@ -558,31 +642,280 @@ fn run_serve(
                 timezone: settings.traffic_stats.timezone.clone(),
                 record_domains: settings.traffic_stats.record_domains,
             };
-            Some(tokio::spawn(run_collector_loop(
+            bg_handles.push(tokio::spawn(run_collector_loop(
                 cfg,
                 Arc::clone(&store),
-                shutdown_rx,
-            )))
+                shutdown_rx.clone(),
+            )));
+        }
+
+        let alpn_available = https_listener.is_some();
+        let http_available = http_listener.is_some();
+
+        if let Some(listener) = https_listener {
+            let resolver = Arc::clone(&tls_runtime.resolver);
+            let public_app = build_public_router(app_state.clone());
+            let rx = shutdown_rx.clone();
+            let port = settings.portal.https.https_port;
+            eprintln!(
+                "sbm {} serving read-only HTTPS on [::]:{port} (mode={})",
+                build_version(),
+                tls_mode.as_str()
+            );
+            bg_handles.push(tokio::spawn(async move {
+                if let Err(err) = serve_https(listener, resolver, public_app, rx).await {
+                    eprintln!("sbm https server error: {err}");
+                }
+            }));
+        }
+
+        if let Some(listener) = http_listener {
+            let challenges = Arc::clone(&tls_runtime.http_challenges);
+            let canonical_origin = settings.canonical_public_origin();
+            let http_port = settings.portal.https.http_port;
+            let rx = shutdown_rx.clone();
+            eprintln!(
+                "sbm {} serving HTTP-01 + HTTPS redirect on [::]:{http_port}",
+                build_version()
+            );
+            bg_handles.push(tokio::spawn(async move {
+                if let Err(err) =
+                    serve_http_redirect(listener, challenges, canonical_origin, rx).await
+                {
+                    eprintln!("sbm http redirect error: {err}");
+                }
+            }));
+        }
+
+        match tls_mode {
+            HttpsMode::Acme => {
+                let dir_url = acme_directory_url(settings.portal.https.staging).to_string();
+                bg_handles.push(tokio::spawn(run_acme_manager(
+                    Arc::clone(&settings),
+                    tls_runtime.clone(),
+                    dir_url,
+                    alpn_available,
+                    http_available,
+                    Vec::new(),
+                    shutdown_rx.clone(),
+                )));
+            }
+            HttpsMode::Manual => {
+                bg_handles.push(tokio::spawn(run_manual_cert_watcher(
+                    portal_cert_path,
+                    portal_key_path,
+                    tls_runtime.clone(),
+                    shutdown_rx.clone(),
+                )));
+            }
+            HttpsMode::Off => {}
+        }
+
+        let loopback_app = if tls_mode == HttpsMode::Off {
+            eprintln!(
+                "sbm {} serving read-only HTTP (TLS off) on http://{health_addr}",
+                build_version()
+            );
+            build_router(app_state)
         } else {
-            None
+            eprintln!(
+                "sbm {} serving loopback /health/ on http://{health_addr}/health/",
+                build_version()
+            );
+            build_health_router(app_state)
         };
 
-        eprintln!(
-            "sbm {} serving read-only HTTP on http://{addr}",
-            build_version()
-        );
-        let serve_result = axum::serve(listener, app)
+        let serve_result = axum::serve(health_listener, loopback_app)
             .with_graceful_shutdown(async move {
                 wait_for_shutdown_signal().await;
                 let _ = shutdown_tx.send(true);
             })
             .await;
 
-        if let Some(handle) = collector_handle {
+        for handle in bg_handles {
             let _ = handle.await;
         }
         serve_result.map_err(|err| format!("axum serve error: {err}"))
     })
+}
+
+fn run_tls_command(settings: &ServerSettings, action: TlsAction, ui: &Ui) -> Result<(), String> {
+    match action {
+        TlsAction::Status { json } => {
+            let now = Utc::now();
+            let targets = resolve_acme_targets(settings);
+            let mut entries = Vec::new();
+            for t in &targets {
+                let inspection = inspect_cert_expiry(&t.cert_path, &t.key_path);
+                let (state, not_after, days_left, error) = match inspection {
+                    Ok(na) => {
+                        let days = (na - now).num_days();
+                        let st = if days <= 0 {
+                            "expired"
+                        } else if days <= RENEWAL_WINDOW_DAYS {
+                            "expiring"
+                        } else {
+                            "valid"
+                        };
+                        (st.to_string(), Some(na.to_rfc3339()), Some(days), None)
+                    }
+                    Err(err) => ("missing".to_string(), None, None, Some(err)),
+                };
+                entries.push(serde_json::json!({
+                    "domain": t.domain,
+                    "cert_path": t.cert_path,
+                    "key_path": t.key_path,
+                    "status": state,
+                    "not_after": not_after,
+                    "days_remaining": days_left,
+                    "error": error,
+                }));
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": settings.portal.https.mode.as_str(),
+                        "staging": settings.portal.https.staging,
+                        "targets": entries,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.kv("HTTPS Mode", settings.portal.https.mode.as_str(), 14)
+                );
+                let rows: Vec<Vec<String>> = entries
+                    .iter()
+                    .map(|e| {
+                        vec![
+                            e["domain"].as_str().unwrap_or("-").to_string(),
+                            e["status"].as_str().unwrap_or("-").to_string(),
+                            e["not_after"].as_str().unwrap_or("-").to_string(),
+                            e["days_remaining"]
+                                .as_i64()
+                                .map(|d| format!("{d}d"))
+                                .unwrap_or_else(|| "-".to_string()),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    ui.table(&["Domain", "Status", "Expires (UTC)", "Left"], &rows)
+                );
+            }
+            Ok(())
+        }
+        TlsAction::Ensure { staging, force } => {
+            if settings.portal.https.mode != HttpsMode::Acme {
+                return Err(format!(
+                    "sbm tls ensure requires portal.https.mode: acme (got {})",
+                    settings.portal.https.mode.as_str()
+                ));
+            }
+            let targets = resolve_acme_targets(settings);
+            let dir_url = acme_directory_url(staging || settings.portal.https.staging);
+            let now = Utc::now();
+            if !force
+                && targets.iter().all(|t| {
+                    !acme_cert_needs_renewal(&t.cert_path, &t.key_path, dir_url, &t.domain, now)
+                })
+            {
+                println!(
+                    "{}",
+                    ui.ok("all managed TLS certificates are valid (>30 days remaining)")
+                );
+                return Ok(());
+            }
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("build tokio runtime: {err}"))?;
+
+            rt.block_on(async move {
+                let tls_runtime = TlsRuntime::new(HttpsMode::Acme);
+                let https_listener = bind_dual_stack(settings.portal.https.https_port).map_err(
+                    |err| {
+                        format!(
+                            "{err} (if sbm.service is running, stop it first or let sbm.service handle automatic renewal)"
+                        )
+                    },
+                )?;
+                let http_listener = if settings.portal.https.http_port > 0 {
+                    Some(bind_dual_stack(settings.portal.https.http_port).map_err(|err| {
+                        format!(
+                            "{err} (if sbm.service is running, stop it first or let sbm.service handle automatic renewal)"
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let mut handles = Vec::new();
+
+                let resolver = Arc::clone(&tls_runtime.resolver);
+                let rx_https = shutdown_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    let _ =
+                        serve_https(https_listener, resolver, axum::Router::new(), rx_https).await;
+                }));
+                let http_available = http_listener.is_some();
+                if let Some(listener) = http_listener {
+                    let challenges = Arc::clone(&tls_runtime.http_challenges);
+                    let canonical_origin = settings.canonical_public_origin();
+                    let rx_http = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _ =
+                            serve_http_redirect(listener, challenges, canonical_origin, rx_http)
+                                .await;
+                    }));
+                }
+
+                let account_file = settings.tls_storage_dir().join("acme-account.json");
+                let mut any_renewed = false;
+                let mut result = Ok(());
+                for target in &targets {
+                    let ensure_opts = AcmeEnsureOptions {
+                        directory_url: dir_url,
+                        email: settings.portal.https.email.as_deref(),
+                        challenge_mode: settings.portal.https.challenge,
+                        alpn_available: true,
+                        http_available,
+                        account_file: &account_file,
+                        custom_ca_roots: &[],
+                        force,
+                    };
+                    match ensure_target_certificate(target, &ensure_opts, &tls_runtime).await {
+                        Ok(renewed) => {
+                            if renewed {
+                                any_renewed = true;
+                            }
+                        }
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                }
+
+                let _ = shutdown_tx.send(true);
+                for h in handles {
+                    let _ = h.await;
+                }
+                result?;
+
+                if any_renewed {
+                    let _ = request_node_sync(&settings.sync_trigger_path);
+                    println!("{}", ui.ok("TLS certificate(s) issued and installed"));
+                } else {
+                    println!("{}", ui.ok("TLS certificate(s) already up to date"));
+                }
+                Ok(())
+            })
+        }
+    }
 }
 
 fn trigger_sync_or_err(trigger_path: &std::path::Path, action_desc: &str) -> Result<(), String> {
@@ -1561,7 +1894,7 @@ fn run() -> Result<(), String> {
         Commands::Provision {
             hostname,
             remote_root,
-            certbot_email,
+            acme_staging,
             dry_run,
         } => {
             if cli.remote.is_some() {
@@ -1580,7 +1913,7 @@ fn run() -> Result<(), String> {
                 &settings,
                 &ProvisionOptions {
                     remote_root: remote_root.clone(),
-                    certbot_email,
+                    acme_staging,
                     dry_run,
                 },
             )?;
@@ -1598,9 +1931,9 @@ fn run() -> Result<(), String> {
             remote_root,
             protocol,
             bootstrap,
+            acme_staging,
             skip_code,
             dry_run,
-            certbot_email,
         } => {
             if cli.remote.is_some() {
                 return Err(
@@ -1617,9 +1950,9 @@ fn run() -> Result<(), String> {
             opts.remote_root = remote_root;
             opts.protocols = protocol;
             opts.bootstrap = bootstrap;
+            opts.acme_staging = acme_staging;
             opts.skip_code = skip_code;
             opts.dry_run = dry_run;
-            opts.certbot_email = certbot_email;
             let res = deploy_remote(&session, &settings, &opts)?;
             println!(
                 "{}",
@@ -1632,6 +1965,20 @@ fn run() -> Result<(), String> {
                 ))
             );
             Ok(())
+        }
+        Commands::Tls { action } => {
+            let op_cfg = default_operator_config_path();
+            if let Some((host, _)) = resolve_effective_remote_with(
+                cli.remote.as_deref(),
+                cli.local,
+                cli.config.is_some(),
+                op_cfg.as_deref(),
+                |k| env::var(k).ok(),
+            )? {
+                return forward_over_ssh(&host, &forward_args_without_remote());
+            }
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            run_tls_command(&settings, action, &ui)
         }
         Commands::Rollback {
             hostname,
@@ -1753,13 +2100,6 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("write sbm-sync.path: {err}"))?;
                 fs::write(dir.join("sbm-sync.service"), &units.sync_service)
                     .map_err(|err| format!("write sbm-sync.service: {err}"))?;
-                fs::write(
-                    dir.join("certbot-renew.service"),
-                    &units.certbot_renew_service,
-                )
-                .map_err(|err| format!("write certbot-renew.service: {err}"))?;
-                fs::write(dir.join("certbot-renew.timer"), &units.certbot_renew_timer)
-                    .map_err(|err| format!("write certbot-renew.timer: {err}"))?;
                 println!(
                     "{}",
                     ui.ok(&format!("wrote systemd units to {}", dir.display()))
@@ -1768,14 +2108,6 @@ fn run() -> Result<(), String> {
                 println!("# --- sbm.service ---\n{}", units.sbm_service);
                 println!("# --- sbm-sync.path ---\n{}", units.sync_path);
                 println!("# --- sbm-sync.service ---\n{}", units.sync_service);
-                println!(
-                    "# --- certbot-renew.service ---\n{}",
-                    units.certbot_renew_service
-                );
-                println!(
-                    "# --- certbot-renew.timer ---\n{}",
-                    units.certbot_renew_timer
-                );
             }
             Ok(())
         }

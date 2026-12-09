@@ -1,20 +1,18 @@
 //! Hardened systemd unit templates preserving strict privilege separation:
-//! - `sbm.service`: unprivileged `sbm`, 100% read-only HTTP + SQLite WAL writer.
+//! - `sbm.service`: unprivileged `sbm` (with `CAP_NET_BIND_SERVICE` only), built-in pure-Rust
+//!   TLS 1.3 / HTTP/2 + ACME renewal, 100% read-only `GET` portal, and SQLite WAL writer.
 //! - `sbm-sync.path` & `sbm-sync.service`: root-only trigger unit running `sbm sync`.
-//! - `certbot-renew.service` & `certbot-renew.timer`: automated TLS certificate renewal.
 
 use std::path::Path;
 
 use crate::config::{DEFAULT_CONFIG_PATHS, DEFAULT_STATE_DIR, SERVICE_USER};
 
-/// Rendered hardened systemd unit files for a single VPS deployment.
+/// Rendered hardened systemd unit files for a VPS deployment (3 units total; zero Nginx/Certbot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedSystemdUnits {
     pub sbm_service: String,
     pub sync_path: String,
     pub sync_service: String,
-    pub certbot_renew_service: String,
-    pub certbot_renew_timer: String,
 }
 
 /// Parameters controlling unit file paths.
@@ -88,8 +86,7 @@ fn systemd_quote_value(raw: &str) -> String {
     }
 }
 
-/// Render hardened `sbm.service`, `sbm-sync.path`, `sbm-sync.service`,
-/// `certbot-renew.service`, and `certbot-renew.timer`.
+/// Render hardened `sbm.service`, `sbm-sync.path`, and `sbm-sync.service`.
 pub fn render_systemd_units(params: &UnitRenderParams) -> RenderedSystemdUnits {
     let mut rw_paths = vec![systemd_quote_value(&params.state_dir)];
     for extra in &params.extra_read_write_paths {
@@ -107,8 +104,8 @@ pub fn render_systemd_units(params: &UnitRenderParams) -> RenderedSystemdUnits {
 
     let sbm_service = format!(
         r#"[Unit]
-Description=sing-box-manager read-only portal and stream collector
-After=network-online.target sing-box.service
+Description=sing-box-manager read-only HTTPS portal, ACME manager, and stream collector
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -122,6 +119,8 @@ ExecStart={bin} --config {cfg} serve
 Restart=on-failure
 RestartSec=3s
 UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths={rw_paths}
@@ -180,35 +179,10 @@ ProtectControlGroups=true
         cfg = cfg,
     );
 
-    let certbot_renew_service = r#"[Unit]
-Description=Renew TLS certificates for sing-box-manager
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/env certbot renew --quiet --deploy-hook "systemctl reload nginx && systemctl try-restart sing-box.service"
-"#
-    .to_string();
-
-    let certbot_renew_timer = r#"[Unit]
-Description=Run certbot certificate renewal twice daily
-
-[Timer]
-OnCalendar=*-*-* 00,12:00:00
-RandomizedDelaySec=43200
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-"#
-    .to_string();
-
     RenderedSystemdUnits {
         sbm_service,
         sync_path,
         sync_service,
-        certbot_renew_service,
-        certbot_renew_timer,
     }
 }
 
@@ -230,6 +204,21 @@ mod tests {
                 .sbm_service
                 .contains("StateDirectory=sing-box-manager")
         );
+        assert!(
+            units
+                .sbm_service
+                .contains("AmbientCapabilities=CAP_NET_BIND_SERVICE")
+        );
+        assert!(
+            units
+                .sbm_service
+                .contains("CapabilityBoundingSet=CAP_NET_BIND_SERVICE")
+        );
+        assert!(
+            !units
+                .sbm_service
+                .contains("After=network-online.target sing-box.service")
+        );
         assert!(units.sbm_service.contains("NoNewPrivileges=true"));
         assert!(units.sbm_service.contains("ProtectSystem=strict"));
         assert!(
@@ -247,8 +236,6 @@ mod tests {
         assert!(units.sync_service.contains(
             "ExecStart=/usr/local/bin/sbm --config /opt/sing-box-manager/config/inventory/runtime.yaml sync"
         ));
-        assert!(units.certbot_renew_service.contains("certbot renew"));
-        assert!(units.certbot_renew_timer.contains("WantedBy=timers.target"));
     }
 
     #[test]

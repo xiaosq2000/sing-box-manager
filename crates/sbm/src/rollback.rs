@@ -4,10 +4,10 @@
 //! - Preflights target release on the VPS (`manifest.json`, `server/sbm`, `server/sing-box`,
 //!   `server/sing-box.service`) BEFORE touching any live file or service.
 //! - Takes a WAL-safe pre-rollback SQLite hot backup as `sudo -u sbm` (zero root-owned WALs).
-//! - Preserves live `sbm.db` (accounts/credentials/traffic) and live `web.subscription_secret`.
-//! - Restores `server/sbm`, `runtime.yaml` snapshot (if present), `sing-box.service` (via
-//!   `sbm sync --no-reload`), hardened systemd units, verifies `/health/` and Nginx, and ONLY
-//!   then flips `releases/current`.
+//! - Preserves live `sbm.db` (accounts/credentials/traffic) and live `portal.subscription_secret`.
+//! - Restores `server/sbm`, `runtime.yaml` snapshot (if present), the 3 hardened systemd units,
+//!   verifies `/health/` (and TLS readiness), restores `sing-box.service` (via `sbm sync --no-reload`),
+//!   and ONLY then flips `releases/current`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -21,10 +21,7 @@ use crate::deploy::{
     backup_remote_db_if_present, flip_active_release_symlink, install_and_verify_sing_box,
     resolve_remote_db_path, restart_and_verify_sbm, write_deploy_snapshot,
 };
-use crate::provision::{
-    DEFAULT_REMOTE_ROOT, install_managed_units, install_nginx_log_redaction,
-    update_nginx_upstream_port, validate_remote_root,
-};
+use crate::provision::{DEFAULT_REMOTE_ROOT, install_managed_units, validate_remote_root};
 use crate::release::{
     MANIFEST_FILENAME, RELEASE_DIR_PREFIX, RELEASE_ID_SHORT_LEN, ReleaseManifest, SERVER_DIR_NAME,
     SERVER_SBM_FILENAME, validate_release_dir_name,
@@ -398,6 +395,11 @@ pub fn rollback_remote(
         session.run_remote(&install_sbm_cmd, None)?;
         mutated.sbm_binary = true;
 
+        install_managed_units(session, &target_settings, &remote_root, false)?;
+        mutated.units = true;
+
+        restart_and_verify_sbm(session, &target_settings, false)?;
+
         install_and_verify_sing_box(
             session,
             &target_settings,
@@ -408,14 +410,6 @@ pub fn rollback_remote(
         )?;
         mutated.sing_box = true;
 
-        install_managed_units(session, &target_settings, &remote_root, false)?;
-        mutated.units = true;
-
-        restart_and_verify_sbm(session, &target_settings, false)?;
-
-        update_nginx_upstream_port(session, &target_settings, false)?;
-        mutated.nginx = true;
-        install_nginx_log_redaction(session, false)?;
         Ok(())
     })();
 
@@ -756,18 +750,22 @@ mod tests {
         let idx_backup = pos("_backup-db");
         let idx_rt = pos(".runtime.yaml.rollback.tmp");
         let idx_sbm = pos(&format!("{old_rel}/server/sbm"));
-        let idx_sb = pos("server-install.sh");
         let idx_health = pos("127.0.0.1:47071/health/");
-        let idx_nginx = pos("proxy_pass http://127.0.0.1:47071;");
+        let idx_sb = pos("server-install.sh");
         let idx_flip = pos(&format!("ln -sfn '{old_rel}'"));
 
         assert!(idx_verify < idx_backup);
         assert!(idx_backup < idx_rt);
         assert!(idx_rt < idx_sbm);
-        assert!(idx_sbm < idx_sb);
-        assert!(idx_sb < idx_health);
-        assert!(idx_health < idx_nginx);
-        assert!(idx_nginx < idx_flip);
+        assert!(idx_sbm < idx_health);
+        assert!(idx_health < idx_sb);
+        assert!(idx_sb < idx_flip);
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("nginx") && !c.contains("certbot")),
+            "rollback must not reference nginx or certbot"
+        );
     }
 
     #[test]

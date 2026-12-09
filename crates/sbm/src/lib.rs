@@ -2,6 +2,7 @@
 //! gRPC stream collector, strictly read-only HTTP server, node config sync,
 //! hardened systemd units, and local release/provision/deploy tooling.
 
+pub mod acme;
 pub mod collector;
 pub mod config;
 pub mod deploy;
@@ -18,3 +19,4 @@ pub mod store;
 pub mod sync;
 pub mod systemd;
 pub mod time;
+pub mod tls;
