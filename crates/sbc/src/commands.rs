@@ -799,8 +799,7 @@ pub async fn apply_protocol_change(
 
     if let Some(ref env) = state.envelope {
         let offered = env
-            .nodes
-            .first()
+            .primary_node()
             .is_some_and(|n| n.protocols.enabled_protocols().contains(&proto));
         if !offered {
             return Err(format!(
@@ -859,7 +858,7 @@ pub async fn apply_protocol_change(
 
 pub fn available_protocols_from_state(state: &ClientState) -> Vec<Protocol> {
     if let Some(ref env) = state.envelope
-        && let Some(node) = env.nodes.first()
+        && let Some(node) = env.primary_node()
     {
         let out = node.protocols.enabled_protocols();
         if !out.is_empty() {
@@ -1324,7 +1323,7 @@ async fn perform_refresh_locked(
     restart_service: bool,
 ) -> Result<RefreshSummary, String> {
     let layout = storage.layout();
-    let cfg = storage.load_config()?;
+    let mut cfg = storage.load_config()?;
     let creds = storage
         .load_credentials()?
         .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
@@ -1370,6 +1369,16 @@ async fn perform_refresh_locked(
                 Vec::new()
             };
 
+            let mut candidate_cfg = cfg.clone();
+            let mut cfg_changed = false;
+            if let Some(saved_proto) = candidate_cfg.active_protocol
+                && let Some(node) = envelope.primary_node()
+                && !node.protocols.enabled_protocols().contains(&saved_proto)
+            {
+                candidate_cfg.active_protocol = Some(envelope.routing.default_protocol);
+                cfg_changed = true;
+            }
+
             let mut candidate_state = state.clone();
             candidate_state.envelope = Some(*envelope);
             candidate_state.etag = etag;
@@ -1381,7 +1390,7 @@ async fn perform_refresh_locked(
             // Synthesize & validate candidate config BEFORE committing rules or ETag.
             let rendered = storage.synthesize_config(
                 Layout::current_os(),
-                &cfg,
+                &candidate_cfg,
                 &creds,
                 &candidate_state,
                 false,
@@ -1390,6 +1399,10 @@ async fn perform_refresh_locked(
 
             updated_rules = commit_staged_rule_sets(&layout.rules_dir(), &staged_rules)?;
             storage.write_runtime_config(&rendered)?;
+            if cfg_changed {
+                storage.save_config(&candidate_cfg)?;
+                cfg = candidate_cfg;
+            }
             storage.save_state(&candidate_state)?;
             state = candidate_state;
 

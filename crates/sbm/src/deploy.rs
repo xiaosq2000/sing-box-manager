@@ -125,10 +125,10 @@ pub fn deploy_remote(
         return Err("cannot combine --bootstrap and --skip-code".to_string());
     }
     let remote_root = validate_remote_root(&opts.remote_root)?;
-    if settings.control_plane.port < 1024 {
+    if settings.portal.health_port < 1024 {
         return Err(format!(
-            "control_plane.port must be 1024..=65535 for deployment (got {})",
-            settings.control_plane.port
+            "portal.health_port must be 1024..=65535 for deployment (got {})",
+            settings.portal.health_port
         ));
     }
     validate_protocols(&opts.protocols)?;
@@ -1168,7 +1168,7 @@ fn sync_remote_runtime_config(
 
     if dry_run {
         println!(
-            "[dry-run] sync derived runtime.yaml to {remote_target} (preserving existing remote web.subscription_secret)"
+            "[dry-run] sync derived runtime.yaml to {remote_target} (preserving existing remote portal.subscription_secret)"
         );
         return Ok(());
     }
@@ -1315,8 +1315,8 @@ pub(crate) fn restart_and_verify_sbm(
     settings: &ServerSettings,
     dry_run: bool,
 ) -> Result<(), String> {
-    let url_host = loopback_url_host(&settings.control_plane.host);
-    let port = settings.control_plane.port;
+    let url_host = loopback_url_host(&settings.portal.health_host);
+    let port = settings.portal.health_port;
     let health_url = format!("http://{url_host}:{port}/health/");
     let cmd = format!(
         "set -eu; \
@@ -1566,14 +1566,16 @@ mod tests {
 
         let yaml = r#"
 sing_box_version: 1.14.3
-control_plane:
-  host: 127.0.0.1
-  port: 47071
-deployment:
+portal:
   host: vpn.example.com
-  ip: 198.51.100.1
-  tls:
-    enabled: false
+  health_host: 127.0.0.1
+  health_port: 47071
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
 "#;
         let settings = ServerSettings::load_from_yaml_str(yaml, "fixture.yaml", None).unwrap();
         (settings, fake_sbm)
@@ -1603,7 +1605,7 @@ deployment:
         //    saves snapshot, uses `--rsync-path=sudo rsync`, and executes in strict order.
         let mut ok_raw = ScriptedDeployRunner::new(
             Some(
-                "sing_box_version: 1.14.3\nweb:\n  subscription_secret: keep-me-secret\ncontrol_plane:\n  host: 127.0.0.1\n  port: 47071\ndeployment:\n  host: vpn.example.com\n  ip: 198.51.100.1\n  tls:\n    enabled: false\n"
+                "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  subscription_secret: keep-me-secret\n  health_host: 127.0.0.1\n  health_port: 47071\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
                     .into(),
             ),
             false,
@@ -1654,7 +1656,7 @@ deployment:
         // 3. Failing `/health/` during live cutover triggers automatic rollback and never flips `current`.
         let mut fail_raw = ScriptedDeployRunner::new(
             Some(
-                "sing_box_version: 1.14.3\nweb:\n  subscription_secret: keep-me-secret\ncontrol_plane:\n  host: 127.0.0.1\n  port: 47070\ndeployment:\n  host: vpn.example.com\n  ip: 198.51.100.1\n  tls:\n    enabled: false\n"
+                "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  subscription_secret: keep-me-secret\n  health_host: 127.0.0.1\n  health_port: 47070\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
                     .into(),
             ),
             true,

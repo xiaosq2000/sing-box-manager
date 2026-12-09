@@ -28,7 +28,7 @@ use sbm::release::{DEFAULT_RELEASE_REPO, ReleaseBuilderOptions, build_release};
 use sbm::rollback::{RollbackOptions, list_remote_releases, rollback_remote};
 use sbm::server::{AppState, build_router};
 use sbm::ssh::SshSession;
-use sbm::store::Store;
+use sbm::store::{AccountNodePolicy, Store};
 use sbm::sync::{
     SyncOptions, export_roster_json, filter_server_config_inbounds, redact_server_config_json,
     request_node_sync, sync_node_from_settings,
@@ -36,7 +36,9 @@ use sbm::sync::{
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
 use sbm_crypto::subscription_token;
-use sbm_model::{Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links};
+use sbm_model::{
+    NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
+};
 use sbm_ui::{ColorPolicy, ThemeChoice, Ui, format_bytes, safe_text};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -104,10 +106,10 @@ enum Commands {
 
     /// Run the strictly GET-only HTTP portal and in-process gRPC traffic collector.
     Serve {
-        /// Override bind host (default from config control_plane.host).
+        /// Override bind host (default from config portal.health_host).
         #[arg(long)]
         host: Option<String>,
-        /// Override bind port (default from config control_plane.port).
+        /// Override bind port (default from config portal.health_port).
         #[arg(long)]
         port: Option<u16>,
         /// Disable background SubscribeConnections collector task.
@@ -339,6 +341,21 @@ enum AccountAction {
         #[arg(long)]
         json: bool,
     },
+    /// Configure per-account node authorization and selection policy (triggers node sync).
+    Policy {
+        username: String,
+        /// Node selection mode: manual, auto, or pinned.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Comma-separated allowed node IDs, or "all" to authorize all configured nodes.
+        #[arg(long)]
+        nodes: Option<String>,
+        /// Preferred (or pinned) node ID, or "none" to clear.
+        #[arg(long)]
+        prefer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -439,9 +456,9 @@ fn build_account_links(
 ) -> Result<AccountLinks, String> {
     let secret = settings
         .subscription_secret()
-        .ok_or_else(|| "web.subscription_secret is not configured".to_string())?;
+        .ok_or_else(|| "portal.subscription_secret is not configured".to_string())?;
     let token = subscription_token(&secret, username, subscription_counter);
-    let subscription_url = format!("https://{}/sub/{token}", settings.deployment.host.trim());
+    let subscription_url = format!("https://{}/sub/{token}", settings.portal.host.trim());
     let portal_url = format!("{subscription_url}/");
     let mobile = build_mobile_import_links(&subscription_url, username);
     Ok(AccountLinks {
@@ -510,8 +527,8 @@ fn run_serve(
     port_override: Option<u16>,
     no_collector: bool,
 ) -> Result<(), String> {
-    let bind_host = host_override.unwrap_or_else(|| settings.control_plane.host.clone());
-    let bind_port = port_override.unwrap_or(settings.control_plane.port);
+    let bind_host = host_override.unwrap_or_else(|| settings.portal.health_host.clone());
+    let bind_port = port_override.unwrap_or(settings.portal.health_port);
     let addr = parse_loopback_bind_addr(&bind_host, bind_port)?;
 
     let store = Arc::new(Mutex::new(Store::open(&settings.database_path)?));
@@ -533,15 +550,12 @@ fn run_serve(
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let collector_handle = if !no_collector && settings.traffic_stats.enabled {
+            let node = settings.portal_node();
             let cfg = CollectorConfig {
-                listen_addr: settings.traffic_stats.connection_api_listen.clone(),
-                secret: settings
-                    .traffic_stats
-                    .connection_api_secret
-                    .expose_secret()
-                    .clone(),
+                node_id: settings.portal_node_id().to_string(),
+                listen_addr: node.connection_api_listen.clone(),
+                secret: node.connection_api_secret.expose_secret().clone(),
                 timezone: settings.traffic_stats.timezone.clone(),
-                billing_day: settings.traffic_stats.billing_day,
                 record_domains: settings.traffic_stats.record_domains,
             };
             Some(tokio::spawn(run_collector_loop(
@@ -646,6 +660,7 @@ fn run_account_command(
                     "username": acc.username,
                     "enabled": acc.enabled,
                     "protocols": acc.protocols,
+                    "node_policy": acc.node_policy,
                     "subscription_counter": acc.subscription_counter,
                     "created_at": acc.created_at,
                     "updated_at": acc.updated_at,
@@ -681,6 +696,10 @@ fn run_account_command(
                     )
                 );
                 println!("{}", ui.kv("Protocols", &protos, 14));
+                println!(
+                    "{}",
+                    ui.kv("Node Policy", &format_node_policy(&acc.node_policy), 14)
+                );
                 println!(
                     "{}",
                     ui.kv("Counter", &acc.subscription_counter.to_string(), 14)
@@ -720,9 +739,12 @@ fn run_account_command(
                 if let Some(l) = links {
                     print_links_and_optional_qr(ui, &l, qr)?;
                 } else if qr {
-                    return Err("web.subscription_secret is not configured".to_string());
+                    return Err("portal.subscription_secret is not configured".to_string());
                 } else {
-                    println!("{}", ui.warn("web.subscription_secret is not configured"));
+                    println!(
+                        "{}",
+                        ui.warn("portal.subscription_secret is not configured")
+                    );
                 }
             }
             Ok(())
@@ -894,6 +916,177 @@ fn run_account_command(
             }
             Ok(())
         }
+        AccountAction::Policy {
+            username,
+            mode,
+            nodes,
+            prefer,
+            json,
+        } => {
+            let parsed_mode = match mode {
+                Some(ref raw) => Some(parse_node_selection_mode(raw)?),
+                None => None,
+            };
+            let parsed_nodes = match nodes {
+                Some(ref raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            "--nodes must not be empty; pass 'all' or a comma-separated list of node ids"
+                                .to_string(),
+                        );
+                    }
+                    if trimmed.eq_ignore_ascii_case("all") {
+                        Some(Vec::new())
+                    } else {
+                        let mut list = Vec::new();
+                        for raw_id in trimmed.split(',') {
+                            let id = raw_id.trim();
+                            if id.is_empty() {
+                                return Err("--nodes contains an empty node id entry".to_string());
+                            }
+                            validate_node_id(id)?;
+                            if !settings.nodes.contains_key(id) {
+                                return Err(format!("unknown node id '{id}' in inventory"));
+                            }
+                            if !list.iter().any(|existing: &String| existing == id) {
+                                list.push(id.to_string());
+                            }
+                        }
+                        Some(list)
+                    }
+                }
+                None => None,
+            };
+            let parsed_prefer = match prefer {
+                Some(ref raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            "--prefer must not be empty; pass 'none' or a node id".to_string()
+                        );
+                    }
+                    if trimmed.eq_ignore_ascii_case("none") {
+                        Some(None)
+                    } else {
+                        validate_node_id(trimmed)?;
+                        if !settings.nodes.contains_key(trimmed) {
+                            return Err(format!(
+                                "unknown preferred node id '{trimmed}' in inventory"
+                            ));
+                        }
+                        Some(Some(trimmed.to_string()))
+                    }
+                }
+                None => None,
+            };
+
+            let (policy, changed) = store.update_account_node_policy(&username, |policy| {
+                let mut mutated = false;
+                if let Some(m) = parsed_mode {
+                    policy.mode = m;
+                    mutated = true;
+                }
+                if let Some(allowed) = parsed_nodes {
+                    policy.allowed_nodes = allowed;
+                    mutated = true;
+                }
+                if let Some(pref) = parsed_prefer {
+                    policy.preferred_node = pref;
+                    mutated = true;
+                }
+
+                if policy.mode == NodeSelectionMode::Pinned {
+                    let pin = if let Some(ref pref) = policy.preferred_node {
+                        if !policy.allowed_nodes.is_empty()
+                            && !policy.allowed_nodes.iter().any(|n| n == pref)
+                        {
+                            return Err(format!(
+                                "pinned preferred node '{pref}' is not in allowed_nodes ({})",
+                                policy.allowed_nodes.join(",")
+                            ));
+                        }
+                        pref.clone()
+                    } else if policy.allowed_nodes.len() == 1 {
+                        policy.allowed_nodes[0].clone()
+                    } else {
+                        return Err(
+                            "pinned mode requires exactly one target node via --prefer <node_id> or --nodes <node_id>"
+                                .to_string(),
+                        );
+                    };
+                    policy.preferred_node = Some(pin.clone());
+                    policy.allowed_nodes = vec![pin];
+                } else if let Some(ref pref) = policy.preferred_node
+                    && !policy.allowed_nodes.is_empty()
+                    && !policy.allowed_nodes.iter().any(|n| n == pref)
+                {
+                    return Err(format!(
+                        "preferred node '{pref}' is not in allowed_nodes ({})",
+                        policy.allowed_nodes.join(",")
+                    ));
+                }
+                Ok(mutated)
+            })?;
+
+            if changed {
+                trigger_sync_or_err(
+                    &settings.sync_trigger_path,
+                    &format!("updated node policy for {username}"),
+                )?;
+            }
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "username": username,
+                        "node_policy": policy,
+                        "updated": changed,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else if changed {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "updated node policy for {username}: {} (requested node sync)",
+                        format_node_policy(&policy)
+                    ))
+                );
+            } else {
+                println!("{}", ui.kv("Node Policy", &format_node_policy(&policy), 14));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_node_selection_mode(raw: &str) -> Result<NodeSelectionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" => Ok(NodeSelectionMode::Manual),
+        "auto" => Ok(NodeSelectionMode::Auto),
+        "pinned" => Ok(NodeSelectionMode::Pinned),
+        other => Err(format!(
+            "invalid node selection mode {other:?}: expected manual, auto, or pinned"
+        )),
+    }
+}
+
+fn format_node_policy(policy: &AccountNodePolicy) -> String {
+    let mode = match policy.mode {
+        NodeSelectionMode::Manual => "manual",
+        NodeSelectionMode::Auto => "auto",
+        NodeSelectionMode::Pinned => "pinned",
+    };
+    let nodes = if policy.allowed_nodes.is_empty() {
+        "all".to_string()
+    } else {
+        policy.allowed_nodes.join(",")
+    };
+    match &policy.preferred_node {
+        Some(pref) => format!("mode={mode}, nodes={nodes}, prefer={pref}"),
+        None => format!("mode={mode}, nodes={nodes}"),
     }
 }
 
@@ -1037,16 +1230,17 @@ fn run_live_command(
         .map_err(|err| format!("build tokio runtime: {err}"))?;
 
     rt.block_on(async move {
+        let node = settings.portal_node();
         let mut stream = ConnectionStream::connect(
-            &settings.traffic_stats.connection_api_listen,
-            settings.traffic_stats.connection_api_secret.expose_secret(),
+            &node.connection_api_listen,
+            node.connection_api_secret.expose_secret(),
             DEFAULT_STREAM_INTERVAL_NS,
         )
         .await?;
 
         let mut agg = sbm::collector::ConnectionAggregator::new(
+            settings.portal_node_id().to_string(),
             settings.traffic_stats.timezone.clone(),
-            settings.traffic_stats.billing_day,
             false,
             std::collections::HashMap::new(),
         );

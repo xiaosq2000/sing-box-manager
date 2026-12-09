@@ -2,13 +2,13 @@
 //!
 //! Security invariants:
 //! - Zero HTTP write routes (`POST`/`PUT`/`PATCH`/`DELETE`), zero `/admin/`, zero login/CSRF.
-//! - `Host` header validated against `web.allowed_hosts` + canonical `deployment.host`.
-//! - Portal links, QR codes, and install commands always use canonical `https://<deployment.host>`.
+//! - `Host` header validated against `portal.allowed_hosts` + canonical `portal.host`.
+//! - Portal links, QR codes, and install commands always use canonical `https://<portal.host>`.
 //! - Constant-time subscription token lookup across enabled accounts (without N+1 credential reads).
 //! - `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer` on all `/sub/*` routes.
 //! - Manifest-allowlisted `/sub/{token}/files/{*path}` streamed asynchronously with path traversal prevention.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -25,12 +25,12 @@ use axum::routing::get;
 use bytes::Bytes;
 use chrono::Utc;
 use hyper::body::{Body as HttpBody, Frame};
-use sbm_config::{default_rule_sets, direct_exceptions_from_host, synthesize_mobile_tun};
+use sbm_config::{default_rule_sets, direct_exceptions_from_hosts, synthesize_mobile_tun};
 use sbm_crypto::{canonical_etag, sha256_hex};
 use sbm_model::{
     AccountSummary, ClientManifest, ENVELOPE_VERSION, Envelope, NodeSpec, NodeTlsSpec, PortalOs,
-    PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
-    minimum_sing_box_version,
+    PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, SUPPORTED_PROTOCOLS,
+    Secret, minimum_sing_box_version,
 };
 use sbm_web::render_portal_html;
 use serde::Deserialize;
@@ -89,7 +89,7 @@ fn extract_host_name(headers: &HeaderMap) -> Option<String> {
 
 fn is_allowed_host(host: &str, settings: &ServerSettings) -> bool {
     let canonical = settings
-        .deployment
+        .portal
         .host
         .trim()
         .trim_end_matches('.')
@@ -97,11 +97,11 @@ fn is_allowed_host(host: &str, settings: &ServerSettings) -> bool {
     if host == canonical {
         return true;
     }
-    if settings.web.allowed_hosts.is_empty() {
+    if settings.portal.allowed_hosts.is_empty() {
         return matches!(host, "localhost" | "127.0.0.1" | "::1");
     }
     settings
-        .web
+        .portal
         .allowed_hosts
         .iter()
         .any(|allowed| allowed.trim().trim_end_matches('.').to_ascii_lowercase() == host)
@@ -118,7 +118,7 @@ async fn enforce_allowed_host(State(state): State<AppState>, req: Request, next:
 }
 
 fn canonical_public_origin(settings: &ServerSettings) -> String {
-    format!("https://{}", settings.deployment.host.trim())
+    format!("https://{}", settings.portal.host.trim())
 }
 
 fn private_headers(extra_etag: Option<&str>) -> HeaderMap {
@@ -274,19 +274,85 @@ fn build_account_envelope(
     state: &AppState,
     account: &AccountRecord,
 ) -> Option<(Envelope, Vec<Protocol>, Protocol)> {
-    let protocols = {
+    let mut nodes = Vec::new();
+    let mut held_set = BTreeSet::new();
+    {
         let guard = state.store.lock().ok()?;
-        guard.build_node_protocols(account, &state.settings).ok()?
-    };
-    let held = protocols.enabled_protocols();
-    if held.is_empty() {
+        for (node_id, node) in &state.settings.nodes {
+            if !account.node_policy.allows_node(node_id) {
+                continue;
+            }
+            let protocols = guard.build_node_protocols(account, node_id, node).ok()?;
+            let enabled = protocols.enabled_protocols();
+            if enabled.is_empty() {
+                continue;
+            }
+            held_set.extend(enabled);
+            let display_name = if node.name.trim().is_empty() {
+                node.host.clone()
+            } else {
+                node.name.clone()
+            };
+            nodes.push(NodeSpec {
+                id: node_id.clone(),
+                name: display_name,
+                host: node.host.clone(),
+                ip: node.ip.clone(),
+                billing_multiplier: node.billing_multiplier,
+                tls: NodeTlsSpec {
+                    enabled: node.tls.enabled,
+                    server_name: node.tls.server_name.clone(),
+                },
+                protocols,
+            });
+        }
+    }
+    if nodes.is_empty() {
         return None;
     }
-    let default_protocol = if held.contains(&state.settings.default_protocol) {
+
+    let default_node_id = account
+        .node_policy
+        .preferred_node
+        .as_deref()
+        .filter(|id| nodes.iter().any(|n| n.id == *id))
+        .or_else(|| {
+            state
+                .settings
+                .default_node
+                .as_deref()
+                .filter(|id| nodes.iter().any(|n| n.id == *id))
+        })
+        .or_else(|| {
+            let portal_id = state.settings.portal_node_id();
+            nodes.iter().any(|n| n.id == portal_id).then_some(portal_id)
+        })
+        .unwrap_or(nodes[0].id.as_str())
+        .to_string();
+
+    let default_node_held = nodes
+        .iter()
+        .find(|n| n.id == default_node_id)
+        .map(|n| n.protocols.enabled_protocols())
+        .unwrap_or_default();
+    let default_protocol = if default_node_held.contains(&state.settings.default_protocol) {
         state.settings.default_protocol
+    } else if let Some(&first) = default_node_held.first() {
+        first
     } else {
-        held[0]
+        *held_set.iter().next()?
     };
+
+    let held: Vec<Protocol> = SUPPORTED_PROTOCOLS
+        .into_iter()
+        .filter(|p| default_node_held.contains(p))
+        .collect();
+
+    let mut exception_hosts = Vec::with_capacity(nodes.len() + 1);
+    exception_hosts.push(state.settings.portal.host.as_str());
+    for node in &nodes {
+        exception_hosts.push(node.host.as_str());
+    }
 
     let release_info = load_client_release(&state.settings);
     let min_sb = minimum_sing_box_version(&state.settings.sing_box_version)
@@ -317,22 +383,15 @@ fn build_account_envelope(
         routing: RoutingSpec {
             default_route: RouteStrategy::DEFAULT,
             default_protocol,
-            direct_exceptions: direct_exceptions_from_host(
-                &state.settings.deployment.host,
-                &state.settings.deployment.direct_domain_suffixes,
+            default_node: Some(default_node_id),
+            node_selection_mode: account.node_policy.mode,
+            direct_exceptions: direct_exceptions_from_hosts(
+                &exception_hosts,
+                &state.settings.routing.direct_domain_suffixes,
             ),
             rule_sets: default_rule_sets(),
         },
-        nodes: vec![NodeSpec {
-            name: state.settings.deployment.host.clone(),
-            host: state.settings.deployment.host.clone(),
-            ip: state.settings.deployment.ip.clone(),
-            tls: NodeTlsSpec {
-                enabled: state.settings.deployment.tls.enabled,
-                server_name: state.settings.deployment.tls.server_name.clone(),
-            },
-            protocols,
-        }],
+        nodes,
     };
 
     Some((envelope, held, default_protocol))

@@ -71,6 +71,8 @@ def make_envelope(
         "routing": {
             "default_route": "china-direct",
             "default_protocol": "trojan",
+            "default_node": "tun-main",
+            "node_selection_mode": "manual",
             "direct_exceptions": {
                 "domains": ["portal.fixture.test"],
                 "domain_suffixes": [],
@@ -83,9 +85,11 @@ def make_envelope(
         },
         "nodes": [
             {
+                "id": "tun-main",
                 "name": "portal.fixture.test",
                 "host": "portal.fixture.test",
                 "ip": "10.0.2.100",
+                "billing_multiplier": 1.0,
                 "tls": {
                     "enabled": True,
                     "server_name": "portal.fixture.test",
@@ -190,9 +194,11 @@ def prepare(assets: Path, binary: Path) -> None:
         "upload_bytes": 1_000_000,
         "download_bytes": 4_000_000,
         "total_bytes": 5_000_000,
+        "billed_bytes": 5_000_000,
         "relay_multiplier": 1.0,
         "plan_total_bytes": 100_000_000_000,
         "updated_at": "2026-12-09T00:00:00Z",
+        "nodes": [],
     }
     (assets / "usage.json").write_text(json.dumps(usage))
 

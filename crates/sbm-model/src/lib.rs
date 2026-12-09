@@ -351,6 +351,24 @@ pub fn validate_username(username: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an immutable node identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`, excluding CLI keywords `all`/`none`).
+pub fn validate_node_id(node_id: &str) -> Result<(), String> {
+    if matches!(node_id, "all" | "none") {
+        return Err(format!("node id '{node_id}' is reserved"));
+    }
+    let bytes = node_id.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 32
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err("node id must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_string());
+    }
+    Ok(())
+}
+
 /// Validate a non-empty credential secret with no outer whitespace or control characters.
 pub fn validate_secret_value(secret: &str) -> Result<(), String> {
     if secret.is_empty()
@@ -538,11 +556,35 @@ pub struct RuleSetRef {
     pub path: String,
 }
 
+/// Client node-selection permission policy assigned per account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeSelectionMode {
+    #[default]
+    Manual,
+    Auto,
+    Pinned,
+}
+
+impl NodeSelectionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Pinned => "pinned",
+        }
+    }
+}
+
 /// Routing policy inputs inside [`Envelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingSpec {
     pub default_route: RouteStrategy,
     pub default_protocol: Protocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_node: Option<String>,
+    #[serde(default)]
+    pub node_selection_mode: NodeSelectionMode,
     #[serde(default)]
     pub direct_exceptions: DirectExceptions,
     pub rule_sets: Vec<RuleSetRef>,
@@ -641,12 +683,20 @@ impl NodeProtocols {
     }
 }
 
+const fn default_billing_multiplier() -> f64 {
+    1.0
+}
+
 /// Single proxy server node entry inside [`Envelope`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub host: String,
     pub ip: String,
+    #[serde(default = "default_billing_multiplier")]
+    pub billing_multiplier: f64,
     pub tls: NodeTlsSpec,
     pub protocols: NodeProtocols,
 }
@@ -655,13 +705,36 @@ pub struct NodeSpec {
 ///
 /// Volatile traffic counters live in [`Usage`] (`GET /sub/<token>/usage`) so
 /// `Envelope` supports true HTTP `ETag` / `304 Not Modified` caching.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub version: u32,
     pub account: AccountSummary,
     pub release: ReleasePointer,
     pub routing: RoutingSpec,
     pub nodes: Vec<NodeSpec>,
+}
+
+impl Envelope {
+    /// Resolve the active primary node: `routing.default_node` if present in `nodes`, else `nodes.first()`.
+    pub fn primary_node(&self) -> Option<&NodeSpec> {
+        if let Some(ref default_id) = self.routing.default_node
+            && let Some(found) = self.nodes.iter().find(|n| n.id == *default_id)
+        {
+            return Some(found);
+        }
+        self.nodes.first()
+    }
+}
+
+/// Per-node billing breakdown inside [`Usage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeUsageSummary {
+    pub node_id: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub billing_multiplier: f64,
+    pub billed_bytes: u64,
 }
 
 /// Structured traffic and billing quota payload (`GET /sub/<token>/usage`).
@@ -674,21 +747,21 @@ pub struct Usage {
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub billed_bytes: u64,
+    #[serde(default = "default_billing_multiplier")]
     pub relay_multiplier: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeUsageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_total_bytes: Option<u64>,
     pub updated_at: String,
 }
 
 impl Usage {
-    /// Effective billed bytes after applying `relay_multiplier`.
+    /// Server-authoritative effective billed bytes for the billing cycle.
     pub fn billed_bytes(&self) -> u64 {
-        let multiplier = if self.relay_multiplier.is_finite() && self.relay_multiplier > 0.0 {
-            self.relay_multiplier
-        } else {
-            1.0
-        };
-        ((self.total_bytes as f64) * multiplier).round() as u64
+        self.billed_bytes
     }
 
     /// Percentage of `plan_total_bytes` consumed (unclamped `0.0..`), if a plan cap is configured.

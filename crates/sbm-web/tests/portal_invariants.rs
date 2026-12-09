@@ -24,9 +24,11 @@ fn base_model() -> PortalViewModel {
             upload_bytes: 1024 * 1024 * 1024,
             download_bytes: 5 * 1024 * 1024 * 1024,
             total_bytes: 6 * 1024 * 1024 * 1024,
+            billed_bytes: 12 * 1024 * 1024 * 1024,
             relay_multiplier: 2.0,
             plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
             updated_at: "2026-12-08 15:30".to_string(),
+            nodes: Vec::new(),
         }),
         daily_series: vec![
             DailyTrafficPoint {

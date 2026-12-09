@@ -4,53 +4,76 @@ sing_box_version: 1.14.3
 # client_signing_key: base64-of-32-random-bytes
 # Omit this field to prefer Snell when configured, or Trojan otherwise.
 default_protocol: snell
+default_node: main
 upstream_cache_root: .cache/sing-box-manager/upstream
-web:
+
+portal:
+  node: main
+  host: vpn.example.com
   # Keys subscription links. Deploy generates and retains the server's value
   # when unset; without it, `sbm serve` disables subscription links.
   # subscription_secret: change-me-with-a-long-random-secret
   allowed_hosts:
     - localhost
     - 127.0.0.1
-# Static Rust `sbm serve` loopback HTTP port behind Nginx.
-control_plane:
-  port: 47071
+  https:
+    mode: acme # acme | manual | off
+    # email: admin@example.com
+    # challenge: alpn # alpn (443/tcp, HTTP-01 fallback) | http (80/tcp)
+    # staging: false
+    # http_port: 80
+    # https_port: 443
+    # cert_path: /path/to/fullchain.pem
+    # key_path: /path/to/privkey.pem
+  # static_dir: /opt/sing-box-manager/public
+  health_host: 127.0.0.1
+  health_port: 47071
+
 client_upgrade:
   policy: suggested
   message: ""
+
 traffic_stats:
   enabled: true
   # Unified SQLite WAL database defaults to /var/lib/sing-box-manager/sbm.db.
   # database_path: data/sbm.db
   timezone: Asia/Shanghai
   billing_day: 1
-  relay_multiplier: 2
   # Optional monthly plan cap in bytes for subscriber portal quota bar.
   # plan_total_bytes: 1099511627776
-  connection_api_listen: 127.0.0.1:19090
-  # connection_api_secret: change-me
   record_domains: false
   domain_top_n: 50
   show_user_domains: false
-deployment:
+
+routing:
   direct_domain_suffixes: []
-  host: vpn.example.com
-  ip: 8.8.8.8
-  trojan_port: 8443
-  hysteria2_port: 58080
-  # Optional Hysteria2 port hopping range (requires VPS firewall redirect).
-  # hysteria2_port_range: 20000:50000
-  naive_port: 9443
-  # Snell v6 TCP listener. Set snell.psk at the same time.
-  snell_port: 10443
-  tls:
-    enabled: true
-    key_path: /etc/letsencrypt/live/vpn.example.com/privkey.pem
-    certificate_path: /etc/letsencrypt/live/vpn.example.com/fullchain.pem
-hysteria2:
-  obfs_password: change-me-obfs
-  # Optional bandwidth (Mbps) to switch congestion control from BBR to Brutal.
-  # up_mbps: 50
-  # down_mbps: 200
-snell:
-  psk: replace-with-a-random-private-psk
+
+nodes:
+  main:
+    name: Main
+    # ssh_target: vps-main
+    host: vpn.example.com
+    ip: 8.8.8.8
+    billing_multiplier: 2.0
+    trojan_port: 8443
+    # Uses the free 443/udp port cleanly alongside 443/tcp HTTPS.
+    hysteria2_port: 443
+    # Optional Hysteria2 port hopping range (requires VPS firewall redirect).
+    # hysteria2_port_range: 20000:50000
+    naive_port: 9443
+    # Snell v6 TCP listener. Set snell.psk at the same time.
+    snell_port: 10443
+    connection_api_listen: 127.0.0.1:19090
+    # connection_api_secret: change-me
+    tls:
+      enabled: true
+      # Defaults to /etc/letsencrypt/live/<host>/{fullchain,privkey}.pem
+      # key_path: /etc/letsencrypt/live/vpn.example.com/privkey.pem
+      # certificate_path: /etc/letsencrypt/live/vpn.example.com/fullchain.pem
+    hysteria2:
+      obfs_password: change-me-obfs
+      # Optional bandwidth (Mbps) to switch congestion control from BBR to Brutal.
+      # up_mbps: 50
+      # down_mbps: 200
+    snell:
+      psk: replace-with-a-random-private-psk

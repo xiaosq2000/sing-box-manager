@@ -32,8 +32,9 @@ pub fn request_node_sync(trigger_path: &Path) -> Result<(), String> {
 }
 
 fn snell_enabled_in(settings: &ServerSettings) -> bool {
-    settings.deployment.snell_port.is_some()
-        && settings
+    let node = settings.portal_node();
+    node.snell_port.is_some()
+        && node
             .snell
             .psk
             .as_ref()
@@ -98,7 +99,8 @@ impl From<WireRoster> for ServerRoster {
 
 /// Export the active node roster as wire JSON (only for internal `runuser -u sbm` IPC pipe).
 pub fn export_roster_json(settings: &ServerSettings, store: &Store) -> Result<String, String> {
-    let roster = store.build_server_roster(snell_enabled_in(settings))?;
+    let roster =
+        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
     serde_json::to_string(&WireRoster::from(roster))
         .map_err(|err| format!("serialize roster snapshot: {err}"))
 }
@@ -144,7 +146,7 @@ pub fn load_roster_for_sync(
         ));
     }
     let store = Store::open_read_only(&settings.database_path)?;
-    store.build_server_roster(snell_enabled_in(settings))
+    store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))
 }
 
 #[cfg(unix)]
@@ -160,38 +162,35 @@ pub fn build_server_input_from_roster(
     settings: &ServerSettings,
     roster: ServerRoster,
 ) -> Result<ServerConfigInput, String> {
+    let node = settings.portal_node();
     let api_service = if settings.traffic_stats.enabled {
         let (listen, listen_port) = settings.connection_api_host_port()?;
         if !is_loopback_host(&listen)
-            && settings
-                .traffic_stats
-                .connection_api_secret
-                .expose_secret()
-                .trim()
-                .is_empty()
+            && node.connection_api_secret.expose_secret().trim().is_empty()
         {
             return Err(format!(
-                "traffic_stats.connection_api_secret is required when connection_api_listen ({}) is not loopback",
-                settings.traffic_stats.connection_api_listen
+                "nodes.{}.connection_api_secret is required when connection_api_listen ({}) is not loopback",
+                settings.portal_node_id(),
+                node.connection_api_listen
             ));
         }
         Some(ServerApiServiceConfig {
             listen,
             listen_port,
-            secret: settings.traffic_stats.connection_api_secret.clone(),
+            secret: node.connection_api_secret.clone(),
         })
     } else {
         None
     };
 
     Ok(ServerConfigInput {
-        trojan_port: settings.deployment.trojan_port,
-        hysteria2_port: settings.deployment.hysteria2_port,
-        naive_port: settings.deployment.naive_port,
-        snell_port: settings.deployment.snell_port,
+        trojan_port: node.trojan_port,
+        hysteria2_port: node.hysteria2_port,
+        naive_port: node.naive_port,
+        snell_port: node.snell_port,
         tls: settings.server_tls(),
-        hysteria2_obfs_password: settings.hysteria2.obfs_password.clone(),
-        snell_psk: settings.snell.psk.clone(),
+        hysteria2_obfs_password: node.hysteria2.obfs_password.clone(),
+        snell_psk: node.snell.psk.clone(),
         roster,
         api_service,
     })
@@ -202,7 +201,8 @@ pub fn build_server_input(
     settings: &ServerSettings,
     store: &Store,
 ) -> Result<ServerConfigInput, String> {
-    let roster = store.build_server_roster(snell_enabled_in(settings))?;
+    let roster =
+        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
     build_server_input_from_roster(settings, roster)
 }
 
@@ -283,7 +283,8 @@ pub fn sync_node(
             .ok_or_else(|| format!("invalid server config path: {}", opts.output_path.display()))?;
         Some(acquire_sync_lock(parent)?)
     };
-    let roster = store.build_server_roster(snell_enabled_in(settings))?;
+    let roster =
+        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
     apply_sync_locked(settings, roster, opts)
 }
 

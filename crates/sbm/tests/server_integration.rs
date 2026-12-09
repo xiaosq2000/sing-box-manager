@@ -3,7 +3,7 @@
 //! - Strictly read-only `sbm serve` HTTP lifecycle (envelope, /usage ETag isolation, mobile, portal, files)
 //! - Real upstream `sing-box 1.14.3` `sbm sync` + live HTTP/2 gRPC `SubscribeConnections` stream test
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::net::TcpListener as StdTcpListener;
@@ -18,16 +18,18 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use sbm::collector::ConnectionStream;
 use sbm::config::{
-    ControlPlaneSettings, DeploymentSettings, Hysteria2Settings, ServerSettings, SnellSettings,
-    TlsSettings, TrafficStatsSettings, WebSettings,
+    HttpsSettings, Hysteria2Settings, NodeSettings, PortalSettings, RoutingSettings,
+    ServerSettings, SnellSettings, TlsSettings, TrafficStatsSettings,
 };
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::server::{AppState, build_router};
-use sbm::store::{Store, TrafficBatch, UsageDelta};
+use sbm::store::{AccountNodePolicy, Store, TrafficBatch, UsageDelta};
 use sbm::sync::{SyncOptions, sync_node};
-use sbm::time::{billing_cycle_for_date, local_date};
+use sbm::time::local_date;
 use sbm_crypto::subscription_token;
-use sbm_model::{ENVELOPE_VERSION, Envelope, MANIFEST_VERSION, Protocol, Secret, Usage};
+use sbm_model::{
+    ENVELOPE_VERSION, Envelope, MANIFEST_VERSION, NodeSelectionMode, Protocol, Secret, Usage,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 fn workspace_root() -> PathBuf {
@@ -44,60 +46,72 @@ fn free_loopback_port() -> u16 {
 }
 
 fn test_settings(dir: &Path) -> ServerSettings {
-    let mut s = ServerSettings {
-        sing_box_version: "1.14.3".to_string(),
-        minimum_sbc_version: "1.0.0".to_string(),
-        default_protocol: Protocol::Snell,
-        config_root: dir.join("config"),
-        releases_root: dir.join("releases"),
-        upstream_cache_root: dir.join("upstream"),
-        client_signing_key: None,
-        web: WebSettings {
-            subscription_secret: Some(Secret::from("test-secret")),
-            allowed_hosts: vec!["127.0.0.1".to_string(), "localhost".to_string()],
-        },
-        control_plane: ControlPlaneSettings {
-            port: 0,
-            host: "127.0.0.1".to_string(),
-        },
-        client_upgrade: Default::default(),
-        traffic_stats: TrafficStatsSettings {
-            enabled: true,
-            timezone: "Asia/Shanghai".to_string(),
-            billing_day: 1,
-            relay_multiplier: 2.0,
-            plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
-            connection_api_listen: "127.0.0.1:19090".to_string(),
-            connection_api_secret: Secret::from("test-api-secret"),
-            record_domains: true,
-            show_user_domains: true,
-            domain_top_n: 20,
-            database_path: None,
-        },
-        deployment: DeploymentSettings {
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        "main".to_string(),
+        NodeSettings {
+            name: "Main Node".to_string(),
             host: "vpn.example.com".to_string(),
             ip: "127.0.0.1".to_string(),
-            direct_domain_suffixes: vec!["portal.example.net".to_string()],
+            ssh_target: None,
+            billing_multiplier: 2.0,
             trojan_port: 18443,
             hysteria2_port: 18444,
             hysteria2_port_range: Some("20000:50000".to_string()),
             naive_port: 18445,
             snell_port: Some(18446),
+            connection_api_listen: "127.0.0.1:19090".to_string(),
+            connection_api_secret: Secret::from("test-api-secret"),
             tls: TlsSettings {
                 enabled: true,
                 server_name: Some("vpn.example.com".to_string()),
                 key_path: Some("/tmp/dummy.key".to_string()),
                 certificate_path: Some("/tmp/dummy.crt".to_string()),
             },
+            hysteria2: Hysteria2Settings {
+                obfs_password: Secret::from("change-me-obfs"),
+                up_mbps: Some(50),
+                down_mbps: Some(200),
+            },
+            snell: SnellSettings {
+                psk: Some(Secret::from("synthetic-shared-snell-psk")),
+            },
         },
-        hysteria2: Hysteria2Settings {
-            obfs_password: Secret::from("change-me-obfs"),
-            up_mbps: Some(50),
-            down_mbps: Some(200),
+    );
+    let mut s = ServerSettings {
+        sing_box_version: "1.14.3".to_string(),
+        minimum_sbc_version: "1.0.0".to_string(),
+        default_protocol: Protocol::Snell,
+        default_node: Some("main".to_string()),
+        config_root: dir.join("config"),
+        releases_root: dir.join("releases"),
+        upstream_cache_root: dir.join("upstream"),
+        client_signing_key: None,
+        portal: PortalSettings {
+            host: "vpn.example.com".to_string(),
+            node: "main".to_string(),
+            subscription_secret: Some(Secret::from("test-secret")),
+            allowed_hosts: vec!["127.0.0.1".to_string(), "localhost".to_string()],
+            https: HttpsSettings::default(),
+            static_dir: None,
+            health_host: "127.0.0.1".to_string(),
+            health_port: 0,
         },
-        snell: SnellSettings {
-            psk: Some(Secret::from("synthetic-shared-snell-psk")),
+        routing: RoutingSettings {
+            direct_domain_suffixes: vec!["portal.example.net".to_string()],
         },
+        client_upgrade: Default::default(),
+        traffic_stats: TrafficStatsSettings {
+            enabled: true,
+            timezone: "Asia/Shanghai".to_string(),
+            billing_day: 1,
+            plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
+            record_domains: true,
+            show_user_domains: true,
+            domain_top_n: 20,
+            database_path: None,
+        },
+        nodes,
         database_path: dir.join("sbm.db"),
         sync_trigger_path: dir.join("node-sync.trigger"),
         server_config_path: dir.join("server-config.json"),
@@ -246,13 +260,13 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     {
         let now = Utc::now();
         let today = local_date(now, "Asia/Shanghai").unwrap();
-        let cycle = billing_cycle_for_date(today, 1);
         let mut guard = shared_store.lock().unwrap();
         guard
             .apply_traffic_batch(&TrafficBatch {
+                node_id: "main".to_string(),
                 deltas: vec![UsageDelta {
+                    node_id: "main".to_string(),
                     usage_date: today,
-                    cycle_month: cycle.cycle_month,
                     username: "alice".to_string(),
                     protocol: "snell".to_string(),
                     domain: Some("api.anthropic.com".to_string()),
@@ -278,6 +292,9 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(usage.upload_bytes, 1024);
     assert_eq!(usage.download_bytes, 4096);
     assert_eq!(usage.total_bytes, 5120);
+    assert_eq!(usage.billed_bytes, 10240);
+    assert_eq!(usage.nodes.len(), 1);
+    assert_eq!(usage.nodes[0].node_id, "main");
 
     // 3. Unknown subscription format is cleanly rejected with 400 Bad Request.
     let (code_bad_fmt, _, _) =
@@ -413,14 +430,15 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
     let snell_port = free_loopback_port();
 
     let mut settings = test_settings(&dir);
-    settings.deployment.trojan_port = trojan_port;
-    settings.deployment.hysteria2_port = hy2_port;
-    settings.deployment.naive_port = naive_port;
-    settings.deployment.snell_port = Some(snell_port);
-    settings.deployment.tls.certificate_path = Some(cert_path.to_string_lossy().into_owned());
-    settings.deployment.tls.key_path = Some(key_path.to_string_lossy().into_owned());
-    settings.traffic_stats.connection_api_listen = format!("127.0.0.1:{api_port}");
-    settings.traffic_stats.connection_api_secret = Secret::from("live-api-secret");
+    let main = settings.nodes.get_mut("main").unwrap();
+    main.trojan_port = trojan_port;
+    main.hysteria2_port = hy2_port;
+    main.naive_port = naive_port;
+    main.snell_port = Some(snell_port);
+    main.tls.certificate_path = Some(cert_path.to_string_lossy().into_owned());
+    main.tls.key_path = Some(key_path.to_string_lossy().into_owned());
+    main.connection_api_listen = format!("127.0.0.1:{api_port}");
+    main.connection_api_secret = Secret::from("live-api-secret");
 
     let mut store = Store::open(&settings.database_path).unwrap();
     store
@@ -686,7 +704,7 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
 }
 
 #[test]
-fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
+fn store_read_only_rotate_guard_and_purge_traffic() {
     let dir = env::temp_dir().join(format!("sbm-store-guards-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -710,16 +728,27 @@ fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
         vec![Protocol::Trojan]
     );
 
-    // Seed a monthly-only cycle row directly to verify summary fallback & purge_traffic.
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(
-            "INSERT INTO monthly_usage (cycle_month, username, protocol, upload_bytes, download_bytes, updated_at)
-             VALUES ('2025-06', 'alice', 'trojan', 700, 1300, '2025-06-30T23:59:59Z')",
-            [],
-        )
+    // Seed daily_usage rows across a historical cycle to verify cycle summary & purge_traffic.
+    let hist_date = chrono::NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
+    store
+        .apply_traffic_batch(&TrafficBatch {
+            node_id: "main".to_string(),
+            deltas: vec![UsageDelta {
+                node_id: "main".to_string(),
+                usage_date: hist_date,
+                username: "alice".to_string(),
+                protocol: "trojan".to_string(),
+                domain: None,
+                upload_bytes: 700,
+                download_bytes: 1300,
+                connections: 1,
+            }],
+            upsert_checkpoints: Vec::new(),
+            remove_checkpoints: Vec::new(),
+            record_domains: false,
+            recorded_at: "2025-06-15T12:00:00Z".to_string(),
+        })
         .unwrap();
-    }
 
     let hist_cycle = sbm::time::billing_cycle_for_month("2025-06", 1).unwrap();
     let hist_summary = store
@@ -757,6 +786,327 @@ fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() {
+    let dir = env::temp_dir().join(format!("sbm-multinode-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut settings = test_settings(&dir);
+    settings.portal.host = "portal.example.com".to_string();
+    settings.portal.node = "jp-1".to_string();
+    settings.default_node = Some("jp-1".to_string());
+    settings.nodes.clear();
+
+    let base_node = |name: &str, host: &str, ip: &str, mult: f64, has_snell: bool| NodeSettings {
+        name: name.to_string(),
+        host: host.to_string(),
+        ip: ip.to_string(),
+        ssh_target: None,
+        billing_multiplier: mult,
+        trojan_port: 8443,
+        hysteria2_port: 443,
+        hysteria2_port_range: None,
+        naive_port: 9443,
+        snell_port: has_snell.then_some(10443),
+        connection_api_listen: "127.0.0.1:19090".to_string(),
+        connection_api_secret: Secret::from("api-sec"),
+        tls: TlsSettings {
+            enabled: false,
+            server_name: None,
+            key_path: None,
+            certificate_path: None,
+        },
+        hysteria2: Hysteria2Settings::default(),
+        snell: SnellSettings {
+            psk: has_snell.then(|| Secret::from("synthetic-node-snell-psk")),
+        },
+    };
+    settings.nodes.insert(
+        "jp-1".to_string(),
+        base_node("Tokyo", "jp.example.com", "198.51.100.1", 2.0, true),
+    );
+    settings.nodes.insert(
+        "us-1".to_string(),
+        base_node("Los Angeles", "us.example.com", "198.51.100.2", 1.0, false),
+    );
+    settings.validate().expect("valid multi-node settings");
+
+    let mut store = Store::open(&settings.database_path).unwrap();
+    let alice = store
+        .create_account("alice", &[Protocol::Trojan, Protocol::Snell])
+        .unwrap();
+    let bob = store
+        .create_account("bob", &[Protocol::Trojan, Protocol::Snell])
+        .unwrap();
+
+    // Alice: auto mode across both nodes, prefers us-1.
+    store
+        .set_account_node_policy(
+            "alice",
+            &AccountNodePolicy {
+                mode: NodeSelectionMode::Auto,
+                allowed_nodes: vec!["jp-1".to_string(), "us-1".to_string()],
+                preferred_node: Some("us-1".to_string()),
+            },
+        )
+        .unwrap();
+    // Bob: pinned exclusively to jp-1 (must NEVER appear on us-1 roster or Envelope).
+    store
+        .set_account_node_policy(
+            "bob",
+            &AccountNodePolicy {
+                mode: NodeSelectionMode::Pinned,
+                allowed_nodes: Vec::new(),
+                preferred_node: Some("jp-1".to_string()),
+            },
+        )
+        .unwrap();
+
+    // 1. Server roster isolation & derived credentials match Envelope per node.
+    let jp_roster = store.build_server_roster("jp-1", true).unwrap();
+    let us_roster = store.build_server_roster("us-1", false).unwrap();
+    assert_eq!(jp_roster.trojan.len(), 2);
+    assert_eq!(us_roster.trojan.len(), 1);
+    assert_eq!(us_roster.trojan[0].username, "alice");
+    let alice_jp_pw = jp_roster
+        .trojan
+        .iter()
+        .find(|u| u.username == "alice")
+        .unwrap()
+        .secret
+        .expose_secret()
+        .clone();
+    let alice_us_pw = us_roster.trojan[0].secret.expose_secret().clone();
+    assert_ne!(
+        alice_jp_pw, alice_us_pw,
+        "per-node HMAC credentials must differ across nodes"
+    );
+
+    // 2. Multi-node weighted billing: jp-1 (2x) + us-1 (1x).
+    let now = Utc::now();
+    let today = local_date(now, "Asia/Shanghai").unwrap();
+    store
+        .apply_traffic_batch(&TrafficBatch {
+            node_id: "jp-1".to_string(),
+            deltas: vec![UsageDelta {
+                node_id: "jp-1".to_string(),
+                usage_date: today,
+                username: "alice".to_string(),
+                protocol: "trojan".to_string(),
+                domain: None,
+                upload_bytes: 100,
+                download_bytes: 900,
+                connections: 1,
+            }],
+            upsert_checkpoints: Vec::new(),
+            remove_checkpoints: Vec::new(),
+            record_domains: false,
+            recorded_at: now.to_rfc3339(),
+        })
+        .unwrap();
+    store
+        .apply_traffic_batch(&TrafficBatch {
+            node_id: "us-1".to_string(),
+            deltas: vec![UsageDelta {
+                node_id: "us-1".to_string(),
+                usage_date: today,
+                username: "alice".to_string(),
+                protocol: "trojan".to_string(),
+                domain: None,
+                upload_bytes: 200,
+                download_bytes: 800,
+                connections: 1,
+            }],
+            upsert_checkpoints: Vec::new(),
+            remove_checkpoints: Vec::new(),
+            record_domains: false,
+            recorded_at: now.to_rfc3339(),
+        })
+        .unwrap();
+
+    let shared_store = Arc::new(Mutex::new(store));
+    let app = build_router(AppState {
+        settings: Arc::new(settings),
+        store: Arc::clone(&shared_store),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let req_portal = |path: String| async move {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", "portal.example.com")
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+
+    // Alice's Envelope: sees jp-1 + us-1, default_node=us-1, mode=Auto, default_protocol=Trojan
+    // (because us-1 has no Snell!), derived passwords match exact per-node rosters,
+    // and direct_exceptions includes portal.example.com + jp.example.com + us.example.com!
+    let alice_tok = subscription_token("test-secret", &alice.username, alice.subscription_counter);
+    let (code, body) = req_portal(format!("/sub/{alice_tok}?format=sbc")).await;
+    assert_eq!(code, 200);
+    let alice_env: Envelope = serde_json::from_str(&body).unwrap();
+    assert_eq!(alice_env.nodes.len(), 2);
+    assert_eq!(alice_env.routing.default_node.as_deref(), Some("us-1"));
+    assert_eq!(
+        alice_env.routing.node_selection_mode,
+        NodeSelectionMode::Auto
+    );
+    assert_eq!(alice_env.routing.default_protocol, Protocol::Trojan);
+    let env_jp = alice_env.nodes.iter().find(|n| n.id == "jp-1").unwrap();
+    let env_us = alice_env.nodes.iter().find(|n| n.id == "us-1").unwrap();
+    assert_eq!(
+        env_jp
+            .protocols
+            .trojan
+            .as_ref()
+            .unwrap()
+            .password
+            .expose_secret(),
+        &alice_jp_pw
+    );
+    assert_eq!(
+        env_us
+            .protocols
+            .trojan
+            .as_ref()
+            .unwrap()
+            .password
+            .expose_secret(),
+        &alice_us_pw
+    );
+    assert!(
+        alice_env
+            .routing
+            .direct_exceptions
+            .domains
+            .contains(&"portal.example.com".to_string())
+    );
+    assert!(
+        alice_env
+            .routing
+            .direct_exceptions
+            .domains
+            .contains(&"jp.example.com".to_string())
+    );
+    assert!(
+        alice_env
+            .routing
+            .direct_exceptions
+            .domains
+            .contains(&"us.example.com".to_string())
+    );
+
+    // Alice's /usage: 1000 * 2.0 (jp-1) + 1000 * 1.0 (us-1) = 3000 billed_bytes.
+    let (code_u, body_u) = req_portal(format!("/sub/{alice_tok}/usage")).await;
+    assert_eq!(code_u, 200);
+    let usage: Usage = serde_json::from_str(&body_u).unwrap();
+    assert_eq!(usage.total_bytes, 2000);
+    assert_eq!(usage.billed_bytes, 3000);
+    assert_eq!(usage.nodes.len(), 2);
+
+    // Bob's Envelope: pinned to jp-1 ONLY, and NEVER leaks us.example.com in direct_exceptions!
+    let bob_tok = subscription_token("test-secret", &bob.username, bob.subscription_counter);
+    let (code_b, body_b) = req_portal(format!("/sub/{bob_tok}?format=sbc")).await;
+    assert_eq!(code_b, 200);
+    let bob_env: Envelope = serde_json::from_str(&body_b).unwrap();
+    assert_eq!(bob_env.nodes.len(), 1);
+    assert_eq!(bob_env.nodes[0].id, "jp-1");
+    assert_eq!(bob_env.routing.default_node.as_deref(), Some("jp-1"));
+    assert_eq!(
+        bob_env.routing.node_selection_mode,
+        NodeSelectionMode::Pinned
+    );
+    assert!(
+        bob_env
+            .routing
+            .direct_exceptions
+            .domains
+            .contains(&"portal.example.com".to_string())
+    );
+    assert!(
+        bob_env
+            .routing
+            .direct_exceptions
+            .domains
+            .contains(&"jp.example.com".to_string())
+    );
+    assert!(
+        !bob_env
+            .routing
+            .direct_exceptions
+            .domains
+            .contains(&"us.example.com".to_string()),
+        "unauthorized node hostnames must never leak in direct_exceptions"
+    );
+
+    // Fail-closed policy guards: pinned without target allows zero nodes, malformed JSON errors,
+    // mismatched traffic batch node_id is rejected, and reserved node ids `all`/`none` fail validation.
+    let orphan_pin = AccountNodePolicy {
+        mode: NodeSelectionMode::Pinned,
+        allowed_nodes: Vec::new(),
+        preferred_node: None,
+    };
+    assert!(!orphan_pin.allows_node("jp-1"));
+    assert!(sbm_model::validate_node_id("all").is_err());
+    assert!(sbm_model::validate_node_id("none").is_err());
+    assert!(
+        shared_store
+            .lock()
+            .unwrap()
+            .apply_traffic_batch(&TrafficBatch {
+                node_id: "jp-1".to_string(),
+                deltas: vec![UsageDelta {
+                    node_id: "us-1".to_string(),
+                    usage_date: today,
+                    username: "alice".to_string(),
+                    protocol: "trojan".to_string(),
+                    domain: None,
+                    upload_bytes: 10,
+                    download_bytes: 10,
+                    connections: 1,
+                }],
+                upsert_checkpoints: Vec::new(),
+                remove_checkpoints: Vec::new(),
+                record_domains: false,
+                recorded_at: now.to_rfc3339(),
+            })
+            .is_err()
+    );
+    {
+        let conn = rusqlite::Connection::open(dir.join("sbm.db")).unwrap();
+        conn.execute(
+            "UPDATE accounts SET node_policy = '{bad-json' WHERE username = 'bob'",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        shared_store.lock().unwrap().get_account("bob").is_err(),
+        "corrupted node_policy JSON must fail closed"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn cli_account_show_add_links_qr_and_remote_config() {
     let dir = env::temp_dir().join(format!("sbm-cli-ergo-test-{}", std::process::id()));
@@ -775,22 +1125,24 @@ fn cli_account_show_add_links_qr_and_remote_config() {
 default_protocol: snell
 database_path: {}
 sync_trigger_path: {}
-web:
+portal:
+  host: vpn.example.com
   subscription_secret: cli-ergo-test-secret
 traffic_stats:
   enabled: true
   timezone: Asia/Shanghai
   billing_day: 3
-  relay_multiplier: 2
   plan_total_bytes: 1181116006400
-deployment:
-  host: vpn.example.com
-  ip: 198.51.100.1
-  snell_port: 10443
-  tls:
-    enabled: false
-snell:
-  psk: test-shared-snell-psk-value
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    billing_multiplier: 2
+    snell_port: 10443
+    tls:
+      enabled: false
+    snell:
+      psk: test-shared-snell-psk-value
 "#,
             db_path.display(),
             trigger_path.display(),
@@ -912,6 +1264,74 @@ snell:
     assert!(qr_text.contains('█'));
     assert!(!qr_text.contains('\x1b'));
 
+    // 4b. `sbm account policy` fails closed on ambiguous pin and blank --nodes/--prefer,
+    //     and locks both `preferred_node` and `allowed_nodes` when pinning explicitly.
+    let bad_pin = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "account",
+            "policy",
+            "alice",
+            "--mode",
+            "pinned",
+        ])
+        .output()
+        .expect("run ambiguous pin");
+    assert!(
+        !bad_pin.status.success(),
+        "pinned without target node must fail closed"
+    );
+    let bad_blank_nodes = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "account",
+            "policy",
+            "alice",
+            "--nodes",
+            "",
+        ])
+        .output()
+        .expect("run blank --nodes");
+    assert!(
+        !bad_blank_nodes.status.success(),
+        "blank --nodes must be rejected instead of widening to all nodes"
+    );
+
+    let policy_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "account",
+            "policy",
+            "alice",
+            "--mode",
+            "pinned",
+            "--prefer",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run sbm account policy");
+    assert!(
+        policy_out.status.success(),
+        "sbm account policy failed: {}",
+        String::from_utf8_lossy(&policy_out.stderr)
+    );
+    let pol_json: serde_json::Value =
+        serde_json::from_slice(&policy_out.stdout).expect("parse policy json");
+    assert_eq!(pol_json["node_policy"]["mode"], "pinned");
+    assert_eq!(pol_json["node_policy"]["preferred_node"], "main");
+    assert_eq!(
+        pol_json["node_policy"]["allowed_nodes"],
+        serde_json::json!(["main"])
+    );
+    assert_eq!(pol_json["updated"], true);
+
     // 5. `sbm remote --clear` removes saved config cleanly.
     let clear_out = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
@@ -926,9 +1346,10 @@ snell:
 
 #[test]
 fn default_minimum_sbc_version_matches_workspace_package_version() {
-    let parsed: ServerSettings =
-        serde_yaml_ng::from_str("deployment:\n  host: vpn.example.com\n  ip: 203.0.113.10\n")
-            .expect("parse minimal ServerSettings");
+    let parsed: ServerSettings = serde_yaml_ng::from_str(
+        "portal:\n  host: vpn.example.com\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 203.0.113.10\n",
+    )
+    .expect("parse minimal ServerSettings");
     assert_eq!(parsed.minimum_sbc_version, env!("CARGO_PKG_VERSION"));
 }
 

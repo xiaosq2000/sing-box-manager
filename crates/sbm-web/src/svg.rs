@@ -107,15 +107,13 @@ pub fn render_quota_bar_svg(usage: &Usage) -> String {
     let height = 14.0f64;
 
     let (up_w, down_w, fill_accent) = if let Some(cap) = usage.plan_total_bytes.filter(|&c| c > 0) {
-        let multiplier = if usage.relay_multiplier.is_finite() && usage.relay_multiplier > 0.0 {
-            usage.relay_multiplier
+        let total_ratio = ((usage.billed_bytes() as f64) / (cap as f64)).clamp(0.0, 1.0);
+        let up_share = if usage.total_bytes > 0 {
+            ((usage.upload_bytes as f64) / (usage.total_bytes as f64)).clamp(0.0, 1.0)
         } else {
-            1.0
+            0.0
         };
-        let billed_up = (usage.upload_bytes as f64) * multiplier;
-        let billed_down = (usage.download_bytes as f64) * multiplier;
-        let total_ratio = ((billed_up + billed_down) / (cap as f64)).clamp(0.0, 1.0);
-        let up_ratio = (billed_up / (cap as f64)).clamp(0.0, total_ratio);
+        let up_ratio = (total_ratio * up_share).clamp(0.0, total_ratio);
         let down_ratio = (total_ratio - up_ratio).max(0.0);
         let pct = usage.quota_percent().unwrap_or(0.0);
         let accent = if pct >= 95.0 {

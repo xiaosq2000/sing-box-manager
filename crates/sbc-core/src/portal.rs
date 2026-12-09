@@ -125,7 +125,7 @@ impl PartialOrd for ParsedSemVer {
 }
 
 /// Result of fetching `GET /sub/<token>?format=sbc`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EnvelopeFetch {
     NotModified,
     Updated {
@@ -136,7 +136,7 @@ pub enum EnvelopeFetch {
 
 /// Result of consistently fetching `Envelope` paired with its matching signed
 /// `ClientManifest` (verifying `sha256(manifest.json) == envelope.release.manifest_sha256`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EnvelopeAndManifestFetch {
     NotModified,
     Updated {
@@ -710,13 +710,17 @@ mod tests {
             routing: RoutingSpec {
                 default_route: RouteStrategy::ChinaDirect,
                 default_protocol: Protocol::Trojan,
+                default_node: Some("main".to_string()),
+                node_selection_mode: sbm_model::NodeSelectionMode::Manual,
                 direct_exceptions: direct_exceptions_from_host("vpn.example.com", &[]),
                 rule_sets: default_rule_sets(),
             },
             nodes: vec![NodeSpec {
+                id: "main".to_string(),
                 name: "vpn.example.com".to_string(),
                 host: "vpn.example.com".to_string(),
                 ip: "198.51.100.1".to_string(),
+                billing_multiplier: 1.0,
                 tls: NodeTlsSpec {
                     enabled: true,
                     server_name: Some("vpn.example.com".to_string()),
@@ -739,9 +743,11 @@ mod tests {
             upload_bytes: 100,
             download_bytes: 200,
             total_bytes: 300,
+            billed_bytes: 600,
             relay_multiplier: 2.0,
             plan_total_bytes: Some(1000),
             updated_at: "2026-12-08T14:00:00Z".to_string(),
+            nodes: Vec::new(),
         })
         .unwrap();
 
@@ -898,6 +904,8 @@ mod tests {
                 routing: RoutingSpec {
                     default_route: RouteStrategy::ChinaDirect,
                     default_protocol: Protocol::Trojan,
+                    default_node: None,
+                    node_selection_mode: sbm_model::NodeSelectionMode::Manual,
                     direct_exceptions: DirectExceptions::default(),
                     rule_sets: Vec::new(),
                 },

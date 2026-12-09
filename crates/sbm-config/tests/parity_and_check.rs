@@ -85,6 +85,8 @@ fn sample_envelope(include_snell: bool) -> Envelope {
             } else {
                 Protocol::Trojan
             },
+            default_node: Some("main".to_string()),
+            node_selection_mode: sbm_model::NodeSelectionMode::Manual,
             direct_exceptions: direct_exceptions_from_host(
                 "vpn.example.com",
                 &["portal.example.net".to_string()],
@@ -92,9 +94,11 @@ fn sample_envelope(include_snell: bool) -> Envelope {
             rule_sets: default_rule_sets(),
         },
         nodes: vec![NodeSpec {
+            id: "main".to_string(),
             name: "vpn.example.com".to_string(),
             host: "vpn.example.com".to_string(),
             ip: "8.8.8.8".to_string(),
+            billing_multiplier: 1.0,
             tls: NodeTlsSpec {
                 enabled: true,
                 server_name: Some("vpn.example.com".to_string()),

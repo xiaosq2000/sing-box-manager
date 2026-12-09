@@ -25,7 +25,7 @@ use crate::proto::{
     encode_grpc_frame,
 };
 use crate::store::{ConnectionCheckpoint, Store, TrafficBatch, UsageDelta};
-use crate::time::{billing_cycle_for_date, local_date};
+use crate::time::local_date;
 
 const MAX_DOMAIN_LEN: usize = 253;
 const MAX_GRPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -60,17 +60,16 @@ struct TrackedConnection {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeltaKey {
     usage_date: NaiveDate,
-    cycle_month: String,
     username: String,
     protocol: String,
     domain: Option<String>,
 }
 
 /// Pure deterministic state machine converting `SubscribeConnections` frames into
-/// deduplicated incremental SQLite batches.
+/// deduplicated incremental SQLite batches scoped to `node_id`.
 pub struct ConnectionAggregator {
+    node_id: String,
     timezone: String,
-    billing_day: u32,
     record_domains: bool,
     max_closed_checkpoints: usize,
     checkpoints: HashMap<String, ConnectionCheckpoint>,
@@ -83,8 +82,8 @@ pub struct ConnectionAggregator {
 
 impl ConnectionAggregator {
     pub fn new(
+        node_id: String,
         timezone: String,
-        billing_day: u32,
         record_domains: bool,
         mut prior: HashMap<String, ConnectionCheckpoint>,
     ) -> Self {
@@ -98,8 +97,8 @@ impl ConnectionAggregator {
             }
         }
         Self {
+            node_id,
             timezone,
-            billing_day,
             record_domains,
             max_closed_checkpoints: DEFAULT_MAX_CLOSED_CHECKPOINTS,
             checkpoints: prior,
@@ -180,16 +179,9 @@ impl ConnectionAggregator {
         }
     }
 
-    fn event_date_and_cycle(
-        &self,
-        closed_at_raw: i64,
-        now_utc: DateTime<Utc>,
-    ) -> (NaiveDate, String) {
+    fn event_date(&self, closed_at_raw: i64, now_utc: DateTime<Utc>) -> NaiveDate {
         let effective_utc = parse_sing_box_timestamp(closed_at_raw).unwrap_or(now_utc);
-        let date = local_date(effective_utc, &self.timezone)
-            .unwrap_or_else(|_| effective_utc.date_naive());
-        let cycle = billing_cycle_for_date(date, self.billing_day);
-        (date, cycle.cycle_month)
+        local_date(effective_utc, &self.timezone).unwrap_or_else(|_| effective_utc.date_naive())
     }
 
     fn apply_event(&mut self, event: &ConnectionEvent, now_utc: DateTime<Utc>) {
@@ -204,7 +196,7 @@ impl ConnectionAggregator {
             return;
         }
 
-        let (today, cycle_month) = self.event_date_and_cycle(0, now_utc);
+        let today = self.event_date(0, now_utc);
 
         match event.r#type {
             EVENT_NEW => {
@@ -218,10 +210,10 @@ impl ConnectionAggregator {
                 let total_up = conn.uplink_total.max(conn.uplink).max(0) as u64;
                 let total_down = conn.downlink_total.max(conn.downlink).max(0) as u64;
                 let is_closed = conn.closed_at > 0;
-                let (event_date, event_cycle) = if is_closed {
-                    self.event_date_and_cycle(conn.closed_at, now_utc)
+                let event_date = if is_closed {
+                    self.event_date(conn.closed_at, now_utc)
                 } else {
-                    (today, cycle_month)
+                    today
                 };
 
                 let (prior_up, prior_down, is_first_seen) =
@@ -239,14 +231,7 @@ impl ConnectionAggregator {
                 let new_down = prior_down.max(total_down);
 
                 self.record_delta(
-                    event_date,
-                    &event_cycle,
-                    &username,
-                    &protocol,
-                    &domain,
-                    delta_up,
-                    delta_down,
-                    conn_inc,
+                    event_date, &username, &protocol, &domain, delta_up, delta_down, conn_inc,
                 );
 
                 let cp_domain = if self.record_domains {
@@ -298,16 +283,7 @@ impl ConnectionAggregator {
                 let new_up = rec.accounted_upload;
                 let new_down = rec.accounted_download;
 
-                self.record_delta(
-                    today,
-                    &cycle_month,
-                    &username,
-                    &protocol,
-                    &domain,
-                    d_up,
-                    d_down,
-                    0,
-                );
+                self.record_delta(today, &username, &protocol, &domain, d_up, d_down, 0);
                 let cp_domain = if self.record_domains {
                     domain
                 } else {
@@ -325,7 +301,7 @@ impl ConnectionAggregator {
                 } else {
                     event.connection.as_ref().map_or(0, |c| c.closed_at)
                 };
-                let (event_date, event_cycle) = self.event_date_and_cycle(closed_at_raw, now_utc);
+                let event_date = self.event_date(closed_at_raw, now_utc);
 
                 let info = if let Some(rec) = self.live.remove(&conn_id) {
                     Some((
@@ -367,16 +343,7 @@ impl ConnectionAggregator {
                 let new_up = prior_up.saturating_add(d_up);
                 let new_down = prior_down.saturating_add(d_down);
 
-                self.record_delta(
-                    event_date,
-                    &event_cycle,
-                    &username,
-                    &protocol,
-                    &domain,
-                    d_up,
-                    d_down,
-                    0,
-                );
+                self.record_delta(event_date, &username, &protocol, &domain, d_up, d_down, 0);
                 let cp_domain = if self.record_domains {
                     domain
                 } else {
@@ -394,7 +361,6 @@ impl ConnectionAggregator {
     fn record_delta(
         &mut self,
         usage_date: NaiveDate,
-        cycle_month: &str,
         username: &str,
         protocol: &str,
         domain: &str,
@@ -407,7 +373,6 @@ impl ConnectionAggregator {
         }
         let key = DeltaKey {
             usage_date,
-            cycle_month: cycle_month.to_string(),
             username: username.to_string(),
             protocol: protocol.to_string(),
             domain: (self.record_domains && !domain.is_empty()).then(|| domain.to_string()),
@@ -438,6 +403,7 @@ impl ConnectionAggregator {
         self.checkpoints.insert(
             connection_id.clone(),
             ConnectionCheckpoint {
+                node_id: self.node_id.clone(),
                 connection_id: connection_id.clone(),
                 username,
                 protocol,
@@ -460,8 +426,8 @@ impl ConnectionAggregator {
             .pending
             .iter()
             .map(|(k, &(up, down, conns))| UsageDelta {
+                node_id: self.node_id.clone(),
                 usage_date: k.usage_date,
-                cycle_month: k.cycle_month.clone(),
                 username: k.username.clone(),
                 protocol: k.protocol.clone(),
                 domain: k.domain.clone(),
@@ -479,6 +445,7 @@ impl ConnectionAggregator {
         let remove_checkpoints = self.removed_checkpoints.iter().cloned().collect();
 
         TrafficBatch {
+            node_id: self.node_id.clone(),
             deltas,
             upsert_checkpoints,
             remove_checkpoints,
@@ -691,10 +658,10 @@ impl ConnectionStream {
 /// Configuration for the background in-process traffic collector loop.
 #[derive(Debug, Clone)]
 pub struct CollectorConfig {
+    pub node_id: String,
     pub listen_addr: String,
     pub secret: String,
     pub timezone: String,
-    pub billing_day: u32,
     pub record_domains: bool,
 }
 
@@ -717,7 +684,7 @@ pub async fn run_collector_loop(
             {
                 eprintln!("sbm collector clear_checkpoint_domains failed: {err}");
             }
-            guard.load_checkpoints()
+            guard.load_checkpoints(&cfg.node_id)
         };
         match loaded {
             Ok(map) => break map,
@@ -739,8 +706,8 @@ pub async fn run_collector_loop(
         }
     };
     let mut aggregator = ConnectionAggregator::new(
+        cfg.node_id.clone(),
         cfg.timezone.clone(),
-        cfg.billing_day,
         cfg.record_domains,
         prior,
     );
@@ -885,8 +852,12 @@ mod tests {
     #[test]
     fn deduplicates_replay_frames_and_attributes_all_protocols() {
         let now = Utc::now();
-        let mut agg =
-            ConnectionAggregator::new("Asia/Shanghai".to_string(), 1, true, HashMap::new());
+        let mut agg = ConnectionAggregator::new(
+            "main".to_string(),
+            "Asia/Shanghai".to_string(),
+            true,
+            HashMap::new(),
+        );
 
         let frame1 = ConnectionEvents {
             reset: true,
@@ -940,9 +911,10 @@ mod tests {
 
         // Simulate daemon restart & reconnect replay of c1 (closed with final 150/550)
         // Only the unbilled remainder (30/70) must be added, and c2 disappears from ring -> pruned.
-        let prior = store.load_checkpoints().expect("load checkpoints");
+        let prior = store.load_checkpoints("main").expect("load checkpoints");
         assert_eq!(prior.len(), 2);
-        let mut agg2 = ConnectionAggregator::new("Asia/Shanghai".to_string(), 1, true, prior);
+        let mut agg2 =
+            ConnectionAggregator::new("main".to_string(), "Asia/Shanghai".to_string(), true, prior);
         let mut c1_closed = sample_conn(
             "c1",
             "trojan",
@@ -988,9 +960,13 @@ mod tests {
 
     #[test]
     fn collector_redacts_checkpoints_prunes_closed_and_bills_by_closed_at() {
-        let mut agg =
-            ConnectionAggregator::new("Asia/Shanghai".to_string(), 1, false, HashMap::new())
-                .with_max_closed_checkpoints(2);
+        let mut agg = ConnectionAggregator::new(
+            "main".to_string(),
+            "Asia/Shanghai".to_string(),
+            false,
+            HashMap::new(),
+        )
+        .with_max_closed_checkpoints(2);
 
         // Connection closed at 2026-11-30 23:59:59+08:00 (2026-11-30 15:59:59 UTC),
         // replayed after local midnight on 2026-12-01 00:05:00+08:00 (2026-11-30 16:05:00 UTC).
@@ -1030,8 +1006,8 @@ mod tests {
         // peek_batch preserves pending state until acknowledged via clear_pending().
         let peeked = agg.peek_batch(receipt_utc);
         assert_eq!(peeked.deltas.len(), 1);
+        assert_eq!(peeked.deltas[0].node_id, "main");
         assert_eq!(peeked.deltas[0].usage_date.to_string(), "2026-11-30");
-        assert_eq!(peeked.deltas[0].cycle_month, "2026-11");
         assert_eq!(peeked.deltas[0].domain, None);
         assert_eq!(peeked.upsert_checkpoints.len(), 2);
         assert_eq!(peeked.remove_checkpoints, vec!["c1".to_string()]);
@@ -1051,7 +1027,7 @@ mod tests {
         agg.clear_pending();
         assert!(agg.peek_batch(receipt_utc).deltas.is_empty());
 
-        let persisted = store.load_checkpoints().expect("load checkpoints");
+        let persisted = store.load_checkpoints("main").expect("load checkpoints");
         assert_eq!(persisted.len(), 2);
         assert!(persisted.values().all(|cp| cp.domain.is_empty()));
     }

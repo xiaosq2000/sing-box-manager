@@ -782,7 +782,7 @@ pub fn build_release(
         date: git_meta.date,
         upstream_version: settings.sing_box_version.clone(),
         sbm_version: Some(release_ver.clone()),
-        deployment_host: Some(settings.deployment.host.clone()),
+        deployment_host: Some(settings.portal.host.clone()),
         release_id: Some(manifest.release_id.clone()),
         client_build_id,
     };
@@ -1603,24 +1603,25 @@ fn build_server_package(
     }
 
     // Synthesize & validate bootstrap empty-roster server config via `sbm-config`.
+    let node = settings.portal_node();
     let api_service = if settings.traffic_stats.enabled {
         let (listen, listen_port) = settings.connection_api_host_port()?;
         Some(ServerApiServiceConfig {
             listen,
             listen_port,
-            secret: settings.traffic_stats.connection_api_secret.clone(),
+            secret: node.connection_api_secret.clone(),
         })
     } else {
         None
     };
     let server_cfg = synthesize_server(&ServerConfigInput {
-        trojan_port: settings.deployment.trojan_port,
-        hysteria2_port: settings.deployment.hysteria2_port,
-        naive_port: settings.deployment.naive_port,
-        snell_port: settings.deployment.snell_port,
+        trojan_port: node.trojan_port,
+        hysteria2_port: node.hysteria2_port,
+        naive_port: node.naive_port,
+        snell_port: node.snell_port,
         tls: settings.server_tls(),
-        hysteria2_obfs_password: settings.hysteria2.obfs_password.clone(),
-        snell_psk: settings.snell.psk.clone(),
+        hysteria2_obfs_password: node.hysteria2.obfs_password.clone(),
+        snell_psk: node.snell.psk.clone(),
         roster: ServerRoster::default(),
         api_service,
     })
