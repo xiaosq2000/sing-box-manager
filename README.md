@@ -18,11 +18,11 @@ pixi run sbm --help
 
 ```sh
 # 1. Bump workspace version (Cargo.toml, pixi.toml, Cargo.lock) and tag a release:
-cargo xtask bump-version 1.0.0
-git commit -am "chore(release): bump version to 1.0.0" && git tag v1.0.0 && git push origin main v1.0.0
+cargo xtask bump-version 0.1.0
+git commit -am "chore(release): bump version to 0.1.0" && git tag v0.1.0 && git push origin main v0.1.0
 
 # 2. Fetch SHA256SUMS-verified binaries from GitHub Release and sign locally:
-sbm release --from-release v1.0.0
+sbm release --from-release v0.1.0
 
 # 3. Deploy atomically to a VPS (add --bootstrap on first setup) or roll back:
 sbm deploy <host>
