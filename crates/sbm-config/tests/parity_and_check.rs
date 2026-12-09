@@ -13,9 +13,9 @@ use sbm_config::{
     synthesize_mobile_tun, synthesize_server,
 };
 use sbm_model::{
-    AccountSummary, ClientOs, EnvelopeV2, Hysteria2Endpoint, NaiveEndpoint, NodeProtocols,
-    NodeSpec, NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
-    SnellEndpoint, TrojanEndpoint,
+    AccountSummary, ClientOs, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NaiveEndpoint,
+    NodeProtocols, NodeSpec, NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec,
+    Secret, SnellEndpoint, TrojanEndpoint,
 };
 use serde_json::Value;
 
@@ -36,7 +36,7 @@ fn load_golden(name: &str) -> Value {
     serde_json::from_str(&text).expect("parse golden JSON")
 }
 
-fn sample_envelope(include_snell: bool) -> EnvelopeV2 {
+fn sample_envelope(include_snell: bool) -> Envelope {
     let protocols = NodeProtocols {
         trojan: Some(TrojanEndpoint {
             port: 8443,
@@ -65,8 +65,8 @@ fn sample_envelope(include_snell: bool) -> EnvelopeV2 {
         }),
     };
 
-    EnvelopeV2 {
-        version: 2,
+    Envelope {
+        version: ENVELOPE_VERSION,
         account: AccountSummary {
             username: "alice".to_string(),
         },

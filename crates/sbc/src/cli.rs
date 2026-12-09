@@ -1,4 +1,4 @@
-//! Hierarchical `clap` CLI definition for `sbc 2.0` with universal `--json` support
+//! Hierarchical `clap` CLI definition for `sbc` with universal `--json` support
 //! and `sbm-ui` help styling.
 
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use sbm_ui::{ColorPolicy, ThemeChoice};
 use crate::build_version;
 
 /// Universal JSON schema version emitted by every `--json` subcommand.
-pub const JSON_SCHEMA_VERSION: u32 = 2;
+pub const JSON_SCHEMA_VERSION: u32 = 1;
 
 /// Command execution error distinguishing printable messages from already-rendered
 /// failure reports (such as a failed diagnostic check/speed JSON payload).
@@ -58,7 +58,7 @@ pub fn clap_styles() -> clap::builder::Styles {
     disable_help_subcommand = false,
 )]
 pub struct Cli {
-    /// Emit structured JSON output (`"schema_version": 2`)
+    /// Emit structured JSON output (`"schema_version": 1`)
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -179,10 +179,6 @@ pub enum Command {
         /// Completion category (`routes`, `protocols`, `themes`, `presets`, `modes`, `auth`, `shells`)
         kind: String,
     },
-
-    /// Hidden M0 cross-build runtime self-check probe
-    #[command(name = "_m0-probe", hide = true)]
-    InternalM0Probe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

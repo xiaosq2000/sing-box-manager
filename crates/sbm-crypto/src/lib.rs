@@ -35,10 +35,7 @@ pub fn canonical_etag(body: &[u8]) -> String {
     format!("\"{}\"", &hex[..32])
 }
 
-/// Derive the 22-char URL-safe subscription token for `(secret, username, counter)`.
-///
-/// Matches `sing_box_manager/subscription.py:subscription_token` bit-for-bit so
-/// existing subscriber links remain valid across the migration.
+/// Derive the 22-char URL-safe HMAC-SHA256 subscription token for `(secret, username, counter)`.
 pub fn subscription_token(secret: &str, username: &str, counter: u64) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
@@ -174,7 +171,7 @@ mod tests {
         let pk_new = encode_key_b64(&public_key_from_seed(&seed_new));
         let seed_new_b64 = encode_key_b64(&seed_new);
 
-        let payload = br#"{"version":2,"build_id":"abc"}"#;
+        let payload = br#"{"version":1,"build_id":"abc"}"#;
         let sig_b64 = sign_manifest_b64(&seed_new_b64, payload).expect("sign");
 
         assert!(verify_manifest_b64(&[&pk_old, &pk_new], payload, &sig_b64));

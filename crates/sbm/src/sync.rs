@@ -1,5 +1,6 @@
 //! Transactional node config synchronization (`sbm sync`) and trigger file writer.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -11,7 +12,7 @@ use sbm_config::{
     ServerApiServiceConfig, ServerConfigInput, ServerRoster, ServerUserCredential,
     synthesize_server,
 };
-use sbm_model::{Secret, serialize_wire_secret};
+use sbm_model::{Protocol, Secret, serialize_wire_secret};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{SERVICE_USER, ServerSettings, is_loopback_host};
@@ -465,5 +466,86 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         fs::write(path, content).map_err(|err| format!("write {}: {err}", path.display()))
+    }
+}
+
+/// Filter `inbounds` in a packaged `sing-box` server `config.json` by `protocols` and
+/// write the result exclusively (`O_EXCL`, mode `0600`) to `output_path`.
+pub fn filter_server_config_inbounds(
+    input_path: &Path,
+    output_path: &Path,
+    protocols: &[Protocol],
+) -> Result<(), String> {
+    let raw = fs::read_to_string(input_path)
+        .map_err(|err| format!("read server config {}: {err}", input_path.display()))?;
+    let mut config: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse server config JSON: {err}"))?;
+
+    if !protocols.is_empty() {
+        let selected: BTreeSet<&str> = protocols.iter().map(|p| p.as_str()).collect();
+        let inbounds = config
+            .get_mut("inbounds")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| "server config is missing an `inbounds` array".to_string())?;
+        for (idx, entry) in inbounds.iter().enumerate() {
+            if entry
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+            {
+                return Err(format!(
+                    "server config inbound[{idx}] is missing a string `type` field"
+                ));
+            }
+        }
+        inbounds.retain(|entry| {
+            entry
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| selected.contains(t))
+        });
+        let present: BTreeSet<&str> = inbounds
+            .iter()
+            .filter_map(|entry| entry.get("type").and_then(serde_json::Value::as_str))
+            .collect();
+        let missing: Vec<&str> = selected.difference(&present).copied().collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Selected protocol missing from server config: {}",
+                missing.join(", ")
+            ));
+        }
+    }
+
+    let bytes = serde_json::to_vec(&config)
+        .map_err(|err| format!("serialize filtered server config: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(output_path)
+            .map_err(|err| format!("create {}: {err}", output_path.display()))?;
+        file.write_all(&bytes)
+            .map_err(|err| format!("write {}: {err}", output_path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("fsync {}: {err}", output_path.display()))?;
+        fs::set_permissions(output_path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("chmod 0600 {}: {err}", output_path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output_path)
+            .map_err(|err| format!("create {}: {err}", output_path.display()))?;
+        file.write_all(&bytes)
+            .map_err(|err| format!("write {}: {err}", output_path.display()))
     }
 }

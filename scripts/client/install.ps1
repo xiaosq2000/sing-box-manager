@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Install sbc 2.0 from a subscription link.
+# Install sbc from a subscription link.
 # Run as an in-memory script block so execution policy does not gate a file:
 #   & ([scriptblock]::Create((irm 'https://<portal>/install.ps1')))
 [CmdletBinding()]
@@ -42,10 +42,6 @@ function Get-SbcStoredLink {
             }
         }
         catch { }
-    }
-    $legacyPath = Join-Path $Root 'subscription'
-    if (Test-Path -LiteralPath $legacyPath -PathType Leaf) {
-        return ([IO.File]::ReadAllText($legacyPath)).Trim()
     }
     return ''
 }

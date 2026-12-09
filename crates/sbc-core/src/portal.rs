@@ -1,5 +1,5 @@
-//! Portal v2 client (`EnvelopeV2` with `ETag`/304 & `minimum_sbc_version` floor,
-//! `UsageV2`, Ed25519-verified `ClientManifestV2` downloads, and safe archive extraction).
+//! Portal client (`Envelope` with `ETag`/304 & `minimum_sbc_version` floor,
+//! `Usage`, Ed25519-verified `ClientManifest` downloads, and safe archive extraction).
 
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
@@ -14,12 +14,12 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
-use sbm_model::{ClientManifestV2, ENVELOPE_VERSION, EnvelopeV2, UsageV2};
+use sbm_model::{ClientManifest, ENVELOPE_VERSION, Envelope, Usage};
 use tokio::net::TcpStream;
 
 use crate::diagnostic::tls_connector_with_roots;
 use crate::paths::{ensure_private_dir, write_file_atomic};
-use crate::trust::{SubscriptionLink, verify_artifact_bytes, verify_client_manifest_v2};
+use crate::trust::{SubscriptionLink, verify_artifact_bytes, verify_client_manifest};
 
 const MAX_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 200 * 1024 * 1024;
@@ -124,25 +124,25 @@ impl PartialOrd for ParsedSemVer {
     }
 }
 
-/// Result of fetching `GET /sub/<token>?format=sbc-v2`.
+/// Result of fetching `GET /sub/<token>?format=sbc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeFetch {
     NotModified,
     Updated {
-        envelope: Box<EnvelopeV2>,
+        envelope: Box<Envelope>,
         etag: Option<String>,
     },
 }
 
-/// Result of consistently fetching `EnvelopeV2` paired with its matching signed
-/// `ClientManifestV2` (verifying `sha256(manifest.json) == envelope.release.manifest_sha256`).
+/// Result of consistently fetching `Envelope` paired with its matching signed
+/// `ClientManifest` (verifying `sha256(manifest.json) == envelope.release.manifest_sha256`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeAndManifestFetch {
     NotModified,
     Updated {
-        envelope: Box<EnvelopeV2>,
+        envelope: Box<Envelope>,
         etag: Option<String>,
-        manifest: Option<ClientManifestV2>,
+        manifest: Option<ClientManifest>,
     },
 }
 
@@ -238,16 +238,16 @@ impl PortalClient {
             .map_err(|_| "portal request timed out".to_string())?
     }
 
-    /// Fetch `EnvelopeV2` (`?format=sbc-v2`) with `If-None-Match` 304 support and
+    /// Fetch `Envelope` (`?format=sbc`) with `If-None-Match` 304 support and
     /// `release.minimum_sbc_version` compatibility floor enforcement.
-    pub async fn fetch_envelope_v2(
+    pub async fn fetch_envelope(
         &self,
         link: &SubscriptionLink,
         etag: Option<&str>,
         local_sbc_version: &str,
     ) -> Result<EnvelopeFetch, String> {
         let resp = self
-            .get_raw(&link.envelope_v2_url(), etag, MAX_ENVELOPE_BYTES)
+            .get_raw(&link.envelope_url(), etag, MAX_ENVELOPE_BYTES)
             .await
             .map_err(|err| link.redact(&err))?;
 
@@ -261,8 +261,8 @@ impl PortalClient {
             return Err(format!("portal answered HTTP {}", resp.status));
         }
 
-        let envelope: EnvelopeV2 =
-            serde_json::from_slice(&resp.body).map_err(|err| format!("parse EnvelopeV2: {err}"))?;
+        let envelope: Envelope =
+            serde_json::from_slice(&resp.body).map_err(|err| format!("parse Envelope: {err}"))?;
         if envelope.version != ENVELOPE_VERSION {
             return Err(format!(
                 "unsupported envelope version {}; upgrade sbc",
@@ -279,9 +279,9 @@ impl PortalClient {
 
     /// Fetch structured billing-cycle usage (`GET /sub/<token>/usage`).
     /// Returns `Ok(None)` when traffic collection is disabled (`404`).
-    pub async fn fetch_usage_v2(&self, link: &SubscriptionLink) -> Result<Option<UsageV2>, String> {
+    pub async fn fetch_usage(&self, link: &SubscriptionLink) -> Result<Option<Usage>, String> {
         let resp = self
-            .get_raw(&link.usage_v2_url(), None, MAX_ENVELOPE_BYTES)
+            .get_raw(&link.usage_url(), None, MAX_ENVELOPE_BYTES)
             .await
             .map_err(|err| link.redact(&err))?;
         if resp.status == 404 {
@@ -290,18 +290,24 @@ impl PortalClient {
         if !(200..300).contains(&resp.status) {
             return Err(format!("usage endpoint answered HTTP {}", resp.status));
         }
-        let usage: UsageV2 =
-            serde_json::from_slice(&resp.body).map_err(|err| format!("parse UsageV2: {err}"))?;
+        let usage: Usage =
+            serde_json::from_slice(&resp.body).map_err(|err| format!("parse Usage: {err}"))?;
+        if usage.version != ENVELOPE_VERSION {
+            return Err(format!(
+                "unsupported usage version {}; upgrade sbc",
+                usage.version
+            ));
+        }
         Ok(Some(usage))
     }
 
-    /// Fetch and Ed25519-verify `ClientManifestV2` (`files/manifest.json` + `.sig`),
+    /// Fetch and Ed25519-verify `ClientManifest` (`files/manifest.json` + `.sig`),
     /// returning both the parsed manifest and the lowercase SHA-256 hex digest of raw bytes.
     pub async fn fetch_verified_manifest_with_digest(
         &self,
         link: &SubscriptionLink,
         trusted_keys: &[&str],
-    ) -> Result<(ClientManifestV2, String), String> {
+    ) -> Result<(ClientManifest, String), String> {
         let manifest_url = link.file_url("manifest.json")?;
         let sig_url = link.file_url("manifest.json.sig")?;
         let manifest_resp = self
@@ -326,25 +332,25 @@ impl PortalClient {
         }
         let sig_text = String::from_utf8(sig_resp.body)
             .map_err(|_| "manifest signature is not valid UTF-8".to_string())?;
-        let manifest = verify_client_manifest_v2(&manifest_resp.body, &sig_text, trusted_keys)?;
+        let manifest = verify_client_manifest(&manifest_resp.body, &sig_text, trusted_keys)?;
         let digest = sbm_crypto::sha256_hex(&manifest_resp.body);
         Ok((manifest, digest))
     }
 
-    /// Fetch and Ed25519-verify `ClientManifestV2` (`files/manifest.json` + `.sig`).
+    /// Fetch and Ed25519-verify `ClientManifest` (`files/manifest.json` + `.sig`).
     pub async fn fetch_verified_manifest(
         &self,
         link: &SubscriptionLink,
         trusted_keys: &[&str],
-    ) -> Result<ClientManifestV2, String> {
+    ) -> Result<ClientManifest, String> {
         self.fetch_verified_manifest_with_digest(link, trusted_keys)
             .await
             .map(|(manifest, _)| manifest)
     }
 
-    /// Fetch `EnvelopeV2` (with optional `If-None-Match`) and, when updated and
+    /// Fetch `Envelope` (with optional `If-None-Match`) and, when updated and
     /// `require_manifest` is true or `envelope.routing.rule_sets` is non-empty,
-    /// fetch and verify `ClientManifestV2` ensuring its raw SHA-256 matches
+    /// fetch and verify `ClientManifest` ensuring its raw SHA-256 matches
     /// `envelope.release.manifest_sha256`. Retries once if a release publication
     /// raced between the two requests.
     pub async fn fetch_envelope_and_manifest(
@@ -358,7 +364,7 @@ impl PortalClient {
         let mut current_etag = if_none_match;
         for attempt in 0..2 {
             match self
-                .fetch_envelope_v2(link, current_etag, local_sbc_version)
+                .fetch_envelope(link, current_etag, local_sbc_version)
                 .await?
             {
                 EnvelopeFetch::NotModified => return Ok(EnvelopeAndManifestFetch::NotModified),
@@ -395,11 +401,11 @@ impl PortalClient {
         Err("signed manifest digest does not match subscription envelope".to_string())
     }
 
-    /// Download an artifact listed in a verified `ClientManifestV2` and verify exact size + SHA-256.
+    /// Download an artifact listed in a verified `ClientManifest` and verify exact size + SHA-256.
     pub async fn download_verified_artifact(
         &self,
         link: &SubscriptionLink,
-        manifest: &ClientManifestV2,
+        manifest: &ClientManifest,
         rel_path: &str,
     ) -> Result<Vec<u8>, String> {
         let artifact = manifest
@@ -670,7 +676,7 @@ mod tests {
         let pub_b64 = encode_key_b64(&public_key_from_seed(&seed));
 
         let rule_bytes = b"verified-srs-payload".to_vec();
-        let manifest = ClientManifestV2 {
+        let manifest = ClientManifest {
             version: sbm_model::MANIFEST_VERSION,
             build_id: "build-99".to_string(),
             sbc_version: "2.0.0".to_string(),
@@ -688,7 +694,7 @@ mod tests {
         let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
         let manifest_sig = sign_manifest_b64(&seed_b64, &manifest_bytes).unwrap();
 
-        let envelope = EnvelopeV2 {
+        let envelope = Envelope {
             version: ENVELOPE_VERSION,
             account: AccountSummary {
                 username: "alice".to_string(),
@@ -725,8 +731,8 @@ mod tests {
             }],
         };
         let env_bytes = serde_json::to_vec(&envelope).unwrap();
-        let usage_bytes = serde_json::to_vec(&UsageV2 {
-            version: 2,
+        let usage_bytes = serde_json::to_vec(&Usage {
+            version: ENVELOPE_VERSION,
             cycle_start: "2026-12-03".to_string(),
             cycle_end: "2027-01-02".to_string(),
             timezone: "Asia/Shanghai".to_string(),
@@ -760,15 +766,15 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let has_etag = req.contains("If-None-Match: \"v2-etag\"")
-                        || req.contains("if-none-match: \"v2-etag\"");
+                    let has_etag = req.contains("If-None-Match: \"env-etag\"")
+                        || req.contains("if-none-match: \"env-etag\"");
 
                     let (status, extra_hdr, body): (&str, &str, Vec<u8>) =
-                        if path.ends_with("?format=sbc-v2") {
+                        if path.ends_with("?format=sbc") {
                             if has_etag {
-                                ("304 Not Modified", "ETag: \"v2-etag\"\r\n", Vec::new())
+                                ("304 Not Modified", "ETag: \"env-etag\"\r\n", Vec::new())
                             } else {
-                                ("200 OK", "ETag: \"v2-etag\"\r\n", eb)
+                                ("200 OK", "ETag: \"env-etag\"\r\n", eb)
                             }
                         } else if path.ends_with("/usage") {
                             ("200 OK", "", ub)
@@ -800,14 +806,14 @@ mod tests {
         // 1. Version floor rejects older sbc, prerelease < final, and unparsable floor.
         assert!(
             client
-                .fetch_envelope_v2(&link, None, "1.9.0")
+                .fetch_envelope(&link, None, "1.9.0")
                 .await
                 .unwrap_err()
                 .contains("requires sbc 2.0.0")
         );
         assert!(
             client
-                .fetch_envelope_v2(&link, None, "2.0.0-alpha.0")
+                .fetch_envelope(&link, None, "2.0.0-alpha.0")
                 .await
                 .unwrap_err()
                 .contains("requires sbc 2.0.0")
@@ -816,10 +822,7 @@ mod tests {
         assert!(check_minimum_sbc_version("2.0.0-alpha.1", "2.0.0-alpha.0").is_ok());
 
         // 2. Fresh fetch + ETag 304 Not Modified.
-        let fetched = client
-            .fetch_envelope_v2(&link, None, "2.0.0")
-            .await
-            .unwrap();
+        let fetched = client.fetch_envelope(&link, None, "2.0.0").await.unwrap();
         let etag = match fetched {
             EnvelopeFetch::Updated { envelope, etag } => {
                 assert_eq!(envelope.account.username, "alice");
@@ -829,14 +832,14 @@ mod tests {
         };
         assert_eq!(
             client
-                .fetch_envelope_v2(&link, Some(&etag), "2.0.0")
+                .fetch_envelope(&link, Some(&etag), "2.0.0")
                 .await
                 .unwrap(),
             EnvelopeFetch::NotModified
         );
 
-        // 3. UsageV2 and Ed25519-verified manifest + artifact download.
-        let usage = client.fetch_usage_v2(&link).await.unwrap().unwrap();
+        // 3. Usage and Ed25519-verified manifest + artifact download.
+        let usage = client.fetch_usage(&link).await.unwrap().unwrap();
         assert_eq!(usage.total_bytes, 300);
 
         let verified_manifest = client
@@ -866,7 +869,7 @@ mod tests {
         let seed_b64 = sbm_crypto::encode_key_b64(&seed);
         let pub_b64 = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
 
-        let manifest = ClientManifestV2 {
+        let manifest = ClientManifest {
             version: MANIFEST_VERSION,
             build_id: "b-new".to_string(),
             sbc_version: "2.0.0".to_string(),
@@ -879,7 +882,7 @@ mod tests {
         let manifest_sha = sbm_crypto::sha256_hex(&manifest_bytes);
 
         let make_env = |digest: String, build_id: &str| {
-            serde_json::to_vec(&EnvelopeV2 {
+            serde_json::to_vec(&Envelope {
                 version: ENVELOPE_VERSION,
                 account: AccountSummary {
                     username: "alice".to_string(),
@@ -923,7 +926,7 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 let path = first.split_whitespace().nth(1).unwrap_or("/");
-                let (status, body): (&str, Vec<u8>) = if path.contains("format=sbc-v2") {
+                let (status, body): (&str, Vec<u8>) = if path.contains("format=sbc") {
                     let count = env_calls_srv.fetch_add(1, Ordering::SeqCst);
                     // First call simulates stale envelope before publication; second serves matching envelope;
                     // calls >= 2 stay stale to test fail-closed mismatch rejection.

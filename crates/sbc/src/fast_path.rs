@@ -1,5 +1,4 @@
-//! Synchronous pre-Tokio fast path (`version`, `_m0-probe`, `init`, `env`, `completion`,
-//! `__complete`).
+//! Synchronous pre-Tokio fast path (`version`, `init`, `env`, `completion`, `__complete`).
 //!
 //! Everything in this module executes directly on the main thread without constructing
 //! a Tokio runtime, preserving sub-millisecond cold start for shell hooks and completions.
@@ -23,19 +22,6 @@ use crate::cli::{Cli, CompletionShellArg, EnvArgs, EnvFormatArg, InitShellArg, O
 /// Render the `sbc version` line.
 pub fn render_version() -> String {
     format!("sbc {}", sbm_ui::safe_text(build_version()))
-}
-
-/// Run the hidden M0 cross-build probe.
-pub fn run_m0_probe() -> Result<String, String> {
-    let summary = sbc_core::m0_self_check()?;
-    Ok(format!(
-        "m0-ok version={} envelope={} roots={} ed25519={} ffi={}",
-        build_version(),
-        sbm_config::ENVELOPE_VERSION,
-        summary.root_cert_count,
-        summary.ed25519_ok,
-        summary.platform_ffi_ok,
-    ))
 }
 
 /// Render `sbc env [on|off]` synchronously from local config/credentials.

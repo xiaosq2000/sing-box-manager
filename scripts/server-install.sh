@@ -67,7 +67,6 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 command -v systemctl >/dev/null
-command -v python3 >/dev/null
 command -v flock >/dev/null
 if [[ "$preserve_config" == true && -n "$custom_config" ]]; then
 	error 'Cannot combine --preserve-config and --config-file.'
@@ -149,20 +148,28 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cp "${package_dir}/sing-box" "${work}/sing-box"
 chmod 755 "${work}/sing-box"
-python3 - "$config_source" "${work}/config.json" "${protocols[@]}" <<'PY'
-import json, os, sys
-with open(sys.argv[1], encoding='utf-8') as source:
-    config = json.load(source)
-if sys.argv[3:]:
-    selected = set(sys.argv[3:])
-    config['inbounds'] = [entry for entry in config['inbounds'] if entry['type'] in selected]
-    if {entry['type'] for entry in config['inbounds']} != selected:
-        missing = sorted(selected - {entry['type'] for entry in config['inbounds']})
-        raise SystemExit('Selected protocol missing from server config: ' + ', '.join(missing))
-fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, 'w', encoding='utf-8') as output:
-    json.dump(config, output)
-PY
+if [[ ${#protocols[@]} -eq 0 ]]; then
+	install -m 600 "$config_source" "${work}/config.json"
+else
+	sbm_bin="${SBM_BIN:-}"
+	if [[ -z "$sbm_bin" ]]; then
+		if [[ -x "${package_dir}/sbm" ]]; then
+			sbm_bin="${package_dir}/sbm"
+		elif [[ -x "${prefix}/bin/sbm" ]]; then
+			sbm_bin="${prefix}/bin/sbm"
+		elif command -v sbm >/dev/null 2>&1; then
+			sbm_bin=$(command -v sbm)
+		else
+			error 'sbm binary is required to filter server protocols (-p).'
+			exit 1
+		fi
+	fi
+	filter_args=()
+	for proto in "${protocols[@]}"; do
+		filter_args+=(-p "$proto")
+	done
+	"$sbm_bin" _filter-config --input "$config_source" --output "${work}/config.json" "${filter_args[@]}"
+fi
 # Check the real node TLS paths before stopping the service. Do not print
 # checker output, which can contain credentials from a rejected config.
 if ! "${work}/sing-box" check -D "$state" -c "${work}/config.json" >"${work}/check.log" 2>&1; then

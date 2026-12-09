@@ -8,7 +8,6 @@
 //!   symlink on remote/deployed hosts) in addition to the newest `keep` releases by mtime.
 //! - Fails closed before deleting anything if ANY retained release's `manifest.json` is
 //!   unreadable, malformed, or fails `release_id` integrity verification.
-//! - Removes legacy `store/prefix/` ONLY when zero retained v2 releases remain.
 //! - Only prunes `store/upstream/<platform>/<digest>/` trees carrying `.upstream-version`
 //!   whose version is unreferenced by all retained releases.
 
@@ -21,9 +20,9 @@ use serde::Serialize;
 
 use crate::config::ServerSettings;
 use crate::release::{
-    LEGACY_PREFIX_DIR_NAME, MANIFEST_FILENAME, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, ReleaseInfo,
-    ReleaseManifest, STORE_DIR_NAME, UPSTREAM_DIR_NAME, UPSTREAM_VERSION_MARKER,
-    acquire_release_lock, is_sha256_hex, resolve_under_root,
+    MANIFEST_FILENAME, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, ReleaseInfo, ReleaseManifest,
+    STORE_DIR_NAME, UPSTREAM_DIR_NAME, UPSTREAM_VERSION_MARKER, acquire_release_lock,
+    is_sha256_hex, resolve_under_root,
 };
 
 /// Structured report emitted by `sbm gc [--dry-run] [--json]`.
@@ -192,7 +191,6 @@ pub fn collect_releases(
     // Fail-closed: verify every retained release manifest BEFORE touching anything on disk.
     let mut referenced_payloads: BTreeSet<String> = BTreeSet::new();
     let mut referenced_versions: BTreeSet<String> = BTreeSet::new();
-    let mut keep_legacy_prefixes = false;
 
     for (name, path) in kept_dirs.iter().chain(extra_retained_manifests.iter()) {
         let manifest = ReleaseManifest::load_and_verify(&path.join(MANIFEST_FILENAME)).map_err(
@@ -202,9 +200,6 @@ pub fn collect_releases(
                 )
             },
         )?;
-        if manifest.manifest_version < 3 {
-            keep_legacy_prefixes = true;
-        }
         for digest in manifest.payload_digests {
             referenced_payloads.insert(digest);
         }
@@ -242,11 +237,6 @@ pub fn collect_releases(
             unreferenced_payload_dirs.sort();
         }
     }
-
-    let legacy_prefix_root = store_root.join(LEGACY_PREFIX_DIR_NAME);
-    let remove_legacy_prefix = !keep_legacy_prefixes
-        && fs::symlink_metadata(&legacy_prefix_root)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
 
     let upstream_root = store_root.join(UPSTREAM_DIR_NAME);
     let mut unreferenced_upstream_dirs: Vec<PathBuf> = Vec::new();
@@ -302,15 +292,11 @@ pub fn collect_releases(
     for path in &unreferenced_payload_dirs {
         reclaimed_bytes = reclaimed_bytes.saturating_add(dir_regular_file_bytes(path));
     }
-    if remove_legacy_prefix {
-        reclaimed_bytes =
-            reclaimed_bytes.saturating_add(dir_regular_file_bytes(&legacy_prefix_root));
-    }
     for path in &unreferenced_upstream_dirs {
         reclaimed_bytes = reclaimed_bytes.saturating_add(dir_regular_file_bytes(path));
     }
 
-    let removed_store_entries = unreferenced_payload_dirs.len() + usize::from(remove_legacy_prefix);
+    let removed_store_entries = unreferenced_payload_dirs.len();
     let removed_upstream_trees = unreferenced_upstream_dirs.len();
 
     if !dry_run {
@@ -318,14 +304,6 @@ pub fn collect_releases(
         for path in &unreferenced_payload_dirs {
             fs::remove_dir_all(path)
                 .map_err(|err| format!("remove payload {}: {err}", path.display()))?;
-        }
-        if remove_legacy_prefix {
-            fs::remove_dir_all(&legacy_prefix_root).map_err(|err| {
-                format!(
-                    "remove legacy prefix store {}: {err}",
-                    legacy_prefix_root.display()
-                )
-            })?;
         }
         for path in &unreferenced_upstream_dirs {
             fs::remove_dir_all(path)
@@ -418,7 +396,7 @@ mod tests {
         payload_digest: &str,
         payload_bytes: &[u8],
     ) -> (String, String) {
-        let manifest = ReleaseManifest::build_v3(
+        let manifest = ReleaseManifest::build(
             upstream_ver.to_string(),
             vec![ManifestMember {
                 arcname: "config.json".to_string(),
@@ -466,9 +444,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let (r3, _id3) = make_release(&releases, "1.14.3", &d3, &[0u8; 3000]);
 
-        // Add legacy prefix dir and marked/unmarked upstream trees.
-        fs::create_dir_all(releases.join("store/prefix/old")).unwrap();
-        fs::write(releases.join("store/prefix/old/file"), b"legacy").unwrap();
+        // Add marked and unmarked upstream trees.
         fs::create_dir_all(releases.join("store/upstream/linux-amd64/old")).unwrap();
         fs::write(
             releases.join("store/upstream/linux-amd64/old/.upstream-version"),
@@ -496,11 +472,11 @@ mod tests {
         let dry = collect_releases(&releases, Some(&info_path), 1, true).unwrap();
         assert_eq!(dry.kept_releases, vec![r3.clone(), r1.clone()]);
         assert_eq!(dry.removed_releases, vec![r2.clone()]);
-        assert_eq!(dry.removed_store_entries, 2); // d2 + legacy prefix
+        assert_eq!(dry.removed_store_entries, 1); // d2
         assert_eq!(dry.removed_upstream_trees, 1); // marked 1.14.2 tree
         assert!(releases.join(&r2).is_dir());
 
-        // Real run deletes r2, d2, legacy prefix, and marked upstream tree, preserving unmarked tree.
+        // Real run deletes r2, d2, and marked upstream tree, preserving unmarked tree.
         let real = collect_releases(&releases, Some(&info_path), 1, false).unwrap();
         assert_eq!(real.removed_releases, vec![r2.clone()]);
         assert!(!releases.join(&r2).exists());
@@ -508,7 +484,6 @@ mod tests {
         assert!(releases.join(&r3).is_dir());
         assert!(!releases.join("store/payload").join(&d2).exists());
         assert!(releases.join("store/payload").join(&d1).is_dir());
-        assert!(!releases.join("store/prefix").exists());
         assert!(!releases.join("store/upstream/linux-amd64/old").exists());
         assert!(
             releases

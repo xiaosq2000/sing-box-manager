@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs inside the disposable Ubuntu Noble KVM/TCG guest to validate Rust `sbc 2.0` Linux TUN.
+# Runs inside the disposable Ubuntu Noble KVM/TCG guest to validate Rust `sbc` Linux TUN.
 set -euo pipefail
 ASSETS=/opt/tun-e2e
 if [ "$(hostname)" != tun-fixture ] || [ ! -f "$ASSETS/run-id" ] || ! systemd-detect-virt --vm --quiet; then
@@ -124,7 +124,7 @@ curl --noproxy '*' --resolve www.baidu.com:443:198.18.0.10 -fsS --max-time 3 htt
 [ "$(dig +short +time=2 +tries=1 dns-path.fixture.test A)" = 198.18.0.99 ]
 absent curl --noproxy '*' --resolve ai.fixture.test:443:198.18.0.20 -fsS --max-time 3 https://ai.fixture.test/control
 
-step "stage Rust sbc 2.0 and enable Linux TUN"
+step "stage Rust sbc and enable Linux TUN"
 portal_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["portal"])' "$ASSETS/ports.json")
 python3 - "$portal_port" >"$HOME/portal-relay.log" 2>&1 <<'PY' &
 import socket, socketserver, sys, threading
@@ -267,10 +267,10 @@ sbc speed --size 1MB --json >"$HOME/diagnostic-download.json"
 python3 - "$HOME/diagnostic-ip.json" "$HOME/diagnostic-download.json" <<'PY'
 import json, sys
 ip = json.load(open(sys.argv[1]))
-assert ip["schema_version"] == 2 and ip["ipv4"] == "93.184.216.34", ip
+assert ip["schema_version"] == 1 and ip["ipv4"] == "93.184.216.34", ip
 assert ip["ipv6"] is None, ip
 spd = json.load(open(sys.argv[2]))
-assert spd["schema_version"] == 2 and spd["ok"] is True, spd
+assert spd["schema_version"] == 1 and spd["ok"] is True, spd
 sample = spd["sample"]
 assert sample["payload_bytes"] == 1_000_000 and sample["mbit_per_second"] > 0, sample
 assert sample["stop_reason"] == "payload-complete", sample

@@ -1,6 +1,6 @@
 name: sbc
 
-# Cross-platform Rust sbc 2.0 E2E tests on Linux/macOS/Windows and manual QEMU
+# Cross-platform Rust sbc E2E tests on Linux/macOS/Windows and manual QEMU
 # Linux TUN VM acceptance via workflow_dispatch.
 on:
   workflow_dispatch:
@@ -52,7 +52,7 @@ concurrency:
 
 jobs:
   e2e:
-    # Installs Rust sbc 2.0 through the hosted installers and drives the real OS
+    # Installs Rust sbc through the hosted installers and drives the real OS
     # service manager (systemd --user, launchd, Windows Task Scheduler).
     strategy:
       fail-fast: false
@@ -132,7 +132,7 @@ jobs:
       - name: Run native Rust sbc-core & sbc unit tests on macOS
         if: runner.os == 'macOS'
         run: cargo test -p sbc-core -p sbc --lib --locked
-      - name: Run full 3-OS Rust sbc 2.0 E2E lifecycle
+      - name: Run full 3-OS Rust sbc E2E lifecycle
         run: cargo test -p sbc --test e2e_lifecycle --locked -- --nocapture
 
   e2e-tun:
@@ -168,5 +168,5 @@ jobs:
         run: |
           pixi run fetch-sing-box
           bash scripts/dev/fetch-tun-image.sh
-      - name: Run Linux TUN acceptance for Rust sbc 2.0
+      - name: Run Linux TUN acceptance for Rust sbc
         run: pixi run bash scripts/dev/test-tun-vm.sh

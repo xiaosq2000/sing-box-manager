@@ -1,7 +1,6 @@
-//! Native Rust integration tests for M1.2:
+//! Native Rust integration tests for `sbm`:
 //! - Unified SQLite WAL store & account/credential constraints
-//! - Lossless `sbm migrate-legacy` parity against `tests/fixtures/traffic-v2.sql`
-//! - Strictly read-only `sbm serve` HTTP lifecycle (v2, /usage ETag isolation, v1 compat, mobile, portal, files)
+//! - Strictly read-only `sbm serve` HTTP lifecycle (envelope, /usage ETag isolation, mobile, portal, files)
 //! - Real upstream `sing-box 1.14.3` `sbm sync` + live HTTP/2 gRPC `SubscribeConnections` stream test
 
 use std::collections::HashMap;
@@ -22,14 +21,13 @@ use sbm::config::{
     ControlPlaneSettings, DeploymentSettings, Hysteria2Settings, ServerSettings, SnellSettings,
     TlsSettings, TrafficStatsSettings, WebSettings,
 };
-use sbm::migrate::{MigrateOptions, migrate_legacy};
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::server::{AppState, build_router};
 use sbm::store::{Store, TrafficBatch, UsageDelta};
 use sbm::sync::{SyncOptions, sync_node};
 use sbm::time::{billing_cycle_for_date, local_date};
 use sbm_crypto::subscription_token;
-use sbm_model::{EnvelopeV2, Protocol, Secret, UsageV2};
+use sbm_model::{ENVELOPE_VERSION, Envelope, MANIFEST_VERSION, Protocol, Secret, Usage};
 use tokio::net::{TcpListener, TcpStream};
 
 fn workspace_root() -> PathBuf {
@@ -112,163 +110,6 @@ fn test_settings(dir: &Path) -> ServerSettings {
     s
 }
 
-#[test]
-fn migrate_legacy_preserves_counters_and_exact_traffic_bytes() {
-    let dir = env::temp_dir().join(format!("sbm-migrate-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("mkdir");
-
-    // 1. Build legacy traffic DB from real tests/fixtures/traffic-v2.sql
-    let legacy_db_path = dir.join("traffic-stats.sqlite3");
-    let schema_sql = fs::read_to_string(workspace_root().join("tests/fixtures/traffic-v2.sql"))
-        .expect("read traffic-v2.sql");
-    {
-        let conn = rusqlite::Connection::open(&legacy_db_path).expect("open legacy db");
-        conn.execute_batch(&schema_sql).expect("apply v2 schema");
-        conn.execute_batch(
-            r#"
-            INSERT INTO daily_usage VALUES
-              ('2026-12-01', 'alice', 'trojan', 1000, 4000, '2026-12-01T12:00:00Z'),
-              ('2026-12-02', 'alice', 'snell',  2500, 7500, '2026-12-02T12:00:00Z'),
-              ('2026-12-02', 'bob',   'naive',   500, 1500, '2026-12-02T12:00:00Z');
-            INSERT INTO monthly_usage VALUES
-              ('2026-12', 'alice', 'trojan', 1000, 4000, '2026-12-01T12:00:00Z'),
-              ('2026-12', 'alice', 'snell',  2500, 7500, '2026-12-02T12:00:00Z'),
-              ('2026-12', 'bob',   'naive',   500, 1500, '2026-12-02T12:00:00Z');
-            INSERT INTO daily_domain_usage VALUES
-              ('2026-12-01', 'alice', 'trojan', 'api.anthropic.com', 1000, 4000, 12, '2026-12-01T12:00:00Z'),
-              ('2026-12-01', 'alice', 'trojan', '__other__',          100,  200,  1, '2026-12-01T12:00:00Z'),
-              ('2026-12-01', 'alice', 'trojan', '__unattributed__',    50,   50,  0, '2026-12-01T12:00:00Z');
-            "#,
-        )
-        .expect("seed legacy traffic");
-    }
-
-    // 2. Write synthetic legacy PG account export preserving subscription_counter = 42
-    let accounts_path = dir.join("accounts.json");
-    fs::write(
-        &accounts_path,
-        serde_json::json!([
-            {
-                "username": "alice",
-                "enabled": true,
-                "subscription_counter": 42,
-                "created_at": "2026-01-01T00:00:00Z",
-                "updated_at": "2026-12-01T00:00:00Z",
-                "credentials": [
-                    { "protocol": "trojan", "secret": "alice-trojan-pass", "enabled": true },
-                    { "protocol": "snell",  "secret": "alice-snell-key",   "enabled": true }
-                ]
-            },
-            {
-                "username": "bob",
-                "enabled": false,
-                "subscription_counter": 99,
-                "created_at": "2026-01-02T00:00:00Z",
-                "updated_at": "2026-12-01T00:00:00Z",
-                "credentials": [
-                    { "protocol": "naive", "secret": "bob-naive-pass", "enabled": true }
-                ]
-            }
-        ])
-        .to_string(),
-    )
-    .expect("write accounts export");
-
-    let mut store = Store::open(&dir.join("sbm.db")).expect("open target store");
-
-    // Dry-run leaves DB empty.
-    let dry = migrate_legacy(
-        &mut store,
-        Some(&accounts_path),
-        Some(&legacy_db_path),
-        MigrateOptions {
-            dry_run: true,
-            force: false,
-        },
-    )
-    .expect("dry run");
-    assert!(dry.dry_run);
-    assert_eq!(dry.accounts_imported, 2);
-    assert_eq!(dry.daily_upload_bytes, 4000);
-    assert_eq!(dry.daily_download_bytes, 13000);
-    assert_eq!(dry.domain_rows_imported, 1); // reserved sentinels excluded
-    assert!(store.list_accounts().unwrap().is_empty());
-
-    // Real import + one-shot refusal + forced rerun idempotency check.
-    let real = migrate_legacy(
-        &mut store,
-        Some(&accounts_path),
-        Some(&legacy_db_path),
-        MigrateOptions {
-            dry_run: false,
-            force: false,
-        },
-    )
-    .expect("real migrate");
-    assert_eq!(real.accounts_imported, 2);
-    assert_eq!(real.credentials_imported, 3);
-    assert_eq!(real.daily_rows_imported, 3);
-    assert_eq!(real.monthly_rows_imported, 3);
-    assert_eq!(real.domain_rows_imported, 1);
-
-    // Existing Python token for ("test-secret", "alice", 42) must resolve cleanly!
-    let derived = subscription_token("test-secret", "alice", 42);
-    assert!(derived.starts_with("ZY3J") && derived.ends_with("rfcg"));
-    let found = store
-        .find_account_by_token("test-secret", &derived)
-        .unwrap()
-        .expect("alice token must match");
-    assert_eq!(found.username, "alice");
-    assert_eq!(found.subscription_counter, 42);
-
-    // Disabled bob must NOT resolve.
-    let bob_token = subscription_token("test-secret", "bob", 99);
-    assert!(
-        store
-            .find_account_by_token("test-secret", &bob_token)
-            .unwrap()
-            .is_none()
-    );
-
-    // Second migration without --force must be refused to protect live state.
-    let rerun_err = migrate_legacy(
-        &mut store,
-        Some(&accounts_path),
-        Some(&legacy_db_path),
-        MigrateOptions {
-            dry_run: false,
-            force: false,
-        },
-    )
-    .expect_err("second migrate without force must fail");
-    assert!(rerun_err.contains("--force"));
-
-    // Forced rerun stays idempotent with identical totals.
-    let _ = migrate_legacy(
-        &mut store,
-        Some(&accounts_path),
-        Some(&legacy_db_path),
-        MigrateOptions {
-            dry_run: false,
-            force: true,
-        },
-    )
-    .expect("second forced migrate");
-    let summary = store
-        .operator_traffic_summary(
-            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
-            chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
-        )
-        .unwrap();
-    assert_eq!(summary.len(), 2);
-    assert_eq!(summary[0].username, "alice");
-    assert_eq!(summary[0].upload_bytes, 3500);
-    assert_eq!(summary[0].download_bytes, 11500);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 async fn http_request(
     port: u16,
     method: &str,
@@ -317,11 +158,11 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("releases/current/client/rules")).expect("mkdir releases");
 
-    // Create a signed-style ClientManifestV2 fixture for /files/ allowlist tests.
+    // Create a signed-style ClientManifest fixture for /files/ allowlist tests.
     let manifest_json = serde_json::json!({
-        "version": 2,
+        "version": MANIFEST_VERSION,
         "build_id": "deadbeef1234",
-        "sbc_version": "2.0.0-test",
+        "sbc_version": "1.0.0-test",
         "sing_box_version": "1.14.3",
         "minimum_sing_box_version": "1.14.0",
         "artifacts": [
@@ -382,9 +223,9 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(code, 200);
     assert!(body.contains(r#""status":"ok""#));
 
-    // 2. EnvelopeV2 + ETag + 304
-    let sub_v2 = format!("/sub/{token}?format=sbc-v2");
-    let (code, hdrs, body) = http_request(port, "GET", &sub_v2, &[]).await;
+    // 2. Envelope + ETag + 304
+    let sub_url = format!("/sub/{token}?format=sbc");
+    let (code, hdrs, body) = http_request(port, "GET", &sub_url, &[]).await;
     assert_eq!(code, 200);
     assert_eq!(
         hdrs.get("cache-control").map(String::as_str),
@@ -395,13 +236,13 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
         Some("no-referrer")
     );
     let etag = hdrs.get("etag").cloned().expect("etag header");
-    let env: EnvelopeV2 = serde_json::from_str(&body).expect("parse EnvelopeV2");
-    assert_eq!(env.version, 2);
+    let env: Envelope = serde_json::from_str(&body).expect("parse Envelope");
+    assert_eq!(env.version, ENVELOPE_VERSION);
     assert_eq!(env.account.username, "alice");
     assert_eq!(env.nodes[0].ip, "127.0.0.1");
     assert_eq!(env.release.minimum_sbc_version, "2.0.0");
 
-    // Mutate traffic usage -> /usage reflects new bytes, while EnvelopeV2 ETag STILL hits 304!
+    // Mutate traffic usage -> /usage reflects new bytes, while Envelope ETag STILL hits 304!
     {
         let now = Utc::now();
         let today = local_date(now, "Asia/Shanghai").unwrap();
@@ -427,31 +268,23 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
             .unwrap();
     }
 
-    let (code_304, _, _) = http_request(port, "GET", &sub_v2, &[("if-none-match", &etag)]).await;
-    assert_eq!(
-        code_304, 304,
-        "traffic updates must not bust EnvelopeV2 ETag"
-    );
+    let (code_304, _, _) = http_request(port, "GET", &sub_url, &[("if-none-match", &etag)]).await;
+    assert_eq!(code_304, 304, "traffic updates must not bust Envelope ETag");
 
     let (code_usage, _, body_usage) =
         http_request(port, "GET", &format!("/sub/{token}/usage"), &[]).await;
     assert_eq!(code_usage, 200);
-    let usage: UsageV2 = serde_json::from_str(&body_usage).expect("parse UsageV2");
+    let usage: Usage = serde_json::from_str(&body_usage).expect("parse Usage");
     assert_eq!(usage.upload_bytes, 1024);
     assert_eq!(usage.download_bytes, 4096);
     assert_eq!(usage.total_bytes, 5120);
 
-    // 3. Retired Phase 1 v1 adapter (?format=sbc) is cleanly rejected with 400 Bad Request.
-    let (code_v1, _, _) = http_request(
-        port,
-        "GET",
-        &format!("/sub/{token}?format=sbc&os=linux&sing-box=1.14.3"),
-        &[],
-    )
-    .await;
-    assert_eq!(code_v1, 400);
+    // 3. Unknown subscription format is cleanly rejected with 400 Bad Request.
+    let (code_bad_fmt, _, _) =
+        http_request(port, "GET", &format!("/sub/{token}?format=unknown"), &[]).await;
+    assert_eq!(code_bad_fmt, 400);
 
-    // 4. Mobile profile + reject legacy ?protocol=
+    // 4. Mobile profile + reject ?protocol=
     let (code_mob, _, body_mob) =
         http_request(port, "GET", &format!("/sub/{token}?format=mobile"), &[]).await;
     assert_eq!(code_mob, 200);
@@ -516,7 +349,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(code_trav, 404);
 
     // 7. Strictly read-only HTTP proof (zero write methods, zero /admin/)
-    let (code_post, _, _) = http_request(port, "POST", &sub_v2, &[]).await;
+    let (code_post, _, _) = http_request(port, "POST", &sub_url, &[]).await;
     assert_eq!(code_post, 405);
     let (code_admin, _, _) = http_request(port, "GET", "/admin/", &[]).await;
     assert_eq!(code_admin, 404);
@@ -679,8 +512,8 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
 }
 
 #[tokio::test]
-async fn sbm_serve_supports_v2_release_layout_and_enforces_host_allowlist() {
-    let dir = env::temp_dir().join(format!("sbm-v2-layout-test-{}", std::process::id()));
+async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
+    let dir = env::temp_dir().join(format!("sbm-release-layout-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let rel = dir.join("releases/current");
     fs::create_dir_all(rel.join("client/sbc/linux-amd64")).expect("mkdir client/sbc");
@@ -692,11 +525,11 @@ async fn sbm_serve_supports_v2_release_layout_and_enforces_host_allowlist() {
     fs::write(rel.join("rules/geosite-cn.srs"), rule_bytes).unwrap();
     fs::write(rel.join("client/unlisted.bin"), b"NOPE").unwrap();
 
-    // Signed Phase 2 ClientManifestV2 (`version: 2`, `artifacts` allowlist).
+    // Signed ClientManifest (`version: 1`, `artifacts` allowlist).
     let client_manifest = serde_json::json!({
-        "version": 2,
-        "build_id": "build-v2-layout",
-        "sbc_version": "2.0.0-alpha.0+02466ad71a2b",
+        "version": MANIFEST_VERSION,
+        "build_id": "build-rel-layout",
+        "sbc_version": "1.0.0+02466ad71a2b",
         "sing_box_version": "1.14.3",
         "minimum_sing_box_version": "1.14.0",
         "artifacts": [
@@ -707,17 +540,17 @@ async fn sbm_serve_supports_v2_release_layout_and_enforces_host_allowlist() {
     let client_manifest_bytes = serde_json::to_vec_pretty(&client_manifest).unwrap();
     let client_manifest_sha = sbm_crypto::sha256_hex(&client_manifest_bytes);
     fs::write(rel.join("client/manifest.json"), &client_manifest_bytes).unwrap();
-    fs::write(rel.join("client/manifest.json.sig"), b"sig-v2\n").unwrap();
+    fs::write(rel.join("client/manifest.json.sig"), b"sig-ok\n").unwrap();
 
     // Release-level manifest.json mapping public arcnames to release-relative src paths,
     // including an extra member NOT listed in signed client/manifest.json (must stay blocked!).
     fs::write(rel.join("client/unsigned-extra.bin"), b"UNSIGNED").unwrap();
     let top_manifest = serde_json::json!({
-        "manifest_version": 3,
+        "manifest_version": 1,
         "upstream_version": "1.14.3",
         "client_members": [
             {"arcname": "manifest.json", "src": "client/manifest.json", "mode": 420, "size": client_manifest_bytes.len(), "sha256": client_manifest_sha},
-            {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-v2\n")},
+            {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-ok\n")},
             {"arcname": "sbc/linux-amd64/sbc", "src": "client/sbc/linux-amd64/sbc", "mode": 493, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
             {"arcname": "rules/geosite-cn.srs", "src": "rules/geosite-cn.srs", "mode": 420, "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)},
             {"arcname": "unsigned-extra.bin", "src": "client/unsigned-extra.bin", "mode": 420, "size": 8, "sha256": sbm_crypto::sha256_hex(b"UNSIGNED")}
@@ -788,16 +621,15 @@ async fn sbm_serve_supports_v2_release_layout_and_enforces_host_allowlist() {
     .await;
     assert_eq!(code, 404);
 
-    // 2. EnvelopeV2 reflects the Rust sbc SemVer and v2 build_id + 64-char manifest digest.
-    let (code, _, body) =
-        http_request(port, "GET", &format!("/sub/{token}?format=sbc-v2"), &[]).await;
+    // 2. Envelope reflects the Rust sbc SemVer and build_id + 64-char manifest digest.
+    let (code, _, body) = http_request(port, "GET", &format!("/sub/{token}?format=sbc"), &[]).await;
     assert_eq!(code, 200);
-    let env: EnvelopeV2 = serde_json::from_str(&body).unwrap();
-    assert_eq!(env.release.sbc_version, "2.0.0-alpha.0+02466ad71a2b");
-    assert_eq!(env.release.build_id, "build-v2-layout");
+    let env: Envelope = serde_json::from_str(&body).unwrap();
+    assert_eq!(env.release.sbc_version, "1.0.0+02466ad71a2b");
+    assert_eq!(env.release.build_id, "build-rel-layout");
     assert_eq!(env.release.manifest_sha256, client_manifest_sha);
 
-    // 3. Portal page renders sbc 2.0 commands and ALWAYS uses canonical https://<deployment.host>.
+    // 3. Portal page renders sbc commands and ALWAYS uses canonical https://<deployment.host>.
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -878,34 +710,16 @@ fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
         vec![Protocol::Trojan]
     );
 
-    // Import historical monthly-only legacy cycle + verify summary fallback & purge_traffic.
-    let legacy_db = dir.join("legacy-monthly.sqlite3");
+    // Seed a monthly-only cycle row directly to verify summary fallback & purge_traffic.
     {
-        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE monthly_usage (
-                cycle_month TEXT NOT NULL,
-                username TEXT NOT NULL,
-                protocol TEXT NOT NULL,
-                upload_bytes INTEGER NOT NULL,
-                download_bytes INTEGER NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (cycle_month, username, protocol)
-             );
-             INSERT INTO monthly_usage VALUES ('2025-06', 'alice', 'trojan', 700, 1300, '2025-06-30T23:59:59Z');",
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO monthly_usage (cycle_month, username, protocol, upload_bytes, download_bytes, updated_at)
+             VALUES ('2025-06', 'alice', 'trojan', 700, 1300, '2025-06-30T23:59:59Z')",
+            [],
         )
         .unwrap();
     }
-    migrate_legacy(
-        &mut store,
-        None,
-        Some(&legacy_db),
-        MigrateOptions {
-            dry_run: false,
-            force: true,
-        },
-    )
-    .expect("import monthly-only legacy db");
 
     let hist_cycle = sbm::time::billing_cycle_for_month("2025-06", 1).unwrap();
     let hist_summary = store
@@ -928,64 +742,6 @@ fn store_read_only_rotate_guard_purge_traffic_and_monthly_fallback() {
             .operator_traffic_summary_for_cycle(&hist_cycle)
             .unwrap()
             .is_empty()
-    );
-
-    // Dry-run catches duplicate Snell keys and unrecognized legacy DB schemas.
-    let dup_accounts = dir.join("dup-snell.json");
-    fs::write(
-        &dup_accounts,
-        serde_json::json!([
-            {
-                "username": "u1",
-                "enabled": true,
-                "subscription_counter": 1,
-                "created_at": "2026-01-01T00:00:00Z",
-                "updated_at": "2026-01-01T00:00:00Z",
-                "credentials": [{"protocol": "snell", "secret": "shared-key", "enabled": true}]
-            },
-            {
-                "username": "u2",
-                "enabled": true,
-                "subscription_counter": 2,
-                "created_at": "2026-01-01T00:00:00Z",
-                "updated_at": "2026-01-01T00:00:00Z",
-                "credentials": [{"protocol": "snell", "secret": "shared-key", "enabled": true}]
-            }
-        ])
-        .to_string(),
-    )
-    .unwrap();
-    let mut mem = Store::open_in_memory().unwrap();
-    assert!(
-        migrate_legacy(
-            &mut mem,
-            Some(&dup_accounts),
-            None,
-            MigrateOptions {
-                dry_run: true,
-                force: false,
-            },
-        )
-        .is_err()
-    );
-
-    let bogus_db = dir.join("bogus.sqlite3");
-    {
-        let conn = rusqlite::Connection::open(&bogus_db).unwrap();
-        conn.execute("CREATE TABLE unrelated (id INTEGER)", [])
-            .unwrap();
-    }
-    assert!(
-        migrate_legacy(
-            &mut mem,
-            None,
-            Some(&bogus_db),
-            MigrateOptions {
-                dry_run: true,
-                force: false,
-            },
-        )
-        .is_err()
     );
 
     // Sync dry-run redaction never leaks credential values.

@@ -88,20 +88,21 @@ jobs:
         env:
           SBM_REQUIRE_SING_BOX: "1"
       - name: Cross-build all 5 sbc targets and static sbm with reproducibility check
-        run: pixi run -e rust-cross cargo xtask check-cross --repro-check --out-dir "$RUNNER_TEMP/m0-artifacts"
+        run: pixi run -e rust-cross cargo xtask check-cross --repro-check --out-dir "$RUNNER_TEMP/cross-artifacts"
       - name: Verify Linux musl binaries locally
         run: |
-          test "$("$RUNNER_TEMP/m0-artifacts/sbc/x86_64-unknown-linux-musl/sbc" version)" = "sbc 2.0.0-alpha.0"
-          "$RUNNER_TEMP/m0-artifacts/sbc/x86_64-unknown-linux-musl/sbc" _m0-probe
-          test "$("$RUNNER_TEMP/m0-artifacts/sbm/x86_64-unknown-linux-musl/sbm" version)" = "sbm 2.0.0-alpha.0"
-          "$RUNNER_TEMP/m0-artifacts/sbm/x86_64-unknown-linux-musl/sbm" _m0-probe
+          ver=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)"/\1/p' Cargo.toml)
+          test "$("$RUNNER_TEMP/cross-artifacts/sbc/x86_64-unknown-linux-musl/sbc" version)" = "sbc $ver"
+          "$RUNNER_TEMP/cross-artifacts/sbc/x86_64-unknown-linux-musl/sbc" --help >/dev/null
+          test "$("$RUNNER_TEMP/cross-artifacts/sbm/x86_64-unknown-linux-musl/sbm" version)" = "sbm $ver"
+          "$RUNNER_TEMP/cross-artifacts/sbm/x86_64-unknown-linux-musl/sbm" --help >/dev/null
       - name: Upload cross-compiled macOS and Windows binaries for native runner verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rust-m0-cross-artifacts
+          name: rust-cross-artifacts
           path: |
-            ${{ runner.temp }}/m0-artifacts/sbc/aarch64-apple-darwin/sbc
-            ${{ runner.temp }}/m0-artifacts/sbc/x86_64-pc-windows-gnu/sbc.exe
+            ${{ runner.temp }}/cross-artifacts/sbc/aarch64-apple-darwin/sbc
+            ${{ runner.temp }}/cross-artifacts/sbc/x86_64-pc-windows-gnu/sbc.exe
           retention-days: 1
       - name: Save Rust cache
         if: github.event_name == 'push' && github.ref_name == 'main' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -123,30 +124,31 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Download Linux-cross-compiled binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: rust-m0-cross-artifacts
-          path: m0-artifacts
+          name: rust-cross-artifacts
+          path: cross-artifacts
       - name: Verify cross-built macOS arm64 binary and ad-hoc code signature
         if: runner.os == 'macOS'
         run: |
-          chmod +x m0-artifacts/aarch64-apple-darwin/sbc
-          codesign --verify --deep --strict m0-artifacts/aarch64-apple-darwin/sbc
-          test "$(./m0-artifacts/aarch64-apple-darwin/sbc version)" = "sbc 2.0.0-alpha.0"
-          ./m0-artifacts/aarch64-apple-darwin/sbc _m0-probe
+          ver=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)"/\1/p' Cargo.toml)
+          chmod +x cross-artifacts/aarch64-apple-darwin/sbc
+          codesign --verify --deep --strict cross-artifacts/aarch64-apple-darwin/sbc
+          test "$(./cross-artifacts/aarch64-apple-darwin/sbc version)" = "sbc $ver"
+          ./cross-artifacts/aarch64-apple-darwin/sbc --help >/dev/null
       - name: Verify cross-built Windows x86_64 binary
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ver = & .\m0-artifacts\x86_64-pc-windows-gnu\sbc.exe version
-          if ($LASTEXITCODE -ne 0 -or $ver -ne "sbc 2.0.0-alpha.0") { throw "unexpected version: $ver (exit $LASTEXITCODE)" }
-          & .\m0-artifacts\x86_64-pc-windows-gnu\sbc.exe _m0-probe
+          $verExpected = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $ver = & .\cross-artifacts\x86_64-pc-windows-gnu\sbc.exe version
+          if ($LASTEXITCODE -ne 0 -or $ver -ne "sbc $verExpected") { throw "unexpected version: $ver (expected sbc $verExpected, exit $LASTEXITCODE)" }
+          & .\cross-artifacts\x86_64-pc-windows-gnu\sbc.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: runner.os == 'Windows'
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         if: runner.os == 'Windows'
         with:

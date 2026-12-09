@@ -1,8 +1,8 @@
 //! HTML, SVG, privacy, zero-CDN, and XSS invariant tests for `crates/sbm-web`.
 
 use sbm_model::{
-    DailyTrafficPoint, DomainTrafficRow, PortalOs, PortalViewModel, Protocol, RouteStrategy,
-    Secret, UsageV2,
+    DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, PortalOs, PortalViewModel, Protocol,
+    RouteStrategy, Secret, Usage,
 };
 use sbm_web::{PORTAL_JS, THEME_BOOT_JS, render_portal_html};
 
@@ -16,8 +16,8 @@ fn base_model() -> PortalViewModel {
         default_protocol: Protocol::Snell,
         enabled_protocols: vec![Protocol::Snell, Protocol::Trojan],
         traffic_enabled: true,
-        usage: Some(UsageV2 {
-            version: 2,
+        usage: Some(Usage {
+            version: ENVELOPE_VERSION,
             cycle_start: "2026-12-01".to_string(),
             cycle_end: "2026-12-31".to_string(),
             timezone: "Asia/Shanghai".to_string(),
@@ -130,11 +130,11 @@ fn empty_daily_series_renders_graceful_empty_chart_svg() {
 }
 
 #[test]
-fn quickstart_commands_match_sbc_v2_cli_syntax() {
+fn quickstart_commands_match_sbc_cli_syntax() {
     let mut model = base_model();
     model.enabled_protocols.push(Protocol::Hysteria2);
-    let v2 = render_portal_html(&model).expect("render v2 portal");
-    assert!(v2.contains("sbc scope desktop on"));
-    assert!(v2.contains("sbc mode tun"));
-    assert!(v2.contains("sbc config brutal"));
+    let html = render_portal_html(&model).expect("render portal");
+    assert!(html.contains("sbc scope desktop on"));
+    assert!(html.contains("sbc mode tun"));
+    assert!(html.contains("sbc config brutal"));
 }

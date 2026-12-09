@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot a disposable Ubuntu Noble KVM/TCG guest to verify Rust `sbc 2.0` Linux TUN.
+# Boot a disposable Ubuntu Noble KVM/TCG guest to verify Rust `sbc` Linux TUN.
 # The host's services and network stay completely unchanged.
 set -euo pipefail
 umask 077
@@ -44,7 +44,7 @@ openssl genpkey -algorithm ED25519 -out "$WORK/signing.key"
 openssl pkey -in "$WORK/signing.key" -pubout -outform DER -out "$WORK/signing-public.der"
 pub_b64=$(python3 -c 'import base64,pathlib,sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()[-32:]).decode())' "$WORK/signing-public.der")
 
-# Build static x86_64-unknown-linux-musl disposable `sbc 2.0` binaries (old & new)
+# Build static x86_64-unknown-linux-musl disposable `sbc` binaries (old & new)
 # trusting the ephemeral key and offline guest fixture CA path.
 build_guest_sbc() {
 	ver=$1
@@ -82,7 +82,7 @@ fi
 sb_ver=$("$BINARY" version | awk 'NR == 1 {print $3}')
 printf '%s\n' "$sb_ver" >"$ASSETS/sing-box.version"
 
-# Package pinned sing-box into a standard archive for ClientManifestV2.
+# Package pinned sing-box into a standard archive for ClientManifest.
 mkdir -p "$ASSETS/release/sing-box"
 sb_stage="$WORK/sb-pkg/sing-box-${sb_ver}-linux-amd64"
 mkdir -p "$sb_stage"

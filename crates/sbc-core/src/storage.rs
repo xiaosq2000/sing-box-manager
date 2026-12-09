@@ -9,7 +9,7 @@ use sbm_config::{
     synthesize_desktop_mixed, synthesize_desktop_tun,
 };
 use sbm_model::{
-    ClientOs, EnvelopeV2, MAX_BRUTAL_MBPS, Protocol, RouteStrategy, Secret, UsageV2,
+    ClientOs, ENVELOPE_VERSION, Envelope, MAX_BRUTAL_MBPS, Protocol, RouteStrategy, Secret, Usage,
     serialize_wire_secret,
 };
 use serde::{Deserialize, Serialize};
@@ -170,8 +170,11 @@ const fn default_listen_port() -> u16 {
     DEFAULT_LISTEN_PORT
 }
 
+/// Schema version for `<config>/config.toml`.
+pub const CONFIG_VERSION: u32 = 1;
+
 const fn default_config_version() -> u32 {
-    2
+    CONFIG_VERSION
 }
 
 const fn default_route() -> RouteStrategy {
@@ -206,7 +209,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: CONFIG_VERSION,
             listen_port: DEFAULT_LISTEN_PORT,
             auth_mode: AuthMode::Auto,
             capture_mode: CaptureMode::Off,
@@ -222,6 +225,12 @@ impl Default for ClientConfig {
 
 impl ClientConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self.version != CONFIG_VERSION {
+            return Err(format!(
+                "unsupported config.toml version {} (expected {CONFIG_VERSION})",
+                self.version
+            ));
+        }
         if self.listen_port < 1024 {
             return Err(format!(
                 "listen_port must be between 1024 and 65535 (got {})",
@@ -301,11 +310,11 @@ pub struct ActiveTunState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClientState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub envelope: Option<EnvelopeV2>,
+    pub envelope: Option<Envelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<UsageV2>,
+    pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sbc_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,7 +463,27 @@ impl ClientStorage {
             return Ok(ClientState::default());
         }
         let data = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
-        serde_json::from_slice(&data).map_err(|err| format!("parse {}: {err}", path.display()))
+        let state: ClientState = serde_json::from_slice(&data)
+            .map_err(|err| format!("parse {}: {err}", path.display()))?;
+        if let Some(env) = &state.envelope
+            && env.version != ENVELOPE_VERSION
+        {
+            return Err(format!(
+                "unsupported cached envelope version {} in {} (expected {ENVELOPE_VERSION})",
+                env.version,
+                path.display()
+            ));
+        }
+        if let Some(usage) = &state.usage
+            && usage.version != ENVELOPE_VERSION
+        {
+            return Err(format!(
+                "unsupported cached usage version {} in {} (expected {ENVELOPE_VERSION})",
+                usage.version,
+                path.display()
+            ));
+        }
+        Ok(state)
     }
 
     /// Atomically write `state.json` (`0600`).
@@ -588,8 +617,8 @@ mod tests {
 
     use super::*;
 
-    fn sample_envelope() -> EnvelopeV2 {
-        EnvelopeV2 {
+    fn sample_envelope() -> Envelope {
+        Envelope {
             version: ENVELOPE_VERSION,
             account: AccountSummary {
                 username: "alice".to_string(),

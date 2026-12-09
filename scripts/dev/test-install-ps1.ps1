@@ -118,9 +118,9 @@ try {
     Assert-CleanDownload
 
     Reset-Fixture
-    Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\subscription') $script:fixtureLink
+    Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\credentials.json') ('{"subscription_link":"' + $script:fixtureLink + '"}')
     Install-Sbc -Auth on -Route ai-only -Protocol snell
-    Assert-Test (($script:events -join ',') -eq 'install --auth on --route ai-only --protocol snell') 'v2 flags or legacy link fallback failed'
+    Assert-Test (($script:events -join ',') -eq 'install --auth on --route ai-only --protocol snell') 'Installer flags forwarding failed'
     Assert-CleanDownload
 
     Reset-Fixture

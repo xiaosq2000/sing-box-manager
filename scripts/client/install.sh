@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install sbc 2.0 from a subscription link:
+# Install sbc from a subscription link:
 #
 #   curl -fsSL https://<portal>/install.sh | sh
 #

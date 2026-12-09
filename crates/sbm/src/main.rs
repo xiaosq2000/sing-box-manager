@@ -1,4 +1,4 @@
-//! `sbm 2.0` single-binary VPS server and pure-CLI operator entrypoint.
+//! `sbm` single-binary VPS server and pure-CLI operator entrypoint.
 
 use std::env;
 use std::fs;
@@ -8,14 +8,13 @@ use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
 use sbm::config::{
     DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings, load_local_env, resolve_project_root,
 };
 use sbm::deploy::{DeployOptions, REMOTE_SBM_BINARY, deploy_remote};
 use sbm::gc::{format_gc_summary, run_local_gc};
-use sbm::migrate::{MigrateOptions, check_migration_target_ready, migrate_legacy};
 use sbm::operator::{
     OPERATOR_LOCAL_GUARD_ENV, default_operator_config_path, filter_forwarded_args,
     load_default_remote, render_terminal_qr, resolve_effective_remote_with, save_default_remote,
@@ -28,10 +27,10 @@ use sbm::provision::{
 use sbm::release::{ReleaseBuilderOptions, build_release};
 use sbm::server::{AppState, build_router};
 use sbm::ssh::SshSession;
-use sbm::store::{Store, assert_safe_sqlite_version};
+use sbm::store::Store;
 use sbm::sync::{
-    SyncOptions, export_roster_json, redact_server_config_json, request_node_sync,
-    sync_node_from_settings,
+    SyncOptions, export_roster_json, filter_server_config_inbounds, redact_server_config_json,
+    request_node_sync, sync_node_from_settings,
 };
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
@@ -48,7 +47,7 @@ fn build_version() -> &'static str {
 #[derive(Parser)]
 #[command(
     name = "sbm",
-    about = "sing-box-manager 2.0 single-binary VPS server and operator CLI",
+    about = "sing-box-manager single-binary VPS server and operator CLI",
     disable_version_flag = true
 )]
 struct Cli {
@@ -78,13 +77,20 @@ enum Commands {
     /// Print binary version.
     Version,
 
-    /// Internal M0 SQLite + crypto smoke probe.
-    #[command(name = "_m0-probe", hide = true)]
-    M0Probe,
-
     /// Internal read-only roster snapshot helper invoked via `runuser -u sbm`.
     #[command(name = "_export-roster", hide = true)]
     ExportRoster,
+
+    /// Internal JSON protocol filter helper invoked by `scripts/server-install.sh`.
+    #[command(name = "_filter-config", hide = true)]
+    FilterConfig {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(short = 'p', long = "protocol")]
+        protocols: Vec<String>,
+    },
 
     /// Run the strictly GET-only HTTP portal and in-process gRPC traffic collector.
     Serve {
@@ -214,9 +220,6 @@ enum Commands {
         certbot_email: Option<String>,
     },
 
-    /// Losslessly import legacy PostgreSQL JSON export and/or traffic-stats.sqlite3 into sbm.db.
-    MigrateLegacy(MigrateArgs),
-
     /// Render hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`, `certbot-renew.{service,timer}`).
     Units {
         #[arg(long, default_value = "/usr/local/bin/sbm")]
@@ -328,28 +331,6 @@ enum TrafficAction {
     },
 }
 
-#[derive(Args)]
-struct MigrateArgs {
-    /// Target unified SQLite WAL database path (overrides config database_path).
-    #[arg(long)]
-    db: Option<PathBuf>,
-    /// Path to exported legacy accounts/credentials JSON array.
-    #[arg(long)]
-    accounts_json: Option<PathBuf>,
-    /// Path to existing legacy `traffic-stats.sqlite3`.
-    #[arg(long)]
-    legacy_traffic_db: Option<PathBuf>,
-    /// Verify constraints, counts, and exact byte sums without touching the target DB.
-    #[arg(long)]
-    dry_run: bool,
-    /// Allow overwriting an existing non-empty or already-migrated database.
-    #[arg(long)]
-    force: bool,
-    /// Emit machine-readable JSON report.
-    #[arg(long)]
-    json: bool,
-}
-
 fn parse_protocol_list(spec: &str) -> Result<Vec<Protocol>, String> {
     let trimmed = spec.trim();
     if trimmed.eq_ignore_ascii_case("all") {
@@ -445,23 +426,6 @@ fn print_links_and_optional_qr(ui: &Ui, links: &AccountLinks, qr: bool) -> Resul
         )?;
         println!("\n{rendered}");
     }
-    Ok(())
-}
-
-fn run_m0_probe() -> Result<(), String> {
-    let store = Store::open_in_memory()?;
-    store.ping()?;
-    let conn =
-        rusqlite::Connection::open_in_memory().map_err(|err| format!("open sqlite: {err}"))?;
-    let sqlite_ver = assert_safe_sqlite_version(&conn)?;
-    let digest = sbm_crypto::sha256_hex(sqlite_ver.as_bytes());
-    println!(
-        "m0-ok version={} envelope={} sqlite={} digest={}",
-        build_version(),
-        sbm_web::ENVELOPE_VERSION,
-        sqlite_ver,
-        &digest[..12],
-    );
     Ok(())
 }
 
@@ -636,7 +600,7 @@ fn run_account_command(
                 None
             };
             let usage = if settings.traffic_stats.enabled {
-                Some(store.user_usage_v2(&acc.username, settings, Utc::now())?)
+                Some(store.user_usage(&acc.username, settings, Utc::now())?)
             } else {
                 None
             };
@@ -951,7 +915,7 @@ fn run_traffic_command(
             Ok(())
         }
         TrafficAction::User { username, json } => {
-            let usage = store.user_usage_v2(&username, settings, now)?;
+            let usage = store.user_usage(&username, settings, now)?;
             let series = store.user_daily_series(&username, today, 30)?;
             if json {
                 println!(
@@ -1106,13 +1070,23 @@ fn run() -> Result<(), String> {
             println!("sbm {}", safe_text(build_version()));
             Ok(())
         }
-        Commands::M0Probe => run_m0_probe(),
         Commands::ExportRoster => {
             let settings = ServerSettings::load(cli.config.as_deref())?;
             let store = Store::open_read_only(&settings.database_path)?;
             let json = export_roster_json(&settings, &store)?;
             println!("{json}");
             Ok(())
+        }
+        Commands::FilterConfig {
+            input,
+            output,
+            protocols,
+        } => {
+            let parsed: Result<Vec<Protocol>, String> = protocols
+                .iter()
+                .map(|p| p.trim().parse::<Protocol>())
+                .collect();
+            filter_server_config_inbounds(&input, &output, &parsed?)
         }
         Commands::Serve {
             host,
@@ -1416,59 +1390,6 @@ fn run() -> Result<(), String> {
                     if res.dry_run { " [dry-run]" } else { "" }
                 ))
             );
-            Ok(())
-        }
-        Commands::MigrateLegacy(args) => {
-            let db_path = match args.db {
-                Some(p) => p,
-                None => ServerSettings::load(cli.config.as_deref())?.database_path,
-            };
-            let opts = MigrateOptions {
-                dry_run: args.dry_run,
-                force: args.force,
-            };
-            let report = if args.dry_run {
-                if db_path.is_file() {
-                    let existing = Store::open_read_only(&db_path)?;
-                    check_migration_target_ready(&existing, args.force)?;
-                }
-                let mut rehearsal = Store::open_in_memory()?;
-                migrate_legacy(
-                    &mut rehearsal,
-                    args.accounts_json.as_deref(),
-                    args.legacy_traffic_db.as_deref(),
-                    opts,
-                )?
-            } else {
-                let mut store = Store::open(&db_path)?;
-                migrate_legacy(
-                    &mut store,
-                    args.accounts_json.as_deref(),
-                    args.legacy_traffic_db.as_deref(),
-                    opts,
-                )?
-            };
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "{}",
-                    ui.ok(&format!(
-                        "migrated {} accounts, {} credentials, {} daily rows ({} up / {} down), {} monthly rows, {} domain rows{}",
-                        report.accounts_imported,
-                        report.credentials_imported,
-                        report.daily_rows_imported,
-                        format_bytes(report.daily_upload_bytes),
-                        format_bytes(report.daily_download_bytes),
-                        report.monthly_rows_imported,
-                        report.domain_rows_imported,
-                        if report.dry_run { " [dry-run]" } else { "" },
-                    ))
-                );
-            }
             Ok(())
         }
         Commands::Units {

@@ -4,7 +4,7 @@
 
 use crate::config::{SERVICE_USER, ServerSettings};
 use crate::ssh::{SshSession, shell_quote};
-use crate::systemd::{LEGACY_V1_UNITS, UnitRenderParams, render_systemd_units};
+use crate::systemd::{UnitRenderParams, render_systemd_units};
 
 pub const DEFAULT_REMOTE_ROOT: &str = "/opt/sing-box-manager";
 pub const NGINX_SITE_PATH: &str = "/etc/nginx/sites-available/sing-box-manager.conf";
@@ -425,8 +425,7 @@ fn run_certbot(
 }
 
 /// Install all 5 managed systemd units (`sbm.service`, `sbm-sync.{path,service}`,
-/// `certbot-renew.{service,timer}`), retire all 6 legacy 1.x units, reload systemd,
-/// and enable the active units.
+/// `certbot-renew.{service,timer}`), reload systemd, and enable the active units.
 pub fn install_managed_units(
     session: &SshSession,
     settings: &ServerSettings,
@@ -452,24 +451,12 @@ pub fn install_managed_units(
         )?;
     }
 
-    let legacy_list = LEGACY_V1_UNITS
-        .iter()
-        .map(|u| shell_quote(u))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let cmd = format!(
-        "set -eu; \
-         for u in {legacy_list}; do \
-           sudo systemctl disable --now \"$u\" >/dev/null 2>&1 || true; \
-         done; \
-         sudo systemctl daemon-reload; \
-         sudo systemctl enable --now sbm.service sbm-sync.path certbot-renew.timer"
-    );
+    let cmd = "set -eu; sudo systemctl daemon-reload; sudo systemctl enable --now sbm.service sbm-sync.path certbot-renew.timer";
     if dry_run {
         println!("[dry-run] ssh {} {cmd}", session.hostname());
         return Ok(());
     }
-    session.run_remote(&cmd, None)?;
+    session.run_remote(cmd, None)?;
     Ok(())
 }
 

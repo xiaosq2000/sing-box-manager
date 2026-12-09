@@ -1,9 +1,9 @@
-"""Bounded, allowlisted offline network fixtures for disposable Rust `sbc 2.0` TUN tests.
+"""Bounded, allowlisted offline network fixtures for disposable Rust `sbc` TUN tests.
 
 Host mode serves:
 - Two real upstream `sing-box` servers (`trojan` -> `"proxy"`, `snell` v6 -> `"proxy-alt"`)
 - Offline TLS HTTPS targets + offline DoT (`8.8.8.8:853`) server
-- Offline v2 Portal HTTP server (`/sub/<token>?format=sbc-v2`, `/usage`, `/files/...`)
+- Offline Portal HTTP server (`/sub/<token>?format=sbc`, `/usage`, `/files/...`)
 
 Guest mode serves offline direct DNS (`223.5.5.5:53` & baseline `10.77.0.2:53`).
 Direct mode runs inside the isolated `sbc-fixture` guest namespace.
@@ -324,7 +324,7 @@ def host(assets: Path, sing_box: Path) -> None:  # noqa: C901 -- nested fixture 
                 if path.startswith("/sub/"):
                     subscription = next((assets / "sub").iterdir())
                     prefix = "/sub/" + subscription.name
-                    if path == prefix and query.get("format") == ["sbc-v2"]:
+                    if path == prefix and query.get("format") == ["sbc"]:
                         body = subscription.read_bytes()
                         etag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
                         if self.headers.get("If-None-Match") == etag:
