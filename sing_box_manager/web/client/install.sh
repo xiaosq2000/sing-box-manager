@@ -1,97 +1,59 @@
 #!/bin/sh
-# Install sbc, the sing-box client, from a subscription link:
+# Install sbc 2.0 from a subscription link:
 #
 #   curl -fsSL https://<portal>/install.sh | sh
 #
-# The link is a credential. This script reads it from the terminal and hands it
-# to curl or wget on standard input, so it reaches neither shell history nor
-# any process's arguments. The sbc it downloads relies on TLS; sbc checks every
-# later download against the release's signed manifest.
+# The link is a bearer credential. This bootstrapper reads it from the terminal
+# without echo and passes it to curl/wget and `sbc install` only on standard
+# input, keeping it out of shell history and process arguments.
 #
-# Messages are in Simplified Chinese by the rule sbc follows: SBC_LANG=zh, or a
-# locale of zh_CN or zh_SG in the first of LC_ALL, LC_MESSAGES and LANG that is
-# set.
-#
-# Everything runs from main at the end, so sh has read the whole script before
-# anything starts, even when the script arrives on standard input.
+# Everything runs from main at the end so sh reads the entire script before
+# executing when piped on standard input.
 set -eu
 
-chinese=""
-if [ -n "${SBC_LANG:-}" ]; then
-	case "$SBC_LANG" in
-	zh*) chinese=1 ;;
-	esac
-else
-	for locale in "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do
-		if [ -n "$locale" ]; then
-			case "$locale" in
-			zh_CN* | zh_SG*) chinese=1 ;;
-			esac
-			break
-		fi
-	done
-fi
-
 usage() {
-	if [ -n "$chinese" ]; then
-		cat <<'USAGE'
-用法：install.sh [--shell bash|zsh] [--no-rc] [-p PROTOCOL]
+	cat <<'USAGE'
+Usage: install.sh [--shell bash|zsh] [--no-rc] [--auth auto|on|off] [--route ROUTE] [-p PROTOCOL]
 
-  --shell SHELL        在这个 shell 的 rc 文件中加入 'sbc init'
-  --no-rc              不改动 rc 文件
-  -p, --protocol NAME  用这个协议代替订阅的默认协议
+  --shell SHELL        Add 'sbc init' to this shell's rc file (bash or zsh)
+  --no-rc              Leave shell rc files untouched
+  --auth MODE          Local proxy password policy (auto, on, or off)
+  --route ROUTE        Start with this routing strategy instead of the default
+  -p, --protocol NAME  Start with this outbound protocol instead of the default
 USAGE
-	else
-		cat <<'USAGE'
-Usage: install.sh [--shell bash|zsh] [--no-rc] [-p PROTOCOL]
-
-  --shell SHELL        Add 'sbc init' to this shell's rc file
-  --no-rc              Leave rc files alone
-  -p, --protocol NAME  Start with this protocol instead of the subscription's
-USAGE
-	fi
-}
-
-t() {
-	if [ -n "$chinese" ]; then
-		case "$1" in
-		"Subscription link: ") printf '%s' "订阅链接：" && return ;;
-		"Downloading sbc for %s...") printf '%s' "正在下载 sbc（%s）……" && return ;;
-		"the download failed; check the link") printf '%s' "下载失败，请检查链接" && return ;;
-		"curl or wget is needed") printf '%s' "需要 curl 或 wget" && return ;;
-		"--shell needs bash or zsh") printf '%s' "--shell 需要 bash 或 zsh" && return ;;
-		"%s needs a protocol") printf '%s' "%s 需要一个协议" && return ;;
-		"sbc runs on Linux and macOS") printf '%s' "sbc 只能在 Linux 和 macOS 上运行" && return ;;
-		"sbc runs on amd64 and arm64") printf '%s' "sbc 只能在 amd64 和 arm64 上运行" && return ;;
-		"that is not a subscription link") printf '%s' "这不是订阅链接" && return ;;
-		esac
-	fi
-	printf '%s' "$1"
 }
 
 fail() {
 	format=$1
 	shift
-	# shellcheck disable=SC2059 # The format is one of this script's messages.
-	printf "install.sh: $(t "$format")\n" "$@" >&2
+	# shellcheck disable=SC2059 # Format string is always a constant from this script.
+	printf "install.sh: $format\n" "$@" >&2
 	exit 1
 }
 
 say() {
 	format=$1
 	shift
-	# shellcheck disable=SC2059 # The format is one of this script's messages.
-	printf "$(t "$format")\n" "$@" >&2
+	# shellcheck disable=SC2059 # Format string is always a constant from this script.
+	printf "$format\n" "$@" >&2
 }
 
 ask_link() {
-	# Tests point this at a file; people answer on the terminal.
+	# Tests point SBC_INSTALL_TTY at a file; interactive users answer on /dev/tty.
 	tty=${SBC_INSTALL_TTY:-/dev/tty}
-	t 'Subscription link: ' >&2
-	stty -echo <"$tty" 2>/dev/null || true
+	printf '%s' 'Subscription link: ' >&2
+	if [ -c "$tty" ]; then
+		stty -echo <"$tty" || fail 'could not disable terminal echo'
+		trap 'stty echo <"$tty" 2>/dev/null || true' INT TERM
+	else
+		stty -echo <"$tty" 2>/dev/null || true
+	fi
 	answer=""
 	IFS= read -r answer <"$tty" || true
 	stty echo <"$tty" 2>/dev/null || true
+	if [ -c "$tty" ]; then
+		trap - INT TERM
+	fi
 	printf '\n' >&2
 	printf '%s' "$answer"
 }
@@ -102,26 +64,29 @@ download_sbc() {
 	if command -v curl >/dev/null 2>&1; then
 		if [ "${link#https://}" != "$link" ]; then
 			status=$(printf 'url = "%s"\n' "$url" | curl -sS --max-redirs 0 --proto '=https' --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
-				fail "the download failed; check the link"
+				fail 'the download failed; check the link'
 		else
 			status=$(printf 'url = "%s"\n' "$url" | curl -sS --max-redirs 0 --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
-				fail "the download failed; check the link"
+				fail 'the download failed; check the link'
 		fi
-		[ "$status" = "200" ] || fail "the download failed; check the link"
+		[ "$status" = "200" ] || fail 'the download failed; check the link'
 	elif command -v wget >/dev/null 2>&1; then
 		printf '%s\n' "$url" | wget -q --max-redirect=0 --no-proxy -O "$sbc" -i - ||
-			fail "the download failed; check the link"
+			fail 'the download failed; check the link'
 	else
-		fail "curl or wget is needed"
+		fail 'curl or wget is needed'
 	fi
-	[ -s "$sbc" ] || fail "the download failed; check the link"
+	[ -s "$sbc" ] || fail 'the download failed; check the link'
 	chmod +x "$sbc"
 }
 
 main() {
 	shell_name=""
 	no_rc=""
+	auth_mode=""
+	route_name=""
 	protocol=""
+
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--shell)
@@ -132,6 +97,16 @@ main() {
 		--no-rc)
 			no_rc=1
 			shift
+			;;
+		--auth)
+			[ $# -ge 2 ] || fail '--auth needs auto, on, or off'
+			auth_mode=$2
+			shift 2
+			;;
+		--route)
+			[ $# -ge 2 ] || fail '--route needs a strategy'
+			route_name=$2
+			shift 2
 			;;
 		-p | --protocol)
 			[ $# -ge 2 ] || fail '%s needs a protocol' "$1"
@@ -152,12 +127,12 @@ main() {
 	case "$(uname -s)" in
 	Linux) os=linux ;;
 	Darwin) os=darwin ;;
-	*) fail "sbc runs on Linux and macOS" ;;
+	*) fail 'sbc runs on Linux and macOS' ;;
 	esac
 	case "$(uname -m)" in
 	x86_64 | amd64) arch=amd64 ;;
 	aarch64 | arm64) arch=arm64 ;;
-	*) fail "sbc runs on amd64 and arm64" ;;
+	*) fail 'sbc runs on amd64 and arm64' ;;
 	esac
 
 	link=$(ask_link)
@@ -165,15 +140,17 @@ main() {
 	link=${link%/}
 	case "$link" in
 	https://*/sub/*)
-		authority=${link#https://}
-		authority=${authority%%/*}
+		rest=${link#https://}
+		authority=${rest%%/*}
+		path_part="/${rest#*/}"
 		case "$authority" in
-		"" | *@*) fail "that is not a subscription link" ;;
+		"" | *@* | *\?* | *#*) fail 'that is not a subscription link' ;;
 		esac
 		;;
 	http://*/sub/*)
-		authority=${link#http://}
-		authority=${authority%%/*}
+		rest=${link#http://}
+		authority=${rest%%/*}
+		path_part="/${rest#*/}"
 		case "$authority" in
 		127.0.0.1 | localhost | "[::1]") ;;
 		127.0.0.1:* | localhost:* | "[::1]":*)
@@ -181,14 +158,20 @@ main() {
 			port=${port#localhost:}
 			port=${port#"[::1]":}
 			case "$port" in
-			"" | *[!0-9]*) fail "that is not a subscription link" ;;
+			"" | *[!0-9]*) fail 'that is not a subscription link' ;;
 			esac
 			;;
-		*) fail "that is not a subscription link" ;;
+		*) fail 'that is not a subscription link' ;;
 		esac
 		;;
-	*) fail "that is not a subscription link" ;;
+	*) fail 'that is not a subscription link' ;;
 	esac
+	# Require exact /sub/<22-character base64url token> with no extra path, query, or fragment.
+	token=${path_part#/sub/}
+	case "$token" in
+	"" | */* | *\?* | *#* | *[!A-Za-z0-9_-]*) fail 'that is not a subscription link' ;;
+	esac
+	[ "${#token}" -eq 22 ] || fail 'that is not a subscription link'
 
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"' EXIT HUP INT TERM
@@ -201,6 +184,12 @@ main() {
 	fi
 	if [ -n "$no_rc" ]; then
 		set -- "$@" --no-rc
+	fi
+	if [ -n "$auth_mode" ]; then
+		set -- "$@" --auth "$auth_mode"
+	fi
+	if [ -n "$route_name" ]; then
+		set -- "$@" --route "$route_name"
 	fi
 	if [ -n "$protocol" ]; then
 		set -- "$@" --protocol "$protocol"

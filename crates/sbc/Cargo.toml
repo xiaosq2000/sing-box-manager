@@ -7,13 +7,31 @@ version.workspace = true
 [lints]
 workspace = true
 
+[lib]
+name = "sbc"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sbc"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
 sbc-core.workspace = true
 sbm-config.workspace = true
 sbm-crypto.workspace = true
 sbm-model.workspace = true
 sbm-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }

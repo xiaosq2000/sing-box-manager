@@ -105,12 +105,16 @@ def test_web_requests_use_basic_parsing(relative_path: str):
     )
 
 
-def test_bootstrapper_defines_translation_catalog():
+def test_bootstrapper_is_pure_english_v2():
     text = (ROOT / "sing_box_manager" / "web" / "client" / "install.ps1").read_text(
         encoding="utf-8"
     )
-    assert "function Get-SbcText" in text
-    assert "'Subscription link' = '订阅链接'" in text
+    assert text.isascii(), "v2 install.ps1 must be pure-English ASCII without BOM"
+    assert "Get-SbcText" not in text
+    assert "credentials.json" in text
+    assert "--auth" in text
+    assert "--route" in text
+    assert "--protocol" in text
 
 
 @pytest.mark.parametrize("relative_path", CLIENT_FACING_SCRIPTS)

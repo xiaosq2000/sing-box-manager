@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -247,6 +246,10 @@ def test_unsupported_platform_stops_before_downloading(
         f"http://127.0.0.1:@evil.com:8080/sub/{TOKEN_SEGMENT}",
         f"http://[::1]:@evil.com:8080/sub/{TOKEN_SEGMENT}",
         f"https://user:pass@vpn.example.com/sub/{TOKEN_SEGMENT}",
+        f"https://vpn.example.com/sub/{TOKEN_SEGMENT}/extra",
+        f"https://vpn.example.com/sub/{TOKEN_SEGMENT}?format=sbc-v2",
+        f"https://vpn.example.com/sub/{TOKEN_SEGMENT}#frag",
+        "https://vpn.example.com/sub/too-short",
     ],
 )
 def test_anything_but_a_link_stops_before_downloading(
@@ -294,6 +297,8 @@ def test_the_protocol_flag_picks_the_protocol(
     ("args", "expected"),
     [
         (["--shell"], "--shell needs bash or zsh"),
+        (["--auth"], "--auth needs auto, on, or off"),
+        (["--route"], "--route needs a strategy"),
         (["-p"], "-p needs a protocol"),
         (["--protocol"], "--protocol needs a protocol"),
     ],
@@ -306,6 +311,22 @@ def test_missing_option_argument_fails_with_message(
     assert result.returncode == 1
     assert expected in result.stderr
     assert log == ""
+
+
+def test_v2_auth_and_route_flags_are_forwarded_to_sbc_install(tmp_path: Path) -> None:
+    result, log = _run(
+        tmp_path,
+        "--auth",
+        "on",
+        "--route",
+        "ai-only",
+        "--protocol",
+        "hysteria2",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "sbc install --auth on --route ai-only --protocol hysteria2\n" in log
+    _assert_credentials_stay_off_command_lines(log)
 
 
 @pytest.mark.parametrize("flag", ["-h", "--help"])
@@ -342,51 +363,17 @@ def test_wget_empty_download_fails(tmp_path: Path) -> None:
     assert "sbc install" not in log
 
 
-def _messages_and_translations() -> tuple[set[str], dict[str, str]]:
+def test_installer_is_pure_english_ascii_regardless_of_locale(tmp_path: Path) -> None:
     text = SCRIPT.read_text(encoding="utf-8")
-    messages = set()
-    for match in re.finditer(r"\b(?:say|fail|t) (?:'([^']*)'|\"([^\"]*)\")", text):
-        message = match.group(1) if match.group(1) is not None else match.group(2)
-        if "$" not in message:
-            messages.add(message)
-    translations = dict(
-        re.findall(
-            r'^\t\t"(.+?)"\) printf \'%s\' "(.+?)" && return ;;$', text, re.MULTILINE
-        )
-    )
-    return messages, translations
+    assert text.isascii(), "v2 install.sh must remain concise pure-English ASCII"
 
-
-def test_every_message_has_a_translation_with_the_same_values() -> None:
-    messages, translations = _messages_and_translations()
-
-    assert len(messages) >= 9
-    assert messages - translations.keys() == set()
-    assert translations.keys() - messages == set()
-    for message, translated in translations.items():
-        assert message.count("%s") == translated.count("%s"), message
-
-
-@pytest.mark.parametrize(
-    ("locale", "chinese"),
-    [
-        ({"LANG": "zh_CN.UTF-8"}, True),
-        ({"LC_ALL": "en_US.UTF-8", "LANG": "zh_CN.UTF-8"}, False),
-        ({"SBC_LANG": "zh", "LANG": "C"}, True),
-    ],
-)
-def test_messages_follow_the_locale(
-    tmp_path: Path, locale: dict[str, str], chinese: bool
-) -> None:
-    result, _ = _run(tmp_path, **locale)
-
+    result, _ = _run(tmp_path, SBC_LANG="zh", LANG="zh_CN.UTF-8")
     assert result.returncode == 0, result.stderr
-    assert ("订阅链接：" in result.stderr) is chinese
-    assert ("Subscription link: " in result.stderr) is not chinese
-    assert ("正在下载 sbc（linux-amd64）……" in result.stderr) is chinese
-    assert ("Downloading sbc for linux-amd64..." in result.stderr) is not chinese
+    assert "Subscription link: " in result.stderr
+    assert "Downloading sbc for linux-amd64..." in result.stderr
 
-    help_result, _ = _run(tmp_path, "--help", **locale)
+    help_result, _ = _run(tmp_path, "--help", SBC_LANG="zh", LANG="zh_CN.UTF-8")
     assert help_result.returncode == 0
-    assert ("用法：install.sh" in help_result.stdout) is chinese
-    assert ("Usage: install.sh" in help_result.stdout) is not chinese
+    assert "Usage: install.sh" in help_result.stdout
+    assert "--auth" in help_result.stdout
+    assert "--route" in help_result.stdout

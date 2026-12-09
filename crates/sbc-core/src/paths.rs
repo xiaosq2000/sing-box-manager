@@ -44,6 +44,47 @@ pub fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Current release platform tag matching `ClientManifestV2` (`linux-amd64`, `darwin-arm64`, `windows-amd64`, etc.).
+pub fn current_platform_tag() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-amd64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("macos", "x86_64") => "darwin-amd64",
+        ("macos", "aarch64") => "darwin-arm64",
+        ("windows", "x86_64") => "windows-amd64",
+        ("windows", "aarch64") => "windows-arm64",
+        _ => "unsupported",
+    }
+}
+
+/// Real UID of the current process (`0` fallback on non-Unix).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn current_uid() -> u32 {
+    // SAFETY: libc::getuid has no preconditions and always succeeds.
+    unsafe { libc::getuid() }
+}
+
+/// Real UID placeholder on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn current_uid() -> u32 {
+    0
+}
+
+/// Effective UID of the current process (`1000` fallback on non-Unix).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn current_euid() -> u32 {
+    // SAFETY: libc::geteuid has no preconditions and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
+/// Effective UID placeholder on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn current_euid() -> u32 {
+    1000
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Platform directory layout for `sbc 2.0`.

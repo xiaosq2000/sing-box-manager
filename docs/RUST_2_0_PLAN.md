@@ -595,9 +595,9 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M2.2 — `sbc` Binary, 4-Tab Ratatui TUI, and Pure-English Installers
 
-- [ ] Implement `crates/sbc` with pre-Tokio synchronous fast-path (`init`, `env`, `completion`, `__complete`, `--version`), hierarchical CLI with universal `--json`, and 4-tab `ratatui` TUI (`1 Overview`, `2 Routes & Protocols`, `3 Diagnostics`, `4 Connections & Logs`).
-- [ ] Add `ratatui::backend::TestBackend` matrix covering all 4 tabs, mouse hit-testing, scroll clamping, Nerd-Font vs Unicode, and `(120, 34)` down to `(10, 2)`.
-- [ ] Rewrite `install.sh` and `install.ps1` as concise pure-English v2 bootstrappers matching v2 CLI flags and paths.
+- [x] Implement `crates/sbc` with pre-Tokio synchronous fast-path (`init`, `env`, `completion`, `__complete`, `--version`), hierarchical CLI with universal `--json`, and 4-tab `ratatui` TUI (`1 Overview`, `2 Routes & Protocols`, `3 Diagnostics`, `4 Connections & Logs`).
+- [x] Add `ratatui::backend::TestBackend` matrix covering all 4 tabs, mouse hit-testing, scroll clamping, Nerd-Font vs Unicode, and `(120, 34)` down to `(10, 2)`.
+- [x] Rewrite `install.sh` and `install.ps1` as concise pure-English v2 bootstrappers matching v2 CLI flags and paths.
 - **Verification**: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and verified 5-target client build.
 
 #### M2.3 — Cross-Platform E2E, QEMU TUN Acceptance, and Phase 2 Cutover (100% Go Removal)

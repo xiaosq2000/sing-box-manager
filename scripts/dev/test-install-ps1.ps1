@@ -38,12 +38,12 @@ Assert-Test ($result.Output.Contains('[subscription link]') -and $result.Output.
 Assert-Test (-not $result.Output.Contains('abcdefghijklmnopqrstuv')) 'Child output leaked a credential'
 
 foreach ($value in @($script:fixtureLink, ($script:fixtureLink + '/'), 'http://127.0.0.1:8123/sub/abcdefghijklmnopqrstuv')) {
-    [void](Get-SbcUri $value -Subscription)
+    [void](Get-SbcUri $value)
 }
 foreach ($value in @('', 'http://vpn.example.com/sub/abcdefghijklmnopqrstuv', ($script:fixtureLink + '?x=1'), ($script:fixtureLink + '#x'),
         'https://user:pass@vpn.example.com/sub/abcdefghijklmnopqrstuv', 'file:///sub/abcdefghijklmnopqrstuv',
         'https://vpn.example.com/sub/short', 'https://vpn.example.com/sub/abcdefghijklmnopqrstuv/extra')) {
-    Assert-Throws { Get-SbcUri $value -Subscription } 'not a subscription link'
+    Assert-Throws { Get-SbcUri $value } 'not a subscription link'
 }
 $policies = Get-ExecutionPolicy -List | Out-String
 & ([scriptblock]::Create([IO.File]::ReadAllText($installer))) -Help
@@ -112,15 +112,15 @@ try {
     Assert-CleanDownload
 
     Reset-Fixture
-    Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\subscription') $script:fixtureLink
+    Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\credentials.json') ('{"subscription_link":"' + $script:fixtureLink + '"}')
     Install-Sbc -Protocol trojan
-    Assert-Test (($script:events -join ',') -eq 'install --protocol trojan,protocol trojan') 'Reinstall did not reuse its link'
+    Assert-Test (($script:events -join ',') -eq 'install --protocol trojan') 'Reinstall did not reuse credentials.json link'
     Assert-CleanDownload
 
     Reset-Fixture
     Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\subscription') $script:fixtureLink
-    Install-Sbc -Protocol snell
-    Assert-Test (($script:events -join ',') -eq 'install --protocol snell,protocol snell') 'Snell selection was lost'
+    Install-Sbc -Auth on -Route ai-only -Protocol snell
+    Assert-Test (($script:events -join ',') -eq 'install --auth on --route ai-only --protocol snell') 'v2 flags or legacy link fallback failed'
     Assert-CleanDownload
 
     Reset-Fixture
