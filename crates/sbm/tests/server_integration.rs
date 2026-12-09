@@ -50,7 +50,10 @@ fn test_settings(dir: &Path) -> ServerSettings {
         sing_box_version: "1.14.3".to_string(),
         minimum_sbc_version: "2.0.0".to_string(),
         default_protocol: Protocol::Snell,
+        config_root: dir.join("config"),
         releases_root: dir.join("releases"),
+        upstream_cache_root: dir.join("upstream"),
+        client_signing_key: None,
         web: WebSettings {
             subscription_secret: Some(Secret::from("test-secret")),
             allowed_hosts: vec!["127.0.0.1".to_string(), "localhost".to_string()],
@@ -59,6 +62,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
             port: 0,
             host: "127.0.0.1".to_string(),
         },
+        client_upgrade: Default::default(),
         traffic_stats: TrafficStatsSettings {
             enabled: true,
             timezone: "Asia/Shanghai".to_string(),
@@ -102,6 +106,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
         sing_box_binary: PathBuf::from("/usr/local/bin/sing-box"),
         sing_box_service: "sing-box.service".to_string(),
         install_script_dir: Some(workspace_root().join("sing_box_manager/web/client")),
+        config_path: None,
     };
     s.validate().expect("valid test settings");
     s

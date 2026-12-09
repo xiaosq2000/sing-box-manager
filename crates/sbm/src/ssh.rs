@@ -1,0 +1,430 @@
+//! Multiplexed SSH & rsync execution layer with narrow pre-shell retry semantics.
+//!
+//! Retry invariants (matching `sing_box_manager/ssh.py`):
+//! - Reuses a single `ControlMaster=auto` socket per session (skipped gracefully if the
+//!   control path exceeds 90 bytes or contains whitespace).
+//! - Forces `ssh -T -o RequestTTY=no` in rsync transport so user SSH config (`RequestTTY force`)
+//!   can never corrupt binary rsync streams.
+//! - Retries ONLY pre-shell transport failures matching [`CONNECTION_FAILURE_MARKERS`]
+//!   (up to 5 attempts with 1s, 2s, 4s, 8s backoff). Never retries ambiguous mid-session
+//!   or remote command errors.
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::generate_hex_secret;
+use crate::operator::validate_remote_host;
+
+pub const MAX_ATTEMPTS: usize = 5;
+pub const DEFAULT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 8];
+
+/// Substrings proving SSH failed before the remote shell started (safe to retry).
+pub const CONNECTION_FAILURE_MARKERS: &[&str] = &[
+    "kex_exchange_identification",
+    "ssh_exchange_identification",
+    "banner exchange",
+    "ssh: connect to host",
+    "Could not resolve hostname",
+    "mux_client_request_session",
+    "mux_client_hello_exchange",
+    "Control socket connect",
+];
+
+/// Captured process output returned by [`CmdRunner`].
+#[derive(Debug, Clone, Default)]
+pub struct CmdOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    pub fn success(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
+/// Abstraction over local process execution (`ssh`, `rsync`) for deterministic testing.
+pub trait CmdRunner: Send + Sync {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_data: Option<&[u8]>,
+    ) -> Result<CmdOutput, String>;
+}
+
+/// Real OS process runner invoking bare `ssh` / `rsync` on `PATH`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealCmdRunner;
+
+impl CmdRunner for RealCmdRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_data: Option<&[u8]>,
+    ) -> Result<CmdOutput, String> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("spawn {program}: {err}"))?;
+        if let Some(data) = stdin_data
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin
+                .write_all(data)
+                .map_err(|err| format!("write stdin to {program}: {err}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|err| format!("wait for {program}: {err}"))?;
+        Ok(CmdOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Return true if `stderr` proves a pre-shell SSH connection failure safe to retry.
+pub fn is_retryable_connection_error(stderr: &str) -> bool {
+    CONNECTION_FAILURE_MARKERS
+        .iter()
+        .any(|marker| stderr.contains(marker))
+}
+
+/// Safely single-quote a string for POSIX `/bin/sh` or `bash`.
+pub fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+/// RAII multiplexed SSH session targeting one validated remote host.
+pub struct SshSession {
+    hostname: String,
+    control_dir: Option<PathBuf>,
+    control_path: Option<PathBuf>,
+    runner: Arc<dyn CmdRunner>,
+    backoff: Vec<Duration>,
+    echo_stderr: bool,
+}
+
+impl SshSession {
+    /// Start a real multiplexed SSH session to `hostname`.
+    pub fn connect(hostname: &str) -> Result<Self, String> {
+        let host = validate_remote_host(hostname)?;
+        let (control_dir, control_path) = create_control_socket_dir();
+        Ok(Self {
+            hostname: host,
+            control_dir,
+            control_path,
+            runner: Arc::new(RealCmdRunner),
+            backoff: DEFAULT_BACKOFF_SECS
+                .iter()
+                .map(|&s| Duration::from_secs(s))
+                .collect(),
+            echo_stderr: true,
+        })
+    }
+
+    /// Construct a session backed by a custom [`CmdRunner`] (for offline unit/integration tests).
+    pub fn with_runner(hostname: &str, runner: Arc<dyn CmdRunner>) -> Result<Self, String> {
+        let host = validate_remote_host(hostname)?;
+        Ok(Self {
+            hostname: host,
+            control_dir: None,
+            control_path: None,
+            runner,
+            backoff: vec![Duration::ZERO; 4],
+            echo_stderr: false,
+        })
+    }
+
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Base SSH options shared across `ssh` and `rsync -e`.
+    pub fn ssh_options(&self) -> Vec<String> {
+        let mut opts = vec![
+            "-o".to_string(),
+            "ConnectTimeout=15".to_string(),
+            "-o".to_string(),
+            "ServerAliveInterval=15".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=4".to_string(),
+        ];
+        if let Some(ref sock) = self.control_path {
+            opts.push("-o".to_string());
+            opts.push("ControlMaster=auto".to_string());
+            opts.push("-o".to_string());
+            opts.push(format!("ControlPath={}", sock.display()));
+            opts.push("-o".to_string());
+            opts.push("ControlPersist=300".to_string());
+        }
+        opts
+    }
+
+    /// Transport string for `rsync -e` with PTY explicitly disabled.
+    pub fn rsync_transport(&self) -> String {
+        let mut parts = vec![
+            "ssh".to_string(),
+            "-T".to_string(),
+            "-o".to_string(),
+            "RequestTTY=no".to_string(),
+        ];
+        parts.extend(self.ssh_options());
+        parts.join(" ")
+    }
+
+    /// Execute a remote shell command over SSH with narrow pre-shell retry.
+    pub fn run_remote(
+        &self,
+        remote_cmd: &str,
+        stdin_data: Option<&[u8]>,
+    ) -> Result<CmdOutput, String> {
+        let out = self.run_remote_raw(remote_cmd, stdin_data)?;
+        if !out.success() {
+            let detail = out.stderr.trim();
+            return Err(if detail.is_empty() {
+                format!(
+                    "remote command on {} failed with exit code {}",
+                    self.hostname, out.exit_code
+                )
+            } else {
+                format!(
+                    "remote command on {} failed (exit {}): {detail}",
+                    self.hostname, out.exit_code
+                )
+            });
+        }
+        Ok(out)
+    }
+
+    /// Execute a remote shell command over SSH, returning [`CmdOutput`] even on non-zero exit
+    /// (still retrying pre-shell connection errors).
+    pub fn run_remote_raw(
+        &self,
+        remote_cmd: &str,
+        stdin_data: Option<&[u8]>,
+    ) -> Result<CmdOutput, String> {
+        let mut args = self.ssh_options();
+        args.push("--".to_string());
+        args.push(self.hostname.clone());
+        args.push(remote_cmd.to_string());
+        self.run_with_retry("ssh", &args, stdin_data)
+    }
+
+    /// Execute an `rsync` invocation with the session's non-PTY SSH transport and narrow retry.
+    pub fn run_rsync(
+        &self,
+        extra_args: &[String],
+        dry_run: bool,
+        rsync_path: Option<&str>,
+    ) -> Result<CmdOutput, String> {
+        let mut args = Vec::with_capacity(extra_args.len() + 6);
+        args.push("-e".to_string());
+        args.push(self.rsync_transport());
+        if let Some(rp) = rsync_path {
+            args.push(format!("--rsync-path={rp}"));
+        }
+        if dry_run {
+            args.push("--dry-run".to_string());
+            args.push("--stats".to_string());
+        }
+        args.extend(extra_args.iter().cloned());
+        let out = self.run_with_retry("rsync", &args, None)?;
+        if !out.success() {
+            let detail = out.stderr.trim();
+            return Err(if detail.is_empty() {
+                format!(
+                    "rsync to {} failed with exit code {}",
+                    self.hostname, out.exit_code
+                )
+            } else {
+                format!(
+                    "rsync to {} failed (exit {}): {detail}",
+                    self.hostname, out.exit_code
+                )
+            });
+        }
+        Ok(out)
+    }
+
+    fn run_with_retry(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_data: Option<&[u8]>,
+    ) -> Result<CmdOutput, String> {
+        for attempt in 0..MAX_ATTEMPTS {
+            let out = self.runner.run(program, args, stdin_data)?;
+            let retryable_exit = match program {
+                "ssh" => out.exit_code == 255,
+                "rsync" => matches!(out.exit_code, 12 | 30 | 35 | 255),
+                _ => false,
+            };
+            if retryable_exit
+                && attempt + 1 < MAX_ATTEMPTS
+                && is_retryable_connection_error(&out.stderr)
+            {
+                let delay = self
+                    .backoff
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(8));
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                continue;
+            }
+            if self.echo_stderr && !out.stderr.is_empty() {
+                eprint!("{}", out.stderr);
+            }
+            return Ok(out);
+        }
+        unreachable!("loop returns on final attempt")
+    }
+}
+
+impl Drop for SshSession {
+    fn drop(&mut self) {
+        if let Some(ref sock) = self.control_path {
+            let args = vec![
+                "-o".to_string(),
+                format!("ControlPath={}", sock.display()),
+                "-O".to_string(),
+                "exit".to_string(),
+                "--".to_string(),
+                self.hostname.clone(),
+            ];
+            let _ = self.runner.run("ssh", &args, None);
+        }
+        if let Some(ref dir) = self.control_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn create_control_socket_dir() -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(rand_hex) = generate_hex_secret(12) else {
+        return (None, None);
+    };
+    let dir = std::env::temp_dir().join(format!("sbm-ssh-{rand_hex}"));
+    let sock = dir.join("s");
+    let sock_str = sock.to_string_lossy();
+    // Unix domain socket sun_path limit (104/108B) and rsync `-e` whitespace splitting.
+    if sock_str.len() > 90 || sock_str.chars().any(char::is_whitespace) {
+        return (None, None);
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    // Exclusive creation: refuses pre-existing directory not created by this session.
+    if builder.create(&dir).is_err() {
+        return (None, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err() {
+            let _ = fs::remove_dir_all(&dir);
+            return (None, None);
+        }
+    }
+    (Some(dir), Some(sock))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct ScriptedRunner {
+        responses: Mutex<Vec<CmdOutput>>,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl CmdRunner for ScriptedRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _stdin_data: Option<&[u8]>,
+        ) -> Result<CmdOutput, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_string(), args.to_vec()));
+            let mut list = self.responses.lock().unwrap();
+            if list.is_empty() {
+                Ok(CmdOutput::default())
+            } else {
+                Ok(list.remove(0))
+            }
+        }
+    }
+
+    #[test]
+    fn retries_only_pre_shell_connection_failures_and_never_mid_session_errors() {
+        let runner = Arc::new(ScriptedRunner {
+            responses: Mutex::new(vec![
+                CmdOutput {
+                    exit_code: 255,
+                    stdout: String::new(),
+                    stderr: "kex_exchange_identification: read: Connection reset by peer\n"
+                        .to_string(),
+                },
+                CmdOutput {
+                    exit_code: 0,
+                    stdout: "ok\n".to_string(),
+                    stderr: String::new(),
+                },
+            ]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let session = SshSession::with_runner("vps.example.com", runner.clone()).unwrap();
+        let out = session.run_remote("echo ok", None).unwrap();
+        assert_eq!(out.stdout, "ok\n");
+        assert_eq!(runner.calls.lock().unwrap().len(), 2);
+
+        // Non-retryable mid-session error must fail immediately without retry.
+        let runner2 = Arc::new(ScriptedRunner {
+            responses: Mutex::new(vec![CmdOutput {
+                exit_code: 255,
+                stdout: String::new(),
+                stderr: "Permission denied (publickey).\n".to_string(),
+            }]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let session2 = SshSession::with_runner("vps.example.com", runner2.clone()).unwrap();
+        assert!(session2.run_remote("echo ok", None).is_err());
+        assert_eq!(runner2.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rsync_transport_always_disables_pty() {
+        let runner = Arc::new(ScriptedRunner {
+            responses: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let session = SshSession::with_runner("vps", runner).unwrap();
+        let transport = session.rsync_transport();
+        assert!(transport.starts_with("ssh -T -o RequestTTY=no "));
+        assert!(transport.contains("ConnectTimeout=15"));
+    }
+}

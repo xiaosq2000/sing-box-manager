@@ -1381,6 +1381,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "flate2",
  "getrandom",
  "http",
  "http-body-util",
@@ -1389,6 +1390,7 @@ dependencies = [
  "prost",
  "qrcode",
  "rusqlite",
+ "rustls",
  "sbm-config",
  "sbm-crypto",
  "sbm-model",
@@ -1397,7 +1399,12 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
+ "tar",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zip",
 ]
 
 [[package]]

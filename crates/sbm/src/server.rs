@@ -41,10 +41,8 @@ use crate::config::ServerSettings;
 use crate::store::{AccountRecord, Store};
 use crate::time::{billing_cycle_for_date, local_date};
 
-const FALLBACK_INSTALL_SH: &str =
-    "#!/bin/sh\necho 'install.sh is not configured on this server' >&2\nexit 1\n";
-const FALLBACK_INSTALL_PS1: &str =
-    "Write-Error 'install.ps1 is not configured on this server'\nexit 1\n";
+const FALLBACK_INSTALL_SH: &str = include_str!("../../../sing_box_manager/web/client/install.sh");
+const FALLBACK_INSTALL_PS1: &str = include_str!("../../../sing_box_manager/web/client/install.ps1");
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Shared application state for `sbm serve`.

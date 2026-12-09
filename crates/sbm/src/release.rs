@@ -1,0 +1,2369 @@
+//! Deterministic Rust release builder (`sbm release`) producing content-addressed
+//! `releases/rel-<id[:12]>/` bundles, Ed25519-signed `ClientManifestV2` client downloads,
+//! validated `server/config.json`, and `config/generated/release-info.json`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use flate2::read::GzDecoder;
+use sbm_config::{
+    ServerApiServiceConfig, ServerConfigInput, ServerRoster, default_rule_sets, synthesize_server,
+};
+use sbm_crypto::{sha256_hex, sign_manifest_b64};
+use sbm_model::{
+    ArtifactKind, ClientManifestV2, MANIFEST_VERSION as CLIENT_MANIFEST_VERSION, ManifestArtifact,
+    minimum_sing_box_version,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::config::{ServerSettings, resolve_env_var};
+use crate::http_client::ReleaseHttpClient;
+
+pub const RELEASE_MANIFEST_VERSION: u32 = 3;
+pub const SUPPORTED_MANIFEST_VERSIONS: &[u32] = &[2, 3];
+pub const RELEASE_DIR_PREFIX: &str = "rel-";
+pub const RELEASE_ID_SHORT_LEN: usize = 12;
+pub const MANIFEST_FILENAME: &str = "manifest.json";
+pub const CLIENT_DIR_NAME: &str = "client";
+pub const SERVER_DIR_NAME: &str = "server";
+pub const STORE_DIR_NAME: &str = "store";
+pub const PAYLOAD_DIR_NAME: &str = "payload";
+pub const UPSTREAM_DIR_NAME: &str = "upstream";
+pub const LEGACY_PREFIX_DIR_NAME: &str = "prefix";
+pub const UPSTREAM_VERSION_MARKER: &str = ".upstream-version";
+pub const CLIENT_MANIFEST_NAME: &str = "manifest.json";
+pub const CLIENT_SIGNATURE_NAME: &str = "manifest.json.sig";
+pub const RULE_FILES_MANIFEST: &str = "files.txt";
+
+pub const REGULAR_ARCHIVE_MODE: u32 = 0o644;
+pub const EXECUTABLE_ARCHIVE_MODE: u32 = 0o755;
+pub const RENDERED_CONFIG_MODE: u32 = 0o600;
+
+const MAX_GITHUB_API_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RULE_SET_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Target platform specification for upstream `sing-box` archives and Rust `sbc` builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformSpec {
+    pub name: &'static str,
+    pub target_triple: &'static str,
+    pub is_zip: bool,
+}
+
+impl PlatformSpec {
+    pub fn archive_filename(&self, version: &str) -> String {
+        let ext = if self.is_zip { "zip" } else { "tar.gz" };
+        format!("sing-box-{version}-{}.{ext}", self.name)
+    }
+
+    pub fn extracted_dir_name(&self, version: &str) -> String {
+        format!("sing-box-{version}-{}", self.name)
+    }
+}
+
+/// Canonical 5 supported platforms (order matches Python `PLATFORMS`).
+pub const PLATFORMS: &[PlatformSpec] = &[
+    PlatformSpec {
+        name: "linux-amd64",
+        target_triple: "x86_64-unknown-linux-musl",
+        is_zip: false,
+    },
+    PlatformSpec {
+        name: "linux-arm64",
+        target_triple: "aarch64-unknown-linux-musl",
+        is_zip: false,
+    },
+    PlatformSpec {
+        name: "darwin-arm64",
+        target_triple: "aarch64-apple-darwin",
+        is_zip: false,
+    },
+    PlatformSpec {
+        name: "darwin-amd64",
+        target_triple: "x86_64-apple-darwin",
+        is_zip: false,
+    },
+    PlatformSpec {
+        name: "windows-amd64",
+        target_triple: "x86_64-pc-windows-gnu",
+        is_zip: true,
+    },
+];
+
+/// One member inside the top-level release `manifest.json`.
+///
+/// Field declaration order is strictly ASCII-alphabetical to match Python
+/// `json.dumps(..., sort_keys=True, separators=(",", ":"))` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestMember {
+    pub arcname: String,
+    pub mode: u32,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub src: String,
+}
+
+/// Canonical payload hashed to derive `release_id` (fields in exact ASCII alphabetical order).
+#[derive(Debug, Clone, Serialize)]
+struct ReleaseManifestPayload<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    client_members: &'a Vec<ManifestMember>,
+    manifest_version: u32,
+    payload_digests: &'a Vec<String>,
+    server_members: &'a Vec<ManifestMember>,
+    upstream_version: &'a str,
+}
+
+/// Top-level release manifest (`releases/rel-<id[:12]>/manifest.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseManifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_members: Vec<ManifestMember>,
+    pub manifest_version: u32,
+    #[serde(default)]
+    pub payload_digests: Vec<String>,
+    pub release_id: String,
+    #[serde(default)]
+    pub server_members: Vec<ManifestMember>,
+    pub upstream_version: String,
+}
+
+impl ReleaseManifest {
+    /// Construct a deterministic v3 release manifest and compute its canonical SHA-256 `release_id`.
+    pub fn build_v3(
+        upstream_version: String,
+        mut server_members: Vec<ManifestMember>,
+        mut client_members: Vec<ManifestMember>,
+        mut payload_digests: Vec<String>,
+    ) -> Result<Self, String> {
+        server_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
+        client_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
+        payload_digests.sort();
+        payload_digests.dedup();
+        validate_member_list("server_members", &server_members)?;
+        validate_member_list("client_members", &client_members)?;
+        for d in &payload_digests {
+            if !is_sha256_hex(d) {
+                return Err(format!("invalid payload digest: {d:?}"));
+            }
+        }
+        let payload = ReleaseManifestPayload {
+            client_members: &client_members,
+            manifest_version: RELEASE_MANIFEST_VERSION,
+            payload_digests: &payload_digests,
+            server_members: &server_members,
+            upstream_version: &upstream_version,
+        };
+        let canonical = serde_json::to_vec(&payload)
+            .map_err(|err| format!("serialize canonical release manifest: {err}"))?;
+        let release_id = sha256_hex(&canonical);
+        Ok(Self {
+            client_members,
+            manifest_version: RELEASE_MANIFEST_VERSION,
+            payload_digests,
+            release_id,
+            server_members,
+            upstream_version,
+        })
+    }
+
+    /// Format pretty sorted JSON with trailing newline matching Python `Manifest.to_json()`.
+    pub fn to_pretty_json(&self) -> Result<String, String> {
+        let mut map = serde_json::Map::new();
+        if !self.client_members.is_empty() {
+            map.insert(
+                "client_members".to_string(),
+                serde_json::to_value(&self.client_members).map_err(|e| e.to_string())?,
+            );
+        }
+        map.insert(
+            "manifest_version".to_string(),
+            Value::Number(self.manifest_version.into()),
+        );
+        map.insert(
+            "payload_digests".to_string(),
+            serde_json::to_value(&self.payload_digests).map_err(|e| e.to_string())?,
+        );
+        map.insert(
+            "release_id".to_string(),
+            Value::String(self.release_id.clone()),
+        );
+        map.insert(
+            "server_members".to_string(),
+            serde_json::to_value(&self.server_members).map_err(|e| e.to_string())?,
+        );
+        map.insert(
+            "upstream_version".to_string(),
+            Value::String(self.upstream_version.clone()),
+        );
+        let pretty = serde_json::to_string_pretty(&Value::Object(map))
+            .map_err(|err| format!("format manifest.json: {err}"))?;
+        Ok(format!("{pretty}\n"))
+    }
+
+    /// Parse and cryptographically verify a v2 or v3 `manifest.json` file (fail-closed).
+    pub fn load_and_verify(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|err| format!("read manifest {}: {err}", path.display()))?;
+        Self::parse_and_verify(&raw)
+    }
+
+    /// Parse and verify raw `manifest.json` text against its embedded `release_id`.
+    pub fn parse_and_verify(raw: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|err| format!("parse manifest.json: {err}"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "manifest.json must be a JSON object".to_string())?;
+        let version = obj
+            .get("manifest_version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "manifest_version must be an integer".to_string())?
+            as u32;
+        if !SUPPORTED_MANIFEST_VERSIONS.contains(&version) {
+            return Err(format!("unsupported manifest_version: {version}"));
+        }
+        let recorded_id = obj
+            .get("release_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "manifest missing string release_id".to_string())?;
+        if !is_sha256_hex(recorded_id) {
+            return Err(format!("invalid release_id: {recorded_id:?}"));
+        }
+        let upstream_version = obj
+            .get("upstream_version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "manifest missing upstream_version".to_string())?
+            .to_string();
+
+        // Parse payload_digests, server_members, client_members (v2 may have prefixes/archives instead).
+        let mut payload_digests: Vec<String> = match obj.get("payload_digests") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|err| format!("invalid payload_digests: {err}"))?,
+            None => Vec::new(),
+        };
+        for d in &payload_digests {
+            if !is_sha256_hex(d) {
+                return Err(format!("invalid payload digest in manifest: {d:?}"));
+            }
+        }
+        let mut server_members: Vec<ManifestMember> = match obj.get("server_members") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|err| format!("invalid server_members: {err}"))?,
+            None => Vec::new(),
+        };
+        let mut client_members: Vec<ManifestMember> = match obj.get("client_members") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|err| format!("invalid client_members: {err}"))?,
+            None => Vec::new(),
+        };
+        validate_member_list("server_members", &server_members)?;
+        validate_member_list("client_members", &client_members)?;
+
+        // Verify canonical release_id: for v3 use normalized sorted payload (matching Python Manifest.build),
+        // and for legacy v2 fall back to raw sorted-key JSON minus `release_id`.
+        let computed_id = if version == RELEASE_MANIFEST_VERSION {
+            server_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
+            client_members.sort_by(|a, b| a.arcname.cmp(&b.arcname));
+            payload_digests.sort();
+            payload_digests.dedup();
+            let payload = ReleaseManifestPayload {
+                client_members: &client_members,
+                manifest_version: RELEASE_MANIFEST_VERSION,
+                payload_digests: &payload_digests,
+                server_members: &server_members,
+                upstream_version: &upstream_version,
+            };
+            let canonical_val = serde_json::to_value(&payload)
+                .map_err(|err| format!("canonical payload: {err}"))?;
+            sha256_hex(&canonical_json_bytes(&canonical_val)?)
+        } else {
+            let mut without_id = obj.clone();
+            without_id.remove("release_id");
+            sha256_hex(&canonical_json_bytes(&Value::Object(without_id))?)
+        };
+        if computed_id != recorded_id {
+            return Err(format!(
+                "manifest release_id mismatch: recorded {recorded_id}, computed {computed_id}"
+            ));
+        }
+
+        Ok(Self {
+            client_members,
+            manifest_version: version,
+            payload_digests,
+            release_id: recorded_id.to_string(),
+            server_members,
+            upstream_version,
+        })
+    }
+}
+
+fn validate_member_list(label: &str, members: &[ManifestMember]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for m in members {
+        if m.arcname.trim().is_empty() {
+            return Err(format!("{label} contains empty arcname"));
+        }
+        if !seen.insert(m.arcname.as_str()) {
+            return Err(format!(
+                "{label} contains duplicate arcname {:?}",
+                m.arcname
+            ));
+        }
+        if !is_sha256_hex(&m.sha256) {
+            return Err(format!("{label} entry {:?} has invalid sha256", m.arcname));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical recursively sorted compact ASCII JSON matching Python
+/// `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
+    fn sort_value(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let sorted: BTreeMap<&String, Value> =
+                    map.iter().map(|(k, val)| (k, sort_value(val))).collect();
+                let mut out = serde_json::Map::new();
+                for (k, val) in sorted {
+                    out.insert(k.clone(), val);
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(sort_value).collect()),
+            other => other.clone(),
+        }
+    }
+    let raw = serde_json::to_string(&sort_value(value))
+        .map_err(|err| format!("canonical JSON: {err}"))?;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\u{unit:04x}");
+            }
+        }
+    }
+    Ok(out.into_bytes())
+}
+
+/// Validate a safe single-component release directory name (`rel-<hex>`).
+pub fn validate_release_dir_name(name: &str) -> Result<(), String> {
+    if !name.starts_with(RELEASE_DIR_PREFIX)
+        || name.len() <= RELEASE_DIR_PREFIX.len()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name[RELEASE_DIR_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid release_dir_name: {name:?}"));
+    }
+    Ok(())
+}
+
+/// Acquire an exclusive advisory file lock on `<releases_root>/.release.lock` to serialize
+/// release publication and garbage collection.
+pub fn acquire_release_lock(releases_root: &Path) -> Result<File, String> {
+    fs::create_dir_all(releases_root)
+        .map_err(|err| format!("create releases dir {}: {err}", releases_root.display()))?;
+    let lock_path = releases_root.join(".release.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|err| format!("open release lock {}: {err}", lock_path.display()))?;
+    file.lock()
+        .map_err(|err| format!("acquire release lock {}: {err}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Check that `text` is a lowercase 64-character hexadecimal SHA-256 digest.
+pub fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Metadata written to `config/generated/release-info.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    pub release_dir_name: String,
+    pub commit_sha: String,
+    pub dirty: bool,
+    pub date: String,
+    pub upstream_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_build_id: Option<String>,
+}
+
+impl ReleaseInfo {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|err| format!("read release-info {}: {err}", path.display()))?;
+        let info: Self = serde_json::from_str(&raw)
+            .map_err(|err| format!("parse release-info {}: {err}", path.display()))?;
+        validate_release_dir_name(&info.release_dir_name)?;
+        if let Some(ref rid) = info.release_id
+            && !is_sha256_hex(rid)
+        {
+            return Err(format!("release-info.json has invalid release_id: {rid:?}"));
+        }
+        Ok(info)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let mut pretty = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("serialize ReleaseInfo: {err}"))?;
+        pretty.push('\n');
+        write_file_with_mode(path, pretty.as_bytes(), REGULAR_ARCHIVE_MODE)
+    }
+}
+
+/// Metadata written to remote `config/generated/deployment-info.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentInfo {
+    pub release_id: String,
+    pub commit_sha: String,
+    pub dirty: bool,
+    pub deployed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_build_id: Option<String>,
+}
+
+impl DeploymentInfo {
+    pub fn to_pretty_json(&self) -> Result<String, String> {
+        if !is_sha256_hex(&self.release_id) {
+            return Err(format!(
+                "invalid deployment release_id: {:?}",
+                self.release_id
+            ));
+        }
+        let mut pretty = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("serialize DeploymentInfo: {err}"))?;
+        pretty.push('\n');
+        Ok(pretty)
+    }
+}
+
+/// Summary returned by [`build_release`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseResult {
+    pub release_id: String,
+    pub release_dir: PathBuf,
+    pub server_package_dir: PathBuf,
+    pub reused_existing_release: bool,
+    pub has_client_downloads: bool,
+    pub upstream_version: String,
+    pub elapsed_secs: f64,
+}
+
+/// Injectable `sbc` cross-compiler callback `(project_root, platform, version, dest_path)`.
+pub type SbcBuilderFn =
+    Arc<dyn Fn(&Path, &PlatformSpec, &str, &Path) -> Result<(), String> + Send + Sync>;
+
+/// Options controlling [`build_release`] (supporting full offline integration tests).
+pub struct ReleaseBuilderOptions {
+    pub project_root: PathBuf,
+    pub dotenv: BTreeMap<String, String>,
+    pub http: ReleaseHttpClient,
+    pub github_api_base: String,
+    pub raw_github_base: String,
+    pub platforms: Vec<PlatformSpec>,
+    pub sbc_builder: SbcBuilderFn,
+}
+
+impl ReleaseBuilderOptions {
+    pub fn production(project_root: PathBuf, dotenv: BTreeMap<String, String>) -> Self {
+        Self {
+            project_root,
+            dotenv,
+            http: ReleaseHttpClient::default(),
+            github_api_base: "https://api.github.com".to_string(),
+            raw_github_base: "https://raw.githubusercontent.com".to_string(),
+            platforms: PLATFORMS.to_vec(),
+            sbc_builder: Arc::new(default_build_sbc),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseResponse {
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubCommitResponse {
+    sha: String,
+}
+
+/// Execute the full deterministic release build pipeline (`sbm release`).
+pub fn build_release(
+    settings: &ServerSettings,
+    opts: &ReleaseBuilderOptions,
+) -> Result<ReleaseResult, String> {
+    let started = Instant::now();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("build release async runtime: {err}"))?;
+
+    let releases_root = resolve_under_root(&opts.project_root, &settings.releases_root);
+    let upstream_cache_root = resolve_under_root(&opts.project_root, &settings.upstream_cache_root);
+    let config_root = resolve_under_root(&opts.project_root, &settings.config_root);
+    let release_info_path = config_root.join("generated").join("release-info.json");
+    let store_root = releases_root.join(STORE_DIR_NAME);
+    let staging_dir = releases_root.join(format!(
+        ".staging-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+
+    let _release_lock = acquire_release_lock(&releases_root)?;
+    fs::create_dir_all(&store_root)
+        .map_err(|err| format!("create store dir {}: {err}", store_root.display()))?;
+
+    fs::create_dir_all(&staging_dir)
+        .map_err(|err| format!("create staging dir {}: {err}", staging_dir.display()))?;
+
+    // Always clean `.staging` on both success and failure.
+    struct StagingGuard(PathBuf);
+    impl Drop for StagingGuard {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let _staging_guard = StagingGuard(staging_dir.clone());
+
+    let github_token = resolve_env_var("GITHUB_TOKEN", &opts.dotenv)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if github_token.is_none() {
+        eprintln!(
+            "warning: GITHUB_TOKEN is unset; using unauthenticated GitHub API requests (subject to tight rate limits)."
+        );
+    }
+
+    let git_meta = read_git_metadata(&opts.project_root);
+    let mut cached_assets: Option<BTreeMap<String, GithubReleaseAsset>> = None;
+
+    // 1. Download / verify upstream sing-box archives for all target platforms.
+    let mut download_paths: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    for platform in &opts.platforms {
+        let (archive_path, digest) = ensure_upstream_archive(
+            &rt,
+            &opts.http,
+            &opts.github_api_base,
+            github_token.as_deref(),
+            &upstream_cache_root,
+            &settings.sing_box_version,
+            platform,
+            &mut cached_assets,
+        )?;
+        download_paths.insert(platform.name.to_string(), (archive_path, digest));
+    }
+
+    // 2. Safely extract upstream archives into `releases/store/upstream/<plat>/<sha256>/`
+    //    with 1 self-healing redownload retry on archive corruption.
+    let mut extracted_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for platform in &opts.platforms {
+        let (archive_path, digest) = download_paths
+            .get(platform.name)
+            .ok_or_else(|| format!("missing downloaded archive for {}", platform.name))?
+            .clone();
+        let payload_dir = extract_with_self_heal(
+            &rt,
+            &opts.http,
+            &opts.github_api_base,
+            github_token.as_deref(),
+            &upstream_cache_root,
+            &store_root,
+            &settings.sing_box_version,
+            platform,
+            &archive_path,
+            &digest,
+            &mut cached_assets,
+            &mut download_paths,
+        )?;
+        extracted_dirs.insert(platform.name.to_string(), payload_dir);
+    }
+
+    let linux_amd64_dir = extracted_dirs
+        .get("linux-amd64")
+        .ok_or_else(|| "linux-amd64 upstream sing-box is required for server builds".to_string())?;
+    let linux_sing_box = linux_amd64_dir.join("sing-box");
+    if !linux_sing_box.is_file() {
+        return Err(format!(
+            "extracted linux-amd64 sing-box missing at {}",
+            linux_sing_box.display()
+        ));
+    }
+
+    let has_signing_key = settings
+        .client_signing_key
+        .as_ref()
+        .is_some_and(|k| !k.expose_secret().trim().is_empty());
+
+    // 3. Prepare initial binary rule-set snapshots (when client_signing_key is configured).
+    let rule_snapshot_paths = if has_signing_key {
+        let rules_dir = staging_dir.join("rules");
+        rt.block_on(prepare_rule_sets(
+            &opts.http,
+            &opts.github_api_base,
+            &opts.raw_github_base,
+            github_token.as_deref(),
+            &linux_sing_box,
+            &rules_dir,
+        ))?
+    } else {
+        Vec::new()
+    };
+
+    let mut payload_digests: BTreeSet<String> = BTreeSet::new();
+
+    // 4. Build and validate server package (`server/`).
+    let server_members = build_server_package(
+        settings,
+        &opts.project_root,
+        &staging_dir,
+        &store_root,
+        linux_amd64_dir,
+        &linux_sing_box,
+        &mut payload_digests,
+    )?;
+
+    // 5. Build and Ed25519-sign client downloads (`client/`) when `client_signing_key` is set.
+    let client_members = if let Some(ref key) = settings.client_signing_key {
+        let sbc_ver =
+            compute_sbc_version(&opts.project_root, &git_meta.commit_sha, git_meta.dirty)?;
+        build_client_downloads(
+            settings,
+            opts,
+            &staging_dir,
+            &store_root,
+            &download_paths,
+            &rule_snapshot_paths,
+            key.expose_secret().trim(),
+            &sbc_ver,
+            &mut payload_digests,
+        )?
+    } else {
+        eprintln!("warning: client_signing_key is unset, so the release carries no sbc downloads.");
+        Vec::new()
+    };
+
+    // 6. Compute deterministic v3 manifest and atomically publish `rel-<id[:12]>`.
+    let manifest = ReleaseManifest::build_v3(
+        settings.sing_box_version.clone(),
+        server_members,
+        client_members,
+        payload_digests.into_iter().collect(),
+    )?;
+    let release_dir_name = format!(
+        "{RELEASE_DIR_PREFIX}{}",
+        &manifest.release_id[..RELEASE_ID_SHORT_LEN]
+    );
+    let release_dir = releases_root.join(&release_dir_name);
+    let reused_existing_release = if release_dir.join(MANIFEST_FILENAME).is_file() {
+        true
+    } else {
+        if release_dir.exists() {
+            fs::remove_dir_all(&release_dir).map_err(|err| {
+                format!("remove partial release {}: {err}", release_dir.display())
+            })?;
+        }
+        let manifest_json = manifest.to_pretty_json()?;
+        write_file_with_mode(
+            &staging_dir.join(MANIFEST_FILENAME),
+            manifest_json.as_bytes(),
+            REGULAR_ARCHIVE_MODE,
+        )?;
+        fs::rename(&staging_dir, &release_dir).map_err(|err| {
+            format!(
+                "publish release {} -> {}: {err}",
+                staging_dir.display(),
+                release_dir.display()
+            )
+        })?;
+        false
+    };
+
+    let release_info = ReleaseInfo {
+        release_dir_name: release_dir_name.clone(),
+        commit_sha: git_meta.commit_sha,
+        dirty: git_meta.dirty,
+        date: git_meta.date,
+        upstream_version: settings.sing_box_version.clone(),
+        deployment_host: Some(settings.deployment.host.clone()),
+        release_id: Some(manifest.release_id.clone()),
+        client_build_id: None,
+    };
+    release_info.write(&release_info_path)?;
+
+    Ok(ReleaseResult {
+        release_id: manifest.release_id,
+        server_package_dir: release_dir.join(SERVER_DIR_NAME),
+        release_dir,
+        reused_existing_release,
+        has_client_downloads: has_signing_key,
+        upstream_version: settings.sing_box_version.clone(),
+        elapsed_secs: started.elapsed().as_secs_f64(),
+    })
+}
+
+/// Read workspace `[workspace.package].version` from `Cargo.toml` and append `+<sha>[.dirty]`.
+pub fn compute_sbc_version(
+    project_root: &Path,
+    commit_sha: &str,
+    dirty: bool,
+) -> Result<String, String> {
+    let cargo_path = project_root.join("Cargo.toml");
+    let raw = fs::read_to_string(&cargo_path)
+        .map_err(|err| format!("read {}: {err}", cargo_path.display()))?;
+    let mut in_workspace_pkg = false;
+    let mut base_version = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_workspace_pkg = trimmed == "[workspace.package]";
+            continue;
+        }
+        if in_workspace_pkg && let Some(rest) = trimmed.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    base_version = Some(val.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    let base = base_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let short: String = commit_sha.chars().take(12).collect();
+    let meta = if dirty {
+        format!("{short}.dirty")
+    } else {
+        short
+    };
+    Ok(format!("{base}+{meta}"))
+}
+
+/// Assemble deterministic `ClientManifestV2` JSON bytes matching `sbm-model::ClientManifestV2`
+/// and Python `client_downloads.py:client_manifest`.
+pub fn build_client_manifest_v2_json(
+    artifacts: &[ManifestArtifact],
+    sbc_version: &str,
+    sing_box_version: &str,
+) -> Result<Vec<u8>, String> {
+    let mut ordered: Vec<ManifestArtifact> = artifacts.to_vec();
+    ordered.sort_by(|a, b| a.path.cmp(&b.path));
+    let min_sb = minimum_sing_box_version(sing_box_version)?;
+
+    let mut build_id_obj = serde_json::Map::new();
+    build_id_obj.insert(
+        "artifacts".to_string(),
+        serde_json::to_value(&ordered).map_err(|e| e.to_string())?,
+    );
+    build_id_obj.insert("sbc".to_string(), Value::String(sbc_version.to_string()));
+    build_id_obj.insert(
+        "sing_box".to_string(),
+        Value::String(sing_box_version.to_string()),
+    );
+    let build_id_canonical = canonical_json_bytes(&Value::Object(build_id_obj))?;
+    let build_id = sha256_hex(&build_id_canonical)[..16].to_string();
+
+    let manifest = ClientManifestV2 {
+        version: CLIENT_MANIFEST_VERSION,
+        build_id,
+        sbc_version: sbc_version.to_string(),
+        sing_box_version: sing_box_version.to_string(),
+        minimum_sing_box_version: min_sb,
+        artifacts: ordered,
+    };
+    let sorted = sort_json_value(&serde_json::to_value(&manifest).map_err(|e| e.to_string())?);
+    let mut text = serde_json::to_string_pretty(&sorted)
+        .map_err(|e| format!("serialize ClientManifestV2: {e}"))?;
+    text.push('\n');
+    Ok(text.into_bytes())
+}
+
+fn sort_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, Value> = map
+                .iter()
+                .map(|(k, val)| (k, sort_json_value(val)))
+                .collect();
+            let mut out = serde_json::Map::new();
+            for (k, val) in sorted {
+                out.insert(k.clone(), val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+struct GitMetadata {
+    commit_sha: String,
+    dirty: bool,
+    date: String,
+}
+
+fn read_git_metadata(root: &Path) -> GitMetadata {
+    let commit_sha = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "00000000".to_string());
+    let dirty = Command::new("git")
+        .current_dir(root)
+        .args(["status", "--short"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    let date = Utc::now().format("%Y%m%d").to_string();
+    GitMetadata {
+        commit_sha,
+        dirty,
+        date,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_upstream_archive(
+    rt: &tokio::runtime::Runtime,
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    github_token: Option<&str>,
+    cache_root: &Path,
+    version: &str,
+    platform: &PlatformSpec,
+    cached_assets: &mut Option<BTreeMap<String, GithubReleaseAsset>>,
+) -> Result<(PathBuf, String), String> {
+    let tag = if version.starts_with('v') {
+        version.to_string()
+    } else {
+        format!("v{version}")
+    };
+    let archive_name = platform.archive_filename(version);
+    let archive_path = cache_root
+        .join("SagerNet")
+        .join("sing-box")
+        .join(&tag)
+        .join(&archive_name);
+
+    // Fast path: verified cached archive + matching `.sha256` sidecar avoids GitHub API completely.
+    if archive_path.is_file()
+        && let Some(cached_digest) = load_cached_digest(&archive_path)
+    {
+        let actual = sha256_file(&archive_path)?;
+        if actual == cached_digest {
+            return Ok((archive_path, actual));
+        }
+        let _ = fs::remove_file(digest_sidecar_path(&archive_path));
+    }
+
+    let assets =
+        fetch_github_release_assets(rt, http, github_api_base, github_token, &tag, cached_assets)?;
+    let asset = assets
+        .get(&archive_name)
+        .ok_or_else(|| format!("upstream release {tag} is missing asset {archive_name}"))?;
+    let expected = extract_asset_sha256(asset)?;
+
+    if archive_path.is_file() {
+        let actual = sha256_file(&archive_path)?;
+        if actual == expected {
+            write_cached_digest(&archive_path, &expected)?;
+            return Ok((archive_path, expected));
+        }
+        let _ = fs::remove_file(&archive_path);
+        let _ = fs::remove_file(digest_sidecar_path(&archive_path));
+    }
+
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create cache dir {}: {err}", parent.display()))?;
+    }
+    let tmp_path =
+        archive_path.with_file_name(format!(".{archive_name}.{}.tmp", std::process::id()));
+    let dl_res = rt.block_on(http.download_to_file(
+        &asset.browser_download_url,
+        github_token,
+        &tmp_path,
+        MAX_ARCHIVE_BYTES,
+    ));
+    match dl_res {
+        Ok((status, _, actual_digest)) if (200..300).contains(&status) => {
+            if actual_digest != expected {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "upstream asset {archive_name} failed sha256 verification (expected {expected}, got {actual_digest})"
+                ));
+            }
+            fs::rename(&tmp_path, &archive_path).map_err(|err| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("commit cached archive {}: {err}", archive_path.display())
+            })?;
+            write_cached_digest(&archive_path, &expected)?;
+            Ok((archive_path, expected))
+        }
+        Ok((status, _, _)) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!(
+                "downloading {archive_name} failed with HTTP {status}"
+            ))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!("downloading {archive_name}: {err}"))
+        }
+    }
+}
+
+fn fetch_github_release_assets<'a>(
+    rt: &tokio::runtime::Runtime,
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    github_token: Option<&str>,
+    tag: &str,
+    cache: &'a mut Option<BTreeMap<String, GithubReleaseAsset>>,
+) -> Result<&'a BTreeMap<String, GithubReleaseAsset>, String> {
+    if cache.is_none() {
+        let url = format!(
+            "{}/repos/SagerNet/sing-box/releases/tags/{tag}",
+            github_api_base.trim_end_matches('/')
+        );
+        let resp = rt.block_on(http.get_bytes(
+            &url,
+            github_token,
+            Some("application/vnd.github+json"),
+            MAX_GITHUB_API_BYTES,
+        ))?;
+        match resp.status {
+            200..=299 => {}
+            404 => return Err(format!("GitHub release tag {tag} was not found")),
+            401 => {
+                return Err(
+                    "GitHub API authentication failed (HTTP 401); check GITHUB_TOKEN".to_string(),
+                );
+            }
+            403 => {
+                return Err(
+                    "GitHub API rate limit or permission error (HTTP 403); export GITHUB_TOKEN and retry"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "GitHub release metadata lookup for {tag} failed with HTTP {other}"
+                ));
+            }
+        }
+        let parsed: GithubReleaseResponse = serde_json::from_slice(&resp.body)
+            .map_err(|err| format!("parse GitHub release JSON for {tag}: {err}"))?;
+        let mut map = BTreeMap::new();
+        for asset in parsed.assets {
+            map.insert(asset.name.clone(), asset);
+        }
+        *cache = Some(map);
+    }
+    Ok(cache.as_ref().expect("populated above"))
+}
+
+fn extract_asset_sha256(asset: &GithubReleaseAsset) -> Result<String, String> {
+    let raw = asset.digest.as_deref().ok_or_else(|| {
+        format!(
+            "GitHub asset {} did not publish a sha256 digest",
+            asset.name
+        )
+    })?;
+    let hex = raw
+        .strip_prefix("sha256:")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| {
+            format!(
+                "GitHub asset {} published unsupported digest format",
+                asset.name
+            )
+        })?;
+    if !is_sha256_hex(&hex) {
+        return Err(format!(
+            "GitHub asset {} published invalid sha256 digest",
+            asset.name
+        ));
+    }
+    Ok(hex)
+}
+
+fn extract_into_cache_atomically(
+    archive_path: &Path,
+    is_zip: bool,
+    dest_root: &Path,
+    version: &str,
+    platform: &PlatformSpec,
+) -> Result<PathBuf, String> {
+    let parent = dest_root
+        .parent()
+        .ok_or_else(|| format!("invalid extraction dest {}", dest_root.display()))?;
+    fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    let leaf = dest_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extract");
+    let tmp_root = parent.join(format!(
+        ".{leaf}.extract-{}-{}.tmp",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let extract_res = (|| -> Result<(), String> {
+        safe_extract_archive(archive_path, is_zip, &tmp_root)?;
+        let expected = tmp_root.join(platform.extracted_dir_name(version));
+        if !expected.is_dir() {
+            return Err(format!(
+                "extracted archive {} did not contain expected directory {}",
+                archive_path.display(),
+                expected.display()
+            ));
+        }
+        write_file_with_mode(
+            &tmp_root.join(UPSTREAM_VERSION_MARKER),
+            format!("{version}\n").as_bytes(),
+            REGULAR_ARCHIVE_MODE,
+        )?;
+        if dest_root.exists() {
+            let _ = fs::remove_dir_all(dest_root);
+        }
+        fs::rename(&tmp_root, dest_root).map_err(|err| {
+            format!(
+                "commit extracted upstream {} -> {}: {err}",
+                tmp_root.display(),
+                dest_root.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&tmp_root);
+        return Err(err);
+    }
+    Ok(dest_root.join(platform.extracted_dir_name(version)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_with_self_heal(
+    rt: &tokio::runtime::Runtime,
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    github_token: Option<&str>,
+    cache_root: &Path,
+    store_root: &Path,
+    version: &str,
+    platform: &PlatformSpec,
+    archive_path: &Path,
+    digest: &str,
+    cached_assets: &mut Option<BTreeMap<String, GithubReleaseAsset>>,
+    download_paths: &mut BTreeMap<String, (PathBuf, String)>,
+) -> Result<PathBuf, String> {
+    let dest_root = store_root
+        .join(UPSTREAM_DIR_NAME)
+        .join(platform.name)
+        .join(digest);
+    let payload_dir = dest_root.join(platform.extracted_dir_name(version));
+    let marker_path = dest_root.join(UPSTREAM_VERSION_MARKER);
+    if payload_dir.is_dir() && marker_path.is_file() {
+        return Ok(payload_dir);
+    }
+
+    match extract_into_cache_atomically(
+        archive_path,
+        platform.is_zip,
+        &dest_root,
+        version,
+        platform,
+    ) {
+        Ok(dir) => Ok(dir),
+        Err(_) => {
+            // Self-heal once: purge corrupt archive/sidecar + partial extraction, redownload, retry.
+            let _ = fs::remove_dir_all(&dest_root);
+            let _ = fs::remove_file(archive_path);
+            let _ = fs::remove_file(digest_sidecar_path(archive_path));
+            let (fresh_archive, fresh_digest) = ensure_upstream_archive(
+                rt,
+                http,
+                github_api_base,
+                github_token,
+                cache_root,
+                version,
+                platform,
+                cached_assets,
+            )?;
+            download_paths.insert(
+                platform.name.to_string(),
+                (fresh_archive.clone(), fresh_digest.clone()),
+            );
+            let fresh_root = store_root
+                .join(UPSTREAM_DIR_NAME)
+                .join(platform.name)
+                .join(&fresh_digest);
+            extract_into_cache_atomically(
+                &fresh_archive,
+                platform.is_zip,
+                &fresh_root,
+                version,
+                platform,
+            )
+        }
+    }
+}
+
+/// Extract a `.tar.gz` or `.zip` safely into `dest_root`, rejecting path traversal,
+/// symlinks, hardlinks, device nodes, and decompression bombs.
+pub fn safe_extract_archive(
+    archive_path: &Path,
+    is_zip: bool,
+    dest_root: &Path,
+) -> Result<(), String> {
+    if dest_root.exists() {
+        fs::remove_dir_all(dest_root)
+            .map_err(|err| format!("clean extraction dir {}: {err}", dest_root.display()))?;
+    }
+    fs::create_dir_all(dest_root)
+        .map_err(|err| format!("create extraction dir {}: {err}", dest_root.display()))?;
+
+    let mut total_bytes: u64 = 0;
+
+    if is_zip {
+        let file = File::open(archive_path)
+            .map_err(|err| format!("open zip {}: {err}", archive_path.display()))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|err| format!("parse zip {}: {err}", archive_path.display()))?;
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|err| format!("read zip entry #{idx}: {err}"))?;
+            let rel = validate_archive_rel_path(entry.name())?;
+            if entry.is_symlink() {
+                return Err(format!("unsafe symlink in zip archive: {:?}", entry.name()));
+            }
+            if let Some(unix_mode) = entry.unix_mode() {
+                let file_type = unix_mode & 0o170000;
+                if file_type != 0 && file_type != 0o040000 && file_type != 0o100000 {
+                    return Err(format!(
+                        "unsafe file type in zip archive: {:?}",
+                        entry.name()
+                    ));
+                }
+            }
+            let out_path = dest_root.join(&rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)
+                    .map_err(|err| format!("create dir {}: {err}", out_path.display()))?;
+                continue;
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("create dir {}: {err}", parent.display()))?;
+            }
+            let mut out = File::create(&out_path)
+                .map_err(|err| format!("create file {}: {err}", out_path.display()))?;
+            total_bytes = copy_bounded(&mut entry, &mut out, total_bytes, MAX_EXTRACTED_BYTES)?;
+            let mode = entry
+                .unix_mode()
+                .map(|m| {
+                    if m & 0o111 != 0 {
+                        EXECUTABLE_ARCHIVE_MODE
+                    } else {
+                        REGULAR_ARCHIVE_MODE
+                    }
+                })
+                .unwrap_or(REGULAR_ARCHIVE_MODE);
+            set_unix_mode(&out_path, mode)?;
+        }
+    } else {
+        let file = File::open(archive_path)
+            .map_err(|err| format!("open tar.gz {}: {err}", archive_path.display()))?;
+        let gz = GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|err| format!("read tar entries {}: {err}", archive_path.display()))?;
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|err| format!("read tar entry: {err}"))?;
+            let kind = entry.header().entry_type();
+            let raw_path = entry
+                .path()
+                .map_err(|err| format!("invalid tar path: {err}"))?
+                .to_string_lossy()
+                .to_string();
+            let rel = validate_archive_rel_path(&raw_path)?;
+            if kind.is_symlink()
+                || kind.is_hard_link()
+                || kind.is_block_special()
+                || kind.is_character_special()
+                || kind.is_fifo()
+            {
+                return Err(format!(
+                    "unsafe special/link entry in tar archive: {raw_path:?}"
+                ));
+            }
+            let out_path = dest_root.join(&rel);
+            if kind.is_dir() {
+                fs::create_dir_all(&out_path)
+                    .map_err(|err| format!("create dir {}: {err}", out_path.display()))?;
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("create dir {}: {err}", parent.display()))?;
+            }
+            let mut out = File::create(&out_path)
+                .map_err(|err| format!("create file {}: {err}", out_path.display()))?;
+            total_bytes = copy_bounded(&mut entry, &mut out, total_bytes, MAX_EXTRACTED_BYTES)?;
+            let raw_mode = entry.header().mode().unwrap_or(REGULAR_ARCHIVE_MODE);
+            let mode = if raw_mode & 0o111 != 0 {
+                EXECUTABLE_ARCHIVE_MODE
+            } else {
+                REGULAR_ARCHIVE_MODE
+            };
+            set_unix_mode(&out_path, mode)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(format!("unsafe archive member path: {raw:?}"));
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return Err(format!("absolute archive member path: {raw:?}"));
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path traversal in archive member: {raw:?}"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("empty normalized archive member path: {raw:?}"));
+    }
+    Ok(clean)
+}
+
+fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    mut total: u64,
+    limit: u64,
+) -> Result<u64, String> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| format!("read archive stream: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(format!("extracted archive exceeded {limit} byte limit"));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|err| format!("write extracted file: {err}"))?;
+    }
+    Ok(total)
+}
+
+/// Download and validate all 7 bundled binary `.srs` rule sets into `rules_dir`.
+async fn prepare_rule_sets(
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    raw_github_base: &str,
+    github_token: Option<&str>,
+    sing_box: &Path,
+    rules_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(rules_dir)
+        .map_err(|err| format!("create rules dir {}: {err}", rules_dir.display()))?;
+    let files_txt = rules_dir.join(RULE_FILES_MANIFEST);
+    let _ = fs::remove_file(&files_txt);
+
+    let specs = default_rule_sets();
+    let mut parsed_sources = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let (repo, revision, rel_path) = parse_raw_github_source(&spec.url)?;
+        let leaf = Path::new(&spec.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid rule-set path: {:?}", spec.path))?
+            .to_string();
+        parsed_sources.push((leaf, repo, revision, rel_path));
+    }
+
+    // Resolve each unique (repo, revision) to an immutable 40-hex commit SHA once via GitHub API.
+    let mut commit_shas: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (_, repo, revision, _) in &parsed_sources {
+        let key = (repo.clone(), revision.clone());
+        if commit_shas.contains_key(&key) {
+            continue;
+        }
+        let encoded_rev = percent_encode_path_segment(revision);
+        let url = format!(
+            "{}/repos/{repo}/commits/{encoded_rev}",
+            github_api_base.trim_end_matches('/')
+        );
+        let resp = http
+            .get_bytes(
+                &url,
+                github_token,
+                Some("application/vnd.github+json"),
+                MAX_GITHUB_API_BYTES,
+            )
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!(
+                "resolve rule-set commit {repo}@{revision} failed with HTTP {}",
+                resp.status
+            ));
+        }
+        let parsed: GithubCommitResponse = serde_json::from_slice(&resp.body)
+            .map_err(|err| format!("parse commit response for {repo}@{revision}: {err}"))?;
+        let sha = parsed.sha.trim().to_ascii_lowercase();
+        if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!(
+                "GitHub returned invalid commit SHA for {repo}@{revision}: {sha:?}"
+            ));
+        }
+        commit_shas.insert(key, sha);
+    }
+
+    // Download each `.srs` from raw.githubusercontent.com WITHOUT Authorization header and verify via `sing-box check`.
+    let mut out_paths = Vec::with_capacity(parsed_sources.len() + 1);
+    let mut written_names = Vec::with_capacity(parsed_sources.len());
+    for (leaf, repo, revision, rel_path) in parsed_sources {
+        let commit = commit_shas
+            .get(&(repo.clone(), revision.clone()))
+            .expect("resolved above");
+        let url = format!(
+            "{}/{repo}/{commit}/{rel_path}",
+            raw_github_base.trim_end_matches('/')
+        );
+        // Never send Authorization header to raw.githubusercontent.com.
+        let resp = http.get_bytes(&url, None, None, MAX_RULE_SET_BYTES).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!(
+                "download rule-set {leaf} from {repo}@{commit} failed with HTTP {}",
+                resp.status
+            ));
+        }
+        let dest = rules_dir.join(&leaf);
+        write_file_with_mode(&dest, &resp.body, REGULAR_ARCHIVE_MODE)?;
+        validate_srs_file(sing_box, &dest)?;
+        written_names.push(leaf);
+        out_paths.push(dest);
+    }
+
+    written_names.sort();
+    let manifest_body = format!("{}\n", written_names.join("\n"));
+    write_file_with_mode(&files_txt, manifest_body.as_bytes(), REGULAR_ARCHIVE_MODE)?;
+    out_paths.push(files_txt);
+    Ok(out_paths)
+}
+
+/// Validate a raw GitHub rule-set URL strictly matching `https://raw.githubusercontent.com/<owner>/<repo>/<rev>/<path>`.
+pub fn parse_raw_github_source(url: &str) -> Result<(String, String, String), String> {
+    let rest = url
+        .strip_prefix("https://raw.githubusercontent.com/")
+        .ok_or_else(|| {
+            format!("unsupported rule-set URL (must use raw.githubusercontent.com): {url}")
+        })?;
+    if rest.contains('?') || rest.contains('#') {
+        return Err(format!(
+            "rule-set URL must not include query or fragment: {url}"
+        ));
+    }
+    let parts: Vec<&str> = rest.splitn(4, '/').collect();
+    if parts.len() != 4 {
+        return Err(format!("malformed raw.githubusercontent.com path: {url}"));
+    }
+    let (owner, repo, rev, file_path) = (parts[0], parts[1], parts[2], parts[3]);
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    if !valid_token(owner) || !valid_token(repo) || !valid_token(rev) {
+        return Err(format!(
+            "invalid owner/repo/revision in rule-set URL: {url}"
+        ));
+    }
+    if file_path.is_empty()
+        || file_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("invalid file path in rule-set URL: {url}"));
+    }
+    Ok((
+        format!("{owner}/{repo}"),
+        rev.to_string(),
+        file_path.to_string(),
+    ))
+}
+
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn validate_srs_file(sing_box: &Path, srs_path: &Path) -> Result<(), String> {
+    let abs = fs::canonicalize(srs_path).unwrap_or_else(|_| srs_path.to_path_buf());
+    let check_path = srs_path.with_extension("srs.check.json");
+    let check_cfg = serde_json::json!({
+        "route": {
+            "rule_set": [{
+                "type": "local",
+                "tag": "check",
+                "format": "binary",
+                "path": abs.to_string_lossy(),
+            }]
+        }
+    });
+    let bytes = serde_json::to_vec(&check_cfg).map_err(|e| e.to_string())?;
+    write_file_with_mode(&check_path, &bytes, REGULAR_ARCHIVE_MODE)?;
+    let status = Command::new(sing_box)
+        .args(["check", "-c"])
+        .arg(&check_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| format!("run sing-box rule-set check: {err}"));
+    let _ = fs::remove_file(&check_path);
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!(
+            "downloaded rule-set {} failed sing-box check (exit {s})",
+            srs_path.display()
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn build_server_package(
+    settings: &ServerSettings,
+    project_root: &Path,
+    staging_dir: &Path,
+    store_root: &Path,
+    linux_amd64_dir: &Path,
+    linux_sing_box: &Path,
+    payload_digests: &mut BTreeSet<String>,
+) -> Result<Vec<ManifestMember>, String> {
+    let server_dir = staging_dir.join(SERVER_DIR_NAME);
+    fs::create_dir_all(&server_dir)
+        .map_err(|err| format!("create server staging dir {}: {err}", server_dir.display()))?;
+
+    // Symlink every regular file from the linux-amd64 upstream directory (`sing-box`, `libcronet.so`, etc.)
+    // through content-addressed `releases/store/payload/<sha256>/<filename>`.
+    let mut entries: Vec<PathBuf> = fs::read_dir(linux_amd64_dir)
+        .map_err(|err| format!("read {}: {err}", linux_amd64_dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    entries.sort();
+    for src in entries {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("non-UTF-8 upstream file: {}", src.display()))?;
+        let digest = link_payload_into(store_root, &server_dir, &src, name)?;
+        payload_digests.insert(digest);
+    }
+
+    // Synthesize & validate bootstrap empty-roster server config via `sbm-config`.
+    let api_service = if settings.traffic_stats.enabled {
+        let (listen, listen_port) = settings.connection_api_host_port()?;
+        Some(ServerApiServiceConfig {
+            listen,
+            listen_port,
+            secret: settings.traffic_stats.connection_api_secret.clone(),
+        })
+    } else {
+        None
+    };
+    let server_cfg = synthesize_server(&ServerConfigInput {
+        trojan_port: settings.deployment.trojan_port,
+        hysteria2_port: settings.deployment.hysteria2_port,
+        naive_port: settings.deployment.naive_port,
+        snell_port: settings.deployment.snell_port,
+        tls: settings.server_tls(),
+        hysteria2_obfs_password: settings.hysteria2.obfs_password.clone(),
+        snell_psk: settings.snell.psk.clone(),
+        roster: ServerRoster::default(),
+        api_service,
+    })
+    .map_err(|err| format!("synthesize bootstrap server config: {err}"))?;
+    let cfg_value = server_cfg.to_value().map_err(|e| e.to_string())?;
+    validate_server_config(linux_sing_box, &cfg_value)?;
+
+    let cfg_json = format_json_4space(&cfg_value)?;
+    write_file_with_mode(
+        &server_dir.join("config.json"),
+        cfg_json.as_bytes(),
+        RENDERED_CONFIG_MODE,
+    )?;
+
+    // Copy server install/uninstall scripts, systemd unit, and shared UI library.
+    let scripts_root = project_root.join("scripts");
+    for (src_rel, dst_rel, mode) in [
+        (
+            "server-install.sh",
+            "server-install.sh",
+            EXECUTABLE_ARCHIVE_MODE,
+        ),
+        (
+            "server-uninstall.sh",
+            "server-uninstall.sh",
+            EXECUTABLE_ARCHIVE_MODE,
+        ),
+        ("sing-box.service", "sing-box.service", REGULAR_ARCHIVE_MODE),
+        ("lib/ui.sh", "lib/ui.sh", REGULAR_ARCHIVE_MODE),
+    ] {
+        let src = scripts_root.join(src_rel);
+        let bytes =
+            fs::read(&src).map_err(|err| format!("read script {}: {err}", src.display()))?;
+        write_file_with_mode(&server_dir.join(dst_rel), &bytes, mode)?;
+    }
+
+    // Collect normalized server_members across `server/`.
+    let mut members = Vec::new();
+    collect_directory_members(&server_dir, &server_dir, staging_dir, &mut members)?;
+    Ok(members)
+}
+
+/// Validate a rendered server config with `<sing-box> check -D <tmp> -c <tmp/config.json>`,
+/// substituting an ephemeral self-signed TLS keypair via `sing-box generate tls-keypair` when
+/// configured TLS paths do not exist on the build host. Never prints checker stdout/stderr.
+pub fn validate_server_config(sing_box: &Path, config: &Value) -> Result<(), String> {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sbm-check-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|err| format!("create check temp dir {}: {err}", tmp_dir.display()))?;
+    set_unix_mode(&tmp_dir, 0o700)?;
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+
+    let mut candidate = config.clone();
+    let needs_ephemeral_tls = candidate
+        .get("inbounds")
+        .and_then(Value::as_array)
+        .is_some_and(|inbounds| {
+            inbounds.iter().any(|inb| {
+                let Some(tls) = inb.get("tls").and_then(Value::as_object) else {
+                    return false;
+                };
+                if !tls.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+                    return false;
+                }
+                let cert_missing = tls
+                    .get("certificate_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !Path::new(p).is_file());
+                let key_missing = tls
+                    .get("key_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !Path::new(p).is_file());
+                cert_missing || key_missing
+            })
+        });
+
+    if needs_ephemeral_tls {
+        let (cert_path, key_path) = generate_ephemeral_tls(sing_box, &tmp_dir)?;
+        if let Some(inbounds) = candidate.get_mut("inbounds").and_then(Value::as_array_mut) {
+            for inb in inbounds {
+                if let Some(tls) = inb.get_mut("tls").and_then(Value::as_object_mut)
+                    && tls.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    tls.insert(
+                        "certificate_path".to_string(),
+                        Value::String(cert_path.to_string_lossy().to_string()),
+                    );
+                    tls.insert(
+                        "key_path".to_string(),
+                        Value::String(key_path.to_string_lossy().to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    let cfg_path = tmp_dir.join("config.json");
+    let raw = serde_json::to_vec(&candidate).map_err(|e| e.to_string())?;
+    write_file_with_mode(&cfg_path, &raw, RENDERED_CONFIG_MODE)?;
+
+    // Discard stdout/stderr completely so server credentials can never leak on check failure.
+    let status = Command::new(sing_box)
+        .args(["check", "-D"])
+        .arg(&tmp_dir)
+        .arg("-c")
+        .arg(&cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| format!("run sing-box check: {err}"))?;
+    if !status.success() {
+        return Err("server/config.json failed sing-box check".to_string());
+    }
+    Ok(())
+}
+
+fn generate_ephemeral_tls(sing_box: &Path, dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let out = Command::new(sing_box)
+        .args(["generate", "tls-keypair", "config-check.invalid"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("run sing-box generate tls-keypair: {err}"))?;
+    if !out.status.success() {
+        return Err("sing-box generate tls-keypair failed".to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let key_end_marker = concat!("-----END ", "PRIVATE KEY-----");
+    let key_end = text
+        .find(key_end_marker)
+        .ok_or_else(|| "tls-keypair output missing PRIVATE KEY block".to_string())?
+        + key_end_marker.len();
+    let cert_start = text
+        .find("-----BEGIN CERTIFICATE-----")
+        .ok_or_else(|| "tls-keypair output missing CERTIFICATE block".to_string())?;
+    let key_pem = format!("{}\n", text[..key_end].trim());
+    let cert_pem = format!("{}\n", text[cert_start..].trim());
+    let key_path = dir.join("ephemeral.key");
+    let cert_path = dir.join("ephemeral.crt");
+    write_file_with_mode(&key_path, key_pem.as_bytes(), RENDERED_CONFIG_MODE)?;
+    write_file_with_mode(&cert_path, cert_pem.as_bytes(), RENDERED_CONFIG_MODE)?;
+    Ok((cert_path, key_path))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_client_downloads(
+    settings: &ServerSettings,
+    opts: &ReleaseBuilderOptions,
+    staging_dir: &Path,
+    store_root: &Path,
+    download_paths: &BTreeMap<String, (PathBuf, String)>,
+    rule_snapshot_paths: &[PathBuf],
+    signing_key_b64: &str,
+    sbc_ver: &str,
+    payload_digests: &mut BTreeSet<String>,
+) -> Result<Vec<ManifestMember>, String> {
+    let client_dir = staging_dir.join(CLIENT_DIR_NAME);
+    fs::create_dir_all(&client_dir)
+        .map_err(|err| format!("create client dir {}: {err}", client_dir.display()))?;
+
+    let rule_tags_by_leaf: BTreeMap<String, String> = default_rule_sets()
+        .into_iter()
+        .filter_map(|rs| {
+            let leaf = Path::new(&rs.path).file_name()?.to_str()?.to_string();
+            Some((leaf, rs.tag))
+        })
+        .collect();
+
+    let mut members: Vec<ManifestMember> = Vec::new();
+    let mut artifacts: Vec<ManifestArtifact> = Vec::new();
+
+    let mut record_member = |path: &Path,
+                             arcname: String,
+                             mode: u32,
+                             digest: Option<String>|
+     -> Result<ManifestMember, String> {
+        let size = fs::metadata(path)
+            .map_err(|err| format!("stat {}: {err}", path.display()))?
+            .len();
+        let sha256 = match digest {
+            Some(d) => d,
+            None => sha256_file(path)?,
+        };
+        let src = path
+            .strip_prefix(staging_dir)
+            .map_err(|_| format!("{} is outside staging dir", path.display()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let member = ManifestMember {
+            arcname,
+            mode,
+            sha256,
+            size,
+            src,
+        };
+        members.push(member.clone());
+        Ok(member)
+    };
+
+    for platform in &opts.platforms {
+        let sbc_out = client_dir.join("sbc").join(platform.name).join("sbc");
+        (opts.sbc_builder)(&opts.project_root, platform, sbc_ver, &sbc_out)?;
+        set_unix_mode(&sbc_out, EXECUTABLE_ARCHIVE_MODE)?;
+        let sbc_member = record_member(
+            &sbc_out,
+            format!("sbc/{}/sbc", platform.name),
+            EXECUTABLE_ARCHIVE_MODE,
+            None,
+        )?;
+        artifacts.push(ManifestArtifact {
+            kind: ArtifactKind::Sbc,
+            platform: Some(platform.name.to_string()),
+            tag: None,
+            path: sbc_member.arcname,
+            size: sbc_member.size,
+            sha256: sbc_member.sha256,
+        });
+
+        let (archive_path, _) = download_paths
+            .get(platform.name)
+            .ok_or_else(|| format!("missing sing-box archive for {}", platform.name))?;
+        let archive_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid archive filename: {}", archive_path.display()))?;
+        let sb_dir = client_dir.join("sing-box");
+        let digest = link_payload_into(store_root, &sb_dir, archive_path, archive_name)?;
+        payload_digests.insert(digest.clone());
+        let sb_member = record_member(
+            &sb_dir.join(archive_name),
+            format!("sing-box/{archive_name}"),
+            REGULAR_ARCHIVE_MODE,
+            Some(digest),
+        )?;
+        artifacts.push(ManifestArtifact {
+            kind: ArtifactKind::SingBox,
+            platform: Some(platform.name.to_string()),
+            tag: None,
+            path: sb_member.arcname,
+            size: sb_member.size,
+            sha256: sb_member.sha256,
+        });
+    }
+
+    for snapshot in rule_snapshot_paths {
+        if snapshot.extension().and_then(|e| e.to_str()) != Some("srs") {
+            continue;
+        }
+        let leaf = snapshot
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid rule snapshot name: {}", snapshot.display()))?;
+        let rule_member = record_member(
+            snapshot,
+            format!("rules/{leaf}"),
+            REGULAR_ARCHIVE_MODE,
+            None,
+        )?;
+        artifacts.push(ManifestArtifact {
+            kind: ArtifactKind::RuleSet,
+            platform: None,
+            tag: rule_tags_by_leaf.get(leaf).cloned(),
+            path: rule_member.arcname,
+            size: rule_member.size,
+            sha256: rule_member.sha256,
+        });
+    }
+
+    let manifest_bytes =
+        build_client_manifest_v2_json(&artifacts, sbc_ver, &settings.sing_box_version)?;
+    let sig_b64 = sign_manifest_b64(signing_key_b64, &manifest_bytes)?;
+    let manifest_path = client_dir.join(CLIENT_MANIFEST_NAME);
+    let sig_path = client_dir.join(CLIENT_SIGNATURE_NAME);
+    write_file_with_mode(&manifest_path, &manifest_bytes, REGULAR_ARCHIVE_MODE)?;
+    write_file_with_mode(
+        &sig_path,
+        format!("{sig_b64}\n").as_bytes(),
+        REGULAR_ARCHIVE_MODE,
+    )?;
+    record_member(
+        &manifest_path,
+        CLIENT_MANIFEST_NAME.to_string(),
+        REGULAR_ARCHIVE_MODE,
+        None,
+    )?;
+    record_member(
+        &sig_path,
+        CLIENT_SIGNATURE_NAME.to_string(),
+        REGULAR_ARCHIVE_MODE,
+        None,
+    )?;
+    Ok(members)
+}
+
+/// Default production `sbc` cross-compiler invoking `cargo xtask build-sbc` (via `pixi run -e rust-cross`
+/// when `pixi` is available and `cargo-zigbuild` is not already on `PATH`).
+pub fn default_build_sbc(
+    project_root: &Path,
+    platform: &PlatformSpec,
+    version: &str,
+    output: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sbm-xtask-{}-{}-{}",
+        platform.name,
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|err| format!("create xtask temp dir {}: {err}", tmp_dir.display()))?;
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(tmp_dir.clone());
+
+    let use_pixi = command_exists("pixi") && !command_exists("cargo-zigbuild");
+    let mut cmd = if use_pixi {
+        let mut c = Command::new("pixi");
+        c.args(["run", "-e", "rust-cross", "cargo"]);
+        c
+    } else {
+        Command::new("cargo")
+    };
+    cmd.current_dir(project_root)
+        .args([
+            "xtask",
+            "build-sbc",
+            "--target",
+            platform.target_triple,
+            "--version",
+            version,
+            "--out-dir",
+        ])
+        .arg(&tmp_dir)
+        .env_remove("SBC_E2E_TRUSTED_PUBLIC_KEY")
+        .env_remove("SBC_E2E_CA_CERT_PATH");
+
+    let out = cmd
+        .output()
+        .map_err(|err| format!("spawn xtask build-sbc for {}: {err}", platform.name))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let fallback = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "Rust sbc build for {} ({}) failed: {}",
+            platform.name,
+            platform.target_triple,
+            if detail.trim().is_empty() {
+                fallback.trim()
+            } else {
+                detail.trim()
+            }
+        ));
+    }
+
+    let bin_name = if platform.target_triple.contains("windows") {
+        "sbc.exe"
+    } else {
+        "sbc"
+    };
+    let built = tmp_dir
+        .join("sbc")
+        .join(platform.target_triple)
+        .join(bin_name);
+    fs::copy(&built, output).map_err(|err| {
+        format!(
+            "copy built sbc {} -> {}: {err}",
+            built.display(),
+            output.display()
+        )
+    })?;
+    set_unix_mode(output, EXECUTABLE_ARCHIVE_MODE)?;
+    Ok(())
+}
+
+/// Store `source` under `releases/store/payload/<sha256>/<filename>` and place a relative
+/// symlink inside `dest_dir/<filename>`, returning the SHA-256 hex digest.
+pub fn link_payload_into(
+    store_root: &Path,
+    dest_dir: &Path,
+    source: &Path,
+    filename: &str,
+) -> Result<String, String> {
+    let digest = sha256_file(source)?;
+    let stored_dir = store_root.join(PAYLOAD_DIR_NAME).join(&digest);
+    fs::create_dir_all(&stored_dir)
+        .map_err(|err| format!("create payload store dir {}: {err}", stored_dir.display()))?;
+    let stored = stored_dir.join(filename);
+    if !stored.is_file() {
+        let tmp = stored_dir.join(format!(".{filename}.{}.tmp", std::process::id()));
+        fs::copy(source, &tmp).map_err(|err| {
+            format!(
+                "copy payload {} -> {}: {err}",
+                source.display(),
+                tmp.display()
+            )
+        })?;
+        let mode = normalized_file_mode(source)?;
+        set_unix_mode(&tmp, mode)?;
+        fs::rename(&tmp, &stored)
+            .map_err(|err| format!("commit payload {}: {err}", stored.display()))?;
+    }
+    fs::create_dir_all(dest_dir).map_err(|err| format!("create {}: {err}", dest_dir.display()))?;
+    let link_path = dest_dir.join(filename);
+    if fs::symlink_metadata(&link_path).is_ok() {
+        let _ = fs::remove_file(&link_path);
+    }
+    let rel_target = relative_path(dest_dir, &stored)?;
+    create_symlink(&rel_target, &link_path)?;
+    Ok(digest)
+}
+
+fn relative_path(from_dir: &Path, to_file: &Path) -> Result<PathBuf, String> {
+    let from = normalize_lexical(from_dir);
+    let to = normalize_lexical(to_file);
+    let from_parts: Vec<Component<'_>> = from.components().collect();
+    let to_parts: Vec<Component<'_>> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(to_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_parts.len() {
+        rel.push("..");
+    }
+    for part in &to_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    Ok(rel)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, link).map_err(|err| {
+        format!(
+            "create symlink {} -> {}: {err}",
+            link.display(),
+            target.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn create_symlink(target: &Path, link: &Path) -> Result<(), String> {
+    let resolved = link.parent().unwrap_or_else(|| Path::new(".")).join(target);
+    fs::copy(&resolved, link).map_err(|err| {
+        format!(
+            "copy payload fallback {} -> {}: {err}",
+            resolved.display(),
+            link.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn collect_directory_members(
+    base_dir: &Path,
+    dir: &Path,
+    staging_dir: &Path,
+    out: &mut Vec<ManifestMember>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| format!("read {}: {err}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let meta = fs::metadata(&path).map_err(|err| format!("stat {}: {err}", path.display()))?;
+        if meta.is_dir() {
+            collect_directory_members(base_dir, &path, staging_dir, out)?;
+        } else if meta.is_file() {
+            let arcname = path
+                .strip_prefix(base_dir)
+                .map_err(|_| format!("{} outside {}", path.display(), base_dir.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = path
+                .strip_prefix(staging_dir)
+                .map_err(|_| format!("{} outside {}", path.display(), staging_dir.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mode = normalized_file_mode(&path)?;
+            let sha256 = sha256_file(&path)?;
+            out.push(ManifestMember {
+                arcname,
+                mode,
+                sha256,
+                size: meta.len(),
+                src,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn normalized_file_mode(path: &Path) -> Result<u32, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .map_err(|err| format!("stat {}: {err}", path.display()))?
+            .permissions()
+            .mode();
+        Ok(if mode & 0o111 != 0 {
+            EXECUTABLE_ARCHIVE_MODE
+        } else {
+            REGULAR_ARCHIVE_MODE
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(REGULAR_ARCHIVE_MODE)
+    }
+}
+
+pub fn write_file_with_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    file.write_all(data)
+        .map_err(|err| format!("write {}: {err}", path.display()))?;
+    file.flush()
+        .map_err(|err| format!("flush {}: {err}", path.display()))?;
+    set_unix_mode(path, mode)
+}
+
+#[cfg(unix)]
+pub fn set_unix_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| format!("chmod {:o} {}: {err}", mode, path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), String> {
+    Ok(())
+}
+
+/// Compute lowercase hex SHA-256 of a file using streaming 64 KiB reads.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("open {} for sha256: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| format!("read {} for sha256: {err}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub fn digest_sidecar_path(archive_path: &Path) -> PathBuf {
+    let mut os = archive_path.as_os_str().to_os_string();
+    os.push(".sha256");
+    PathBuf::from(os)
+}
+
+pub fn load_cached_digest(archive_path: &Path) -> Option<String> {
+    let sidecar = digest_sidecar_path(archive_path);
+    let raw = fs::read_to_string(&sidecar).ok()?;
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if is_sha256_hex(&trimmed) {
+        Some(trimmed)
+    } else {
+        let _ = fs::remove_file(&sidecar);
+        None
+    }
+}
+
+pub fn write_cached_digest(archive_path: &Path, digest: &str) -> Result<(), String> {
+    let sidecar = digest_sidecar_path(archive_path);
+    write_file_with_mode(
+        &sidecar,
+        format!("{}\n", digest.trim().to_ascii_lowercase()).as_bytes(),
+        REGULAR_ARCHIVE_MODE,
+    )
+}
+
+pub fn resolve_under_root(project_root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project_root.join(path)
+    }
+}
+
+pub fn command_exists(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_json_4space(value: &Value) -> Result<String, String> {
+    let mut s = serde_json::to_string_pretty(value).map_err(|err| format!("format JSON: {err}"))?;
+    s.push('\n');
+    Ok(s)
+}
+
+/// Wait helper for bounded retries/polling.
+pub fn sleep_briefly(dur: Duration) {
+    std::thread::sleep(dur);
+}
+
+#[allow(dead_code)]
+fn _io_err_unused(_: io::Error) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_manifest_id_is_deterministic_and_omits_empty_client_members() {
+        let m1 = ReleaseManifest::build_v3(
+            "1.14.3".to_string(),
+            vec![ManifestMember {
+                arcname: "config.json".to_string(),
+                mode: REGULAR_ARCHIVE_MODE,
+                sha256: "a".repeat(64),
+                size: 42,
+                src: "server/config.json".to_string(),
+            }],
+            Vec::new(),
+            vec!["b".repeat(64)],
+        )
+        .unwrap();
+        let pretty = m1.to_pretty_json().unwrap();
+        assert!(!pretty.contains("client_members"));
+        let verified = ReleaseManifest::parse_and_verify(&pretty).unwrap();
+        assert_eq!(verified, m1);
+
+        // Tampering with release_id or any field fails closed.
+        let tampered = pretty.replace("1.14.3", "1.14.4");
+        assert!(ReleaseManifest::parse_and_verify(&tampered).is_err());
+    }
+
+    #[test]
+    fn client_manifest_v2_build_id_and_signature_verify_cleanly() {
+        let seed = [0x11u8; 32];
+        let seed_b64 = sbm_crypto::encode_key_b64(&seed);
+        let pub_b64 = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
+        let art = ManifestArtifact {
+            kind: ArtifactKind::Sbc,
+            platform: Some("linux-amd64".to_string()),
+            tag: None,
+            path: "sbc/linux-amd64/sbc".to_string(),
+            size: 1234,
+            sha256: "c".repeat(64),
+        };
+        let raw =
+            build_client_manifest_v2_json(&[art], "2.0.0-alpha.0+0123456789ab", "1.14.3").unwrap();
+        let sig = sign_manifest_b64(&seed_b64, &raw).unwrap();
+        assert!(sbm_crypto::verify_manifest_b64(
+            &[pub_b64.as_str()],
+            &raw,
+            &sig
+        ));
+        let parsed: ClientManifestV2 = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed.version, 2);
+        assert_eq!(parsed.minimum_sing_box_version, "1.14.0");
+        assert_eq!(parsed.build_id.len(), 16);
+    }
+
+    #[test]
+    fn raw_github_source_validator_rejects_traversal_and_non_raw_hosts() {
+        assert_eq!(
+            parse_raw_github_source(
+                "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/gfwlist.txt.srs"
+            )
+            .unwrap(),
+            (
+                "Dreista/sing-box-rule-set-cn".to_string(),
+                "rule-set".to_string(),
+                "gfwlist.txt.srs".to_string()
+            )
+        );
+        assert!(parse_raw_github_source("https://example.com/a/b/c/d.srs").is_err());
+        assert!(
+            parse_raw_github_source(
+                "https://raw.githubusercontent.com/Dreista/repo/main/../etc/passwd"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_raw_github_source(
+                "https://raw.githubusercontent.com/Dreista/repo/main/a.srs?token=1"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn safe_extract_rejects_tar_traversal_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("sbm-tar-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_tar = dir.join("bad.tar.gz");
+        {
+            let f = File::create(&bad_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_cksum();
+            builder
+                .append_link(&mut hdr, "sing-box/evil", "/etc/passwd")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let err = safe_extract_archive(&bad_tar, false, &dir.join("out")).unwrap_err();
+        assert!(err.contains("unsafe"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_id_matches_python_manifest_golden_vector() {
+        let m = ReleaseManifest::build_v3(
+            "1.14.3".to_string(),
+            vec![ManifestMember {
+                arcname: "config.json".to_string(),
+                mode: REGULAR_ARCHIVE_MODE,
+                sha256: "a".repeat(64),
+                size: 42,
+                src: "server/config.json".to_string(),
+            }],
+            Vec::new(),
+            vec!["b".repeat(64)],
+        )
+        .unwrap();
+        assert_eq!(
+            m.release_id,
+            "d7b94d86250754d68de7775b676fd61182026b517be00b58a07e2bae612f2e9f"
+        );
+    }
+}

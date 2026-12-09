@@ -613,10 +613,10 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M3.1 — Rust Release Builder, SOPS/Age Loader, GC, Provisioner, and Deployer
 
-- [ ] Implement SOPS/age inventory decryption and typed YAML config loader (`SBM_CONFIG` / `--config`) in `crates/sbm`.
-- [ ] Implement deterministic `sbm release` (fetching & verifying official upstream `sing-box` archives for client + server, assembling `sbc` binaries via the M0-locked build strategy, Ed25519 manifest signing, content-addressed `releases/` store) and `sbm gc`.
-- [ ] Implement `sbm provision` and atomic `rsync` `sbm deploy` shipping only the static `sbm` binary, `releases/`, and hardened systemd units.
-- [ ] Evaluate and optionally implement local-only read-only operator ergonomics (`sbm traffic report --html <path>` or interactive `sbm` operator view reusing M2.2 `sbm-ui`/`ratatui`, keeping VPS 100% zero-admin) based on Phase 1–2 daily soak feedback.
+- [x] Implement SOPS/age inventory decryption and typed YAML config loader (`SBM_CONFIG` / `--config`) in `crates/sbm`.
+- [x] Implement deterministic `sbm release` (fetching & verifying official upstream `sing-box` archives for client + server, assembling `sbc` binaries via the M0-locked build strategy, Ed25519 manifest signing, content-addressed `releases/` store) and `sbm gc`.
+- [x] Implement `sbm provision` and atomic `rsync` `sbm deploy` shipping only the static `sbm` binary, `releases/`, and hardened systemd units.
+- [x] Evaluate and optionally implement local-only read-only operator ergonomics (`sbm traffic report --html <path>` or interactive `sbm` operator view reusing M2.2 `sbm-ui`/`ratatui`, keeping VPS 100% zero-admin) based on Phase 1–2 daily soak feedback. _(Deferred — pure CLI `sbm traffic`/`account`/`live` with `--json` and terminal QR covers current daily operations without extra UI maintenance.)_
 - **Verification**: Dry-run and disposable container/VM provisioning and deployment tests.
 
 #### M3.2 — Final End-to-End Acceptance and Phase 3 Cutover (100% Python Removal)

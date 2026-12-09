@@ -10,7 +10,11 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
-use sbm::config::{DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings};
+use sbm::config::{
+    DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings, load_local_env, resolve_project_root,
+};
+use sbm::deploy::{DeployOptions, REMOTE_SBM_BINARY, deploy_remote};
+use sbm::gc::{format_gc_summary, run_local_gc};
 use sbm::migrate::{MigrateOptions, check_migration_target_ready, migrate_legacy};
 use sbm::operator::{
     OPERATOR_LOCAL_GUARD_ENV, default_operator_config_path, filter_forwarded_args,
@@ -18,7 +22,12 @@ use sbm::operator::{
     validate_remote_host,
 };
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
+use sbm::provision::{
+    DEFAULT_REMOTE_ROOT, ProvisionOptions, provision_remote, validate_remote_root,
+};
+use sbm::release::{ReleaseBuilderOptions, build_release};
 use sbm::server::{AppState, build_router};
+use sbm::ssh::SshSession;
 use sbm::store::{Store, assert_safe_sqlite_version};
 use sbm::sync::{
     SyncOptions, export_roster_json, redact_server_config_json, request_node_sync,
@@ -140,15 +149,82 @@ enum Commands {
         no_reload: bool,
     },
 
+    /// Build a deterministic content-addressed release (`releases/rel-<id[:12]>/`) and signed client downloads.
+    Release {
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Prune old releases and unreferenced store payloads (local by default; pass `--remote <host>` for VPS GC).
+    Gc {
+        /// Number of most recent releases to keep (in addition to the active release).
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+        /// Base directory containing `releases/` and `config/` (defaults to local workspace root).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Remote deploy root when `--remote <host>` is specified.
+        #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
+        remote_root: String,
+        /// Report what would be removed without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Idempotently bootstrap an Ubuntu/Debian VPS (user, Nginx, UFW, Certbot, initial runtime.yaml).
+    Provision {
+        /// SSH host alias or user@host target.
+        hostname: String,
+        /// Remote deploy root directory.
+        #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
+        remote_root: String,
+        /// Optional email address for Let's Encrypt Certbot registration.
+        #[arg(long)]
+        certbot_email: Option<String>,
+        /// Print remote actions without mutating the target host.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Atomically deploy the built release, static Rust `sbm` binary, and hardened units to a VPS.
+    Deploy {
+        /// SSH host alias or user@host target.
+        hostname: String,
+        /// Remote deploy root directory.
+        #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
+        remote_root: String,
+        /// Restrict initial sing-box node install to specific protocol(s) (repeatable).
+        #[arg(short = 'p', long = "protocol")]
+        protocol: Vec<String>,
+        /// Run idempotent VPS provisioning before deploying.
+        #[arg(long)]
+        bootstrap: bool,
+        /// Skip building and uploading the `sbm` binary and support scripts.
+        #[arg(long)]
+        skip_code: bool,
+        /// Rehearse transfers (`rsync --dry-run`) and print remote commands without mutating the VPS.
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional email address for Certbot when combined with `--bootstrap`.
+        #[arg(long)]
+        certbot_email: Option<String>,
+    },
+
     /// Losslessly import legacy PostgreSQL JSON export and/or traffic-stats.sqlite3 into sbm.db.
     MigrateLegacy(MigrateArgs),
 
-    /// Render hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+    /// Render hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`, `certbot-renew.{service,timer}`).
     Units {
         #[arg(long, default_value = "/usr/local/bin/sbm")]
         binary: String,
         #[arg(long, default_value = DEFAULT_CONFIG_PATHS[0])]
         runtime_config: String,
+        #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
+        working_directory: String,
         #[arg(long, default_value = "/var/lib/sing-box-manager")]
         state_dir: String,
         /// Write rendered unit files into this directory instead of printing to stdout.
@@ -1161,6 +1237,187 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::Release { json } => {
+            if cli.remote.is_some() {
+                return Err(
+                    "`sbm release` always runs locally on the build host; omit --remote"
+                        .to_string(),
+                );
+            }
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let settings =
+                ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+            let opts = ReleaseBuilderOptions::production(project_root, dotenv);
+            let res = build_release(&settings, &opts)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                let status_note = if res.reused_existing_release {
+                    " (reused existing release)"
+                } else {
+                    ""
+                };
+                println!("{}", ui.ok(&format!("Release complete{status_note}.")));
+                println!("{}", ui.kv("Release ID", &res.release_id, 16));
+                println!(
+                    "{}",
+                    ui.kv("Release dir", &res.release_dir.display().to_string(), 16)
+                );
+                println!(
+                    "{}",
+                    ui.kv(
+                        "Server package",
+                        &res.server_package_dir.display().to_string(),
+                        16
+                    )
+                );
+                println!(
+                    "{}",
+                    ui.kv("Elapsed", &format!("{:.1}s", res.elapsed_secs), 16)
+                );
+            }
+            Ok(())
+        }
+        Commands::Gc {
+            keep,
+            root,
+            remote_root,
+            dry_run,
+            json,
+        } => {
+            if cli.local && cli.remote.is_some() {
+                return Err("cannot combine --local and --remote on `sbm gc`".to_string());
+            }
+            if let Some(ref remote_host) = cli.remote {
+                let rroot = validate_remote_root(&remote_root)?;
+                let session = SshSession::connect(remote_host)?;
+                let cfg_path = format!("{rroot}/config/inventory/runtime.yaml");
+                let mut parts = vec![
+                    "cd".to_string(),
+                    shell_quote(&rroot),
+                    "&&".to_string(),
+                    "sudo".to_string(),
+                    REMOTE_SBM_BINARY.to_string(),
+                    "--config".to_string(),
+                    shell_quote(&cfg_path),
+                    "gc".to_string(),
+                    "--local".to_string(),
+                    "--root".to_string(),
+                    shell_quote(&rroot),
+                    "--keep".to_string(),
+                    keep.to_string(),
+                ];
+                if dry_run {
+                    parts.push("--dry-run".to_string());
+                }
+                if json {
+                    parts.push("--json".to_string());
+                }
+                let out = session.run_remote(&parts.join(" "), None)?;
+                print!("{}", out.stdout);
+                return Ok(());
+            }
+            let base_root = root.unwrap_or_else(resolve_project_root);
+            let dotenv = load_local_env(&base_root);
+            let settings = if cli.config.is_some()
+                || env::var("SBM_CONFIG")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                ServerSettings::load_operator(cli.config.as_deref(), &base_root, &dotenv)?
+            } else {
+                ServerSettings::load(None)?
+            };
+            let res = run_local_gc(&settings, &base_root, keep, dry_run)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", format_gc_summary(&res));
+            }
+            Ok(())
+        }
+        Commands::Provision {
+            hostname,
+            remote_root,
+            certbot_email,
+            dry_run,
+        } => {
+            if cli.remote.is_some() {
+                return Err(
+                    "`sbm provision <hostname>` takes the target host directly; omit --remote"
+                        .to_string(),
+                );
+            }
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let settings =
+                ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+            let session = SshSession::connect(&hostname)?;
+            provision_remote(
+                &session,
+                &settings,
+                &ProvisionOptions {
+                    remote_root: remote_root.clone(),
+                    certbot_email,
+                    dry_run,
+                },
+            )?;
+            println!(
+                "{}",
+                ui.ok(&format!(
+                    "Provisioned {hostname} ({remote_root}){}",
+                    if dry_run { " [dry-run]" } else { "" }
+                ))
+            );
+            Ok(())
+        }
+        Commands::Deploy {
+            hostname,
+            remote_root,
+            protocol,
+            bootstrap,
+            skip_code,
+            dry_run,
+            certbot_email,
+        } => {
+            if cli.remote.is_some() {
+                return Err(
+                    "`sbm deploy <hostname>` takes the target host directly; omit --remote"
+                        .to_string(),
+                );
+            }
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let settings =
+                ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+            let session = SshSession::connect(&hostname)?;
+            let mut opts = DeployOptions::production(project_root, dotenv);
+            opts.remote_root = remote_root;
+            opts.protocols = protocol;
+            opts.bootstrap = bootstrap;
+            opts.skip_code = skip_code;
+            opts.dry_run = dry_run;
+            opts.certbot_email = certbot_email;
+            let res = deploy_remote(&session, &settings, &opts)?;
+            println!(
+                "{}",
+                ui.ok(&format!(
+                    "Deployed {} to {} ({}){}",
+                    res.release_dir_name,
+                    res.hostname,
+                    res.remote_root,
+                    if res.dry_run { " [dry-run]" } else { "" }
+                ))
+            );
+            Ok(())
+        }
         Commands::MigrateLegacy(args) => {
             let db_path = match args.db {
                 Some(p) => p,
@@ -1217,6 +1474,7 @@ fn run() -> Result<(), String> {
         Commands::Units {
             binary,
             runtime_config,
+            working_directory,
             state_dir,
             out_dir,
         } => {
@@ -1224,9 +1482,11 @@ fn run() -> Result<(), String> {
             let units = render_systemd_units(&UnitRenderParams {
                 binary_path: binary,
                 config_path: runtime_config,
+                working_directory,
                 state_dir,
                 trigger_path,
                 service_user: SERVICE_USER.to_string(),
+                extra_read_write_paths: Vec::new(),
             });
             if let Some(dir) = out_dir {
                 fs::create_dir_all(&dir)
@@ -1237,6 +1497,13 @@ fn run() -> Result<(), String> {
                     .map_err(|err| format!("write sbm-sync.path: {err}"))?;
                 fs::write(dir.join("sbm-sync.service"), &units.sync_service)
                     .map_err(|err| format!("write sbm-sync.service: {err}"))?;
+                fs::write(
+                    dir.join("certbot-renew.service"),
+                    &units.certbot_renew_service,
+                )
+                .map_err(|err| format!("write certbot-renew.service: {err}"))?;
+                fs::write(dir.join("certbot-renew.timer"), &units.certbot_renew_timer)
+                    .map_err(|err| format!("write certbot-renew.timer: {err}"))?;
                 println!(
                     "{}",
                     ui.ok(&format!("wrote systemd units to {}", dir.display()))
@@ -1245,6 +1512,14 @@ fn run() -> Result<(), String> {
                 println!("# --- sbm.service ---\n{}", units.sbm_service);
                 println!("# --- sbm-sync.path ---\n{}", units.sync_path);
                 println!("# --- sbm-sync.service ---\n{}", units.sync_service);
+                println!(
+                    "# --- certbot-renew.service ---\n{}",
+                    units.certbot_renew_service
+                );
+                println!(
+                    "# --- certbot-renew.timer ---\n{}",
+                    units.certbot_renew_timer
+                );
             }
             Ok(())
         }
