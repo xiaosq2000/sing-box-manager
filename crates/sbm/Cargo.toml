@@ -22,6 +22,7 @@ bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 clap.workspace = true
+flate2.workspace = true
 getrandom.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -30,6 +31,7 @@ hyper-util.workspace = true
 prost.workspace = true
 qrcode.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 sbm-config.workspace = true
 sbm-crypto.workspace = true
 sbm-model.workspace = true
@@ -38,10 +40,18 @@ sbm-web.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tokio = { workspace = true, features = [
   "fs",
+  "io-util",
   "macros",
+  "net",
   "process",
   "rt-multi-thread",
   "signal",
+  "time",
 ] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zip.workspace = true

@@ -1,6 +1,6 @@
 sing_box_version: 1.14.3
 # Signs the manifest of sbc downloads (stays on the build machine). Generate a
-# 32-byte seed and add its matching Ed25519 public key to internal/trust/trust.go.
+# 32-byte seed and add its matching Ed25519 public key to crates/sbc-core/src/trust.rs.
 # client_signing_key: base64-of-32-random-bytes
 # Omit this field to prefer Snell when configured, or Trojan otherwise.
 default_protocol: snell
