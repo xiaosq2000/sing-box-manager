@@ -34,13 +34,13 @@ repos:
         pass_filenames: false
         always_run: true
       - id: format
-        name: format (ruff, taplo, prettier, shfmt, gofmt, rustfmt)
+        name: format (ruff, taplo, prettier, shfmt, rustfmt)
         entry: pixi run -e style format
         language: system
         pass_filenames: false
-        files: \.(py|toml|json|md|ya?ml|sh|js|jsx|ts|tsx|css|scss|less|html|graphql|vue|go|rs)$
+        files: \.(py|toml|json|md|ya?ml|sh|js|jsx|ts|tsx|css|scss|less|html|graphql|vue|rs)$
       - id: lint
-        name: lint (ruff, codespell, shellcheck, go vet, clippy)
+        name: lint (ruff, codespell, shellcheck, clippy)
         entry: pixi run -e style lint
         language: system
         pass_filenames: false

@@ -602,9 +602,9 @@ PR #64 lands this finalized specification on `main`. Each milestone below is del
 
 #### M2.3 — Cross-Platform E2E, QEMU TUN Acceptance, and Phase 2 Cutover (100% Go Removal)
 
-- [ ] Port 3-OS client E2E tests (installer + real service manager + proxy + diagnostics + upgrade/rollback) to Rust integration tests running on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
-- [ ] Update `scripts/dev/test-tun-vm.sh` and `scripts/dev/tun-vm/*` to validate Rust `sbc 2.0` Linux TUN apply, verification, route/protocol switching, and rollback inside QEMU.
-- [ ] Execute **Phase 2 Clean-Slate Cut List** (Section 9.2): delete 100% of Go code, `[feature.go]`, AND the temporary `?format=sbc` v1 adapter in `sbm serve`.
+- [x] Port 3-OS client E2E tests (installer + real service manager + proxy + diagnostics + upgrade/rollback) to Rust integration tests running on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+- [x] Update `scripts/dev/test-tun-vm.sh` and `scripts/dev/tun-vm/*` to validate Rust `sbc 2.0` Linux TUN apply, verification, route/protocol switching, and rollback inside QEMU.
+- [x] Execute **Phase 2 Clean-Slate Cut List** (Section 9.2): delete 100% of Go code, `[feature.go]`, AND the temporary `?format=sbc` v1 adapter in `sbm serve`.
 - **Verification**: Full CI matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`), QEMU TUN VM acceptance, secret & public-tree checks.
 
 ---

@@ -15,9 +15,27 @@ use crate::storage::AuthMode;
 
 /// Embedded Base64-encoded Ed25519 public keys trusted to sign `ClientManifestV2`.
 ///
-/// Matches `internal/trust/trust.go`. New signing keys ship here before a release
-/// first signs with them.
+/// New signing keys ship here before a release first signs with them.
 pub const TRUSTED_PUBLIC_KEYS: &[&str] = &["eaDFZO3F8e1HG1pfCT03lKZts2R1fe9817b6qsyjCmw="];
+
+/// Return the compile-time pinned public keys (plus an optional compile-time
+/// `SBC_E2E_TRUSTED_PUBLIC_KEY` strictly when built with `--features e2e-test-hooks`).
+pub fn trusted_public_keys() -> Vec<&'static str> {
+    #[cfg(feature = "e2e-test-hooks")]
+    {
+        let mut keys = TRUSTED_PUBLIC_KEYS.to_vec();
+        if let Some(extra) = option_env!("SBC_E2E_TRUSTED_PUBLIC_KEY")
+            && !extra.is_empty()
+        {
+            keys.push(extra);
+        }
+        keys
+    }
+    #[cfg(not(feature = "e2e-test-hooks"))]
+    {
+        TRUSTED_PUBLIC_KEYS.to_vec()
+    }
+}
 
 /// Verify `signature_b64` over raw `manifest_bytes` against `trusted_keys` and parse
 /// [`ClientManifestV2`]. Rejects untrusted signatures, wrong schema versions, and
@@ -351,5 +369,11 @@ svc:x:1001:1001::/var/lib/svc:/usr/sbin/nologin
         assert!(!has_other_login_account(passwd, 1000, 1000));
         let shared = format!("{passwd}bob:x:1002:1002::/users/bob:/bin/bash\n");
         assert!(has_other_login_account(&shared, 1000, 1000));
+    }
+
+    #[test]
+    fn default_build_trusts_only_embedded_keys() {
+        #[cfg(not(feature = "e2e-test-hooks"))]
+        assert_eq!(trusted_public_keys(), TRUSTED_PUBLIC_KEYS);
     }
 }

@@ -6,40 +6,11 @@ import pytest
 import yaml
 
 from sing_box_manager.provision import _configure_ufw, _derive_remote_config
-from sing_box_manager.release.builder import ReleaseBuilder
 from sing_box_manager.settings import Settings
 from tests.snell_fixtures import with_snell
 from tests.test_install_sh import _run
 from tests.test_m3_profiles import profile_inventory
 from tests.test_server_install import run_installer, server_fixture
-
-
-def test_release_validates_snell_for_every_client_without_account_keys(
-    tmp_path, monkeypatch
-):
-    inventory = with_snell(profile_inventory())
-    inventory.default_protocol = "snell"
-    inventory.releases_root = tmp_path / "releases"
-    inventory.config_root = tmp_path / "config"
-    inventory.upstream_cache_root = tmp_path / "upstream"
-    builder = ReleaseBuilder(inventory)
-    checked = []
-    monkeypatch.setattr(
-        builder, "_check_config", lambda config, label: checked.append((config, label))
-    )
-    builder._validate_client_configs(inventory)
-    assert {label for _, label in checked} == {
-        "validation/linux/sbc",
-        "validation/darwin/sbc",
-        "validation/windows/sbc",
-        "validation/linux-tun",
-        "validation/mobile",
-    }
-    for config, _ in checked:
-        outbound = next(o for o in config["outbounds"] if o["type"] == "snell")
-        assert outbound["userkey"] == "synthetic-validation-only"
-        assert "synthetic-snell-alice" not in str(config)
-        assert config["outbounds"][0]["default"] == "snell"
 
 
 def test_runtime_publication_keeps_shared_psk_but_not_account_secrets():

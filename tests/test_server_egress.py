@@ -18,13 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from sing_box_manager.desktop_config import _protocol_outbounds
 from sing_box_manager.release.profiles import build_server_config
 from tests.snell_fixtures import with_snell
 from tests.test_m3_profiles import (
     profile_inventory,
     profile_roster,
-    roster_user_protocols,
 )
 from tests.test_sing_box_114 import _port, _read_exact, _running, _server
 from tests.test_sing_box_114 import binary as binary
@@ -261,15 +259,61 @@ def routed_node(tmp_path, deployment, binary):
             yield inventory, outbound, dns
 
 
+def _fixture_client_outbound(inventory, roster, protocol: str) -> dict:
+    dep = inventory.deployment
+    tls = {"enabled": dep.tls.enabled, "server_name": dep.tls.server_name or dep.host}
+    if protocol == "trojan":
+        user = next(u for u in roster.trojan if u.username == "alice")
+        return {
+            "type": "trojan",
+            "server": dep.ip,
+            "server_port": dep.trojan_port,
+            "password": user.password,
+            "tls": tls,
+        }
+    if protocol == "hysteria2":
+        user = next(u for u in roster.hysteria2 if u.username == "alice")
+        return {
+            "type": "hysteria2",
+            "server": dep.ip,
+            "server_port": dep.hysteria2_port,
+            "password": user.password,
+            "obfs": {
+                "type": "salamander",
+                "password": inventory.hysteria2.obfs_password,
+            },
+            "tls": tls,
+        }
+    if protocol == "naive":
+        user = next(u for u in roster.naive if u.username == "alice")
+        return {
+            "type": "naive",
+            "server": dep.ip,
+            "server_port": dep.naive_port,
+            "username": user.username,
+            "password": user.password,
+            "tls": tls,
+        }
+    if protocol == "snell":
+        user = next(u for u in roster.snell if u.username == "alice")
+        return {
+            "type": "snell",
+            "server": dep.ip,
+            "server_port": dep.snell_port,
+            "version": 6,
+            "psk": inventory.snell.psk,
+            "userkey": user.password,
+            "mode": "default",
+            "reuse": False,
+        }
+    raise ValueError(f"unsupported protocol: {protocol}")
+
+
 @contextlib.contextmanager
 def client(binary, deployment, inventory, protocol, root, *, transport_port=None):
     roster = profile_roster(include_snell=inventory.snell.psk is not None)
-    outbound = next(
-        value
-        for value in _protocol_outbounds(
-            inventory.deployment, roster_user_protocols(inventory, roster, "alice")
-        )
-        if value["type"] == protocol.removesuffix("-mux")
+    outbound = _fixture_client_outbound(
+        inventory, roster, protocol.removesuffix("-mux")
     )
     if "tls" in outbound:
         outbound["tls"]["certificate"] = (

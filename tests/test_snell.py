@@ -1,26 +1,12 @@
-"""Optional infrastructure, safe multi-user rendering and all client profiles."""
-
-import copy
+"""Snell v6 server settings validation and multi-user server config rendering."""
 
 import pytest
 from pydantic import ValidationError
 
-from sing_box_manager.desktop_config import (
-    build_desktop_config,
-    build_linux_tun_config,
-    build_mobile_config,
-)
-from sing_box_manager.release.platforms import ROUTE_STRATEGIES
 from sing_box_manager.release.profiles import ServerRoster, build_server_config
-from sing_box_manager.release.validation import check_config
 from sing_box_manager.settings import Settings, SnellConfig, SnellUser
 from tests.snell_fixtures import with_snell
-from tests.test_m3_profiles import (
-    profile_inventory,
-    profile_roster,
-    roster_user_protocols,
-)
-from tests.test_sing_box_114 import binary as binary
+from tests.test_m3_profiles import profile_inventory, profile_roster
 
 
 def test_legacy_inventory_is_unchanged_and_snell_is_optional():
@@ -145,57 +131,3 @@ def test_no_snell_listener_with_zero_enabled_users(empty):
     config = build_server_config(inventory, roster, inventory.traffic_stats)
     assert "snell" not in {i["type"] for i in config["inbounds"]}
     assert "experimental" not in config
-
-
-@pytest.mark.parametrize(
-    "platform", ["linux", "darwin", "windows", "mobile", "linux-tun"]
-)
-@pytest.mark.parametrize("mode", ROUTE_STRATEGIES)
-def test_snell_profiles_on_all_platforms_and_modes(platform, mode, binary):
-    inventory = with_snell(profile_inventory())
-    protocols = roster_user_protocols(
-        inventory, profile_roster(include_snell=True), "alice"
-    )
-    options = {"default_protocol": "snell", "default_route": mode}
-    if platform == "mobile":
-        config = build_mobile_config(inventory.deployment, protocols, **options)
-    elif platform == "linux-tun":
-        config = build_linux_tun_config(inventory.deployment, protocols, **options)
-    else:
-        config = build_desktop_config(
-            inventory.deployment, protocols, os_name=platform, **options
-        )
-    assert config["outbounds"][0]["outbounds"] == [
-        "trojan",
-        "hysteria2",
-        "naive",
-        "snell",
-    ]
-    outbound = next(o for o in config["outbounds"] if o["type"] == "snell")
-    assert outbound["version"] == 6
-    assert outbound["mode"] == "default"
-    assert outbound["userkey"] == "synthetic-snell-alice"
-    assert outbound["psk"] == inventory.snell.psk
-    assert outbound["reuse"] is False
-    assert not {"tls", "password", "username", "obfs_mode"} & outbound.keys()
-    assert "synthetic-snell-bob" not in str(config)
-    check_config(binary, config, label=f"snell/{platform}/{mode}")
-
-
-def test_disabled_snell_is_not_advertised_and_shared_settings_are_required():
-    inventory = with_snell(profile_inventory())
-    roster = profile_roster(include_snell=True)
-    protocols = roster_user_protocols(inventory, roster, "alice")
-    protocols = copy.deepcopy(protocols)
-    protocols.snell.enabled = False
-    config = build_mobile_config(
-        inventory.deployment, protocols, default_protocol="trojan"
-    )
-    assert config["outbounds"][0]["outbounds"] == ["trojan", "hysteria2", "naive"]
-    assert not any(o["type"] == "snell" for o in config["outbounds"])
-    with pytest.raises(ValueError, match="default protocol"):
-        build_mobile_config(inventory.deployment, protocols, default_protocol="snell")
-    missing = roster_user_protocols(inventory, roster, "alice")
-    object.__setattr__(missing, "snell_settings", None)
-    with pytest.raises(ValueError, match="shared settings"):
-        build_mobile_config(inventory.deployment, missing, default_protocol="trojan")

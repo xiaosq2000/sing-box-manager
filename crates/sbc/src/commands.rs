@@ -12,7 +12,7 @@ use sbc_core::diagnostic::{
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
 use sbc_core::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
-use sbc_core::portal::{EnvelopeFetch, PortalClient};
+use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient};
 use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
@@ -25,7 +25,7 @@ use sbc_core::supervisor::{
     MaintenanceRunner, PortalMaintenanceRunner, SupervisorOptions, read_log_tail, run_supervisor,
 };
 use sbc_core::trust::{
-    SubscriptionLink, TRUSTED_PUBLIC_KEYS, is_shared_host, should_enable_local_auth,
+    SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
 };
 use sbc_core::tun::TunBackend;
 use sbm_model::{
@@ -893,12 +893,23 @@ pub async fn run_ip_observation(
     let req = build_diagnostic_requester(storage.layout(), &cfg, &creds, &state).await?;
     let sites = DiagnosticSites::default();
 
-    let (v4_res, v6_res) = if dual_stack {
+    let skip_v6_by_tun_policy = cfg.capture_mode == CaptureMode::Tun
+        && state
+            .active_tun
+            .as_ref()
+            .is_some_and(|t| t.ipv6_policy == "ipv4-only");
+
+    let (v4_res, v6_res) = if dual_stack && !skip_v6_by_tun_policy {
         let (r4, r6) = tokio::join!(
             observe_exit_ip(&req, &sites, 4),
             observe_exit_ip(&req, &sites, 6)
         );
         (r4, Some(r6))
+    } else if dual_stack {
+        (
+            observe_exit_ip(&req, &sites, 4).await,
+            Some(Err("skipped (TUN IPv6 policy is ipv4-only)".to_string())),
+        )
     } else {
         (observe_exit_ip(&req, &sites, 4).await, None)
     };
@@ -1320,8 +1331,9 @@ async fn perform_refresh_locked(
 
     let portal = PortalClient::default();
     let local_version = build_version().to_string();
+    let keys = trusted_public_keys();
     let fetch = portal
-        .fetch_envelope_v2(&link, state.etag.as_deref(), &local_version)
+        .fetch_envelope_and_manifest(&link, state.etag.as_deref(), &local_version, &keys, false)
         .await?;
     let usage_opt = portal.fetch_usage_v2(&link).await.ok().flatten();
     if let Some(usage) = usage_opt {
@@ -1332,17 +1344,18 @@ async fn perform_refresh_locked(
     let mut updated_rules = 0usize;
 
     match fetch {
-        EnvelopeFetch::NotModified => {
+        EnvelopeAndManifestFetch::NotModified => {
             state.last_refresh_at = Some(now_utc_rfc3339());
             storage.save_state(&state)?;
         }
-        EnvelopeFetch::Updated { envelope, etag } => {
+        EnvelopeAndManifestFetch::Updated {
+            envelope,
+            etag,
+            manifest,
+        } => {
             updated_envelope = true;
             // Verify manifest & stage every required rule set BEFORE modifying local files or ETag.
-            let staged_rules = if !envelope.routing.rule_sets.is_empty() {
-                let manifest = portal
-                    .fetch_verified_manifest(&link, TRUSTED_PUBLIC_KEYS)
-                    .await?;
+            let staged_rules = if let Some(manifest) = manifest {
                 stage_rule_sets_from_manifest(
                     &portal,
                     &link,
@@ -1474,9 +1487,8 @@ async fn perform_upgrade_locked(
     }
 
     let portal = PortalClient::default();
-    let manifest = portal
-        .fetch_verified_manifest(&link, TRUSTED_PUBLIC_KEYS)
-        .await?;
+    let keys = trusted_public_keys();
+    let manifest = portal.fetch_verified_manifest(&link, &keys).await?;
 
     let sbc_changed = state.installed_sbc_version.as_deref() != Some(manifest.sbc_version.as_str())
         || !layout.sbc_binary().is_file();
@@ -2031,20 +2043,22 @@ pub async fn cmd_config(
             let link = SubscriptionLink::parse(&raw)?;
             let portal = PortalClient::default();
             let local_version = build_version().to_string();
-            let (envelope, etag) = match portal
-                .fetch_envelope_v2(&link, None, &local_version)
+            let keys = trusted_public_keys();
+            let (envelope, etag, manifest) = match portal
+                .fetch_envelope_and_manifest(&link, None, &local_version, &keys, false)
                 .await?
             {
-                EnvelopeFetch::Updated { envelope, etag } => (*envelope, etag),
-                EnvelopeFetch::NotModified => {
+                EnvelopeAndManifestFetch::Updated {
+                    envelope,
+                    etag,
+                    manifest,
+                } => (*envelope, etag, manifest),
+                EnvelopeAndManifestFetch::NotModified => {
                     return Err("unexpected 304 Not Modified for new subscription link".into());
                 }
             };
             let usage = portal.fetch_usage_v2(&link).await.ok().flatten();
-            let staged_rules = if !envelope.routing.rule_sets.is_empty() {
-                let manifest = portal
-                    .fetch_verified_manifest(&link, TRUSTED_PUBLIC_KEYS)
-                    .await?;
+            let staged_rules = if let Some(manifest) = manifest {
                 stage_rule_sets_from_manifest(
                     &portal,
                     &link,

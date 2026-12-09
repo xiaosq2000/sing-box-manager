@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# This script changes only a disposable Ubuntu guest, never the host.
+# Runs inside the disposable Ubuntu Noble KVM/TCG guest to validate Rust `sbc 2.0` Linux TUN.
 set -euo pipefail
 ASSETS=/opt/tun-e2e
 if [ "$(hostname)" != tun-fixture ] || [ ! -f "$ASSETS/run-id" ] || ! systemd-detect-virt --vm --quiet; then
 	echo "Refusing to change a system outside the disposable TUN guest." >&2
 	exit 2
 fi
-# Exercise the root publisher with the same private umask as an operator backup.
 umask 077
 export PATH="$HOME/.local/bin:$PATH"
-export SBC_LANG=en
+export NO_COLOR=1
 export XDG_CONFIG_HOME="$HOME/.config"
 export XDG_DATA_HOME="$HOME/.local/share"
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
@@ -20,11 +19,13 @@ cleanup() {
 	if [ "$result" != PASS ]; then
 		df -h /
 		cat "$HOME/tun-on.log" 2>/dev/null
+		cat "$HOME/diagnostic-ip.json" 2>/dev/null
+		cat "$HOME/diagnostic-download.json" 2>/dev/null
 		sudo /usr/bin/systemctl status sbc-tun.service --no-pager
 		sudo journalctl -u sbc-tun.service --no-pager -n 50
 		resolvectl status
 	fi
-	sbc tun off >/dev/null 2>&1
+	sbc off >/dev/null 2>&1
 	for pid in "${background[@]}"; do kill "$pid" 2>/dev/null; done
 	printf 'TUN_E2E_RESULT=%s:%s\n' "$(<"$ASSETS/run-id")" "$result"
 }
@@ -35,6 +36,7 @@ absent() { if "$@"; then
 	echo "unexpected success: $*" >&2
 	return 1
 fi; }
+
 assert_off() {
 	absent /usr/bin/systemctl is-active --quiet sbc-tun.service
 	absent ip link show sbc-tun0
@@ -42,6 +44,7 @@ assert_off() {
 	[ "$(/usr/bin/systemctl show -p UnitFileState --value sbc-tun.service)" = disabled ]
 	sudo nft -j list ruleset | python3 -c 'import json,sys; assert not any(x.get("table",{}).get("name")=="sing-box" for x in json.load(sys.stdin)["nftables"])'
 }
+
 assert_modes() {
 	test -e /run/sbc-tun/active
 	sudo python3 - <<'PY'
@@ -59,11 +62,12 @@ for path, mode, owner, group in [
     ("/var/lib/sbc-tun", 0o700, uid, gid),
 ]:
     info = os.stat(path)
-    assert (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, owner, group), path
+    assert (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, owner, group), (path, oct(stat.S_IMODE(info.st_mode)), info.st_uid, info.st_gid)
 for leftover in ("/etc/sbc/tun.backup", "/usr/local/lib/sbc-tun.backup", "/etc/sbc/tun.prev-*"):
     assert not glob.glob(leftover), leftover
 PY
 }
+
 step "strict umask for the guest user and privileged publisher"
 printf 'Defaults:ubuntu umask=0077,umask_override\n' >"$HOME/sudo-umask"
 sudo install -m 440 "$HOME/sudo-umask" /etc/sudoers.d/sbc-fixture-umask
@@ -71,7 +75,8 @@ sudo visudo -cf /etc/sudoers.d/sbc-fixture-umask
 root_umask=$(sudo sh -c umask)
 printf 'user umask=%s; root umask=%s\n' "$(umask)" "$root_umask"
 [ "$root_umask" = 0077 ]
-step "prepare an isolated router and direct target"
+
+step "prepare an isolated router, direct target, and offline direct DNS (223.5.5.5)"
 for tool in ip nft dig curl python3 update-ca-certificates; do command -v "$tool" >/dev/null; done
 iface=$(ip -4 -o addr show | awk '$4 == "10.0.2.15/24" {print $2; exit}')
 [ -n "$iface" ]
@@ -88,6 +93,7 @@ sudo ip -n sbc-fixture addr add 10.77.0.2/30 dev sbcf-site
 sudo ip -n sbc-fixture link set sbcf-site up
 sudo ip -n sbc-fixture link set lo up
 sudo ip -n sbc-fixture addr add 198.18.0.10/32 dev lo
+sudo ip -n sbc-fixture addr add 223.5.5.5/32 dev lo
 sudo ip -n sbc-fixture route add blackhole 198.18.0.20/32
 sudo ip -6 addr add 2001:db8:77::1/126 dev sbcf-main nodad
 sudo ip -n sbc-fixture -6 addr add 2001:db8:77::2/126 dev sbcf-site nodad
@@ -102,12 +108,14 @@ background+=("$!")
 # shellcheck disable=SC2024
 sudo ip netns exec sbc-fixture python3 "$ASSETS/fixtures.py" guest-dns "$ASSETS" --bind 10.77.0.2 --port 53 --baseline >"$HOME/baseline.log" 2>&1 &
 background+=("$!")
-python3 "$ASSETS/fixtures.py" guest-dns "$ASSETS" >"$HOME/dns.log" 2>&1 &
+# shellcheck disable=SC2024
+sudo ip netns exec sbc-fixture python3 "$ASSETS/fixtures.py" guest-dns "$ASSETS" --bind 223.5.5.5 --port 53 >"$HOME/aliyun-dns.log" 2>&1 &
 background+=("$!")
 sudo resolvectl dns sbcf-main 10.77.0.2
 sudo resolvectl default-route sbcf-main yes
 sudo install -m 644 "$ASSETS/ca.crt" /usr/local/share/ca-certificates/sbc-tun-fixture.crt
 sudo update-ca-certificates >/dev/null
+sudo chmod 0644 /etc/ssl/certs/ca-certificates.crt
 for _ in $(seq 30); do
 	if curl --noproxy '*' --resolve www.baidu.com:443:198.18.0.10 -fsS --max-time 2 https://www.baidu.com/control | grep 'direct /control' >/dev/null; then break; fi
 	sleep 1
@@ -115,7 +123,8 @@ done
 curl --noproxy '*' --resolve www.baidu.com:443:198.18.0.10 -fsS --max-time 3 https://www.baidu.com/control | grep 'direct /control' >/dev/null
 [ "$(dig +short +time=2 +tries=1 dns-path.fixture.test A)" = 198.18.0.99 ]
 absent curl --noproxy '*' --resolve ai.fixture.test:443:198.18.0.20 -fsS --max-time 3 https://ai.fixture.test/control
-step "stage the client and enable Linux TUN"
+
+step "stage Rust sbc 2.0 and enable Linux TUN"
 portal_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["portal"])' "$ASSETS/ports.json")
 python3 - "$portal_port" >"$HOME/portal-relay.log" 2>&1 <<'PY' &
 import socket, socketserver, sys, threading
@@ -146,45 +155,66 @@ for _ in $(seq 30); do
 	if python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$portal_port" 2>/dev/null; then break; fi
 	sleep 0.2
 done
+
 install -d -m 700 "$HOME/.local/bin" "$XDG_CONFIG_HOME/sbc" "$XDG_DATA_HOME/sbc/bin" "$XDG_DATA_HOME/sbc/rules" "$XDG_DATA_HOME/sbc/cli"
 install -m 755 "$ASSETS/sbc" "$XDG_DATA_HOME/sbc/cli/sbc"
 ln -s "$XDG_DATA_HOME/sbc/cli/sbc" "$HOME/.local/bin/sbc"
-printf 'tun-e2e-old\n' >"$XDG_DATA_HOME/sbc/sbc.version"
-install -m 600 "$ASSETS/mixed.json" "$XDG_CONFIG_HOME/sbc/config.json"
-printf '%s\n' '{"version":1,"scheduled":true,"refresh":{"enabled":true,"interval_seconds":21600},"upgrade":{"enabled":true,"interval_seconds":21600}}' >"$XDG_CONFIG_HOME/sbc/maintenance.json"
-cp "$ASSETS"/sing-box* "$XDG_DATA_HOME/sbc/bin/"
-cp "$ASSETS/sing-box.version" "$XDG_DATA_HOME/sbc/sing-box.version"
-if [ -f "$ASSETS/libcronet.so" ]; then cp "$ASSETS/libcronet.so" "$XDG_DATA_HOME/sbc/bin/"; fi
+install -m 600 "$ASSETS/config.toml" "$XDG_CONFIG_HOME/sbc/config.toml"
+install -m 600 "$ASSETS/credentials.json" "$XDG_CONFIG_HOME/sbc/credentials.json"
+install -m 600 "$ASSETS/state.json" "$XDG_CONFIG_HOME/sbc/state.json"
+install -m 755 "$ASSETS/sing-box" "$XDG_DATA_HOME/sbc/bin/sing-box"
+if [ -f "$ASSETS/libcronet.so" ]; then install -m 644 "$ASSETS/libcronet.so" "$XDG_DATA_HOME/sbc/bin/libcronet.so"; fi
 cp "$ASSETS"/rules/*.srs "$XDG_DATA_HOME/sbc/rules/"
-install -m 600 "$ASSETS/subscription" "$XDG_CONFIG_HOME/sbc/subscription"
 portal=$(sed 's,/sub/.*$,,' "$ASSETS/subscription")
-step "Mixed environment migration and shell cleanup"
-sbc env >"$XDG_CONFIG_HOME/sbc/env.sh"
+
+# Ensure user systemd unit exists so `sbc mode tun` can transition cleanly.
+sudo loginctl enable-linger ubuntu
+runtime_dir="/run/user/$(id -u)"
+export XDG_RUNTIME_DIR="$runtime_dir"
+for _ in $(seq 30); do
+	if systemctl --user show-environment >/dev/null 2>&1; then break; fi
+	sleep 0.5
+done
+mkdir -p "$XDG_CONFIG_HOME/systemd/user"
+cat >"$XDG_CONFIG_HOME/systemd/user/sbc.service" <<EOF
+[Unit]
+Description=sbc user supervisor
+After=network-online.target
+
+[Service]
+ExecStart="$XDG_DATA_HOME/sbc/cli/sbc" run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+
+step "Mixed env cleanup and enable Linux TUN (sbc mode tun)"
+sbc env on >"$XDG_CONFIG_HOME/sbc/env.sh"
 # shellcheck disable=SC1091
 . "$XDG_CONFIG_HOME/sbc/env.sh"
-sbc tun on >"$HOME/tun-on.log" 2>&1
+sbc mode tun --json >"$HOME/tun-on.log" 2>&1
 assert_modes
-grep 'Running programs can retain Mixed proxy settings' "$HOME/tun-on.log" >/dev/null
-sbc status 2>"$HOME/environment-status.log"
-grep 'this command inherits Mixed proxy variables' "$HOME/environment-status.log" >/dev/null
-absent sbc env >"$HOME/refused-exports" 2>"$HOME/environment-refusal.log"
-[ ! -s "$HOME/refused-exports" ]
+test ! -e "$XDG_CONFIG_HOME/sbc/env.sh"
 eval "$(sbc init bash)"
 set -a
 _sbc_apply
 python3 - <<'PY'
 import os, subprocess
-assert not [name for name in os.environ if name.lower().endswith("_proxy")]
+assert not [name for name in os.environ if name.lower().endswith("_proxy")], [n for n in os.environ if n.lower().endswith("_proxy")]
 assert not [name for name in os.environ if "_sbc_" in name]
 probe = subprocess.run(["curl", "-fsS", "--max-time", "10", "https://china.fixture.test/environment-clean"], capture_output=True, text=True, check=True)
 assert probe.stdout == "direct /environment-clean\n"
 PY
 set +a
+
 set_mode() {
-	sbc route "$1"
-	sbc route | grep -F "$1 (current)" >/dev/null
+	sbc route "$1" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["route"]==sys.argv[1] and d["hot_switched"], d' "$1"
 	sudo resolvectl flush-caches
 }
+
 assert_path() {
 	name=$1
 	expected=$2
@@ -195,7 +225,8 @@ assert_path() {
 		return 1
 	}
 }
-step "switch five route modes and verify DNS, IPv6 block, and diagnostics"
+
+step "switch all 5 route strategies and verify DNS, IPv6 block, and active-route diagnostics"
 switch_pid=$(/usr/bin/systemctl show -p MainPID --value sbc-tun.service)
 for mode in direct ai-only china-direct gfw-proxy global; do
 	set_mode "$mode"
@@ -230,50 +261,76 @@ for mode in direct ai-only china-direct gfw-proxy global; do
 	esac
 	assert_path portal.fixture.test direct
 done
+
 HTTPS_PROXY=http://127.0.0.1:1 sbc ip --dual-stack --json >"$HOME/diagnostic-ip.json"
-sbc speed download --size 1MB --json >"$HOME/diagnostic-download.json"
+sbc speed --size 1MB --json >"$HOME/diagnostic-download.json"
 python3 - "$HOME/diagnostic-ip.json" "$HOME/diagnostic-download.json" <<'PY'
 import json, sys
 ip = json.load(open(sys.argv[1]))
-assert ip["context_valid"] and ip["mode"] == "tun" and len(ip["observations"]) == 4, ip
-assert all(row.get("ip") == "203.0.113.7" for row in ip["observations"][:2]), ip
-assert all(row["policy"] == "policy-skipped-not-verified" for row in ip["observations"][2:]), ip
-sample = json.load(open(sys.argv[2]))["observations"][0]["samples"][0]
+assert ip["schema_version"] == 2 and ip["ipv4"] == "93.184.216.34", ip
+assert ip["ipv6"] is None, ip
+spd = json.load(open(sys.argv[2]))
+assert spd["schema_version"] == 2 and spd["ok"] is True, spd
+sample = spd["sample"]
 assert sample["payload_bytes"] == 1_000_000 and sample["mbit_per_second"] > 0, sample
 assert sample["stop_reason"] == "payload-complete", sample
 PY
-step "switch protocols without restarting capture"
+
+step "hot-switch protocols (trojan <-> snell v6) without restarting sbc-tun.service"
 set_mode gfw-proxy
-sbc protocol trojan
+sbc protocol trojan --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["protocol"]=="trojan" and d["hot_switched"], d'
 assert_path gfw.fixture.test proxy
-sbc protocol naive
+sbc protocol snell --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["protocol"]=="snell" and d["hot_switched"], d'
 assert_path gfw.fixture.test proxy-alt
 [ "$(/usr/bin/systemctl show -p MainPID --value sbc-tun.service)" = "$switch_pid" ]
-step "signed maintenance: upgrade, refresh, and rollback"
+
+step "signed maintenance: tampered rejection, upgrade, refresh, and TUN re-apply"
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/tampered"
-absent sbc upgrade
+absent sbc upgrade --json
 [ "$(/usr/bin/systemctl show -p MainPID --value sbc-tun.service)" = "$switch_pid" ]
+
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/valid"
-sbc upgrade
-[ "$(sbc version)" = 'sbc tun-e2e-new' ]
+sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sbc_version"]=="2.0.0-tun.2" and d["tun_reapply_needed"], d'
+[ "$(sbc version)" = 'sbc 2.0.0-tun.2' ]
+sbc mode tun --json >/dev/null
 assert_modes
-sbc route | grep -F 'gfw-proxy (current)' >/dev/null
-sbc protocol | grep -F 'naive (current)' >/dev/null
 assert_path gfw.fixture.test proxy-alt
+
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/changed"
-sbc _maintenance refresh
-test -f "$XDG_CONFIG_HOME/sbc/tun-update-available"
-sbc status | grep 'updates are available' >/dev/null
-sbc refresh
+sbc refresh --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["updated"] and d["tun_reapply_needed"], d'
+sbc status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["active_tun"]["tun_update_available"], d'
+sbc mode tun --json >/dev/null
 assert_modes
+# Changed GFWList now routes ordinary.fixture.test through proxy-alt (snell)!
 assert_path ordinary.fixture.test proxy-alt
-sbc _maintenance refresh
-test ! -e "$XDG_CONFIG_HOME/sbc/tun-update-available"
+
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/failed"
-absent sbc refresh
+absent sbc refresh --json
 assert_modes
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/good"
-step "disable TUN and confirm full cleanup"
-sbc tun off
+
+step "post-swap TUN verification failure rolls back cleanly"
+prev_bin_sha=$(sudo sha256sum /usr/local/lib/sbc-tun/sing-box | awk '{print $1}')
+prev_cfg_sha=$(sudo sha256sum /etc/sbc/tun/config.json | awk '{print $1}')
+cp -a "$XDG_DATA_HOME/sbc/bin/sing-box" /tmp/real-sing-box.bak
+cat >"$XDG_DATA_HOME/sbc/bin/sing-box" <<'WRAP'
+#!/bin/sh
+if [ "${1:-}" = "check" ]; then
+	exec /opt/tun-e2e/sing-box "$@"
+fi
+exit 1
+WRAP
+chmod 0755 "$XDG_DATA_HOME/sbc/bin/sing-box"
+absent sbc mode tun --json
+mv -f /tmp/real-sing-box.bak "$XDG_DATA_HOME/sbc/bin/sing-box"
+[ "$(sudo sha256sum /usr/local/lib/sbc-tun/sing-box | awk '{print $1}')" = "$prev_bin_sha" ]
+[ "$(sudo sha256sum /etc/sbc/tun/config.json | awk '{print $1}')" = "$prev_cfg_sha" ]
+[ ! -e /usr/local/lib/sbc-tun.backup ] && [ ! -e /etc/sbc/tun.backup ]
+[ ! -e /usr/local/lib/sbc-tun.next ] && [ ! -e /etc/sbc/tun.next ]
+assert_modes
+assert_path ordinary.fixture.test proxy-alt
+
+step "disable TUN (sbc off) and confirm full cleanup"
+sbc off --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["capture_mode"]=="off" and not d["active"], d'
 assert_off
 result=PASS

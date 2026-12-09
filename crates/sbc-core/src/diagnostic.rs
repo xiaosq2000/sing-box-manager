@@ -353,11 +353,7 @@ pub fn tls_connector_with_roots(roots: Option<Arc<RootCertStore>>) -> Result<Tls
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let root_store = match roots {
         Some(custom) => custom,
-        None => {
-            let mut store = RootCertStore::empty();
-            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(store)
-        }
+        None => default_root_cert_store(),
     };
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -365,6 +361,42 @@ pub fn tls_connector_with_roots(roots: Option<Arc<RootCertStore>>) -> Result<Tls
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+/// Default `RootCertStore` backed by `webpki-roots`, optionally augmented with PEM certs
+/// from compile-time `SBC_E2E_CA_CERT_PATH` strictly when built with `--features e2e-test-hooks`.
+fn default_root_cert_store() -> Arc<RootCertStore> {
+    let mut store = RootCertStore::empty();
+    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(ca_path) = option_env!("SBC_E2E_CA_CERT_PATH")
+        && !ca_path.is_empty()
+        && let Ok(pem) = std::fs::read_to_string(ca_path)
+    {
+        add_pem_certs_to_store(&mut store, &pem);
+    }
+    Arc::new(store)
+}
+
+/// Parse PEM-encoded X.509 certificates into `store` using standard Base64 decoding.
+pub fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            b64.clear();
+        } else if trimmed == "-----END CERTIFICATE-----" && in_block {
+            in_block = false;
+            if let Ok(der) = STANDARD.decode(&b64) {
+                let _ = store.add(rustls::pki_types::CertificateDer::from(der));
+            }
+            b64.clear();
+        } else if in_block {
+            b64.push_str(trimmed);
+        }
+    }
 }
 
 impl DiagnosticRequester {

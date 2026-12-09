@@ -7,9 +7,8 @@
 //! - Constant-time subscription token lookup across enabled accounts (without N+1 credential reads).
 //! - `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer` on all `/sub/*` routes.
 //! - Manifest-allowlisted `/sub/{token}/files/{*path}` streamed asynchronously with path traversal prevention.
-//! - Temporary Phase 1 `?format=sbc` and v1 release manifest adapter (retired in Phase 2 M2.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -26,15 +25,12 @@ use axum::routing::get;
 use bytes::Bytes;
 use chrono::Utc;
 use hyper::body::{Body as HttpBody, Frame};
-use sbm_config::{
-    LocalClientOptions, default_rule_sets, direct_exceptions_from_host, synthesize_desktop_mixed,
-    synthesize_desktop_tun, synthesize_mobile_tun,
-};
+use sbm_config::{default_rule_sets, direct_exceptions_from_host, synthesize_mobile_tun};
 use sbm_crypto::{canonical_etag, sha256_hex};
 use sbm_model::{
-    AccountSummary, ClientManifestV2, ClientOs, ENVELOPE_VERSION, EnvelopeV2, NodeSpec,
-    NodeTlsSpec, PortalOs, PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec,
-    Secret, minimum_sing_box_version, parse_version,
+    AccountSummary, ClientManifestV2, ENVELOPE_VERSION, EnvelopeV2, NodeSpec, NodeTlsSpec,
+    PortalOs, PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
+    minimum_sing_box_version,
 };
 use sbm_web::render_portal_html;
 use serde::Deserialize;
@@ -187,28 +183,10 @@ struct ReleaseManifestFile {
     client_members: Vec<ReleaseMemberEntry>,
 }
 
-#[derive(Debug, Deserialize)]
-struct LegacyClientFileEntry {
-    path: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct LegacyClientManifestV1 {
-    version: u32,
-    #[serde(default)]
-    sbc: Option<String>,
-    #[serde(default)]
-    sbc_version: Option<String>,
-    #[serde(default)]
-    build_id: Option<String>,
-    files: Vec<LegacyClientFileEntry>,
-}
-
 struct ClientReleaseInfo {
     manifest_sha256: String,
     build_id: String,
     sbc_version: String,
-    is_legacy_v1: bool,
     files: HashMap<String, PathBuf>,
 }
 
@@ -227,6 +205,11 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
     let manifest_bytes = fs::read(&manifest_path).ok()?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
+    let v2: ClientManifestV2 = serde_json::from_slice(&manifest_bytes).ok()?;
+    if v2.version != sbm_model::MANIFEST_VERSION {
+        return None;
+    }
+
     let mut files = HashMap::new();
     files.insert("manifest.json".to_string(), manifest_path);
     files.insert(
@@ -234,46 +217,8 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
         client_dir.join("manifest.json.sig"),
     );
 
-    // Phase 2 ClientManifestV2 (`version: 2`, `artifacts` relative to `client/`).
-    if let Ok(v2) = serde_json::from_slice::<ClientManifestV2>(&manifest_bytes)
-        && v2.version == sbm_model::MANIFEST_VERSION
-    {
-        for art in &v2.artifacts {
-            if is_safe_relative_path(&art.path) {
-                files.insert(art.path.clone(), client_dir.join(&art.path));
-            }
-        }
-        return Some(ClientReleaseInfo {
-            manifest_sha256,
-            build_id: v2.build_id,
-            sbc_version: v2.sbc_version,
-            is_legacy_v1: false,
-            files,
-        });
-    }
-
-    // Phase 1 Go sbc v1 release: strictly require `version == 1`, explicit `files`, and a
-    // non-empty `sbc` version so operator server-only release manifests (`manifest_version: 3`)
-    // are never misidentified as client downloads.
-    let v1: LegacyClientManifestV1 = serde_json::from_slice(&manifest_bytes).ok()?;
-    if v1.version != 1 {
-        return None;
-    }
-    let sbc_version = v1.sbc.or(v1.sbc_version).filter(|s| !s.trim().is_empty())?;
-    let build_id = v1
-        .build_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| manifest_sha256.clone());
-
-    let signed_paths: HashSet<String> = v1
-        .files
-        .into_iter()
-        .map(|entry| entry.path)
-        .filter(|p| is_safe_relative_path(p))
-        .collect();
-
-    // Reuse release-level manifest.json `client_members` (`arcname -> src`) ONLY for paths
-    // authorized by the signed client/manifest.json (`signed_paths` plus manifest/sig).
+    // Optional release-level `client_members` mapping (`arcname -> src`) for paths staged outside
+    // `client/` (such as shared `rules/<hash>.srs` snapshots), strictly allowlisted by `v2.artifacts`.
     let mut storage_map: HashMap<String, PathBuf> = HashMap::new();
     if has_client_subdir {
         let top_manifest_path = release_dir.join("manifest.json");
@@ -294,25 +239,27 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
         }
     }
 
-    for signed_path in signed_paths {
-        if let Some(mapped) = storage_map.remove(&signed_path) {
-            files.insert(signed_path, mapped);
+    for art in &v2.artifacts {
+        if !is_safe_relative_path(&art.path) {
+            continue;
+        }
+        let target = if let Some(mapped) = storage_map.remove(&art.path) {
+            mapped
         } else {
-            let in_client = client_dir.join(&signed_path);
-            let target = if in_client.is_file() {
+            let in_client = client_dir.join(&art.path);
+            if in_client.is_file() {
                 in_client
             } else {
-                release_dir.join(&signed_path)
-            };
-            files.insert(signed_path, target);
-        }
+                release_dir.join(&art.path)
+            }
+        };
+        files.insert(art.path.clone(), target);
     }
 
     Some(ClientReleaseInfo {
         manifest_sha256,
-        build_id,
-        sbc_version,
-        is_legacy_v1: true,
+        build_id: v2.build_id,
+        sbc_version: v2.sbc_version,
         files,
     })
 }
@@ -326,7 +273,7 @@ fn authenticate_token(state: &AppState, token: &str) -> Option<AccountRecord> {
 fn build_account_envelope_v2(
     state: &AppState,
     account: &AccountRecord,
-) -> Option<(EnvelopeV2, Vec<Protocol>, Protocol, bool)> {
+) -> Option<(EnvelopeV2, Vec<Protocol>, Protocol)> {
     let protocols = {
         let guard = state.store.lock().ok()?;
         guard.build_node_protocols(account, &state.settings).ok()?
@@ -342,7 +289,6 @@ fn build_account_envelope_v2(
     };
 
     let release_info = load_client_release(&state.settings);
-    let is_legacy_v1 = release_info.as_ref().is_some_and(|r| r.is_legacy_v1);
     let min_sb = minimum_sing_box_version(&state.settings.sing_box_version)
         .unwrap_or_else(|_| state.settings.sing_box_version.clone());
 
@@ -389,7 +335,7 @@ fn build_account_envelope_v2(
         }],
     };
 
-    Some((envelope, held, default_protocol, is_legacy_v1))
+    Some((envelope, held, default_protocol))
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -459,14 +405,13 @@ async fn subscription(
     let Some(account) = authenticate_token(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((envelope, held, default_protocol, _is_legacy_v1)) =
-        build_account_envelope_v2(&state, &account)
+    let Some((envelope, _held, _default_protocol)) = build_account_envelope_v2(&state, &account)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     let format = query.get("format").map(String::as_str);
-    let (body_bytes, include_v1_usage_header) = match format {
+    let (body_bytes, include_mobile_userinfo_header) = match format {
         Some("sbc-v2") => {
             let bytes = match serde_json::to_vec(&envelope) {
                 Ok(b) => b,
@@ -493,83 +438,11 @@ async fn subscription(
             };
             (bytes, true)
         }
-        // Temporary Phase 1 compatibility adapter for Go sbc 1.x (removed in Phase 2 M2.3).
-        Some("sbc") => {
-            let os = match query.get("os").map(String::as_str) {
-                Some("linux") => ClientOs::Linux,
-                Some("darwin") => ClientOs::Darwin,
-                Some("windows") => ClientOs::Windows,
-                _ => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        private_headers(None),
-                        axum::Json(json!({"detail": "os must be one of linux, darwin, windows"})),
-                    )
-                        .into_response();
-                }
-            };
-            let Some(client_ver) = query.get("sing-box").and_then(|v| parse_version(v)) else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    private_headers(None),
-                    axum::Json(
-                        json!({"detail": "sing-box must name the client's sing-box version"}),
-                    ),
-                )
-                    .into_response();
-            };
-            let min_str = minimum_sing_box_version(&state.settings.sing_box_version)
-                .unwrap_or_else(|_| state.settings.sing_box_version.clone());
-            if let Some(min_ver) = parse_version(&min_str)
-                && client_ver < min_ver
-            {
-                return (
-                    StatusCode::CONFLICT,
-                    private_headers(None),
-                    axum::Json(json!({
-                        "detail": format!("This config needs sing-box {min_str} or later"),
-                        "sing_box_minimum": min_str
-                    })),
-                )
-                    .into_response();
-            }
-            let Ok(cfg_mixed) =
-                synthesize_desktop_mixed(&envelope, &LocalClientOptions::defaults_for(os))
-            else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            let Ok(cfg_tun) = synthesize_desktop_tun(
-                &envelope,
-                &LocalClientOptions::defaults_for(ClientOs::Linux),
-            ) else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            let v1_payload = json!({
-                "version": 1,
-                "default_node": state.settings.deployment.host,
-                "default_route": RouteStrategy::DEFAULT.as_str(),
-                "default_protocol": default_protocol.as_str(),
-                "nodes": [{
-                    "name": state.settings.deployment.host,
-                    "protocols": held.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                }],
-                "latest": {
-                    "sing_box": state.settings.sing_box_version,
-                    "sbc": envelope.release.sbc_version,
-                },
-                "config": cfg_mixed,
-                "config_tun": cfg_tun,
-            });
-            let Ok(bytes) = serde_json::to_vec(&v1_payload) else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            (bytes, true)
-        }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
                 private_headers(None),
-                axum::Json(json!({"detail": "format must be sbc-v2, sbc, or mobile"})),
+                axum::Json(json!({"detail": "format must be sbc-v2 or mobile"})),
             )
                 .into_response();
         }
@@ -577,7 +450,7 @@ async fn subscription(
 
     let etag = canonical_etag(&body_bytes);
     let mut headers = private_headers(Some(&etag));
-    if include_v1_usage_header
+    if include_mobile_userinfo_header
         && state.settings.traffic_stats.enabled
         && let Ok(guard) = state.store.lock()
         && let Ok(usage) = guard.user_usage_v2(&account.username, &state.settings, Utc::now())
@@ -629,8 +502,7 @@ async fn subscription_page(
     let Some(account) = authenticate_token(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((_envelope, held, default_protocol, is_legacy_sbc_v1)) =
-        build_account_envelope_v2(&state, &account)
+    let Some((_envelope, held, default_protocol)) = build_account_envelope_v2(&state, &account)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -690,7 +562,6 @@ async fn subscription_page(
         show_user_domains: state.settings.traffic_stats.record_domains
             && state.settings.traffic_stats.show_user_domains,
         top_domains,
-        is_legacy_sbc_v1,
     };
 
     match render_portal_html(&model) {

@@ -5,26 +5,6 @@ from __future__ import annotations
 from sing_box_manager.release.rule_sets import snapshot_filename
 from sing_box_manager.settings import DeploymentConfig, split_listen_address
 
-AI_ANTHROPIC_RULE_SET_TAG = "AI-Anthropic"
-AI_GEOSITE_RULE_SET_TAG = "AI-Geosite"
-ADGUARD_RULE_SET_TAG = "AdGuard-DNS-Filter"
-ADGUARD_RULE_SET_URL = (
-    "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/"
-    "rule-set/filter.txt.srs"
-)
-AI_GEOSITE_RULE_SET_URL = (
-    "https://raw.githubusercontent.com/SagerNet/sing-geosite/"
-    "rule-set/geosite-category-ai-!cn.srs"
-)
-AI_ANTHROPIC_RULE_SET_URL = (
-    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
-    "sing/geo/geosite/anthropic.srs"
-)
-AI_RULE_SET_URLS = {
-    AI_ANTHROPIC_RULE_SET_TAG: AI_ANTHROPIC_RULE_SET_URL,
-    AI_GEOSITE_RULE_SET_TAG: AI_GEOSITE_RULE_SET_URL,
-}
-
 # systemd-resolved stub listener on Linux desktops.
 RESOLVED_STUB_ADDRESS = "127.0.0.53"
 

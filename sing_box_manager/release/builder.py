@@ -16,19 +16,13 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, TypeVar, cast
 
-from sing_box_manager.desktop_config import (
-    RULE_SET_URLS,
-    UserProtocols,
-    build_desktop_config,
-    build_linux_tun_config,
-    build_mobile_config,
-)
 from sing_box_manager.release.artifacts import build_release_info, write_release_info
 from sing_box_manager.release.client_downloads import (
     CLIENT_DIR_NAME,
     CLIENT_MANIFEST_NAME,
     CLIENT_PLATFORMS,
     CLIENT_SIGNATURE_NAME,
+    ManifestArtifactSpec,
     build_sbc,
     client_manifest,
     sbc_version,
@@ -54,18 +48,19 @@ from sing_box_manager.release.manifest import (
 from sing_box_manager.release.models import ReleasePlan, ReleaseResult
 from sing_box_manager.release.platforms import PLATFORMS, Platform
 from sing_box_manager.release.profiles import build_server_config
-from sing_box_manager.release.rule_sets import desktop_rule_sets, prepare_rule_snapshots
+from sing_box_manager.release.rule_sets import (
+    RULE_SET_URLS,
+    desktop_rule_sets,
+    prepare_rule_snapshots,
+    snapshot_filename,
+)
 from sing_box_manager.release.store import STORE_DIR_NAME, Store
 from sing_box_manager.release.ui import PlainReleaseReporter, ReleaseReporter
 from sing_box_manager.release.validation import check_config
 from sing_box_manager.runtime_env import load_local_env
 from sing_box_manager.settings import (
-    Hysteria2User,
-    NaiveUser,
     RuntimeInventory,
     Settings,
-    SnellUser,
-    TrojanUser,
     load_runtime_inventory,
 )
 
@@ -212,7 +207,6 @@ class ReleaseBuilder:
                 action=self._prepare_rule_sets,
                 summary=lambda count: f"{count} rule files ready",
             )
-            self._validate_client_configs(inventory)
             server_members = self._run_stage(
                 key="server",
                 title="Build server package",
@@ -745,44 +739,6 @@ class ReleaseBuilder:
         binary = self._upstream_payload_dir(linux) / "sing-box"
         check_config(binary, config, label=label, server=server)
 
-    def _validate_client_configs(self, inventory: RuntimeInventory) -> None:
-        # Validate profiles without reading or publishing any live user credentials.
-        values = {"username": "validation", "password": "synthetic-validation-only"}
-        protocols = UserProtocols(
-            trojan=TrojanUser.model_validate(values),
-            hysteria2=Hysteria2User.model_validate(values),
-            naive=NaiveUser.model_validate(values),
-            hysteria2_settings=inventory.hysteria2,
-            snell=SnellUser.model_validate(values) if inventory.snell.psk else None,
-            snell_settings=inventory.snell,
-        )
-        for os_name in ("linux", "darwin", "windows"):
-            config = build_desktop_config(
-                inventory.deployment,
-                protocols,
-                os_name=os_name,
-                default_protocol=self._settings.default_protocol,
-                default_route="china-direct",
-            )
-            self._check_config(config, f"validation/{os_name}/sbc")
-        self._check_config(
-            build_linux_tun_config(
-                inventory.deployment,
-                protocols,
-                default_protocol=self._settings.default_protocol,
-                default_route="china-direct",
-            ),
-            "validation/linux-tun",
-        )
-        self._check_config(
-            build_mobile_config(
-                inventory.deployment,
-                protocols,
-                default_protocol=self._settings.default_protocol,
-            ),
-            "validation/mobile",
-        )
-
     def _link_payload_into(self, server_dir: Path, source: Path, name: str) -> str:
         """Adopt a large file into the store and point the server package at it.
 
@@ -802,52 +758,90 @@ class ReleaseBuilder:
         return digest
 
     def _build_client_downloads(self) -> tuple[Member, ...]:
-        """Build sbc, collect what it downloads, and sign a manifest of it all.
-
-        The sing-box archives are the ones already checked against GitHub's
-        digests, kept in the store like the server binary. The rule files are
-        the snapshots this release took.
-        """
+        """Build Rust sbc, collect verified downloads, and sign ClientManifestV2."""
         key = self._settings.client_signing_key
         if key is None:
             raise RuntimeError("client_signing_key is required")
         client_dir = self._staging_dir / CLIENT_DIR_NAME
-        version = sbc_version(self._release_info)
+        version = sbc_version(self._release_info, self._root_dir)
         members: list[Member] = []
+        artifacts: list[ManifestArtifactSpec] = []
 
-        def add(path: Path, name: str, mode: int, digest: str | None = None) -> None:
-            members.append(
-                Member(
-                    arcname=name,
-                    mode=mode,
-                    size=path.stat().st_size,
-                    sha256=digest or sha256_for_path(path),
-                    src=str(path.relative_to(self._staging_dir)),
-                )
+        rule_tags_by_file = {
+            snapshot_filename({"url": url, "format": "binary"}): tag
+            for tag, url in RULE_SET_URLS.items()
+        }
+
+        def add_member(
+            path: Path,
+            name: str,
+            mode: int,
+            *,
+            digest: str | None = None,
+        ) -> Member:
+            member = Member(
+                arcname=name,
+                mode=mode,
+                size=path.stat().st_size,
+                sha256=digest or sha256_for_path(path),
+                src=str(path.relative_to(self._staging_dir)),
             )
+            members.append(member)
+            return member
 
         for platform_name in (
             platform.name for platform in PLATFORMS if platform.name in CLIENT_PLATFORMS
         ):
             binary = client_dir / "sbc" / platform_name / "sbc"
             build_sbc(self._root_dir, platform_name, version, binary)
-            add(binary, f"sbc/{platform_name}/sbc", EXECUTABLE_ARCHIVE_MODE)
+            member = add_member(
+                binary, f"sbc/{platform_name}/sbc", EXECUTABLE_ARCHIVE_MODE
+            )
+            artifacts.append(
+                ManifestArtifactSpec(
+                    kind="sbc",
+                    path=member.arcname,
+                    size=member.size,
+                    sha256=member.sha256,
+                    platform=platform_name,
+                )
+            )
             archive = self._download_paths[platform_name]
             digest = self._link_payload_into(
                 client_dir / "sing-box", archive, archive.name
             )
-            add(
+            member = add_member(
                 client_dir / "sing-box" / archive.name,
                 f"sing-box/{archive.name}",
                 REGULAR_ARCHIVE_MODE,
-                digest,
+                digest=digest,
+            )
+            artifacts.append(
+                ManifestArtifactSpec(
+                    kind="sing-box",
+                    path=member.arcname,
+                    size=member.size,
+                    sha256=member.sha256,
+                    platform=platform_name,
+                )
             )
         for snapshot in self._rule_snapshot_paths:
             if snapshot.suffix == ".srs":
-                add(snapshot, f"rules/{snapshot.name}", REGULAR_ARCHIVE_MODE)
+                member = add_member(
+                    snapshot, f"rules/{snapshot.name}", REGULAR_ARCHIVE_MODE
+                )
+                artifacts.append(
+                    ManifestArtifactSpec(
+                        kind="rule-set",
+                        path=member.arcname,
+                        size=member.size,
+                        sha256=member.sha256,
+                        tag=rule_tags_by_file.get(snapshot.name),
+                    )
+                )
 
         manifest = client_manifest(
-            [(member.arcname, member.size, member.sha256) for member in members],
+            artifacts,
             sbc=version,
             sing_box=self._settings.sing_box_version,
         )
@@ -859,8 +853,8 @@ class ReleaseBuilder:
             (sign(key, manifest) + "\n").encode("ascii"),
             REGULAR_ARCHIVE_MODE,
         )
-        add(manifest_path, CLIENT_MANIFEST_NAME, REGULAR_ARCHIVE_MODE)
-        add(signature_path, CLIENT_SIGNATURE_NAME, REGULAR_ARCHIVE_MODE)
+        add_member(manifest_path, CLIENT_MANIFEST_NAME, REGULAR_ARCHIVE_MODE)
+        add_member(signature_path, CLIENT_SIGNATURE_NAME, REGULAR_ARCHIVE_MODE)
         return tuple(members)
 
     def _build_server_release(self, inventory: RuntimeInventory) -> tuple[Member, ...]:

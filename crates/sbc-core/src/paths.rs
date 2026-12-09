@@ -449,7 +449,9 @@ impl FileLock {
 }
 
 fn open_lock_file(path: &Path) -> Result<File, String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+    {
         ensure_private_dir(parent)?;
     }
     let mut open = OpenOptions::new();
@@ -619,12 +621,28 @@ mod tests {
     fn exclusive_file_lock_blocks_concurrent_try_acquire() {
         let root = env::temp_dir().join(format!("sbc-lock-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let lock_path = root.join("sbc.lock");
+        let new_dir = root.join("fresh-user-dir");
+        let lock_path = new_dir.join("sbc.lock");
 
         let guard = FileLock::acquire(&lock_path).unwrap();
         assert!(FileLock::try_acquire(&lock_path).unwrap().is_none());
         drop(guard);
         assert!(FileLock::try_acquire(&lock_path).unwrap().is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let created_mode = fs::metadata(&new_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(created_mode, 0o700);
+
+            // Existing shared directories (such as root-managed /etc/sbc/tun-control) keep 0755.
+            let shared_dir = root.join("tun-control");
+            fs::create_dir_all(&shared_dir).unwrap();
+            fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let _tun_guard = FileLock::acquire(&shared_dir.join("tun.lock")).unwrap();
+            let shared_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(shared_mode, 0o755);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

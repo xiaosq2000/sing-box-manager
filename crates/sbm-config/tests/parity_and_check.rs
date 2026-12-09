@@ -470,3 +470,29 @@ fn all_synthesized_profiles_pass_real_sing_box_check() {
 
     let _ = fs::remove_dir_all(&tls_dir);
 }
+
+#[test]
+fn empty_direct_exceptions_never_emit_catchall_direct_route() {
+    let mut env = sample_envelope(true);
+    env.routing.direct_exceptions = sbm_model::DirectExceptions::default();
+    let opts = LocalClientOptions::defaults_for(ClientOs::Linux);
+    let mixed = synthesize_desktop_mixed(&env, &opts)
+        .expect("mixed with empty direct_exceptions")
+        .to_value()
+        .expect("value");
+    let rules = mixed["route"]["rules"].as_array().expect("route rules");
+    for rule in rules {
+        let has_matcher = rule.get("clash_mode").is_some()
+            || rule.get("domain").is_some()
+            || rule.get("domain_suffix").is_some()
+            || rule.get("ip_cidr").is_some()
+            || rule.get("ip_is_private").is_some()
+            || rule.get("rule_set").is_some()
+            || rule.get("type").is_some()
+            || rule.get("action").is_some();
+        assert!(
+            has_matcher,
+            "unexpected unconditional catch-all route rule emitted: {rule}"
+        );
+    }
+}

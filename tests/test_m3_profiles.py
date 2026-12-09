@@ -1,4 +1,7 @@
-"""Golden profiles, fail-closed release validation and shared-stream accounting."""
+"""Server golden profiles and fail-closed release validation.
+
+Desktop and mobile client profile goldens are verified in Rust (`crates/sbm-config`).
+"""
 
 import json
 import subprocess
@@ -6,11 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from sing_box_manager.desktop_config import (
-    UserProtocols,
-    build_desktop_config,
-    build_mobile_config,
-)
 from sing_box_manager.release.profiles import ServerRoster, build_server_config
 from sing_box_manager.release.validation import check_config
 from sing_box_manager.settings import (
@@ -30,7 +28,6 @@ GOLDENS = Path(__file__).parent / "fixtures/profiles"
 
 def profile_inventory() -> Settings:
     inventory = load_settings(EXAMPLE_INVENTORY)
-    # Keep a pre-Snell inventory for legacy compatibility checks.
     inventory.deployment.snell_port = None
     inventory.snell = SnellConfig()
     inventory.default_protocol = "trojan"
@@ -59,63 +56,16 @@ def profile_roster(*, include_snell: bool = False) -> ServerRoster:
     )
 
 
-def roster_user_protocols(
-    inventory: Settings, roster: ServerRoster, username: str
-) -> UserProtocols:
-    """Project one user's enabled credentials from an in-memory ServerRoster."""
-
-    def _find(users):
-        return next(
-            (user for user in users if user.username == username and user.enabled),
-            None,
-        )
-
-    return UserProtocols(
-        trojan=_find(roster.trojan),
-        hysteria2=_find(roster.hysteria2),
-        naive=_find(roster.naive),
-        hysteria2_settings=inventory.hysteria2,
-        snell=_find(roster.snell) if inventory.snell.psk else None,
-        snell_settings=inventory.snell,
-    )
-
-
-def golden_profiles() -> dict[str, dict]:
+def server_golden_profiles() -> dict[str, dict]:
     inventory = profile_inventory()
     roster = profile_roster()
-    protocols = roster_user_protocols(inventory, roster, "alice")
-    configs = {
-        f"desktop-{os_name}": build_desktop_config(
-            inventory.deployment,
-            protocols,
-            os_name=os_name,
-            default_protocol="trojan",
-            default_route="china",
-        )
-        for os_name in ("linux", "darwin", "windows")
-    }
-    configs["mobile"] = build_mobile_config(
-        inventory.deployment, protocols, default_protocol="trojan"
-    )
+    configs: dict[str, dict] = {}
     for enabled in (False, True):
         configs[f"server-stats-{str(enabled).lower()}"] = build_server_config(
             inventory, roster, TrafficStatsSettings(enabled=enabled)
         )
-    # Keep the legacy goldens too: optional Snell must not change old profiles.
     inventory = with_snell(inventory)
     snell_roster = profile_roster(include_snell=True)
-    protocols = roster_user_protocols(inventory, snell_roster, "alice")
-    for os_name in ("linux", "darwin", "windows"):
-        configs[f"desktop-snell-{os_name}"] = build_desktop_config(
-            inventory.deployment,
-            protocols,
-            os_name=os_name,
-            default_protocol="snell",
-            default_route="china-direct",
-        )
-    configs["mobile-snell"] = build_mobile_config(
-        inventory.deployment, protocols, default_protocol="snell"
-    )
     for enabled in (False, True):
         configs[f"server-snell-stats-{str(enabled).lower()}"] = build_server_config(
             inventory, snell_roster, TrafficStatsSettings(enabled=enabled)
@@ -123,13 +73,11 @@ def golden_profiles() -> dict[str, dict]:
     return configs
 
 
-@pytest.mark.parametrize("name", list(golden_profiles()))
-def test_profile_matches_golden_output(name: str) -> None:
-    assert golden_profiles()[name] == json.loads((GOLDENS / f"{name}.json").read_text())
-
-
-def test_golden_profiles_cover_every_fixture_file() -> None:
-    assert set(golden_profiles()) == {path.stem for path in GOLDENS.glob("*.json")}
+@pytest.mark.parametrize("name", list(server_golden_profiles()))
+def test_server_profile_matches_golden_output(name: str) -> None:
+    assert server_golden_profiles()[name] == json.loads(
+        (GOLDENS / f"{name}.json").read_text()
+    )
 
 
 def test_server_keeps_wire_credentials_and_qualifies_only_auth_labels() -> None:
@@ -170,7 +118,9 @@ def test_server_keeps_wire_credentials_and_qualifies_only_auth_labels() -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_server_uses_one_configured_api_service_only_when_enabled(enabled: bool) -> None:
+def test_server_uses_one_configured_api_service_only_when_enabled(
+    enabled: bool,
+) -> None:
     config = build_server_config(
         profile_inventory(),
         profile_roster(),

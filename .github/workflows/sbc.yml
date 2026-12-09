@@ -1,100 +1,75 @@
 name: sbc
 
-# ci.yml runs the Go checks on Linux through pixi. This workflow adds macOS,
-# cross-platform E2E tests on Linux/macOS/Windows, and manual QEMU Linux TUN
-# acceptance via workflow_dispatch.
+# Cross-platform Rust sbc 2.0 E2E tests on Linux/macOS/Windows and manual QEMU
+# Linux TUN VM acceptance via workflow_dispatch.
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - "cmd/**"
-      - "internal/**"
-      - "go.mod"
-      - "go.sum"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/sbc/**"
+      - "crates/sbc-core/**"
+      - "crates/sbm-config/**"
+      - "crates/sbm-crypto/**"
+      - "crates/sbm-model/**"
+      - "crates/sbm-ui/**"
       - "sing_box_manager/web/client/install.sh"
       - "sing_box_manager/web/client/install.ps1"
       - "scripts/dev/test-install-ps1.ps1"
-      - "config/inventory/example.yaml"
-      - ".github/workflows/sbc.yml"
       - "scripts/dev/test-tun-vm.sh"
       - "scripts/dev/fetch-tun-image.sh"
       - "scripts/dev/tun-vm/**"
-      - "sing_box_manager/desktop_config.py"
-      - "sing_box_manager/release/**"
-      - "sing_box_manager/settings.py"
+      - "config/inventory/example.yaml"
+      - ".github/workflows/sbc.yml"
   pull_request:
     branches: [main]
     paths:
-      - "cmd/**"
-      - "internal/**"
-      - "go.mod"
-      - "go.sum"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/sbc/**"
+      - "crates/sbc-core/**"
+      - "crates/sbm-config/**"
+      - "crates/sbm-crypto/**"
+      - "crates/sbm-model/**"
+      - "crates/sbm-ui/**"
       - "sing_box_manager/web/client/install.sh"
       - "sing_box_manager/web/client/install.ps1"
       - "scripts/dev/test-install-ps1.ps1"
-      - "config/inventory/example.yaml"
-      - ".github/workflows/sbc.yml"
       - "scripts/dev/test-tun-vm.sh"
       - "scripts/dev/fetch-tun-image.sh"
       - "scripts/dev/tun-vm/**"
-      - "sing_box_manager/desktop_config.py"
-      - "sing_box_manager/release/**"
-      - "sing_box_manager/settings.py"
+      - "config/inventory/example.yaml"
+      - ".github/workflows/sbc.yml"
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR pushes are worth cancelling; a push to main is not, because
-  # cancelling it would leave that commit permanently unvalidated.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 10
-    env:
-      CGO_ENABLED: "0"
-      GOTOOLCHAIN: local
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - run: go vet ./...
-      - run: go test ./...
-      # The unit tests stand sing-box in with shell scripts, so Windows gets
-      # the compile check here and the end-to-end test below.
-      - run: GOOS=windows go vet ./...
-
   e2e:
-    # Installs sbc through the hosted installers and drives the real service
-    # manager on disposable runners.
+    # Installs Rust sbc 2.0 through the hosted installers and drives the real OS
+    # service manager (systemd --user, launchd, Windows Task Scheduler).
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
-      CGO_ENABLED: "0"
-      GOTOOLCHAIN: local
       SBC_E2E: "1"
-      # The test fetches the pinned sing-box from GitHub's API.
       GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          go-version-file: go.mod
-          cache: true
+          toolchain: "1.97.1"
       - name: Start a systemd user manager
         if: runner.os == 'Linux'
         run: |
@@ -109,15 +84,43 @@ jobs:
           done
           echo "the systemd user manager did not start" >&2
           exit 1
-      - name: Test Windows settings with a disposable registry key
-        if: runner.os == 'Windows'
-        run: go test -count=1 ./internal/winsettings ./internal/desktop ./internal/powershell ./internal/maintenance ./internal/paths
-      - name: Test Windows wrapper cleanup with a disposable child process
-        if: runner.os == 'Windows'
-        run: go test -count=1 ./internal/cli -run '^TestWindowsEngineJob'
-      - name: Test CLI help, validation and native PowerShell completion
-        if: runner.os == 'Windows'
-        run: go test -count=1 ./internal/cli -run 'Test(CommandHelp|CLIValidation|Completion)'
+      - name: Fetch pinned official sing-box binary for E2E
+        shell: pwsh
+        run: |
+          $inv = Get-Content -Raw 'config/inventory/example.yaml'
+          if ($inv -notmatch 'sing_box_version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?') { throw 'missing sing_box_version' }
+          $ver = $Matches[1]
+          $plat = if ($IsWindows) { 'windows-amd64' } elseif ($IsMacOS) {
+            if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'darwin-arm64' } else { 'darwin-amd64' }
+          } else { 'linux-amd64' }
+          $ext = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+          $archiveName = "sing-box-$ver-$plat.$ext"
+          $destDir = Join-Path (Get-Location) '.cache/sing-box-manager/bin'
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          $tmp = Join-Path ([IO.Path]::GetTempPath()) $archiveName
+          $headers = @{ 'User-Agent' = 'sing-box-manager-ci'; 'Accept' = 'application/vnd.github+json' }
+          if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$ver" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -eq $archiveName } | Select-Object -First 1
+          if (-not $asset -or -not $asset.digest -or -not $asset.digest.StartsWith('sha256:')) {
+            throw "GitHub release v$ver did not publish a sha256 digest for $archiveName"
+          }
+          $expected = $asset.digest.Substring(7).Trim().ToLowerInvariant()
+          Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $tmp
+          $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for ${archiveName}: expected $expected, got $actual"
+          }
+          if ($IsWindows) {
+            Expand-Archive -Path $tmp -DestinationPath $destDir -Force
+            $bin = Get-ChildItem -Path $destDir -Recurse -Filter 'sing-box.exe' | Select-Object -First 1
+            Move-Item -Force $bin.FullName (Join-Path $destDir 'sing-box.exe')
+          } else {
+            & tar -xzf $tmp -C $destDir
+            $bin = Get-ChildItem -Path $destDir -Recurse -Filter 'sing-box' | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1
+            Move-Item -Force $bin.FullName (Join-Path $destDir 'sing-box')
+            & chmod +x (Join-Path $destDir 'sing-box')
+          }
       - name: Test bootstrapper fixtures on Windows PowerShell 5.1
         if: runner.os == 'Windows'
         shell: powershell
@@ -126,7 +129,11 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: ./scripts/dev/test-install-ps1.ps1
-      - run: go test -tags e2e -count=1 -v ./internal/e2e
+      - name: Run native Rust sbc-core & sbc unit tests on macOS
+        if: runner.os == 'macOS'
+        run: cargo test -p sbc-core -p sbc --lib --locked
+      - name: Run full 3-OS Rust sbc 2.0 E2E lifecycle
+        run: cargo test -p sbc --test e2e_lifecycle --locked -- --nocapture
 
   e2e-tun:
     if: github.event_name == 'workflow_dispatch'
@@ -139,22 +146,16 @@ jobs:
       - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
         with:
           locked: true
+          environments: default rust-cross
           cache: true
-      - name: Restore TUN build cache
-        id: build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-tun-build-v1-${{ hashFiles('pixi.lock') }}-${{ hashFiles('go.sum', 'cmd/**/*.go', 'internal/**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-tun-build-v1-${{ hashFiles('pixi.lock') }}-
+          toolchain: "1.97.1"
+          targets: x86_64-unknown-linux-musl
       - name: Install the VM tools
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils netcat-openbsd
       - name: Select the VM accelerator
         run: |
-          # This changes device access only on the disposable hosted runner.
           if [ -c /dev/kvm ]; then
             sudo chown "$(id -u)" /dev/kvm || echo "Could not grant KVM access; testing existing access." >&2
           fi
@@ -167,13 +168,5 @@ jobs:
         run: |
           pixi run fetch-sing-box
           bash scripts/dev/fetch-tun-image.sh
-      - name: Run Linux TUN acceptance
+      - name: Run Linux TUN acceptance for Rust sbc 2.0
         run: pixi run bash scripts/dev/test-tun-vm.sh
-      - name: Save TUN build cache
-        if: github.ref_name == 'main' && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ steps.build-cache.outputs.cache-primary-key }}

@@ -69,9 +69,7 @@ def test_release_has_shared_server_files_but_no_auth_or_user_archives(
     assert read_release_info(settings.release_info_path).release_id == result.release_id
 
 
-def test_release_validates_all_client_profiles_without_server_tls_paths(
-    tmp_path, monkeypatch
-):
+def test_release_validates_server_config_with_tls_paths(tmp_path, monkeypatch):
     settings = _build_settings(tmp_path)
     builder = _builder(settings, monkeypatch)
     checked = []
@@ -89,15 +87,7 @@ def test_release_validates_all_client_profiles_without_server_tls_paths(
             inbound["tls"]["certificate_path"]
             == "/etc/letsencrypt/live/vpn.example.com/fullchain.pem"
         )
-    labels = [label for label, _ in checked]
-    assert "validation/linux-tun" in labels
-    assert "validation/mobile" in labels
-    clients = [cfg for label, cfg in checked if label.startswith("validation/")]
-    assert len(clients) == 5
-    for cfg in clients:
-        serialized = json.dumps(cfg)
-        assert "privkey.pem" not in serialized
-        assert "fullchain.pem" not in serialized
+    assert [label for label, _ in checked] == ["server/config.json"]
 
 
 def test_stats_build_uses_official_upstream_binary_with_api_service(
@@ -135,7 +125,7 @@ def test_failed_validation_leaves_published_artifacts_and_inventory_unchanged(
         raise ValueError("fixture validation failure")
 
     monkeypatch.setattr(builder, "_check_config", fail)
-    with pytest.raises(ValueError, match="validation failure"):
+    with pytest.raises(ReleaseStageError, match="validation failure"):
         builder.build()
     assert (
         settings.release_info_path.read_bytes(),
