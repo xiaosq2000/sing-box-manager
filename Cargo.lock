@@ -1509,7 +1509,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sbc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "sbc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "sbm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sbm-model",
  "serde",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anstyle",
  "unicode-width 0.2.0",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askama",
  "qrcode",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sbm-crypto",
  "serde_json",
