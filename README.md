@@ -2,7 +2,7 @@
 
 `sing-box-manager` is a pure-Rust toolchain shipping two static binaries:
 
-- **`sbm`**: single-binary VPS portal with built-in pure-Rust TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python on VPS), strictly `GET`-only subscriber page, multi-node subscription envelope with per-node HMAC credentials & per-user node policies, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, SQLite WAL account/usage store, and local operator CLI (`release`, `gc`, `provision`, `deploy`, `rollback`, `tls`, `account`, `traffic`, `live`, `sync`).
+- **`sbm`**: single-binary VPS portal with built-in pure-Rust TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python on VPS), strictly `GET`-only subscriber page, multi-node subscription envelope with per-node HMAC credentials & per-user node policies, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, SQLite WAL account/usage store, and local operator CLI (`check`, `release`, `gc`, `provision`, `deploy`, `rollback`, `tls`, `account`, `traffic`, `live`, `sync`).
 - **`sbc`**: cross-platform client CLI and 4-tab Ratatui TUI (Linux including systemd TUN, macOS, Windows) with Ed25519-verified self-upgrades and zero-restart route/protocol switching.
 
 ## Quick start

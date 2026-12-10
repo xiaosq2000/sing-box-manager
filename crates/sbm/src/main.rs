@@ -11,7 +11,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
 use sbm::config::{
-    DEFAULT_CONFIG_PATHS, HttpsMode, SERVICE_USER, ServerSettings, load_local_env,
+    DEFAULT_CONFIG_PATHS, HttpsMode, SERVICE_USER, ServerSettings, load_local_env, resolve_env_var,
     resolve_project_root,
 };
 use sbm::deploy::{DeployOptions, REMOTE_SBM_BINARY, deploy_remote};
@@ -31,8 +31,8 @@ use sbm::server::{AppState, build_health_router, build_public_router, build_rout
 use sbm::ssh::SshSession;
 use sbm::store::{AccountNodePolicy, Store};
 use sbm::sync::{
-    SyncOptions, export_roster_json, filter_server_config_inbounds, redact_server_config_json,
-    request_node_sync, sync_node_from_settings,
+    SyncOptions, build_server_input_from_roster, export_roster_json, filter_server_config_inbounds,
+    redact_server_config_json, request_node_sync, sync_node_from_settings,
 };
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
@@ -42,7 +42,8 @@ use sbm::tls::{
     inspect_cert_expiry, resolve_acme_targets, run_acme_manager, run_manual_cert_watcher,
     serve_http_redirect, serve_https,
 };
-use sbm_crypto::subscription_token;
+use sbm_config::{ServerRoster, synthesize_server};
+use sbm_crypto::{decode_key_b64, encode_key_b64, public_key_from_seed, subscription_token};
 use sbm_model::{
     NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
 };
@@ -86,6 +87,13 @@ struct Cli {
 enum Commands {
     /// Print binary version.
     Version,
+
+    /// Validate inventory/runtime YAML schema, port conflicts, signing key, and server config synthesis.
+    Check {
+        /// Emit machine-readable JSON summary (strictly secret-free).
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Internal read-only roster snapshot helper invoked via `runuser -u sbm`.
     #[command(name = "_export-roster", hide = true)]
@@ -1619,6 +1627,191 @@ fn run_live_command(
     })
 }
 
+fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(), String> {
+    // Verify portal-node server config synthesizes cleanly via `sbm-config`.
+    let input = build_server_input_from_roster(settings, ServerRoster::default())?;
+    let synthesized =
+        synthesize_server(&input).map_err(|err| format!("synthesize server config: {err}"))?;
+    let _ = synthesized
+        .to_value()
+        .map_err(|err| format!("serialize synthesized server config: {err}"))?;
+
+    // Derive non-secret Ed25519 public key when `client_signing_key` is configured.
+    let signing_pubkey = match settings.client_signing_key.as_ref() {
+        Some(seed_secret) => {
+            let seed = decode_key_b64(seed_secret.expose_secret())
+                .map_err(|err| format!("invalid client_signing_key: {err}"))?;
+            Some(encode_key_b64(&public_key_from_seed(&seed)))
+        }
+        None => None,
+    };
+
+    let nodes_json: Vec<serde_json::Value> = settings
+        .nodes
+        .iter()
+        .map(|(id, node)| {
+            serde_json::json!({
+                "id": id,
+                "name": node.name,
+                "host": node.host,
+                "ip": node.ip,
+                "billing_multiplier": node.billing_multiplier,
+                "tls_enabled": node.tls.enabled,
+                "tls_cert_path": node.tls.certificate_path,
+                "tls_key_path": node.tls.key_path,
+                "snell_enabled": node.snell_port.is_some() && node.snell.psk.is_some(),
+                "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "ports": {
+                    "trojan": node.trojan_port,
+                    "hysteria2": node.hysteria2_port,
+                    "hysteria2_port_range": node.hysteria2_port_range,
+                    "naive": node.naive_port,
+                    "snell": node.snell_port,
+                },
+            })
+        })
+        .collect();
+
+    if json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "config_path": settings.config_path,
+            "sing_box_version": settings.sing_box_version,
+            "minimum_sbc_version": settings.minimum_sbc_version,
+            "default_protocol": settings.default_protocol.as_str(),
+            "default_node": settings.default_node.as_deref().unwrap_or(settings.portal_node_id()),
+            "client_signing_public_key": signing_pubkey,
+            "portal": {
+                "node": settings.portal_node_id(),
+                "host": settings.portal.host,
+                "origin": settings.canonical_public_origin(),
+                "https_mode": settings.portal.https.mode.as_str(),
+                "acme_challenge": settings.portal.https.challenge.as_str(),
+                "acme_staging": settings.portal.https.staging,
+                "http_port": settings.portal.https.http_port,
+                "https_port": settings.portal.https.https_port,
+                "health_listen": format!("{}:{}", settings.portal.health_host, settings.portal.health_port),
+                "static_dir": settings.portal.static_dir,
+                "subscription_secret_configured": settings.subscription_secret().is_some(),
+            },
+            "traffic_stats": {
+                "enabled": settings.traffic_stats.enabled,
+                "timezone": settings.traffic_stats.timezone,
+                "billing_day": settings.traffic_stats.billing_day,
+                "plan_total_bytes": settings.traffic_stats.plan_total_bytes,
+                "record_domains": settings.traffic_stats.record_domains,
+            },
+            "nodes": nodes_json,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let cfg_label = settings
+        .config_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(inline)".to_string());
+    println!("{}", ui.ok(&format!("configuration valid ({cfg_label})")));
+    println!("{}", ui.kv("sing-box", &settings.sing_box_version, 16));
+    println!(
+        "{}",
+        ui.kv(
+            "Defaults",
+            &format!(
+                "node={}, protocol={}",
+                settings
+                    .default_node
+                    .as_deref()
+                    .unwrap_or(settings.portal_node_id()),
+                settings.default_protocol.as_str()
+            ),
+            16
+        )
+    );
+    let https_desc = match settings.portal.https.mode {
+        HttpsMode::Acme => format!(
+            "acme ({}{}, :{} / :{})",
+            settings.portal.https.challenge.as_str(),
+            if settings.portal.https.staging {
+                ", staging"
+            } else {
+                ""
+            },
+            settings.portal.https.https_port,
+            settings.portal.https.http_port
+        ),
+        HttpsMode::Manual => format!("manual (:{})", settings.portal.https.https_port),
+        HttpsMode::Off => "off".to_string(),
+    };
+    println!(
+        "{}",
+        ui.kv(
+            "Portal",
+            &format!(
+                "{} (node={}, https={})",
+                settings.canonical_public_origin(),
+                settings.portal_node_id(),
+                https_desc
+            ),
+            16
+        )
+    );
+    println!(
+        "{}",
+        ui.kv(
+            "Signing Key",
+            &match signing_pubkey {
+                Some(pk) => format!("configured (pubkey {pk})"),
+                None => "not set (server-only releases)".to_string(),
+            },
+            16
+        )
+    );
+    println!(
+        "{}",
+        ui.kv(
+            "Sub Secret",
+            if settings.subscription_secret().is_some() {
+                "configured"
+            } else {
+                "unset (auto-generated on deploy)"
+            },
+            16
+        )
+    );
+
+    let rows: Vec<Vec<String>> = settings
+        .nodes
+        .iter()
+        .map(|(id, node)| {
+            let mut ports = vec![
+                format!("trojan:{}", node.trojan_port),
+                format!("hy2:{}/udp", node.hysteria2_port),
+                format!("naive:{}", node.naive_port),
+            ];
+            if let Some(sp) = node.snell_port {
+                ports.push(format!("snell:{sp}"));
+            }
+            vec![
+                id.clone(),
+                node.host.clone(),
+                node.ip.clone(),
+                format!("{:.2}x", node.billing_multiplier),
+                ports.join(", "),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        ui.table(&["Node", "Host", "IP", "Rate", "Ports"], &rows)
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let ui = Ui::detect(ThemeChoice::Auto);
@@ -1632,6 +1825,24 @@ fn run() -> Result<(), String> {
         Commands::Version => {
             println!("sbm {}", safe_text(build_version()));
             Ok(())
+        }
+        Commands::Check { json } => {
+            if let Some(ref remote_host) = cli.remote {
+                if cli.local {
+                    return Err("cannot combine --local and --remote on `sbm check`".to_string());
+                }
+                return forward_over_ssh(remote_host, &forward_args_without_remote());
+            }
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let has_explicit = cli.config.is_some()
+                || resolve_env_var("SBM_CONFIG", &dotenv).is_some_and(|v| !v.trim().is_empty());
+            let settings = if has_explicit {
+                ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?
+            } else {
+                ServerSettings::load(None)?
+            };
+            run_check_command(&settings, json, &ui)
         }
         Commands::ExportRoster => {
             let settings = ServerSettings::load(cli.config.as_deref())?;

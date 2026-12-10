@@ -1529,3 +1529,115 @@ fn snell_runtime_rejects_wrong_psk_wrong_userkey_and_disabled_user() {
     let _ = srv_child.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sbm_check_validates_inventory_derives_pubkey_and_never_leaks_secrets() {
+    let dir = env::temp_dir().join(format!("sbm-check-cli-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let seed = [0x42u8; 32];
+    let seed_b64 = sbm_crypto::encode_key_b64(&seed);
+    let expected_pub = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
+
+    let valid_cfg = dir.join("valid.yaml");
+    fs::write(
+        &valid_cfg,
+        format!(
+            r#"sing_box_version: 1.14.3
+client_signing_key: "{seed_b64}"
+default_protocol: snell
+default_node: n1
+portal:
+  node: n1
+  host: n1.example.com
+  subscription_secret: super-secret-sub-token
+  https:
+    mode: acme
+    challenge: alpn
+nodes:
+  n1:
+    name: Main
+    host: n1.example.com
+    ip: 198.51.100.10
+    billing_multiplier: 2.0
+    hysteria2_port: 443
+    snell_port: 10443
+    connection_api_secret: super-secret-api-token
+    hysteria2:
+      obfs_password: super-secret-obfs-pw
+    snell:
+      psk: super-secret-snell-psk-value
+"#
+        ),
+    )
+    .unwrap();
+
+    let sbm_bin = env!("CARGO_BIN_EXE_sbm");
+    let out = Command::new(sbm_bin)
+        .env("NO_COLOR", "1")
+        .args(["check", "--config", valid_cfg.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run sbm check --json");
+    assert!(
+        out.status.success(),
+        "sbm check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for secret in [
+        seed_b64.as_str(),
+        "super-secret-sub-token",
+        "super-secret-api-token",
+        "super-secret-obfs-pw",
+        "super-secret-snell-psk-value",
+    ] {
+        assert!(
+            !stdout.contains(secret),
+            "sbm check --json must never leak secret {secret:?}"
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("parse check json");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["client_signing_public_key"], expected_pub);
+    assert_eq!(parsed["portal"]["origin"], "https://n1.example.com");
+    assert_eq!(parsed["portal"]["subscription_secret_configured"], true);
+    assert_eq!(parsed["nodes"][0]["id"], "n1");
+    assert_eq!(parsed["nodes"][0]["ports"]["hysteria2"], 443);
+
+    // Human-readable output also stays completely secret-free.
+    let human = Command::new(sbm_bin)
+        .env("NO_COLOR", "1")
+        .args(["check", "--config", valid_cfg.to_str().unwrap()])
+        .output()
+        .expect("run sbm check");
+    assert!(human.status.success());
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains(&expected_pub));
+    assert!(!human_out.contains("super-secret"));
+
+    // Legacy/unknown keys fail cleanly with the offending field name and zero leaked values.
+    let legacy_cfg = dir.join("legacy.yaml");
+    fs::write(
+        &legacy_cfg,
+        r#"sing_box_version: 1.14.3
+vps_info:
+  kiwi_api_key: super-secret-kiwi-key
+nodes:
+  n1:
+    host: n1.example.com
+    ip: 198.51.100.10
+"#,
+    )
+    .unwrap();
+    let bad = Command::new(sbm_bin)
+        .args(["check", "--config", legacy_cfg.to_str().unwrap()])
+        .output()
+        .expect("run sbm check on legacy yaml");
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("vps_info"), "unexpected stderr: {bad_err}");
+    assert!(!bad_err.contains("super-secret-kiwi-key"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
