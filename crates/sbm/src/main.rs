@@ -1783,6 +1783,20 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
             16
         )
     );
+    if let Some(cap) = settings.traffic_stats.plan_total_bytes {
+        println!(
+            "{}",
+            ui.kv(
+                "Plan Cap",
+                &format!(
+                    "{} ({cap} B, resets day {})",
+                    format_bytes(cap),
+                    settings.traffic_stats.billing_day
+                ),
+                16
+            )
+        );
+    }
 
     let rows: Vec<Vec<String>> = settings
         .nodes

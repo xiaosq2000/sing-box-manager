@@ -39,8 +39,9 @@ traffic_stats:
   # database_path: data/sbm.db
   timezone: Asia/Shanghai
   billing_day: 1
-  # Optional monthly plan cap in bytes for subscriber portal quota bar.
-  # plan_total_bytes: 1099511627776
+  # Optional monthly plan cap for subscriber portal quota bar
+  # (supports human sizes like 500GB, 1000GiB, 1TiB, 1.5TB, or raw bytes).
+  # plan_total: 1TiB
   record_domains: false
   domain_top_n: 50
   show_user_domains: false

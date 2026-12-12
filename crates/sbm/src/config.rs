@@ -285,7 +285,11 @@ pub struct TrafficStatsSettings {
     pub timezone: String,
     #[serde(default = "default_billing_day")]
     pub billing_day: u32,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "plan_total",
+        deserialize_with = "deserialize_opt_byte_size"
+    )]
     pub plan_total_bytes: Option<u64>,
     #[serde(default)]
     pub record_domains: bool,
@@ -322,6 +326,117 @@ const fn default_billing_day() -> u32 {
 
 const fn default_domain_top_n() -> usize {
     50
+}
+
+/// Parse a human-readable byte size string (`1000GiB`, `1TiB`, `500GB`, `1.5TB`, `1024B`)
+/// or bare integer string into exact bytes (`u64`).
+///
+/// Binary IEC units (`KiB`/`MiB`/`GiB`/`TiB`) use powers of 1024;
+/// decimal SI units (`KB`/`MB`/`GB`/`TB`) use powers of 1000.
+pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("byte size must not be empty".to_string());
+    }
+    let split_idx = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '_'))
+        .unwrap_or(trimmed.len());
+    let num_str: String = trimmed[..split_idx].chars().filter(|&c| c != '_').collect();
+    let unit_str = trimmed[split_idx..].trim().to_ascii_lowercase();
+    if num_str.is_empty() {
+        return Err(format!("invalid byte size {raw:?}: missing numeric value"));
+    }
+    let multiplier: u128 = match unit_str.as_str() {
+        "" | "b" => 1,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        "kib" => 1_024,
+        "mib" => 1_024 * 1_024,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "tib" => 1_024 * 1_024 * 1_024 * 1_024,
+        _ => {
+            return Err(format!(
+                "invalid byte size unit in {raw:?}: expected B, KB/KiB, MB/MiB, GB/GiB, or TB/TiB"
+            ));
+        }
+    };
+
+    if !num_str.contains('.') {
+        let base: u128 = num_str
+            .parse()
+            .map_err(|_| format!("invalid integer in byte size {raw:?}"))?;
+        let total = base
+            .checked_mul(multiplier)
+            .ok_or_else(|| format!("byte size overflow: {raw:?}"))?;
+        return u64::try_from(total).map_err(|_| format!("byte size exceeds u64: {raw:?}"));
+    }
+
+    let val: f64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid decimal number in byte size {raw:?}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "byte size must be finite and non-negative: {raw:?}"
+        ));
+    }
+    let scaled = (val * (multiplier as f64)).round();
+    if !scaled.is_finite() || scaled > (u64::MAX as f64) {
+        return Err(format!("byte size exceeds u64: {raw:?}"));
+    }
+    Ok(scaled as u64)
+}
+
+fn deserialize_opt_byte_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptByteSizeVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptByteSizeVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "a positive integer or human-readable byte size like 1000GiB, 1TiB, or 500GB",
+            )
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            u64::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom("byte size must be non-negative"))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            if v.trim().is_empty() {
+                return Ok(None);
+            }
+            parse_byte_size(v).map(Some).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_option(OptByteSizeVisitor)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2003,5 +2118,67 @@ nodes:
             .expect_err("numeric secrets must fail typed parse");
         assert!(!err.contains("111111111111"), "leaked signing key: {err}");
         assert!(!err.contains("222222222222"), "leaked snell psk: {err}");
+    }
+
+    #[test]
+    fn human_readable_plan_total_sizes_parse_and_round_trip() {
+        assert_eq!(
+            parse_byte_size("1000GiB").unwrap(),
+            1000 * 1024 * 1024 * 1024
+        );
+        assert_eq!(parse_byte_size("1TiB").unwrap(), 1_099_511_627_776);
+        assert_eq!(parse_byte_size("1000 GB").unwrap(), 1_000_000_000_000);
+        assert_eq!(parse_byte_size("1.5TB").unwrap(), 1_500_000_000_000);
+        assert_eq!(parse_byte_size("500mib").unwrap(), 500 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1024B").unwrap(), 1024);
+        assert!(parse_byte_size("1000G").is_err());
+        assert!(parse_byte_size("-5GiB").is_err());
+        assert!(parse_byte_size("abc").is_err());
+
+        // `plan_total` alias and `plan_total_bytes` both accept human sizes and raw integers.
+        for (field, raw, expected) in [
+            ("plan_total", "1000GiB", 1000 * 1024 * 1024 * 1024),
+            ("plan_total_bytes", "1000GB", 1_000_000_000_000),
+            ("plan_total_bytes", "1099511627776", 1_099_511_627_776),
+        ] {
+            let yaml = format!(
+                r#"
+sing_box_version: 1.14.3
+traffic_stats:
+  enabled: true
+  {field}: {raw}
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+"#
+            );
+            let parsed = ServerSettings::load_from_yaml_str(&yaml, "test.yaml", None).unwrap();
+            assert_eq!(parsed.traffic_stats.plan_total_bytes, Some(expected));
+
+            // Derived remote runtime.yaml always serializes canonical integer bytes.
+            let derived = parsed.derive_remote_runtime_yaml(None).unwrap();
+            assert!(derived.contains(&format!("plan_total_bytes: {expected}")));
+            let reloaded =
+                ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();
+            assert_eq!(reloaded.traffic_stats.plan_total_bytes, Some(expected));
+        }
+
+        // `plan_total: 0GiB` is rejected by `validate()`.
+        let zero_yaml = r#"
+sing_box_version: 1.14.3
+traffic_stats:
+  enabled: true
+  plan_total: 0GiB
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+"#;
+        assert!(ServerSettings::load_from_yaml_str(zero_yaml, "test.yaml", None).is_err());
     }
 }
