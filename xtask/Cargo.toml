@@ -9,4 +9,6 @@ workspace = true
 
 [dependencies]
 sbm-crypto.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true

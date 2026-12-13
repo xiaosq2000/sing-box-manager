@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -11,14 +12,16 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use sbm::collector::{CollectorConfig, ConnectionStream, run_collector_loop};
 use sbm::config::{
-    DEFAULT_CONFIG_PATHS, HttpsMode, SERVICE_USER, ServerSettings, load_local_env, resolve_env_var,
+    DEFAULT_CONFIG_PATHS, HttpsMode, SERVICE_USER, ServerSettings, load_local_env,
     resolve_project_root,
 };
 use sbm::deploy::{DeployOptions, REMOTE_SBM_BINARY, deploy_remote};
 use sbm::gc::{format_gc_summary, run_local_gc};
 use sbm::operator::{
-    OPERATOR_LOCAL_GUARD_ENV, default_operator_config_path, filter_forwarded_args,
-    load_default_remote, render_terminal_qr, resolve_effective_remote_with, save_default_remote,
+    LoadedSigningKey, OPERATOR_LOCAL_GUARD_ENV, default_operator_config_path, default_operator_dir,
+    default_signing_key_path, discover_operator_inventory_path, filter_forwarded_args,
+    init_signing_key_file, load_operator_config, load_signing_key, render_terminal_qr,
+    resolve_command_remote_with, resolve_node_ssh_target, save_operator_inventory,
     validate_remote_host,
 };
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
@@ -29,7 +32,7 @@ use sbm::release::{DEFAULT_RELEASE_REPO, ReleaseBuilderOptions, build_release};
 use sbm::rollback::{RollbackOptions, list_remote_releases, rollback_remote};
 use sbm::server::{AppState, build_health_router, build_public_router, build_router};
 use sbm::ssh::SshSession;
-use sbm::store::{AccountNodePolicy, Store};
+use sbm::store::{AccountNodePolicy, NodeSecretKind, NodeSecretSet, Store};
 use sbm::sync::{
     SyncOptions, build_server_input_from_roster, export_roster_json, filter_server_config_inbounds,
     redact_server_config_json, request_node_sync, sync_node_from_settings,
@@ -43,7 +46,7 @@ use sbm::tls::{
     serve_http_redirect, serve_https,
 };
 use sbm_config::{ServerRoster, synthesize_server};
-use sbm_crypto::{decode_key_b64, encode_key_b64, public_key_from_seed, subscription_token};
+use sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
 use sbm_model::{
     NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
 };
@@ -90,14 +93,20 @@ enum Commands {
 
     /// Validate inventory/runtime YAML schema, port conflicts, signing key, and server config synthesis.
     Check {
+        /// Optional path to offline Ed25519 manifest signing key file (`~/.config/sbm/signing.key` by default).
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
         /// Emit machine-readable JSON summary (strictly secret-free).
         #[arg(long)]
         json: bool,
     },
 
-    /// Internal read-only roster snapshot helper invoked via `runuser -u sbm`.
+    /// Internal roster snapshot helper invoked via `runuser -u sbm`.
     #[command(name = "_export-roster", hide = true)]
-    ExportRoster,
+    ExportRoster {
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Internal JSON protocol filter helper invoked by `scripts/server-install.sh`.
     #[command(name = "_filter-config", hide = true)]
@@ -132,13 +141,22 @@ enum Commands {
         no_collector: bool,
     },
 
-    /// Show, set, or clear the default SSH remote host (~/.config/sbm/config.toml).
-    Remote {
-        /// SSH host alias to save as default remote (e.g. `vps`).
-        host: Option<String>,
-        /// Remove the saved default remote host.
-        #[arg(long)]
-        clear: bool,
+    /// Bind, inspect, or clear the workstation default inventory file (`~/.config/sbm/config.toml`).
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+
+    /// Manage the offline Ed25519 client manifest signing key (`~/.config/sbm/signing.key`).
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+
+    /// List or rotate server-owned node secrets persisted in `sbm.db` (`connection_api`, `hysteria2_obfs`, `snell_psk`).
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
     },
 
     /// Manage proxy accounts and credentials in sbm.db.
@@ -190,6 +208,9 @@ enum Commands {
         /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
         #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
         release_repo: String,
+        /// Optional path to offline Ed25519 manifest signing key (`~/.config/sbm/signing.key` by default).
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -216,8 +237,8 @@ enum Commands {
 
     /// Idempotently bootstrap an Ubuntu/Debian VPS (user, UFW, initial runtime.yaml; zero Nginx/Certbot).
     Provision {
-        /// SSH host alias or user@host target.
-        hostname: String,
+        /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
+        hostname: Option<String>,
         /// Remote deploy root directory.
         #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
         remote_root: String,
@@ -231,8 +252,8 @@ enum Commands {
 
     /// Atomically deploy the built release, static Rust `sbm` binary, and 3 hardened units to a VPS.
     Deploy {
-        /// SSH host alias or user@host target.
-        hostname: String,
+        /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
+        hostname: Option<String>,
         /// Remote deploy root directory.
         #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
         remote_root: String,
@@ -261,9 +282,10 @@ enum Commands {
 
     /// Atomically roll back a deployed VPS to the previous or a chosen retained release.
     Rollback {
-        /// SSH host alias or user@host target.
-        hostname: String,
+        /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
+        hostname: Option<String>,
         /// Optional release directory (`rel-<id>` or 12-char hex prefix); defaults to the previous release.
+        #[arg(long)]
         release: Option<String>,
         /// List retained releases and rollback readiness on the VPS without mutating anything.
         #[arg(long)]
@@ -292,6 +314,67 @@ enum Commands {
         /// Write rendered unit files into this directory instead of printing to stdout.
         #[arg(long)]
         out_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Bind a zero-secret inventory file as the default workstation configuration.
+    Use {
+        /// Path to `inventory.yaml` or `inventory.sops.yaml`.
+        path: PathBuf,
+    },
+    /// Show the currently bound inventory and resolved SSH target.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the bound default inventory path (`~/.config/sbm/config.toml`).
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum KeyAction {
+    /// Generate (or import via `--from-stdin`) an offline Ed25519 manifest signing key (`0600`).
+    Init {
+        /// Output keyfile path (defaults to `~/.config/sbm/signing.key`).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Read an existing 32-byte Base64 Ed25519 seed from stdin instead of generating a new key.
+        #[arg(long)]
+        from_stdin: bool,
+        /// Overwrite an existing signing key file.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the derived Base64 Ed25519 public key and `sbc` trust status.
+    Pubkey {
+        /// Optional signing key file override (`~/.config/sbm/signing.key` by default).
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// List redacted metadata (`node_id`, `kind`, `updated_at`) for server-owned node secrets.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate one secret kind (`connection_api`, `hysteria2_obfs`, `snell_psk`) or `all` for a node.
+    Rotate {
+        /// Secret kind to rotate: `connection_api`, `hysteria2_obfs`, `snell_psk`, or `all`.
+        kind: String,
+        /// Target node ID (defaults to the portal node).
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -348,13 +431,8 @@ enum AccountAction {
     Enable { username: String },
     /// Disable an existing account and trigger node sync.
     Disable { username: String },
-    /// Permanently delete an account (prefer `disable` to isolate history; pass `--purge-traffic` to clear usage rows).
-    Delete {
-        username: String,
-        /// Also delete historical traffic, domain, and checkpoint rows for this username.
-        #[arg(long)]
-        purge_traffic: bool,
-    },
+    /// Permanently delete an account, its credentials, and all associated traffic/domain/checkpoint rows.
+    Delete { username: String },
     /// Rotate per-protocol credentials for an account and trigger node sync.
     Rotate {
         username: String,
@@ -371,7 +449,7 @@ enum AccountAction {
         #[arg(long)]
         json: bool,
     },
-    /// Rotate subscription_counter to invalidate leaked links.
+    /// Rotate per-account subscription_token to immediately invalidate leaked links.
     ResetLink {
         username: String,
         /// Also render a compact terminal QR code for mobile sing-box import.
@@ -488,23 +566,15 @@ struct AccountLinks {
     mobile_import_uri: String,
 }
 
-fn build_account_links(
-    settings: &ServerSettings,
-    username: &str,
-    subscription_counter: u64,
-) -> Result<AccountLinks, String> {
-    let secret = settings
-        .subscription_secret()
-        .ok_or_else(|| "portal.subscription_secret is not configured".to_string())?;
-    let token = subscription_token(&secret, username, subscription_counter);
+fn build_account_links(settings: &ServerSettings, username: &str, token: &str) -> AccountLinks {
     let subscription_url = format!("{}/sub/{token}", settings.canonical_public_origin());
     let portal_url = format!("{subscription_url}/");
     let mobile = build_mobile_import_links(&subscription_url, username);
-    Ok(AccountLinks {
+    AccountLinks {
         portal_url,
         subscription_url,
         mobile_import_uri: mobile.import_uri,
-    })
+    }
 }
 
 fn print_links_and_optional_qr(ui: &Ui, links: &AccountLinks, qr: bool) -> Result<(), String> {
@@ -570,7 +640,13 @@ fn run_serve(
     let bind_port = port_override.unwrap_or(settings.portal.health_port);
     let health_addr = parse_loopback_bind_addr(&bind_host, bind_port)?;
 
-    let store = Arc::new(Mutex::new(Store::open(&settings.database_path)?));
+    let mut raw_store = Store::open(&settings.database_path)?;
+    let node_secrets = raw_store.ensure_all_nodes_secrets(&settings)?;
+    let portal_api_secret = node_secrets
+        .get(settings.portal_node_id())
+        .map(|s| s.connection_api.expose_secret().clone())
+        .unwrap_or_default();
+    let store = Arc::new(Mutex::new(raw_store));
     let tls_mode = settings.portal.https.mode;
     let tls_runtime = TlsRuntime::new(tls_mode);
     let (portal_cert_path, portal_key_path) = settings.portal_tls_paths();
@@ -646,7 +722,7 @@ fn run_serve(
             let cfg = CollectorConfig {
                 node_id: settings.portal_node_id().to_string(),
                 listen_addr: node.connection_api_listen.clone(),
-                secret: node.connection_api_secret.expose_secret().clone(),
+                secret: portal_api_secret,
                 timezone: settings.traffic_stats.timezone.clone(),
                 record_domains: settings.traffic_stats.record_domains,
             };
@@ -966,13 +1042,13 @@ fn run_account_command(
                             } else {
                                 protos
                             },
-                            a.subscription_counter.to_string(),
+                            format_node_policy(&a.node_policy),
                         ]
                     })
                     .collect();
                 println!(
                     "{}",
-                    ui.table(&["Username", "State", "Protocols", "Counter"], &rows)
+                    ui.table(&["Username", "State", "Protocols", "Node Policy"], &rows)
                 );
             }
             Ok(())
@@ -981,15 +1057,11 @@ fn run_account_command(
             let acc = store
                 .get_account(&username)?
                 .ok_or_else(|| format!("account not found: {username}"))?;
-            let links = if settings.subscription_secret().is_some() {
-                Some(build_account_links(
-                    settings,
-                    &acc.username,
-                    acc.subscription_counter,
-                )?)
-            } else {
-                None
-            };
+            let links = build_account_links(
+                settings,
+                &acc.username,
+                acc.subscription_token.expose_secret(),
+            );
             let usage = if settings.traffic_stats.enabled {
                 Some(store.user_usage(&acc.username, settings, Utc::now())?)
             } else {
@@ -1002,12 +1074,11 @@ fn run_account_command(
                     "enabled": acc.enabled,
                     "protocols": acc.protocols,
                     "node_policy": acc.node_policy,
-                    "subscription_counter": acc.subscription_counter,
                     "created_at": acc.created_at,
                     "updated_at": acc.updated_at,
-                    "portal_url": links.as_ref().map(|l| &l.portal_url),
-                    "subscription_url": links.as_ref().map(|l| &l.subscription_url),
-                    "mobile_import_uri": links.as_ref().map(|l| &l.mobile_import_uri),
+                    "portal_url": links.portal_url,
+                    "subscription_url": links.subscription_url,
+                    "mobile_import_uri": links.mobile_import_uri,
                     "usage": usage,
                 });
                 println!(
@@ -1041,10 +1112,6 @@ fn run_account_command(
                     "{}",
                     ui.kv("Node Policy", &format_node_policy(&acc.node_policy), 14)
                 );
-                println!(
-                    "{}",
-                    ui.kv("Counter", &acc.subscription_counter.to_string(), 14)
-                );
                 if let Some(u) = usage {
                     println!(
                         "{}",
@@ -1077,16 +1144,7 @@ fn run_account_command(
                         )
                     );
                 }
-                if let Some(l) = links {
-                    print_links_and_optional_qr(ui, &l, qr)?;
-                } else if qr {
-                    return Err("portal.subscription_secret is not configured".to_string());
-                } else {
-                    println!(
-                        "{}",
-                        ui.warn("portal.subscription_secret is not configured")
-                    );
-                }
+                print_links_and_optional_qr(ui, &links, qr)?;
             }
             Ok(())
         }
@@ -1104,22 +1162,19 @@ fn run_account_command(
                 &format!("created account {}", record.username),
             )?;
             let want_link = show_link || qr;
-            let links = if want_link {
-                Some(build_account_links(
+            let links = want_link.then(|| {
+                build_account_links(
                     settings,
                     &record.username,
-                    record.subscription_counter,
-                )?)
-            } else {
-                None
-            };
+                    record.subscription_token.expose_secret(),
+                )
+            });
             if json {
                 let payload = if let Some(l) = links {
                     serde_json::json!({
                         "id": record.id,
                         "username": record.username,
                         "enabled": record.enabled,
-                        "subscription_counter": record.subscription_counter,
                         "created_at": record.created_at,
                         "updated_at": record.updated_at,
                         "protocols": record.protocols,
@@ -1171,23 +1226,15 @@ fn run_account_command(
             );
             Ok(())
         }
-        AccountAction::Delete {
-            username,
-            purge_traffic,
-        } => {
-            if !store.delete_account(&username, purge_traffic)? {
+        AccountAction::Delete { username } => {
+            if !store.delete_account(&username)? {
                 return Err(format!("account not found: {username}"));
             }
             trigger_sync_or_err(&settings.sync_trigger_path, &format!("deleted {username}"))?;
-            let extra = if purge_traffic {
-                " (traffic history purged)"
-            } else {
-                " (traffic history retained; prefer `disable` or pass `--purge-traffic` before reusing this username)"
-            };
             println!(
                 "{}",
                 ui.ok(&format!(
-                    "deleted {username}{extra} and requested node sync"
+                    "deleted {username} (purged credentials and telemetry) and requested node sync"
                 ))
             );
             Ok(())
@@ -1216,7 +1263,11 @@ fn run_account_command(
             let acc = store
                 .get_account(&username)?
                 .ok_or_else(|| format!("account not found: {username}"))?;
-            let links = build_account_links(settings, &acc.username, acc.subscription_counter)?;
+            let links = build_account_links(
+                settings,
+                &acc.username,
+                acc.subscription_token.expose_secret(),
+            );
             if json {
                 println!(
                     "{}",
@@ -1234,14 +1285,13 @@ fn run_account_command(
             Ok(())
         }
         AccountAction::ResetLink { username, qr, json } => {
-            let counter = store.reset_subscription_link(&username)?;
-            let links = build_account_links(settings, &username, counter)?;
+            let new_token = store.reset_subscription_link(&username)?;
+            let links = build_account_links(settings, &username, new_token.expose_secret());
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "username": username,
-                        "subscription_counter": counter,
                         "subscription_url": links.subscription_url,
                         "portal_url": links.portal_url,
                         "mobile_import_uri": links.mobile_import_uri,
@@ -1558,6 +1608,96 @@ fn run_traffic_command(
     }
 }
 
+fn run_secret_command(
+    settings: &ServerSettings,
+    action: SecretAction,
+    ui: &Ui,
+) -> Result<(), String> {
+    let mut store = Store::open(&settings.database_path)?;
+    store.ensure_all_nodes_secrets(settings)?;
+    match action {
+        SecretAction::List { json } => {
+            let list = store.list_node_secrets()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?
+                );
+            } else {
+                let rows: Vec<Vec<String>> = list
+                    .into_iter()
+                    .map(|m| vec![m.node_id, m.kind, m.updated_at])
+                    .collect();
+                println!("{}", ui.table(&["Node", "Kind", "Updated (UTC)"], &rows));
+            }
+            Ok(())
+        }
+        SecretAction::Rotate { kind, node, json } => {
+            let node_id = match node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(id) => {
+                    validate_node_id(id)?;
+                    if !settings.nodes.contains_key(id) {
+                        return Err(format!("unknown node '{id}' in inventory"));
+                    }
+                    if id != settings.portal_node_id() {
+                        return Err(format!(
+                            "`sbm secret rotate` currently targets only portal.node ({:?}); non-portal node {id:?} cannot be locally synced yet",
+                            settings.portal_node_id()
+                        ));
+                    }
+                    id.to_string()
+                }
+                None => settings.portal_node_id().to_string(),
+            };
+            let kinds: Vec<NodeSecretKind> = if kind.trim().eq_ignore_ascii_case("all") {
+                NodeSecretKind::ALL.to_vec()
+            } else {
+                vec![kind.parse::<NodeSecretKind>()?]
+            };
+            let rotated = store.rotate_node_secrets(&node_id, &kinds)?;
+            if node_id == settings.portal_node_id() {
+                trigger_sync_or_err(
+                    &settings.sync_trigger_path,
+                    &format!("rotated node secret(s) on {node_id}"),
+                )?;
+            }
+            let rotated_api = kinds.contains(&NodeSecretKind::ConnectionApi);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "node_id": node_id,
+                        "rotated": rotated,
+                        "restart_sbm_service_required": rotated_api,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                let label = kinds
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "rotated {label} on node {node_id} and requested node sync"
+                    ))
+                );
+                if rotated_api {
+                    println!(
+                        "{}",
+                        ui.warn(
+                            "connection_api rotated; restart sbm.service (`sudo systemctl restart sbm.service`) so the traffic collector reconnects with the new secret"
+                        )
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run_live_command(
     settings: &ServerSettings,
     user_filter: Option<String>,
@@ -1565,6 +1705,13 @@ fn run_live_command(
     json: bool,
     ui: &Ui,
 ) -> Result<(), String> {
+    let api_secret = {
+        let mut store = Store::open(&settings.database_path)?;
+        store
+            .ensure_node_secrets(settings.portal_node_id())?
+            .connection_api
+    };
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1574,7 +1721,7 @@ fn run_live_command(
         let node = settings.portal_node();
         let mut stream = ConnectionStream::connect(
             &node.connection_api_listen,
-            node.connection_api_secret.expose_secret(),
+            api_secret.expose_secret(),
             DEFAULT_STREAM_INTERVAL_NS,
         )
         .await?;
@@ -1627,24 +1774,34 @@ fn run_live_command(
     })
 }
 
-fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(), String> {
+fn run_check_command(
+    settings: &ServerSettings,
+    signing_key: Option<&LoadedSigningKey>,
+    json: bool,
+    ui: &Ui,
+) -> Result<(), String> {
     // Verify portal-node server config synthesizes cleanly via `sbm-config`.
-    let input = build_server_input_from_roster(settings, ServerRoster::default())?;
+    let input = build_server_input_from_roster(
+        settings,
+        &NodeSecretSet::synthetic_for_validation(),
+        ServerRoster::default(),
+    )?;
     let synthesized =
         synthesize_server(&input).map_err(|err| format!("synthesize server config: {err}"))?;
     let _ = synthesized
         .to_value()
         .map_err(|err| format!("serialize synthesized server config: {err}"))?;
 
-    // Derive non-secret Ed25519 public key when `client_signing_key` is configured.
-    let signing_pubkey = match settings.client_signing_key.as_ref() {
-        Some(seed_secret) => {
-            let seed = decode_key_b64(seed_secret.expose_secret())
-                .map_err(|err| format!("invalid client_signing_key: {err}"))?;
-            Some(encode_key_b64(&public_key_from_seed(&seed)))
-        }
-        None => None,
-    };
+    if let Some(key) = signing_key
+        && !TRUSTED_MANIFEST_PUBLIC_KEYS.contains(&key.public_key_b64.as_str())
+    {
+        return Err(format!(
+            "signing key ({}) derives public key {}, which is not in TRUSTED_MANIFEST_PUBLIC_KEYS ({}); update crates/sbm-crypto/src/lib.rs before releasing",
+            key.source,
+            key.public_key_b64,
+            TRUSTED_MANIFEST_PUBLIC_KEYS.join(", ")
+        ));
+    }
 
     let nodes_json: Vec<serde_json::Value> = settings
         .nodes
@@ -1659,7 +1816,7 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
                 "tls_enabled": node.tls.enabled,
                 "tls_cert_path": node.tls.certificate_path,
                 "tls_key_path": node.tls.key_path,
-                "snell_enabled": node.snell_port.is_some() && node.snell.psk.is_some(),
+                "snell_enabled": node.snell_port.is_some(),
                 "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
                 "ports": {
                     "trojan": node.trojan_port,
@@ -1676,11 +1833,13 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
         let payload = serde_json::json!({
             "ok": true,
             "config_path": settings.config_path,
+            "database_path": settings.database_path,
             "sing_box_version": settings.sing_box_version,
             "minimum_sbc_version": settings.minimum_sbc_version,
             "default_protocol": settings.default_protocol.as_str(),
             "default_node": settings.default_node.as_deref().unwrap_or(settings.portal_node_id()),
-            "client_signing_public_key": signing_pubkey,
+            "client_signing_public_key": signing_key.map(|k| k.public_key_b64.as_str()),
+            "client_signing_key_trusted": signing_key.map(|k| TRUSTED_MANIFEST_PUBLIC_KEYS.contains(&k.public_key_b64.as_str())),
             "portal": {
                 "node": settings.portal_node_id(),
                 "host": settings.portal.host,
@@ -1692,7 +1851,6 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
                 "https_port": settings.portal.https.https_port,
                 "health_listen": format!("{}:{}", settings.portal.health_host, settings.portal.health_port),
                 "static_dir": settings.portal.static_dir,
-                "subscription_secret_configured": settings.subscription_secret().is_some(),
             },
             "traffic_stats": {
                 "enabled": settings.traffic_stats.enabled,
@@ -1764,9 +1922,9 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
         "{}",
         ui.kv(
             "Signing Key",
-            &match signing_pubkey {
-                Some(pk) => format!("configured (pubkey {pk})"),
-                None => "not set (server-only releases)".to_string(),
+            &match signing_key {
+                Some(k) => format!("trusted (pubkey {}, via {})", k.public_key_b64, k.source),
+                None => "not found (`sbm key init`; server-only releases)".to_string(),
             },
             16
         )
@@ -1774,12 +1932,8 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
     println!(
         "{}",
         ui.kv(
-            "Sub Secret",
-            if settings.subscription_secret().is_some() {
-                "configured"
-            } else {
-                "unset (auto-generated on deploy)"
-            },
+            "Node Secrets",
+            "managed automatically in sbm.db (`sbm secret list`)",
             16
         )
     );
@@ -1826,8 +1980,34 @@ fn run_check_command(settings: &ServerSettings, json: bool, ui: &Ui) -> Result<(
     Ok(())
 }
 
+/// Forward an operator command over SSH when `--remote`, `SBM_REMOTE`, or inventory
+/// `portal_node().ssh_target` is configured (unless `--local` or `SBM_LOCAL=1`).
+/// Returns `Ok(None)` when the command was already executed remotely over SSH, or
+/// `Ok(Some(settings))` when it should execute locally.
+fn forward_or_load_local_settings(cli: &Cli) -> Result<Option<ServerSettings>, String> {
+    if cli.local && cli.remote.is_some() {
+        return Err("cannot combine --local and --remote".to_string());
+    }
+    if let Some((host, _)) =
+        resolve_command_remote_with(cli.remote.as_deref(), cli.local, None, |k| env::var(k).ok())?
+    {
+        forward_over_ssh(&host, &forward_args_without_remote())?;
+        return Ok(None);
+    }
+    let settings = ServerSettings::load(cli.config.as_deref())?;
+    if let Some((host, _)) =
+        resolve_command_remote_with(cli.remote.as_deref(), cli.local, Some(&settings), |k| {
+            env::var(k).ok()
+        })?
+    {
+        forward_over_ssh(&host, &forward_args_without_remote())?;
+        return Ok(None);
+    }
+    Ok(Some(settings))
+}
+
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let ui = Ui::detect(ThemeChoice::Auto);
 
     if cli.version_flag || cli.command.is_none() {
@@ -1835,12 +2015,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    match cli.command.unwrap() {
+    match cli.command.take().unwrap() {
         Commands::Version => {
             println!("sbm {}", safe_text(build_version()));
             Ok(())
         }
-        Commands::Check { json } => {
+        Commands::Check { signing_key, json } => {
             if let Some(ref remote_host) = cli.remote {
                 if cli.local {
                     return Err("cannot combine --local and --remote on `sbm check`".to_string());
@@ -1849,19 +2029,17 @@ fn run() -> Result<(), String> {
             }
             let project_root = resolve_project_root();
             let dotenv = load_local_env(&project_root);
-            let has_explicit = cli.config.is_some()
-                || resolve_env_var("SBM_CONFIG", &dotenv).is_some_and(|v| !v.trim().is_empty());
-            let settings = if has_explicit {
-                ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?
-            } else {
-                ServerSettings::load(None)?
-            };
-            run_check_command(&settings, json, &ui)
-        }
-        Commands::ExportRoster => {
             let settings = ServerSettings::load(cli.config.as_deref())?;
-            let store = Store::open_read_only(&settings.database_path)?;
-            let json = export_roster_json(&settings, &store)?;
+            let loaded_key = load_signing_key(
+                signing_key.as_deref(),
+                &dotenv,
+                default_operator_dir().as_deref(),
+            )?;
+            run_check_command(&settings, loaded_key.as_ref(), json, &ui)
+        }
+        Commands::ExportRoster { dry_run } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let json = export_roster_json(&settings, dry_run)?;
             println!("{json}");
             Ok(())
         }
@@ -1888,90 +2066,238 @@ fn run() -> Result<(), String> {
             let settings = ServerSettings::load(cli.config.as_deref())?;
             run_serve(settings, host, port, no_collector)
         }
-        Commands::Remote { host, clear } => {
+        Commands::Config { action } => {
             let cfg_path = default_operator_config_path().ok_or_else(|| {
                 "cannot resolve operator config path (HOME/XDG_CONFIG_HOME unset)".to_string()
             })?;
-            if clear {
-                save_default_remote(&cfg_path, None)?;
-                println!(
-                    "{}",
-                    ui.ok(&format!("cleared default remote ({})", cfg_path.display()))
-                );
-                return Ok(());
+            match action.unwrap_or(ConfigAction::Show { json: false }) {
+                ConfigAction::Use { path } => {
+                    let project_root = resolve_project_root();
+                    let dotenv = load_local_env(&project_root);
+                    let candidate = if path.is_relative() {
+                        env::current_dir()
+                            .map_err(|err| format!("resolve current dir: {err}"))?
+                            .join(&path)
+                    } else {
+                        path
+                    };
+                    // Validate inventory syntax & schema before persisting!
+                    let settings = ServerSettings::load_file_with_dotenv(&candidate, &dotenv)?;
+                    let saved =
+                        save_operator_inventory(&cfg_path, Some(&candidate))?.unwrap_or(candidate);
+                    let ssh_note = settings
+                        .portal_node()
+                        .ssh_target
+                        .as_deref()
+                        .map(|t| format!(" (portal ssh_target: {t})"))
+                        .unwrap_or_default();
+                    println!(
+                        "{}",
+                        ui.ok(&format!(
+                            "bound default inventory {} in {}{ssh_note}",
+                            saved.display(),
+                            cfg_path.display()
+                        ))
+                    );
+                    Ok(())
+                }
+                ConfigAction::Clear => {
+                    save_operator_inventory(&cfg_path, None)?;
+                    println!(
+                        "{}",
+                        ui.ok(&format!(
+                            "cleared bound operator inventory ({})",
+                            cfg_path.display()
+                        ))
+                    );
+                    Ok(())
+                }
+                ConfigAction::Show { json } => {
+                    let project_root = resolve_project_root();
+                    let dotenv = load_local_env(&project_root);
+                    let saved = load_operator_config(Some(&cfg_path))?.inventory;
+                    let effective_inv = discover_operator_inventory_path(
+                        cli.config.as_deref(),
+                        &project_root,
+                        &dotenv,
+                        default_operator_dir().as_deref(),
+                    )?;
+                    let (loaded_settings, load_error) = match effective_inv.as_deref() {
+                        Some(p) => match ServerSettings::load_file_with_dotenv(p, &dotenv) {
+                            Ok(s) => (Some(s), None),
+                            Err(err) => (None, Some(err)),
+                        },
+                        None => (None, None),
+                    };
+                    let effective_remote = resolve_command_remote_with(
+                        cli.remote.as_deref(),
+                        cli.local,
+                        loaded_settings.as_ref(),
+                        |k| env::var(k).ok(),
+                    )?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "operator_config_path": cfg_path,
+                                "saved_inventory": saved,
+                                "effective_inventory": effective_inv,
+                                "inventory_error": load_error,
+                                "effective_remote": effective_remote.as_ref().map(|(h, _)| h),
+                                "effective_remote_source": effective_remote.as_ref().map(|(_, s)| s.as_str()),
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!("{}", ui.kv("Config", &cfg_path.display().to_string(), 14));
+                        println!(
+                            "{}",
+                            ui.kv(
+                                "Bound",
+                                &saved
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "(none)".to_string()),
+                                14
+                            )
+                        );
+                        println!(
+                            "{}",
+                            ui.kv(
+                                "Effective",
+                                &effective_inv
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "(none)".to_string()),
+                                14
+                            )
+                        );
+                        if let Some(ref err) = load_error {
+                            println!("{}", ui.warn(&format!("inventory load error: {err}")));
+                        }
+                        let remote_str = match effective_remote {
+                            Some((h, src)) => format!("{h} (via {})", src.as_str()),
+                            None => "(local)".to_string(),
+                        };
+                        println!("{}", ui.kv("SSH Target", &remote_str, 14));
+                    }
+                    Ok(())
+                }
             }
-            if let Some(target) = host {
-                save_default_remote(&cfg_path, Some(&target))?;
-                println!(
-                    "{}",
-                    ui.ok(&format!(
-                        "saved default remote `{}` to {}",
-                        target.trim(),
-                        cfg_path.display()
-                    ))
-                );
-                return Ok(());
+        }
+        Commands::Key { action } => match action {
+            KeyAction::Init {
+                output,
+                from_stdin,
+                force,
+                json,
+            } => {
+                let target = match output {
+                    Some(p) => p,
+                    None => default_signing_key_path().ok_or_else(|| {
+                        "cannot resolve default signing key path (HOME/XDG_CONFIG_HOME unset); pass --output <path>"
+                            .to_string()
+                    })?,
+                };
+                let stdin_seed = if from_stdin {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|err| format!("read signing seed from stdin: {err}"))?;
+                    Some(buf)
+                } else {
+                    None
+                };
+                let pub_b64 = init_signing_key_file(&target, stdin_seed.as_deref(), force)?;
+                let trusted = TRUSTED_MANIFEST_PUBLIC_KEYS.contains(&pub_b64.as_str());
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "path": target,
+                            "public_key": pub_b64,
+                            "trusted_by_sbc": trusted,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        ui.ok(&format!("wrote offline signing key {}", target.display()))
+                    );
+                    println!("{}", ui.kv("Public Key", &pub_b64, 14));
+                    if !trusted {
+                        println!(
+                            "{}",
+                            ui.warn(
+                                "add this public key to TRUSTED_MANIFEST_PUBLIC_KEYS in crates/sbm-crypto/src/lib.rs before running `sbm release`"
+                            )
+                        );
+                    }
+                }
+                Ok(())
             }
-            let effective = resolve_effective_remote_with(
-                cli.remote.as_deref(),
-                cli.local,
-                cli.config.is_some(),
-                Some(&cfg_path),
-                |k| env::var(k).ok(),
-            )?;
-            let saved = load_default_remote(Some(&cfg_path))?;
-            println!("{}", ui.kv("Config", &cfg_path.display().to_string(), 12));
-            println!(
-                "{}",
-                ui.kv("Saved", saved.as_deref().unwrap_or("(none)"), 12)
-            );
-            let eff_text = match effective {
-                Some((h, src)) => format!("{h} (via {})", src.as_str()),
-                None => "(local)".to_string(),
+            KeyAction::Pubkey { signing_key, json } => {
+                let project_root = resolve_project_root();
+                let dotenv = load_local_env(&project_root);
+                let loaded = load_signing_key(
+                    signing_key.as_deref(),
+                    &dotenv,
+                    default_operator_dir().as_deref(),
+                )?
+                .ok_or_else(|| {
+                    "no offline signing key found; run `sbm key init` or pass --signing-key <path>"
+                        .to_string()
+                })?;
+                let trusted =
+                    TRUSTED_MANIFEST_PUBLIC_KEYS.contains(&loaded.public_key_b64.as_str());
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "public_key": loaded.public_key_b64,
+                            "source": loaded.source,
+                            "trusted_by_sbc": trusted,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("{}", ui.kv("Public Key", &loaded.public_key_b64, 14));
+                    println!("{}", ui.kv("Source", &loaded.source, 14));
+                    println!(
+                        "{}",
+                        ui.kv(
+                            "sbc Trust",
+                            if trusted { "trusted" } else { "untrusted" },
+                            14
+                        )
+                    );
+                }
+                Ok(())
+            }
+        },
+        Commands::Secret { action } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
             };
-            println!("{}", ui.kv("Effective", &eff_text, 12));
-            Ok(())
+            run_secret_command(&settings, action, &ui)
         }
         Commands::Account { action } => {
-            let op_cfg = default_operator_config_path();
-            if let Some((host, _)) = resolve_effective_remote_with(
-                cli.remote.as_deref(),
-                cli.local,
-                cli.config.is_some(),
-                op_cfg.as_deref(),
-                |k| env::var(k).ok(),
-            )? {
-                return forward_over_ssh(&host, &forward_args_without_remote());
-            }
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
             run_account_command(&settings, action, &ui)
         }
         Commands::Traffic { action } => {
-            let op_cfg = default_operator_config_path();
-            if let Some((host, _)) = resolve_effective_remote_with(
-                cli.remote.as_deref(),
-                cli.local,
-                cli.config.is_some(),
-                op_cfg.as_deref(),
-                |k| env::var(k).ok(),
-            )? {
-                return forward_over_ssh(&host, &forward_args_without_remote());
-            }
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
             run_traffic_command(&settings, action, &ui)
         }
         Commands::Live { user, once, json } => {
-            let op_cfg = default_operator_config_path();
-            if let Some((host, _)) = resolve_effective_remote_with(
-                cli.remote.as_deref(),
-                cli.local,
-                cli.config.is_some(),
-                op_cfg.as_deref(),
-                |k| env::var(k).ok(),
-            )? {
-                return forward_over_ssh(&host, &forward_args_without_remote());
-            }
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
             run_live_command(&settings, user, once, json, &ui)
         }
         Commands::Sync {
@@ -2006,6 +2332,7 @@ fn run() -> Result<(), String> {
         Commands::Release {
             from_release,
             release_repo,
+            signing_key,
             json,
         } => {
             if cli.remote.is_some() {
@@ -2018,9 +2345,15 @@ fn run() -> Result<(), String> {
             let dotenv = load_local_env(&project_root);
             let settings =
                 ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+            let loaded_key = load_signing_key(
+                signing_key.as_deref(),
+                &dotenv,
+                default_operator_dir().as_deref(),
+            )?;
             let mut opts = ReleaseBuilderOptions::production(project_root, dotenv);
             opts.from_release = from_release;
             opts.release_repo = release_repo;
+            opts.signing_key = loaded_key;
             let res = build_release(&settings, &opts)?;
             if json {
                 println!(
@@ -2070,9 +2403,6 @@ fn run() -> Result<(), String> {
                 let session = SshSession::connect(remote_host)?;
                 let cfg_path = format!("{rroot}/config/inventory/runtime.yaml");
                 let mut parts = vec![
-                    "cd".to_string(),
-                    shell_quote(&rroot),
-                    "&&".to_string(),
                     "sudo".to_string(),
                     REMOTE_SBM_BINARY.to_string(),
                     "--config".to_string(),
@@ -2095,16 +2425,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             let base_root = root.unwrap_or_else(resolve_project_root);
-            let dotenv = load_local_env(&base_root);
-            let settings = if cli.config.is_some()
-                || env::var("SBM_CONFIG")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
-            {
-                ServerSettings::load_operator(cli.config.as_deref(), &base_root, &dotenv)?
-            } else {
-                ServerSettings::load(None)?
-            };
+            let settings = ServerSettings::load(cli.config.as_deref())?;
             let res = run_local_gc(&settings, &base_root, keep, dry_run)?;
             if json {
                 println!(
@@ -2124,7 +2445,7 @@ fn run() -> Result<(), String> {
         } => {
             if cli.remote.is_some() {
                 return Err(
-                    "`sbm provision <hostname>` takes the target host directly; omit --remote"
+                    "`sbm provision [hostname]` resolves target from positional arg or inventory; omit --remote"
                         .to_string(),
                 );
             }
@@ -2132,7 +2453,15 @@ fn run() -> Result<(), String> {
             let dotenv = load_local_env(&project_root);
             let settings =
                 ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
-            let session = SshSession::connect(&hostname)?;
+            let (resolved_node_id, target_host) =
+                resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
+            if resolved_node_id != settings.portal_node_id() {
+                return Err(format!(
+                    "`sbm provision` currently supports only portal.node ({:?}); got non-portal node {resolved_node_id:?}",
+                    settings.portal_node_id()
+                ));
+            }
+            let session = SshSession::connect(&target_host)?;
             provision_remote(
                 &session,
                 &settings,
@@ -2145,7 +2474,7 @@ fn run() -> Result<(), String> {
             println!(
                 "{}",
                 ui.ok(&format!(
-                    "Provisioned {hostname} ({remote_root}){}",
+                    "Provisioned {target_host} ({remote_root}){}",
                     if dry_run { " [dry-run]" } else { "" }
                 ))
             );
@@ -2162,7 +2491,7 @@ fn run() -> Result<(), String> {
         } => {
             if cli.remote.is_some() {
                 return Err(
-                    "`sbm deploy <hostname>` takes the target host directly; omit --remote"
+                    "`sbm deploy [hostname]` resolves target from positional arg or inventory; omit --remote"
                         .to_string(),
                 );
             }
@@ -2170,7 +2499,15 @@ fn run() -> Result<(), String> {
             let dotenv = load_local_env(&project_root);
             let settings =
                 ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
-            let session = SshSession::connect(&hostname)?;
+            let (resolved_node_id, target_host) =
+                resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
+            if resolved_node_id != settings.portal_node_id() {
+                return Err(format!(
+                    "`sbm deploy` currently supports only portal.node ({:?}); got non-portal node {resolved_node_id:?}",
+                    settings.portal_node_id()
+                ));
+            }
+            let session = SshSession::connect(&target_host)?;
             let mut opts = DeployOptions::production(project_root, dotenv);
             opts.remote_root = remote_root;
             opts.protocols = protocol;
@@ -2192,17 +2529,9 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Commands::Tls { action } => {
-            let op_cfg = default_operator_config_path();
-            if let Some((host, _)) = resolve_effective_remote_with(
-                cli.remote.as_deref(),
-                cli.local,
-                cli.config.is_some(),
-                op_cfg.as_deref(),
-                |k| env::var(k).ok(),
-            )? {
-                return forward_over_ssh(&host, &forward_args_without_remote());
-            }
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
             run_tls_command(&settings, action, &ui)
         }
         Commands::Rollback {
@@ -2215,11 +2544,42 @@ fn run() -> Result<(), String> {
         } => {
             if cli.remote.is_some() {
                 return Err(
-                    "`sbm rollback <hostname>` takes the target host directly; omit --remote"
+                    "`sbm rollback [hostname]` resolves target from positional arg or inventory; omit --remote"
                         .to_string(),
                 );
             }
-            let session = SshSession::connect(&hostname)?;
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let discovered_inv = discover_operator_inventory_path(
+                cli.config.as_deref(),
+                &project_root,
+                &dotenv,
+                default_operator_dir().as_deref(),
+            )?;
+            let target_host = match discovered_inv {
+                Some(inv_path) => {
+                    let settings = ServerSettings::load_file_with_dotenv(&inv_path, &dotenv)?;
+                    let (resolved_node_id, ssh_host) =
+                        resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
+                    if resolved_node_id != settings.portal_node_id() {
+                        return Err(format!(
+                            "`sbm rollback` currently supports only portal.node ({:?}); got non-portal node {resolved_node_id:?}",
+                            settings.portal_node_id()
+                        ));
+                    }
+                    ssh_host
+                }
+                None => match hostname {
+                    Some(h) => validate_remote_host(&h)?,
+                    None => {
+                        return Err(
+                            "missing rollback target: pass `sbm rollback <hostname>` or bind an inventory with `sbm config use <path>`"
+                                .to_string(),
+                        );
+                    }
+                },
+            };
+            let session = SshSession::connect(&target_host)?;
             if list {
                 let inv = list_remote_releases(&session, &remote_root)?;
                 if json {
@@ -2230,7 +2590,7 @@ fn run() -> Result<(), String> {
                 } else if inv.releases.is_empty() {
                     println!(
                         "{}",
-                        ui.warn(&format!("no retained releases found on {hostname}"))
+                        ui.warn(&format!("no retained releases found on {target_host}"))
                     );
                 } else {
                     let rows: Vec<Vec<String>> = inv

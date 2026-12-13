@@ -28,7 +28,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use sbm::config::{
     AcmeChallengeMode, HttpsMode, HttpsSettings, Hysteria2Settings, NodeSettings, PortalSettings,
-    RoutingSettings, ServerSettings, SnellSettings, TlsSettings, TrafficStatsSettings,
+    RoutingSettings, ServerSettings, TlsSettings, TrafficStatsSettings,
 };
 use sbm::server::{AppState, build_health_router, build_public_router};
 use sbm::store::Store;
@@ -36,8 +36,7 @@ use sbm::tls::{
     AcmeEnsureOptions, TlsDomainTarget, TlsRuntime, ensure_target_certificate, serve_http_redirect,
     serve_https,
 };
-use sbm_crypto::subscription_token;
-use sbm_model::{Envelope, Protocol, Secret};
+use sbm_model::{Envelope, Protocol};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
@@ -536,7 +535,6 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
             naive_port: 18445,
             snell_port: None,
             connection_api_listen: "127.0.0.1:19090".to_string(),
-            connection_api_secret: Secret::from("api-sec"),
             tls: TlsSettings {
                 enabled: true,
                 server_name: Some("vpn.example.com".to_string()),
@@ -544,22 +542,19 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
                 certificate_path: None,
             },
             hysteria2: Hysteria2Settings::default(),
-            snell: SnellSettings::default(),
         },
     );
     let mut s = ServerSettings {
         sing_box_version: "1.14.3".to_string(),
-        minimum_sbc_version: "0.1.0".to_string(),
+        minimum_sbc_version: "0.2.0".to_string(),
         default_protocol: Protocol::Trojan,
         default_node: Some("main".to_string()),
         config_root: dir.join("config"),
         releases_root: dir.join("releases"),
         upstream_cache_root: dir.join("upstream"),
-        client_signing_key: None,
         portal: PortalSettings {
             node: "main".to_string(),
             host: "vpn.example.com".to_string(),
-            subscription_secret: Some(Secret::from("https-test-secret")),
             allowed_hosts: vec!["localhost".to_string(), "127.0.0.1".to_string()],
             https: HttpsSettings {
                 mode: HttpsMode::Acme,
@@ -712,12 +707,9 @@ async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() 
     let settings = Arc::new(settings);
 
     let mut store = Store::open(&settings.database_path).unwrap();
+    store.ensure_all_nodes_secrets(&settings).unwrap();
     let alice = store.create_account("alice", &[Protocol::Trojan]).unwrap();
-    let token = subscription_token(
-        "https-test-secret",
-        &alice.username,
-        alice.subscription_counter,
-    );
+    let token = alice.subscription_token.expose_secret().clone();
 
     let tls_runtime = TlsRuntime::new(HttpsMode::Acme);
     let state = AppState {

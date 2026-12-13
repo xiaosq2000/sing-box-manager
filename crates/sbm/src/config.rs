@@ -9,10 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sbm_config::ServerTlsConfig;
-use sbm_crypto::decode_key_b64;
-use sbm_model::{Protocol, Secret, parse_version, validate_node_id};
+use sbm_model::{Protocol, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
-use serde_yaml_ng::{Mapping, Value};
+use serde_yaml_ng::Value;
 
 /// Default unprivileged Linux service user for `sbm.service` and SQLite WAL ownership.
 pub const SERVICE_USER: &str = "sbm";
@@ -67,12 +66,12 @@ impl AcmeChallengeMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpsSettings {
     #[serde(default)]
     pub mode: HttpsMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default)]
     pub challenge: AcmeChallengeMode,
@@ -82,9 +81,9 @@ pub struct HttpsSettings {
     pub http_port: u16,
     #[serde(default = "default_https_port")]
     pub https_port: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
 }
 
@@ -111,7 +110,7 @@ const fn default_https_port() -> u16 {
     443
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortalSettings {
     /// Node ID hosting `sbm.db` and the subscriber portal (defaults to the sole node when `nodes.len() == 1`).
@@ -120,13 +119,11 @@ pub struct PortalSettings {
     /// Public portal hostname (defaults to the portal node's `host` when omitted).
     #[serde(default)]
     pub host: String,
-    #[serde(default)]
-    pub subscription_secret: Option<Secret<String>>,
     #[serde(default = "default_allowed_hosts")]
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub https: HttpsSettings,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_dir: Option<PathBuf>,
     #[serde(default = "default_health_host")]
     pub health_host: String,
@@ -139,7 +136,6 @@ impl Default for PortalSettings {
         Self {
             node: String::new(),
             host: String::new(),
-            subscription_secret: None,
             allowed_hosts: default_allowed_hosts(),
             https: HttpsSettings::default(),
             static_dir: None,
@@ -161,14 +157,14 @@ const fn default_health_port() -> u16 {
     47071
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingSettings {
     #[serde(default)]
     pub direct_domain_suffixes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSettings {
     #[serde(default = "default_sing_box_version")]
@@ -177,16 +173,17 @@ pub struct ServerSettings {
     pub minimum_sbc_version: String,
     #[serde(default = "default_protocol")]
     pub default_protocol: Protocol,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_node: Option<String>,
     #[serde(default = "default_config_root")]
     pub config_root: PathBuf,
     #[serde(default = "default_releases_root")]
     pub releases_root: PathBuf,
-    #[serde(default = "default_upstream_cache_root")]
+    #[serde(
+        default = "default_upstream_cache_root",
+        skip_serializing_if = "is_default_upstream_cache_root"
+    )]
     pub upstream_cache_root: PathBuf,
-    #[serde(default)]
-    pub client_signing_key: Option<Secret<String>>,
     #[serde(default)]
     pub portal: PortalSettings,
     #[serde(default)]
@@ -194,17 +191,29 @@ pub struct ServerSettings {
     #[serde(default)]
     pub routing: RoutingSettings,
     pub nodes: BTreeMap<String, NodeSettings>,
-    #[serde(default)]
+    #[serde(default = "default_db_path")]
     pub database_path: PathBuf,
-    #[serde(default = "default_sync_trigger")]
+    #[serde(
+        default = "default_sync_trigger",
+        skip_serializing_if = "is_default_sync_trigger"
+    )]
     pub sync_trigger_path: PathBuf,
-    #[serde(default = "default_server_config_path")]
+    #[serde(
+        default = "default_server_config_path",
+        skip_serializing_if = "is_default_server_config_path"
+    )]
     pub server_config_path: PathBuf,
-    #[serde(default = "default_sing_box_binary")]
+    #[serde(
+        default = "default_sing_box_binary",
+        skip_serializing_if = "is_default_sing_box_binary"
+    )]
     pub sing_box_binary: PathBuf,
-    #[serde(default = "default_sing_box_service")]
+    #[serde(
+        default = "default_sing_box_service",
+        skip_serializing_if = "is_default_sing_box_service"
+    )]
     pub sing_box_service: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_script_dir: Option<PathBuf>,
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
@@ -254,7 +263,27 @@ fn default_sing_box_service() -> String {
     DEFAULT_SING_BOX_SERVICE.to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+fn is_default_upstream_cache_root(p: &Path) -> bool {
+    p == Path::new(".cache/sing-box-manager/upstream")
+}
+
+fn is_default_sync_trigger(p: &Path) -> bool {
+    p == Path::new(DEFAULT_SYNC_TRIGGER_PATH)
+}
+
+fn is_default_server_config_path(p: &Path) -> bool {
+    p == Path::new(DEFAULT_SERVER_CONFIG_PATH)
+}
+
+fn is_default_sing_box_binary(p: &Path) -> bool {
+    p == Path::new(DEFAULT_SING_BOX_BINARY)
+}
+
+fn is_default_sing_box_service(s: &str) -> bool {
+    s == DEFAULT_SING_BOX_SERVICE
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrafficStatsSettings {
     #[serde(default)]
@@ -266,7 +295,8 @@ pub struct TrafficStatsSettings {
     #[serde(
         default,
         alias = "plan_total",
-        deserialize_with = "deserialize_opt_byte_size"
+        deserialize_with = "deserialize_opt_byte_size",
+        skip_serializing_if = "Option::is_none"
     )]
     pub plan_total_bytes: Option<u64>,
     #[serde(default)]
@@ -275,8 +305,6 @@ pub struct TrafficStatsSettings {
     pub show_user_domains: bool,
     #[serde(default = "default_domain_top_n")]
     pub domain_top_n: usize,
-    #[serde(default)]
-    pub database_path: Option<PathBuf>,
 }
 
 impl Default for TrafficStatsSettings {
@@ -289,7 +317,6 @@ impl Default for TrafficStatsSettings {
             record_domains: false,
             show_user_domains: false,
             domain_top_n: default_domain_top_n(),
-            database_path: None,
         }
     }
 }
@@ -417,16 +444,16 @@ where
     deserializer.deserialize_option(OptByteSizeVisitor)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_path: Option<String>,
 }
 
@@ -445,14 +472,14 @@ impl Default for TlsSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettings {
     /// Human-readable display label (defaults to node ID when omitted).
     #[serde(default)]
     pub name: String,
     /// Optional local SSH target alias (stripped from remote `runtime.yaml`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_target: Option<String>,
     pub host: String,
     pub ip: String,
@@ -462,22 +489,18 @@ pub struct NodeSettings {
     pub trojan_port: u16,
     #[serde(default = "default_hy2_port")]
     pub hysteria2_port: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hysteria2_port_range: Option<String>,
     #[serde(default = "default_naive_port")]
     pub naive_port: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snell_port: Option<u16>,
     #[serde(default = "default_connection_api_listen")]
     pub connection_api_listen: String,
     #[serde(default)]
-    pub connection_api_secret: Secret<String>,
-    #[serde(default)]
     pub tls: TlsSettings,
     #[serde(default)]
     pub hysteria2: Hysteria2Settings,
-    #[serde(default)]
-    pub snell: SnellSettings,
 }
 
 const fn default_billing_multiplier() -> f64 {
@@ -500,22 +523,13 @@ fn default_connection_api_listen() -> String {
     "127.0.0.1:19090".to_string()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hysteria2Settings {
-    #[serde(default)]
-    pub obfs_password: Secret<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_mbps: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_mbps: Option<u32>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SnellSettings {
-    #[serde(default)]
-    pub psk: Option<Secret<String>>,
 }
 
 /// Read repo-local `.env` key=value fallbacks without mutating process environment.
@@ -695,23 +709,26 @@ pub fn generate_hex_secret(n_bytes: usize) -> Result<String, String> {
 }
 
 impl ServerSettings {
-    /// Resolve the runtime/inventory config path from `--config`, `SBM_CONFIG`, or installed defaults.
+    /// Resolve the runtime/inventory config path from `--config`, `SBM_CONFIG`,
+    /// bound operator defaults (`~/.config/sbm/config.toml` when `SBM_LOCAL` is unset),
+    /// or installed VPS runtime paths (`/opt/sing-box-manager/config/inventory/runtime.yaml`).
     pub fn resolve_config_path(path: Option<&Path>) -> Result<PathBuf, String> {
-        if let Some(p) = path {
-            return Ok(p.to_path_buf());
-        }
-        let dotenv = load_local_env(&resolve_project_root());
-        if let Some(env_path) = resolve_env_var("SBM_CONFIG", &dotenv)
-            && !env_path.trim().is_empty()
-        {
-            let p = PathBuf::from(env_path.trim());
-            if p.is_relative() {
-                let candidate = resolve_project_root().join(&p);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-            return Ok(p);
+        let project_root = resolve_project_root();
+        let dotenv = load_local_env(&project_root);
+        let is_local_guard = env::var(crate::operator::OPERATOR_LOCAL_GUARD_ENV)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let operator_dir = if is_local_guard {
+            None
+        } else {
+            crate::operator::default_operator_dir()
+        };
+        if let Some(discovered) = crate::operator::discover_operator_inventory_path(
+            path,
+            &project_root,
+            &dotenv,
+            operator_dir.as_deref(),
+        )? {
+            return Ok(discovered);
         }
         for candidate in DEFAULT_CONFIG_PATHS {
             let p = Path::new(candidate);
@@ -720,32 +737,28 @@ impl ServerSettings {
             }
         }
         Err(format!(
-            "missing --config path, SBM_CONFIG env var, or default config ({})",
+            "missing --config path, SBM_CONFIG, operator inventory binding (`sbm config use <path>`), or default config ({})",
             DEFAULT_CONFIG_PATHS.join(", ")
         ))
     }
 
-    /// Resolve operator inventory path strictly requiring `--config` or `SBM_CONFIG`
+    /// Resolve operator inventory path requiring `--config`, `SBM_CONFIG`, or `~/.config/sbm/config.toml`
     /// (does not fall back to installed VPS `/opt/sing-box-manager/...`).
     pub fn resolve_operator_config_path(
         path: Option<&Path>,
         project_root: &Path,
         dotenv: &BTreeMap<String, String>,
     ) -> Result<PathBuf, String> {
-        let raw = if let Some(p) = path {
-            p.to_path_buf()
-        } else if let Some(env_path) = resolve_env_var("SBM_CONFIG", dotenv)
-            && !env_path.trim().is_empty()
-        {
-            PathBuf::from(env_path.trim())
-        } else {
-            return Err("missing --config path or SBM_CONFIG environment variable".to_string());
-        };
-        if raw.is_relative() {
-            Ok(project_root.join(raw))
-        } else {
-            Ok(raw)
-        }
+        let op_dir = crate::operator::default_operator_dir();
+        crate::operator::discover_operator_inventory_path(
+            path,
+            project_root,
+            dotenv,
+            op_dir.as_deref(),
+        )?
+        .ok_or_else(|| {
+            "missing inventory config: pass --config <path>, set SBM_CONFIG, or bind one with `sbm config use <path>`".to_string()
+        })
     }
 
     /// Load settings from a plaintext or `.sops.yaml`/`.sops.yml` inventory file.
@@ -816,20 +829,20 @@ impl ServerSettings {
         })?;
         settings.config_path = source_path;
 
-        // Smart default: omit `default_protocol` -> Snell when the portal node configures Snell, else Trojan.
+        // Smart default: omit `default_protocol` -> Snell when the default node configures `snell_port`, else Trojan.
         if !default_protocol_explicit {
-            let portal_node = if !settings.portal.node.trim().is_empty() {
-                settings.nodes.get(settings.portal.node.trim())
-            } else {
-                settings.nodes.values().next()
-            };
-            let has_snell = portal_node.is_some_and(|n| {
-                n.snell
-                    .psk
-                    .as_ref()
-                    .is_some_and(|p| !p.expose_secret().is_empty())
-                    || n.snell_port.is_some()
-            });
+            let target_node = settings
+                .default_node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|id| settings.nodes.get(id))
+                .or_else(|| {
+                    let pn = settings.portal.node.trim();
+                    (!pn.is_empty()).then(|| settings.nodes.get(pn)).flatten()
+                })
+                .or_else(|| settings.nodes.values().next());
+            let has_snell = target_node.is_some_and(|n| n.snell_port.is_some());
             settings.default_protocol = if has_snell {
                 Protocol::Snell
             } else {
@@ -864,24 +877,8 @@ impl ServerSettings {
             self.upstream_cache_root = default_upstream_cache_root();
         }
 
-        // Resolve database_path consistently across top-level and `traffic_stats.database_path`.
         if self.database_path.as_os_str().is_empty() {
-            self.database_path = self
-                .traffic_stats
-                .database_path
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(default_db_path);
-        }
-
-        // Validate optional client_signing_key (32-byte base64 Ed25519 seed).
-        if let Some(ref key) = self.client_signing_key {
-            let trimmed = key.expose_secret().trim();
-            if trimmed.is_empty() {
-                return Err("client_signing_key must not be empty when set".to_string());
-            }
-            decode_key_b64(trimmed)
-                .map_err(|_| "client_signing_key must be base64 encoding 32 bytes".to_string())?;
+            self.database_path = default_db_path();
         }
 
         // Validate nodes map (non-empty, valid node IDs).
@@ -1052,8 +1049,11 @@ impl ServerSettings {
             }
             node.host = normalize_host(&node.host)?;
             node.ip = node.ip.trim().to_string();
-            if node.ip.is_empty() {
-                return Err(format!("nodes.{node_id}.ip must not be empty"));
+            if node.ip.parse::<IpAddr>().is_err() {
+                return Err(format!(
+                    "nodes.{node_id}.ip must be a valid IPv4 or IPv6 address (got {:?})",
+                    node.ip
+                ));
             }
             if !node.billing_multiplier.is_finite() || node.billing_multiplier <= 0.0 {
                 return Err(format!(
@@ -1078,19 +1078,10 @@ impl ServerSettings {
                 ));
             }
 
-            let (api_host, api_port) = split_host_port(&node.connection_api_listen)?;
+            let (_api_host, api_port) = split_host_port(&node.connection_api_listen)?;
             if api_port == 0 {
                 return Err(format!(
                     "nodes.{node_id}.connection_api_listen port must be 1..=65535"
-                ));
-            }
-            if traffic_enabled
-                && !is_loopback_host(&api_host)
-                && node.connection_api_secret.expose_secret().trim().is_empty()
-            {
-                return Err(format!(
-                    "nodes.{node_id}.connection_api_secret is required when connection_api_listen ({}) is not loopback",
-                    node.connection_api_listen
                 ));
             }
 
@@ -1183,31 +1174,8 @@ impl ServerSettings {
                 }
             }
 
-            // Validate Snell pairing, PSK bounds, sing-box version >= 1.14.0, and TCP port conflicts.
-            let has_snell_psk = node.snell.psk.is_some();
-            let has_snell_port = node.snell_port.is_some();
-            if has_snell_psk != has_snell_port {
-                return Err(format!(
-                    "nodes.{node_id}.snell.psk and nodes.{node_id}.snell_port must either both be set or both be omitted"
-                ));
-            }
-            if let (Some(psk), Some(snell_port)) = (&node.snell.psk, node.snell_port) {
-                let raw_psk = psk.expose_secret();
-                if raw_psk.trim() != raw_psk
-                    || raw_psk
-                        .chars()
-                        .any(|c| (c as u32) < 32 || (c as u32) == 127)
-                {
-                    return Err(format!(
-                        "nodes.{node_id}.snell.psk must not contain leading/trailing whitespace or control characters"
-                    ));
-                }
-                let len = raw_psk.len();
-                if !(12..=255).contains(&len) {
-                    return Err(format!(
-                        "nodes.{node_id}.snell.psk must be between 12 and 255 UTF-8 bytes"
-                    ));
-                }
+            // Validate Snell port, sing-box version >= 1.14.0, and TCP port conflicts.
+            if let Some(snell_port) = node.snell_port {
                 if !version_at_least(&sing_box_version, (1, 14, 0)) {
                     return Err(format!(
                         "Snell v6 requires sing_box_version >= 1.14.0 (got {sing_box_version})"
@@ -1216,9 +1184,19 @@ impl ServerSettings {
                 if snell_port == 0 {
                     return Err(format!("nodes.{node_id}.snell_port must be 1..=65535"));
                 }
-                let mut forbidden = vec![80, 443, node.trojan_port, node.naive_port];
-                if *node_id == portal_node_id && portal_health_port != 0 {
-                    forbidden.push(portal_health_port);
+                let mut forbidden = vec![node.trojan_port, node.naive_port];
+                if *node_id == portal_node_id {
+                    if portal_health_port != 0 {
+                        forbidden.push(portal_health_port);
+                    }
+                    if portal_https.mode != HttpsMode::Off {
+                        if portal_https.http_port != 0 {
+                            forbidden.push(portal_https.http_port);
+                        }
+                        if portal_https.https_port != 0 {
+                            forbidden.push(portal_https.https_port);
+                        }
+                    }
                 }
                 if traffic_enabled {
                     forbidden.push(api_port);
@@ -1230,7 +1208,7 @@ impl ServerSettings {
                 }
             } else if *node_id == default_node_id && default_protocol == Protocol::Snell {
                 return Err(format!(
-                    "default_protocol is snell, but nodes.{node_id}.snell.psk and snell_port are not configured"
+                    "default_protocol is snell, but nodes.{node_id}.snell_port is not configured"
                 ));
             }
         }
@@ -1362,361 +1340,97 @@ impl ServerSettings {
         self.node_tls(self.portal_node())
     }
 
-    /// Subscription HMAC secret if configured (falls back to `SBM_SUBSCRIPTION_SECRET`).
-    pub fn subscription_secret(&self) -> Option<String> {
-        self.portal
-            .subscription_secret
-            .as_ref()
-            .map(|s| s.expose_secret().clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                env::var("SBM_SUBSCRIPTION_SECRET")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
+    /// Serialize a VPS-safe `runtime.yaml` directly from validated zero-secret [`ServerSettings`],
+    /// stripping workstation-only fields (`ssh_target`, `upstream_cache_root`, `install_script_dir`),
+    /// resetting privileged execution paths to canonical VPS defaults, and resolving relative
+    /// `database_path` under `/opt/sing-box-manager`.
+    pub fn to_remote_runtime_yaml(&self) -> Result<String, String> {
+        self.to_remote_runtime_yaml_for_root(crate::provision::DEFAULT_REMOTE_ROOT)
     }
 
-    /// Derive the VPS-safe `runtime.yaml` text, stripping `client_signing_key`,
-    /// `upstream_cache_root`, and every node's `ssh_target` while preserving or generating
-    /// `portal.subscription_secret`.
-    pub fn derive_remote_runtime_yaml(
-        &self,
-        preserved_subscription_secret: Option<&str>,
-    ) -> Result<String, String> {
-        let sub_secret = preserved_subscription_secret
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.portal
-                    .subscription_secret
-                    .as_ref()
-                    .map(|s| s.expose_secret().trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .map(Ok)
-            .unwrap_or_else(|| generate_hex_secret(32))?;
+    /// Same as [`Self::to_remote_runtime_yaml`], resolving any relative `database_path` under `remote_root`.
+    pub fn to_remote_runtime_yaml_for_root(&self, remote_root: &str) -> Result<String, String> {
+        let mut remote = self.clone();
+        remote.config_path = None;
+        remote.upstream_cache_root = default_upstream_cache_root();
+        remote.install_script_dir = None;
+        remote.sync_trigger_path = default_sync_trigger();
+        remote.server_config_path = default_server_config_path();
+        remote.sing_box_binary = default_sing_box_binary();
+        remote.sing_box_service = default_sing_box_service();
+        if !remote.config_root.is_relative() {
+            remote.config_root = default_config_root();
+        }
+        if !remote.releases_root.is_relative() {
+            remote.releases_root = default_releases_root();
+        }
+        if remote.database_path.is_relative() {
+            remote.database_path = PathBuf::from(remote_root).join(&remote.database_path);
+        }
 
-        let mut allowed_hosts = Vec::new();
-        let norm_health_host = self
+        let norm_health_host = remote
             .portal
             .health_host
             .trim()
             .trim_start_matches('[')
-            .trim_end_matches(']');
+            .trim_end_matches(']')
+            .to_string();
+        let mut allowed_hosts = Vec::new();
         for host in [
             "localhost",
             "127.0.0.1",
-            norm_health_host,
-            self.portal.host.as_str(),
+            norm_health_host.as_str(),
+            remote.portal.host.as_str(),
         ] {
             if !host.is_empty() && !allowed_hosts.iter().any(|h| h == host) {
                 allowed_hosts.push(host.to_string());
             }
         }
-        for extra in &self.portal.allowed_hosts {
+        for extra in &remote.portal.allowed_hosts {
             if !allowed_hosts.iter().any(|h| h == extra) {
                 allowed_hosts.push(extra.clone());
             }
         }
+        remote.portal.allowed_hosts = allowed_hosts;
 
-        let mut root = Mapping::new();
-        root.insert(
-            Value::String("sing_box_version".into()),
-            Value::String(self.sing_box_version.clone()),
-        );
-        root.insert(
-            Value::String("minimum_sbc_version".into()),
-            Value::String(self.minimum_sbc_version.clone()),
-        );
-        root.insert(
-            Value::String("default_protocol".into()),
-            Value::String(self.default_protocol.as_str().to_string()),
-        );
-        if let Some(ref dn) = self.default_node {
-            root.insert(
-                Value::String("default_node".into()),
-                Value::String(dn.clone()),
-            );
+        for node in remote.nodes.values_mut() {
+            node.ssh_target = None;
         }
-        let cfg_root_val = if self.config_root.is_relative() {
-            self.config_root.to_string_lossy().to_string()
-        } else {
-            "config".to_string()
-        };
-        let rel_root_val = if self.releases_root.is_relative() {
-            self.releases_root.to_string_lossy().to_string()
-        } else {
-            "releases".to_string()
-        };
-        root.insert(
-            Value::String("config_root".into()),
-            Value::String(cfg_root_val),
-        );
-        root.insert(
-            Value::String("releases_root".into()),
-            Value::String(rel_root_val),
-        );
 
-        let mut portal = Mapping::new();
-        portal.insert(
-            Value::String("node".into()),
-            Value::String(self.portal.node.clone()),
-        );
-        portal.insert(
-            Value::String("host".into()),
-            Value::String(self.portal.host.clone()),
-        );
-        portal.insert(
-            Value::String("subscription_secret".into()),
-            Value::String(sub_secret),
-        );
-        portal.insert(
-            Value::String("allowed_hosts".into()),
-            Value::Sequence(allowed_hosts.into_iter().map(Value::String).collect()),
-        );
-        let mut https = Mapping::new();
-        https.insert(
-            Value::String("mode".into()),
-            Value::String(self.portal.https.mode.as_str().to_string()),
-        );
-        if let Some(ref email) = self.portal.https.email {
-            https.insert(Value::String("email".into()), Value::String(email.clone()));
-        }
-        https.insert(
-            Value::String("challenge".into()),
-            Value::String(self.portal.https.challenge.as_str().to_string()),
-        );
-        https.insert(
-            Value::String("staging".into()),
-            Value::Bool(self.portal.https.staging),
-        );
-        https.insert(
-            Value::String("http_port".into()),
-            Value::Number(self.portal.https.http_port.into()),
-        );
-        https.insert(
-            Value::String("https_port".into()),
-            Value::Number(self.portal.https.https_port.into()),
-        );
-        if let Some(ref cp) = self.portal.https.cert_path {
-            https.insert(Value::String("cert_path".into()), Value::String(cp.clone()));
-        }
-        if let Some(ref kp) = self.portal.https.key_path {
-            https.insert(Value::String("key_path".into()), Value::String(kp.clone()));
-        }
-        portal.insert(Value::String("https".into()), Value::Mapping(https));
-        if let Some(ref sd) = self.portal.static_dir {
-            portal.insert(
-                Value::String("static_dir".into()),
-                Value::String(sd.to_string_lossy().to_string()),
-            );
-        }
-        portal.insert(
-            Value::String("health_host".into()),
-            Value::String(self.portal.health_host.clone()),
-        );
-        portal.insert(
-            Value::String("health_port".into()),
-            Value::Number(self.portal.health_port.into()),
-        );
-        root.insert(Value::String("portal".into()), Value::Mapping(portal));
-
-        let mut ts = Mapping::new();
-        ts.insert(
-            Value::String("enabled".into()),
-            Value::Bool(self.traffic_stats.enabled),
-        );
-        ts.insert(
-            Value::String("database_path".into()),
-            Value::String(self.database_path.to_string_lossy().to_string()),
-        );
-        ts.insert(
-            Value::String("timezone".into()),
-            Value::String(self.traffic_stats.timezone.clone()),
-        );
-        ts.insert(
-            Value::String("billing_day".into()),
-            Value::Number(self.traffic_stats.billing_day.into()),
-        );
-        if let Some(cap) = self.traffic_stats.plan_total_bytes {
-            ts.insert(
-                Value::String("plan_total_bytes".into()),
-                Value::Number(cap.into()),
-            );
-        }
-        ts.insert(
-            Value::String("record_domains".into()),
-            Value::Bool(self.traffic_stats.record_domains),
-        );
-        ts.insert(
-            Value::String("domain_top_n".into()),
-            Value::Number(self.traffic_stats.domain_top_n.into()),
-        );
-        ts.insert(
-            Value::String("show_user_domains".into()),
-            Value::Bool(self.traffic_stats.show_user_domains),
-        );
-        root.insert(Value::String("traffic_stats".into()), Value::Mapping(ts));
-
-        let mut routing = Mapping::new();
-        routing.insert(
-            Value::String("direct_domain_suffixes".into()),
-            Value::Sequence(
-                self.routing
-                    .direct_domain_suffixes
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
-        root.insert(Value::String("routing".into()), Value::Mapping(routing));
-
-        let mut nodes_map = Mapping::new();
-        for (node_id, node) in &self.nodes {
-            let mut nm = Mapping::new();
-            nm.insert(
-                Value::String("name".into()),
-                Value::String(node.name.clone()),
-            );
-            nm.insert(
-                Value::String("host".into()),
-                Value::String(node.host.clone()),
-            );
-            nm.insert(Value::String("ip".into()), Value::String(node.ip.clone()));
-            nm.insert(
-                Value::String("billing_multiplier".into()),
-                Value::Number(serde_yaml_ng::Number::from(node.billing_multiplier)),
-            );
-            nm.insert(
-                Value::String("trojan_port".into()),
-                Value::Number(node.trojan_port.into()),
-            );
-            nm.insert(
-                Value::String("hysteria2_port".into()),
-                Value::Number(node.hysteria2_port.into()),
-            );
-            if let Some(ref range) = node.hysteria2_port_range {
-                nm.insert(
-                    Value::String("hysteria2_port_range".into()),
-                    Value::String(range.clone()),
-                );
-            }
-            nm.insert(
-                Value::String("naive_port".into()),
-                Value::Number(node.naive_port.into()),
-            );
-            if let Some(sp) = node.snell_port {
-                nm.insert(Value::String("snell_port".into()), Value::Number(sp.into()));
-            }
-            nm.insert(
-                Value::String("connection_api_listen".into()),
-                Value::String(node.connection_api_listen.clone()),
-            );
-            nm.insert(
-                Value::String("connection_api_secret".into()),
-                Value::String(node.connection_api_secret.expose_secret().clone()),
-            );
-
-            let mut tls = Mapping::new();
-            tls.insert(
-                Value::String("enabled".into()),
-                Value::Bool(node.tls.enabled),
-            );
-            if let Some(ref sn) = node.tls.server_name {
-                tls.insert(
-                    Value::String("server_name".into()),
-                    Value::String(sn.clone()),
-                );
-            }
-            if let Some(ref kp) = node.tls.key_path {
-                tls.insert(Value::String("key_path".into()), Value::String(kp.clone()));
-            }
-            if let Some(ref cp) = node.tls.certificate_path {
-                tls.insert(
-                    Value::String("certificate_path".into()),
-                    Value::String(cp.clone()),
-                );
-            }
-            nm.insert(Value::String("tls".into()), Value::Mapping(tls));
-
-            let mut hy2 = Mapping::new();
-            hy2.insert(
-                Value::String("obfs_password".into()),
-                Value::String(node.hysteria2.obfs_password.expose_secret().clone()),
-            );
-            if let Some(up) = node.hysteria2.up_mbps {
-                hy2.insert(Value::String("up_mbps".into()), Value::Number(up.into()));
-            }
-            if let Some(down) = node.hysteria2.down_mbps {
-                hy2.insert(
-                    Value::String("down_mbps".into()),
-                    Value::Number(down.into()),
-                );
-            }
-            nm.insert(Value::String("hysteria2".into()), Value::Mapping(hy2));
-
-            if let Some(ref psk) = node.snell.psk {
-                let mut snell = Mapping::new();
-                snell.insert(
-                    Value::String("psk".into()),
-                    Value::String(psk.expose_secret().clone()),
-                );
-                nm.insert(Value::String("snell".into()), Value::Mapping(snell));
-            }
-            nodes_map.insert(Value::String(node_id.clone()), Value::Mapping(nm));
-        }
-        root.insert(Value::String("nodes".into()), Value::Mapping(nodes_map));
-
-        serde_yaml_ng::to_string(&Value::Mapping(root))
-            .map_err(|err| format!("serialize derived remote runtime.yaml: {err}"))
+        serde_yaml_ng::to_string(&remote)
+            .map_err(|err| format!("serialize remote runtime.yaml: {err}"))
     }
 }
 
-/// Extract `portal.subscription_secret` from an existing remote `runtime.yaml` without leaking raw YAML.
-pub fn extract_preserved_subscription_secret(remote_yaml: &str) -> Result<Option<String>, String> {
-    let value: Value = serde_yaml_ng::from_str(remote_yaml).map_err(|err| {
-        let loc = err
-            .location()
-            .map(|l| format!(" (line {}, column {})", l.line(), l.column()))
-            .unwrap_or_default();
-        format!("Invalid YAML syntax in remote runtime.yaml{loc}")
-    })?;
-    let secret = value
-        .as_mapping()
-        .and_then(|m| m.get(Value::String("portal".into())))
-        .and_then(Value::as_mapping)
-        .and_then(|m| m.get(Value::String("subscription_secret".into())))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Ok(secret)
-}
-
-/// Strip scalar values echoed by serde deserialization errors (e.g. ``invalid type: integer `12345`, expected a string``)
-/// while preserving field names and unknown-field identifiers.
+/// Strip scalar values echoed by serde deserialization errors (both backtick-delimited `` `12345` ``
+/// and double-quoted `"bad-string"`) while preserving field names and unknown-field identifiers.
 fn redact_serde_error_values(msg: &str) -> String {
     // Only redact values inside `invalid type:` / `invalid value:` diagnostics where serde prints raw input.
     if !msg.contains("invalid type:") && !msg.contains("invalid value:") {
         return msg.to_string();
     }
-    let mut out = String::with_capacity(msg.len());
-    let mut rest = msg;
-    while let Some(start) = rest.find('`') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        if let Some(end) = after.find('`') {
-            out.push_str("`[redacted]`");
-            rest = &after[end + 1..];
-        } else {
-            out.push_str("`[redacted]");
-            return out;
+    fn redact_delimited(input: &str, quote: char) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(start) = rest.find(quote) {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + quote.len_utf8()..];
+            if let Some(end) = after.find(quote) {
+                out.push(quote);
+                out.push_str("[redacted]");
+                out.push(quote);
+                rest = &after[end + quote.len_utf8()..];
+            } else {
+                out.push(quote);
+                out.push_str("[redacted]");
+                return out;
+            }
         }
+        out.push_str(rest);
+        out
     }
-    out.push_str(rest);
-    out
+    let step1 = redact_delimited(msg, '`');
+    redact_delimited(&step1, '"')
 }
 
 fn normalize_host(raw: &str) -> Result<String, String> {
@@ -1854,16 +1568,16 @@ mod tests {
     }
 
     #[test]
-    fn validates_loopback_health_bind_api_secret_multiplier_and_database_path() {
+    fn validates_loopback_health_bind_node_ip_multiplier_and_database_path() {
         let yaml = r#"
 sing_box_version: 1.14.3
 default_protocol: trojan
+database_path: /custom/state/sbm.db
 portal:
   health_host: 127.0.0.1
   health_port: 47071
 traffic_stats:
   enabled: true
-  database_path: /custom/state/sbm.db
 nodes:
   main:
     host: vpn.example.com
@@ -1883,16 +1597,10 @@ nodes:
         bad_bind.portal.health_host = "0.0.0.0".to_string();
         assert!(bad_bind.validate().is_err());
 
-        // Reject off-loopback connection_api_listen with empty secret
-        let mut bad_api = parsed.clone();
-        bad_api.nodes.get_mut("main").unwrap().connection_api_listen = "0.0.0.0:19090".to_string();
-        bad_api.nodes.get_mut("main").unwrap().connection_api_secret = Secret::from("");
-        assert!(bad_api.validate().is_err());
-
-        // Accept off-loopback connection_api_listen once secret is configured
-        bad_api.nodes.get_mut("main").unwrap().connection_api_secret =
-            Secret::from("strong-secret");
-        assert!(bad_api.validate().is_ok());
+        // Reject non-IP string in node.ip
+        let mut bad_ip = parsed.clone();
+        bad_ip.nodes.get_mut("main").unwrap().ip = "not-an-ip.example.com".to_string();
+        assert!(bad_ip.validate().is_err());
 
         // Discount multiplier (0.5) is valid; <= 0.0 is rejected.
         parsed.nodes.get_mut("main").unwrap().billing_multiplier = 0.5;
@@ -1902,7 +1610,7 @@ nodes:
     }
 
     #[test]
-    fn rejects_unknown_keys_and_redacts_yaml_syntax_errors() {
+    fn rejects_unknown_or_removed_secret_keys_and_redacts_yaml_syntax_errors() {
         let unknown = r#"
 unknown_top_key: true
 nodes:
@@ -1916,6 +1624,19 @@ nodes:
             .expect_err("unknown keys must fail");
         assert!(err.contains("unknown_top_key"));
 
+        for legacy_secret in [
+            "client_signing_key: abc\nnodes:\n  main:\n    host: a.example.com\n    ip: 1.1.1.1\n",
+            "portal:\n  subscription_secret: abc\nnodes:\n  main:\n    host: a.example.com\n    ip: 1.1.1.1\n",
+            "nodes:\n  main:\n    host: a.example.com\n    ip: 1.1.1.1\n    connection_api_secret: abc\n",
+            "nodes:\n  main:\n    host: a.example.com\n    ip: 1.1.1.1\n    hysteria2:\n      obfs_password: abc\n",
+            "nodes:\n  main:\n    host: a.example.com\n    ip: 1.1.1.1\n    snell:\n      psk: abc\n",
+        ] {
+            assert!(
+                ServerSettings::load_from_yaml_str(legacy_secret, "legacy.yaml", None).is_err(),
+                "legacy secret field should be rejected: {legacy_secret}"
+            );
+        }
+
         let broken = "secret: [unterminated-super-secret-value\n";
         let syntax_err = ServerSettings::load_from_yaml_str(broken, "prod.sops.yaml", None)
             .expect_err("syntax error");
@@ -1924,7 +1645,7 @@ nodes:
     }
 
     #[test]
-    fn smart_default_protocol_and_snell_validation_work() {
+    fn smart_default_protocol_and_snell_port_validation_work() {
         let no_snell = r#"
 sing_box_version: 1.14.3
 nodes:
@@ -1946,26 +1667,38 @@ nodes:
     snell_port: 10443
     tls:
       enabled: false
-    snell:
-      psk: synthetic-private-snell-psk
 "#;
         let parsed = ServerSettings::load_from_yaml_str(with_snell, "b.yaml", None).unwrap();
         assert_eq!(parsed.default_protocol, Protocol::Snell);
 
-        // Short PSK rejected without leaking value
-        let bad_psk = with_snell.replace("synthetic-private-snell-psk", "short-sec");
-        let err = ServerSettings::load_from_yaml_str(&bad_psk, "c.yaml", None).unwrap_err();
-        assert!(err.contains("12 and 255"));
-        assert!(!err.contains("short-sec"));
+        // Multi-node where default_node lacks snell_port while portal.node has snell_port
+        // must infer Trojan (not Snell) when default_protocol is omitted.
+        let multi = r#"
+sing_box_version: 1.14.3
+default_node: jp
+portal:
+  node: hk
+nodes:
+  hk:
+    host: hk.example.com
+    ip: 198.51.100.1
+    snell_port: 10443
+    tls:
+      enabled: false
+  jp:
+    host: jp.example.com
+    ip: 198.51.100.2
+    tls:
+      enabled: false
+"#;
+        let parsed_multi = ServerSettings::load_from_yaml_str(multi, "multi.yaml", None).unwrap();
+        assert_eq!(parsed_multi.default_protocol, Protocol::Trojan);
     }
 
     #[test]
-    fn derives_remote_runtime_yaml_without_secrets_or_ssh_targets_and_preserves_sub_secret() {
-        let key_b64 = sbm_crypto::encode_key_b64(&[0x42u8; 32]);
-        let yaml = format!(
-            r#"
+    fn serializes_remote_runtime_yaml_stripping_workstation_paths_and_ssh_targets() {
+        let yaml = r#"
 sing_box_version: 1.14.3
-client_signing_key: "{key_b64}"
 upstream_cache_root: /tmp/custom-cache
 portal:
   node: hk-01
@@ -1980,10 +1713,6 @@ nodes:
     snell_port: 10443
     tls:
       enabled: false
-    hysteria2:
-      obfs_password: hy2-secret
-    snell:
-      psk: synthetic-private-snell-psk
   jp-01:
     name: Japan 01
     ssh_target: sbm-jp-01
@@ -1992,33 +1721,44 @@ nodes:
     billing_multiplier: 1.0
     tls:
       enabled: false
-"#
-        );
-        let parsed = ServerSettings::load_from_yaml_str(&yaml, "prod.sops.yaml", None).unwrap();
+"#;
+        let parsed = ServerSettings::load_from_yaml_str(yaml, "prod.yaml", None).unwrap();
         assert_eq!(
             parsed.all_direct_exception_hosts(),
             vec!["vpn.example.com", "jp.example.com"]
         );
-        let derived = parsed
-            .derive_remote_runtime_yaml(Some("existing-remote-sub-secret"))
-            .unwrap();
-        assert!(!derived.contains(&key_b64));
-        assert!(!derived.contains("client_signing_key"));
+        let derived = parsed.to_remote_runtime_yaml().unwrap();
         assert!(!derived.contains("upstream_cache_root"));
+        assert!(!derived.contains("/tmp/custom-cache"));
         assert!(!derived.contains("ssh_target"));
         assert!(!derived.contains("sbm-hk-01"));
-        assert!(derived.contains("existing-remote-sub-secret"));
         assert!(derived.contains("vpn.example.com"));
         assert!(derived.contains("jp.example.com"));
 
-        // Derived YAML parses cleanly back into ServerSettings.
-        let reloaded = ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();
-        assert_eq!(
-            reloaded.subscription_secret().as_deref(),
-            Some("existing-remote-sub-secret")
-        );
-        assert!(reloaded.client_signing_key.is_none());
+        // Derived YAML parses cleanly back into ServerSettings, resets privileged overrides,
+        // and resolves relative database_path under remote_root.
+        let mut with_overrides = parsed;
+        with_overrides.database_path = PathBuf::from("data/sbm.db");
+        with_overrides.sing_box_binary = PathBuf::from("/tmp/unprivileged/sing-box");
+        with_overrides.server_config_path = PathBuf::from("/tmp/unprivileged/config.json");
+        with_overrides.sync_trigger_path = PathBuf::from("/tmp/unprivileged/trigger");
+        let derived_custom = with_overrides
+            .to_remote_runtime_yaml_for_root("/srv/sbm")
+            .unwrap();
+        assert!(!derived_custom.contains("/tmp/unprivileged"));
+        let reloaded =
+            ServerSettings::load_from_yaml_str(&derived_custom, "runtime.yaml", None).unwrap();
         assert_eq!(reloaded.nodes.len(), 2);
+        assert_eq!(reloaded.nodes["hk-01"].snell_port, Some(10443));
+        assert_eq!(reloaded.nodes["hk-01"].ssh_target, None);
+        assert_eq!(
+            reloaded.database_path,
+            PathBuf::from("/srv/sbm/data/sbm.db")
+        );
+        assert_eq!(
+            reloaded.sing_box_binary,
+            PathBuf::from(DEFAULT_SING_BOX_BINARY)
+        );
     }
 
     #[test]
@@ -2057,24 +1797,21 @@ nodes:
     }
 
     #[test]
-    fn typed_yaml_errors_never_disclose_decrypted_secret_values() {
+    fn typed_yaml_errors_never_disclose_scalar_values() {
         let bad_yaml = r#"
 sing_box_version: 1.14.3
-client_signing_key: 111111111111
+portal:
+  health_port: "not-a-port-111111111111"
 nodes:
   main:
     host: vpn.example.com
     ip: 198.51.100.1
-    snell_port: 10443
     tls:
       enabled: false
-    snell:
-      psk: 222222222222
 "#;
         let err = ServerSettings::load_from_yaml_str(bad_yaml, "prod.sops.yaml", None)
-            .expect_err("numeric secrets must fail typed parse");
-        assert!(!err.contains("111111111111"), "leaked signing key: {err}");
-        assert!(!err.contains("222222222222"), "leaked snell psk: {err}");
+            .expect_err("string port must fail typed parse");
+        assert!(!err.contains("111111111111"), "leaked scalar value: {err}");
     }
 
     #[test]
@@ -2116,7 +1853,7 @@ nodes:
             assert_eq!(parsed.traffic_stats.plan_total_bytes, Some(expected));
 
             // Derived remote runtime.yaml always serializes canonical integer bytes.
-            let derived = parsed.derive_remote_runtime_yaml(None).unwrap();
+            let derived = parsed.to_remote_runtime_yaml().unwrap();
             assert!(derived.contains(&format!("plan_total_bytes: {expected}")));
             let reloaded =
                 ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();

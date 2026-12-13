@@ -17,6 +17,7 @@ use sbm::config::{ServerSettings, load_local_env};
 use sbm::deploy::{DeployOptions, deploy_remote};
 use sbm::gc::{collect_releases, format_gc_summary};
 use sbm::http_client::ReleaseHttpClient;
+use sbm::operator::LoadedSigningKey;
 use sbm::release::{
     CLIENT_DIR_NAME, CLIENT_MANIFEST_NAME, CLIENT_SIGNATURE_NAME, MANIFEST_FILENAME, PLATFORMS,
     PlatformSpec, ReleaseBuilderOptions, ReleaseInfo, ReleaseManifest, build_release,
@@ -25,10 +26,10 @@ use sbm::server::{AppState, build_router};
 use sbm::ssh::{CmdOutput, CmdRunner, SshSession};
 use sbm::store::Store;
 use sbm_config::default_rule_sets;
-use sbm_crypto::{
-    encode_key_b64, public_key_from_seed, sha256_hex, subscription_token, verify_manifest_b64,
+use sbm_crypto::{encode_key_b64, public_key_from_seed, sha256_hex, verify_manifest_b64};
+use sbm_model::{
+    ClientManifest, Envelope, MANIFEST_VERSION, Protocol, SUPPORTED_PROTOCOLS, Secret,
 };
-use sbm_model::{ClientManifest, Envelope, MANIFEST_VERSION, Protocol, SUPPORTED_PROTOCOLS};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -336,13 +337,10 @@ fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
     let seed_b64 = encode_key_b64(&seed);
     let pub_b64 = encode_key_b64(&public_key_from_seed(&seed));
 
-    let inv_yaml = format!(
-        r#"
+    let inv_yaml = r#"
 sing_box_version: 1.14.3
-client_signing_key: "{seed_b64}"
 portal:
   host: vpn.example.com
-  subscription_secret: test-secret
   allowed_hosts:
     - localhost
     - 127.0.0.1
@@ -363,16 +361,17 @@ nodes:
       enabled: true
       key_path: /nonexistent/privkey.pem
       certificate_path: /nonexistent/fullchain.pem
-    hysteria2:
-      obfs_password: change-me-obfs
-    snell:
-      psk: synthetic-private-snell-psk
-"#
-    );
-    let settings = ServerSettings::load_from_yaml_str(&inv_yaml, "fixture.yaml", None).unwrap();
+"#;
+    let settings = ServerSettings::load_from_yaml_str(inv_yaml, "fixture.yaml", None).unwrap();
 
     let mut dotenv = BTreeMap::new();
     dotenv.insert("GITHUB_TOKEN".to_string(), "example-token".to_string());
+
+    let loaded_key = LoadedSigningKey {
+        seed_b64: Secret::new(seed_b64),
+        public_key_b64: pub_b64.clone(),
+        source: "test-fixture".to_string(),
+    };
 
     let opts = ReleaseBuilderOptions {
         project_root: work.clone(),
@@ -400,16 +399,43 @@ nodes:
         }),
         from_release: None,
         release_repo: sbm::release::DEFAULT_RELEASE_REPO.to_string(),
+        signing_key: Some(loaded_key.clone()),
+        trusted_public_keys: vec![pub_b64.clone()],
     };
 
+    // 0. Mismatched trusted_public_keys MUST fail immediately before building or signing.
+    let mismatch_opts = ReleaseBuilderOptions {
+        project_root: work.clone(),
+        dotenv: dotenv.clone(),
+        http: ReleaseHttpClient::default(),
+        github_api_base: opts.github_api_base.clone(),
+        raw_github_base: opts.raw_github_base.clone(),
+        platforms: platforms.clone(),
+        sbc_builder: Arc::clone(&opts.sbc_builder),
+        sbm_builder: Arc::clone(&opts.sbm_builder),
+        from_release: None,
+        release_repo: opts.release_repo.clone(),
+        signing_key: Some(loaded_key.clone()),
+        trusted_public_keys: vec!["different-trusted-pubkey=".to_string()],
+    };
+    let mismatch_err = build_release(&settings, &mismatch_opts).unwrap_err();
+    assert!(
+        mismatch_err.contains("TRUSTED_MANIFEST_PUBLIC_KEYS"),
+        "expected trust mismatch error, got: {mismatch_err}"
+    );
+
     // 1. First release build: fetches assets, validates server config with ephemeral TLS via `sing-box check`,
-    //    bundles `server/sbm`, downloads & validates all 7 `.srs` rules, signs `ClientManifest`, and publishes `rel-<id[:12]>`.
+    //    bundles `server/sbm`, downloads & validates all 7 `.srs` rules, signs `ClientManifest`, and publishes `rel-<id[:12]>`,
+    //    without writing any plaintext `server/config.json` into `releases/`.
     let first = build_release(&settings, &opts).expect("first build_release");
     assert!(!first.reused_existing_release);
     assert!(first.has_client_downloads);
     assert!(first.release_dir.join(MANIFEST_FILENAME).is_file());
     assert!(first.server_package_dir.join("sbm").is_file());
-    assert!(first.server_package_dir.join("config.json").is_file());
+    assert!(
+        !first.server_package_dir.join("config.json").exists(),
+        "releases/rel-*/server/ must never contain plaintext config.json"
+    );
     assert!(first.server_package_dir.join("lib/ui.sh").is_file());
     assert!(first.release_dir.join("rules/files.txt").is_file());
 
@@ -426,16 +452,8 @@ nodes:
         );
     }
 
-    // Verify `server/config.json` mode is strictly 0600 on Unix.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(first.server_package_dir.join("config.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
         assert!(
             fs::symlink_metadata(first.server_package_dir.join("sing-box"))
                 .unwrap()
@@ -508,8 +526,9 @@ nodes:
         .unwrap();
 
         let mut store = Store::open(&srv_settings.database_path).unwrap();
+        store.ensure_all_nodes_secrets(&srv_settings).unwrap();
         let acct = store.create_account("alice", &SUPPORTED_PROTOCOLS).unwrap();
-        let token = subscription_token("test-secret", &acct.username, acct.subscription_counter);
+        let token = acct.subscription_token.expose_secret().clone();
 
         let app = build_router(AppState {
             settings: Arc::new(srv_settings),
@@ -626,6 +645,8 @@ nodes:
         }),
         from_release: Some("v1.0.0".to_string()),
         release_repo: sbm::release::DEFAULT_RELEASE_REPO.to_string(),
+        signing_key: Some(loaded_key),
+        trusted_public_keys: vec![pub_b64],
     };
     let tagged_rel = build_release(&settings, &from_rel_opts).expect("from-release v1.0.0");
     assert_eq!(tagged_rel.sbm_version, "1.0.0");

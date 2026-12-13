@@ -19,17 +19,14 @@ use hyper_util::rt::TokioIo;
 use sbm::collector::ConnectionStream;
 use sbm::config::{
     HttpsSettings, Hysteria2Settings, NodeSettings, PortalSettings, RoutingSettings,
-    ServerSettings, SnellSettings, TlsSettings, TrafficStatsSettings,
+    ServerSettings, TlsSettings, TrafficStatsSettings,
 };
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::server::{AppState, build_router};
 use sbm::store::{AccountNodePolicy, Store, TrafficBatch, UsageDelta};
 use sbm::sync::{SyncOptions, sync_node};
 use sbm::time::local_date;
-use sbm_crypto::subscription_token;
-use sbm_model::{
-    ENVELOPE_VERSION, Envelope, MANIFEST_VERSION, NodeSelectionMode, Protocol, Secret, Usage,
-};
+use sbm_model::{ENVELOPE_VERSION, Envelope, MANIFEST_VERSION, NodeSelectionMode, Protocol, Usage};
 use tokio::net::{TcpListener, TcpStream};
 
 fn workspace_root() -> PathBuf {
@@ -61,7 +58,6 @@ fn test_settings(dir: &Path) -> ServerSettings {
             naive_port: 18445,
             snell_port: Some(18446),
             connection_api_listen: "127.0.0.1:19090".to_string(),
-            connection_api_secret: Secret::from("test-api-secret"),
             tls: TlsSettings {
                 enabled: true,
                 server_name: Some("vpn.example.com".to_string()),
@@ -69,12 +65,8 @@ fn test_settings(dir: &Path) -> ServerSettings {
                 certificate_path: Some("/tmp/dummy.crt".to_string()),
             },
             hysteria2: Hysteria2Settings {
-                obfs_password: Secret::from("change-me-obfs"),
                 up_mbps: Some(50),
                 down_mbps: Some(200),
-            },
-            snell: SnellSettings {
-                psk: Some(Secret::from("synthetic-shared-snell-psk")),
             },
         },
     );
@@ -86,11 +78,9 @@ fn test_settings(dir: &Path) -> ServerSettings {
         config_root: dir.join("config"),
         releases_root: dir.join("releases"),
         upstream_cache_root: dir.join("upstream"),
-        client_signing_key: None,
         portal: PortalSettings {
             host: "vpn.example.com".to_string(),
             node: "main".to_string(),
-            subscription_secret: Some(Secret::from("test-secret")),
             allowed_hosts: vec!["127.0.0.1".to_string(), "localhost".to_string()],
             https: HttpsSettings::default(),
             static_dir: None,
@@ -108,7 +98,6 @@ fn test_settings(dir: &Path) -> ServerSettings {
             record_domains: true,
             show_user_domains: true,
             domain_top_n: 20,
-            database_path: None,
         },
         nodes,
         database_path: dir.join("sbm.db"),
@@ -218,7 +207,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
             ],
         )
         .expect("create alice");
-    let token = subscription_token("test-secret", &acc.username, acc.subscription_counter);
+    let token = acc.subscription_token.expose_secret().clone();
     let shared_store = Arc::new(Mutex::new(store));
 
     let app = build_router(AppState {
@@ -438,7 +427,6 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
     main.tls.certificate_path = Some(cert_path.to_string_lossy().into_owned());
     main.tls.key_path = Some(key_path.to_string_lossy().into_owned());
     main.connection_api_listen = format!("127.0.0.1:{api_port}");
-    main.connection_api_secret = Secret::from("live-api-secret");
 
     let mut store = Store::open(&settings.database_path).unwrap();
     store
@@ -453,10 +441,10 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         )
         .unwrap();
 
-    // Synthesize + `sing-box check` + atomic swap via `sync_node`.
+    // Synthesize + `sing-box check` + atomic swap via `sync_node` (auto-seeds `node_secrets`).
     sync_node(
         &settings,
-        &store,
+        &mut store,
         &SyncOptions {
             output_path: &settings.server_config_path,
             sing_box_binary: &binary,
@@ -467,6 +455,11 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
     )
     .expect("sync_node must validate and write server config");
     assert!(settings.server_config_path.is_file());
+    let live_api_secret = store
+        .get_node_secrets("main")
+        .unwrap()
+        .expect("node_secrets seeded by sync_node")
+        .connection_api;
 
     // Launch real upstream `sing-box` 1.14.3 server!
     let mut child = Command::new(&binary)
@@ -480,9 +473,12 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
     let listen_addr = format!("127.0.0.1:{api_port}");
     let mut connected = None;
     for _ in 0..40 {
-        if let Ok(stream) =
-            ConnectionStream::connect(&listen_addr, "live-api-secret", DEFAULT_STREAM_INTERVAL_NS)
-                .await
+        if let Ok(stream) = ConnectionStream::connect(
+            &listen_addr,
+            live_api_secret.expose_secret(),
+            DEFAULT_STREAM_INTERVAL_NS,
+        )
+        .await
         {
             connected = Some(stream);
             break;
@@ -585,7 +581,7 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
     let acc = store
         .create_account("alice", &[Protocol::Trojan, Protocol::Snell])
         .unwrap();
-    let token = subscription_token("test-secret", &acc.username, acc.subscription_counter);
+    let token = acc.subscription_token.expose_secret().clone();
 
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
@@ -765,14 +761,40 @@ fn store_read_only_rotate_guard_and_purge_traffic() {
     assert!(ro.set_account_enabled("alice", false).is_err());
     drop(ro);
 
-    // Deleting with purge_traffic = true removes historical rows cleanly.
-    assert!(store.delete_account("alice", true).unwrap());
+    // Deleting an account unconditionally purges its historical telemetry rows in one transaction,
+    // and any subsequent buffered collector batch for the deleted user is discarded.
+    assert!(store.delete_account("alice").unwrap());
+    store
+        .apply_traffic_batch(&TrafficBatch {
+            node_id: "main".to_string(),
+            deltas: vec![UsageDelta {
+                node_id: "main".to_string(),
+                usage_date: hist_date,
+                username: "alice".to_string(),
+                protocol: "trojan".to_string(),
+                domain: None,
+                upload_bytes: 500,
+                download_bytes: 500,
+                connections: 1,
+            }],
+            upsert_checkpoints: Vec::new(),
+            remove_checkpoints: Vec::new(),
+            record_domains: false,
+            recorded_at: "2025-06-15T12:01:00Z".to_string(),
+        })
+        .unwrap();
     assert!(
         store
             .operator_traffic_summary_for_cycle(&hist_cycle)
             .unwrap()
             .is_empty()
     );
+
+    // NodeSecretSet redacts secrets on standalone JSON serialization.
+    let sec_set = store.ensure_node_secrets("main").unwrap();
+    let sec_json = serde_json::to_string(&sec_set).unwrap();
+    assert!(!sec_json.contains(sec_set.connection_api.expose_secret()));
+    assert!(sec_json.contains("[REDACTED]"));
 
     // Sync dry-run redaction never leaks credential values.
     let redacted = sbm::sync::redact_server_config_json(
@@ -811,7 +833,6 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         naive_port: 9443,
         snell_port: has_snell.then_some(10443),
         connection_api_listen: "127.0.0.1:19090".to_string(),
-        connection_api_secret: Secret::from("api-sec"),
         tls: TlsSettings {
             enabled: false,
             server_name: None,
@@ -819,9 +840,6 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
             certificate_path: None,
         },
         hysteria2: Hysteria2Settings::default(),
-        snell: SnellSettings {
-            psk: has_snell.then(|| Secret::from("synthetic-node-snell-psk")),
-        },
     };
     settings.nodes.insert(
         "jp-1".to_string(),
@@ -961,7 +979,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     // Alice's Envelope: sees jp-1 + us-1, default_node=us-1, mode=Auto, default_protocol=Trojan
     // (because us-1 has no Snell!), derived passwords match exact per-node rosters,
     // and direct_exceptions includes portal.example.com + jp.example.com + us.example.com!
-    let alice_tok = subscription_token("test-secret", &alice.username, alice.subscription_counter);
+    let alice_tok = alice.subscription_token.expose_secret().clone();
     let (code, body) = req_portal(format!("/sub/{alice_tok}?format=sbc")).await;
     assert_eq!(code, 200);
     let alice_env: Envelope = serde_json::from_str(&body).unwrap();
@@ -1025,7 +1043,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     assert_eq!(usage.nodes.len(), 2);
 
     // Bob's Envelope: pinned to jp-1 ONLY, and NEVER leaks us.example.com in direct_exceptions!
-    let bob_tok = subscription_token("test-secret", &bob.username, bob.subscription_counter);
+    let bob_tok = bob.subscription_token.expose_secret().clone();
     let (code_b, body_b) = req_portal(format!("/sub/{bob_tok}?format=sbc")).await;
     assert_eq!(code_b, 200);
     let bob_env: Envelope = serde_json::from_str(&body_b).unwrap();
@@ -1110,7 +1128,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
 }
 
 #[test]
-fn cli_account_show_add_links_qr_and_remote_config() {
+fn cli_config_key_secret_account_links_qr_and_redaction() {
     let dir = env::temp_dir().join(format!("sbm-cli-ergo-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -1129,7 +1147,6 @@ database_path: {}
 sync_trigger_path: {}
 portal:
   host: vpn.example.com
-  subscription_secret: cli-ergo-test-secret
 traffic_stats:
   enabled: true
   timezone: Asia/Shanghai
@@ -1143,8 +1160,6 @@ nodes:
     snell_port: 10443
     tls:
       enabled: false
-    snell:
-      psk: test-shared-snell-psk-value
 "#,
             db_path.display(),
             trigger_path.display(),
@@ -1154,46 +1169,74 @@ nodes:
 
     let sbm_bin = env!("CARGO_BIN_EXE_sbm");
 
-    // 1. `sbm remote <host>` / `sbm remote` / `sbm remote --clear` under isolated XDG_CONFIG_HOME.
-    let set_out = Command::new(sbm_bin)
+    // 1. `sbm config use <path>` / `sbm config show --json` / `sbm key init` / `sbm key pubkey`.
+    let bind_out = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .env_remove("SBM_REMOTE")
         .env_remove("SBM_CONFIG")
         .env_remove("SBM_LOCAL")
-        .args(["remote", "vps"])
+        .args(["config", "use", cfg_path.to_str().unwrap()])
         .output()
-        .expect("run sbm remote vps");
+        .expect("run sbm config use");
     assert!(
-        set_out.status.success(),
-        "sbm remote vps failed: {}",
-        String::from_utf8_lossy(&set_out.stderr)
+        bind_out.status.success(),
+        "sbm config use failed: {}",
+        String::from_utf8_lossy(&bind_out.stderr)
     );
 
-    let show_remote = Command::new(sbm_bin)
+    let show_cfg = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .env_remove("SBM_REMOTE")
         .env_remove("SBM_CONFIG")
         .env_remove("SBM_LOCAL")
-        .args(["remote"])
+        .args(["config", "show", "--json"])
         .output()
-        .expect("run sbm remote");
-    assert!(show_remote.status.success());
-    let show_remote_text = String::from_utf8_lossy(&show_remote.stdout);
-    assert!(show_remote_text.contains("vps (via config)"));
+        .expect("run sbm config show");
+    assert!(show_cfg.status.success());
+    let cfg_json: serde_json::Value = serde_json::from_slice(&show_cfg.stdout).unwrap();
+    assert_eq!(
+        cfg_json["saved_inventory"].as_str(),
+        Some(fs::canonicalize(&cfg_path).unwrap().to_str().unwrap())
+    );
 
-    // 2. `sbm --config ... account add alice --show-link --json` stays local despite saved remote.
-    let add_out = Command::new(sbm_bin)
+    let key_file = dir.join("signing.key");
+    let key_init = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
-        .env("NO_COLOR", "1")
         .args([
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "account",
-            "add",
-            "alice",
-            "--show-link",
+            "key",
+            "init",
+            "--output",
+            key_file.to_str().unwrap(),
             "--json",
         ])
+        .output()
+        .expect("run sbm key init");
+    assert!(key_init.status.success());
+    let key_json: serde_json::Value = serde_json::from_slice(&key_init.stdout).unwrap();
+    let generated_pub = key_json["public_key"].as_str().unwrap().to_string();
+    assert!(!generated_pub.is_empty());
+
+    let key_pub = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "key",
+            "pubkey",
+            "--signing-key",
+            key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run sbm key pubkey");
+    assert!(key_pub.status.success());
+    let pub_json: serde_json::Value = serde_json::from_slice(&key_pub.stdout).unwrap();
+    assert_eq!(pub_json["public_key"], generated_pub);
+
+    // 2. Without `--config` (resolved via `sbm config use`!), `sbm account add` and `sbm secret list|rotate` work seamlessly.
+    let add_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CONFIG")
+        .env("NO_COLOR", "1")
+        .args(["account", "add", "alice", "--show-link", "--json"])
         .output()
         .expect("run sbm account add");
     assert!(
@@ -1206,8 +1249,13 @@ nodes:
     assert_eq!(added["username"], "alice");
     let sub_url = added["subscription_url"]
         .as_str()
-        .expect("subscription_url");
+        .expect("subscription_url")
+        .to_string();
     assert!(sub_url.starts_with("https://vpn.example.com/sub/"));
+    let sub_token = sub_url
+        .strip_prefix("https://vpn.example.com/sub/")
+        .unwrap();
+    assert_eq!(sub_token.len(), 22);
     assert_eq!(added["portal_url"], format!("{sub_url}/"));
     assert!(
         added["mobile_import_uri"]
@@ -1216,17 +1264,50 @@ nodes:
             .starts_with("sing-box://import-remote-profile?url=")
     );
 
-    // 3. `sbm --config ... account show alice --json` returns unified status, links, and usage.
+    // `sbm account list --json` MUST redact `subscription_token`!
+    let list_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CONFIG")
+        .args(["account", "list", "--json"])
+        .output()
+        .expect("run sbm account list --json");
+    assert!(list_out.status.success());
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        !list_str.contains(sub_token),
+        "account list --json must never leak raw subscription_token"
+    );
+    let list_val: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_val[0]["subscription_token"], "[REDACTED]");
+
+    // `sbm secret list --json` and `sbm secret rotate snell_psk --json` manage node_secrets without leaking values.
+    let sec_list = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CONFIG")
+        .args(["secret", "list", "--json"])
+        .output()
+        .expect("run sbm secret list");
+    assert!(sec_list.status.success());
+    let sec_rows: serde_json::Value = serde_json::from_slice(&sec_list.stdout).unwrap();
+    assert_eq!(sec_rows.as_array().unwrap().len(), 3);
+    assert!(sec_rows[0].get("secret").is_none());
+
+    let sec_rot = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CONFIG")
+        .args(["secret", "rotate", "snell_psk", "--json"])
+        .output()
+        .expect("run sbm secret rotate");
+    assert!(sec_rot.status.success());
+    let rot_json: serde_json::Value = serde_json::from_slice(&sec_rot.stdout).unwrap();
+    assert_eq!(rot_json["node_id"], "main");
+    assert_eq!(rot_json["restart_sbm_service_required"], false);
+
+    // 3. `sbm account show alice --json` returns unified status, links, and usage.
     let show_json = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
-        .args([
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "account",
-            "show",
-            "alice",
-            "--json",
-        ])
+        .env_remove("SBM_CONFIG")
+        .args(["account", "show", "alice", "--json"])
         .output()
         .expect("run sbm account show --json");
     assert!(
@@ -1241,18 +1322,23 @@ nodes:
     assert_eq!(shown["subscription_url"], sub_url);
     assert_eq!(shown["usage"]["plan_total_bytes"], 1_181_116_006_400_u64);
 
-    // 4. `sbm --config ... account show alice --qr` with NO_COLOR=1 emits clean UTF-8 QR.
+    // 3b. `sbm account reset-link alice --json` rotates token immediately.
+    let reset_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CONFIG")
+        .args(["account", "reset-link", "alice", "--json"])
+        .output()
+        .expect("run sbm account reset-link");
+    assert!(reset_out.status.success());
+    let reset_json: serde_json::Value = serde_json::from_slice(&reset_out.stdout).unwrap();
+    assert_ne!(reset_json["subscription_url"], sub_url);
+
+    // 4. `sbm account show alice --qr` with NO_COLOR=1 emits clean UTF-8 QR.
     let show_qr = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CONFIG")
         .env("NO_COLOR", "1")
-        .args([
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "account",
-            "show",
-            "alice",
-            "--qr",
-        ])
+        .args(["account", "show", "alice", "--qr"])
         .output()
         .expect("run sbm account show --qr");
     assert!(
@@ -1334,12 +1420,12 @@ nodes:
     );
     assert_eq!(pol_json["updated"], true);
 
-    // 5. `sbm remote --clear` removes saved config cleanly.
+    // 5. `sbm config clear` removes saved config cleanly.
     let clear_out = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
-        .args(["remote", "--clear"])
+        .args(["config", "clear"])
         .output()
-        .expect("run sbm remote --clear");
+        .expect("run sbm config clear");
     assert!(clear_out.status.success());
     assert!(!xdg_dir.join("sbm/config.toml").exists());
 
@@ -1362,7 +1448,7 @@ fn default_minimum_sbc_version_uses_explicit_floor_and_rejects_removed_client_up
     // Custom minimum_sbc_version propagates cleanly into derived remote runtime.yaml.
     let mut custom = parsed;
     custom.minimum_sbc_version = "0.3.0".to_string();
-    let derived = custom.derive_remote_runtime_yaml(None).unwrap();
+    let derived = custom.to_remote_runtime_yaml().unwrap();
     let reloaded = ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();
     assert_eq!(reloaded.minimum_sbc_version, "0.3.0");
 
@@ -1547,50 +1633,41 @@ fn snell_runtime_rejects_wrong_psk_wrong_userkey_and_disabled_user() {
 }
 
 #[test]
-fn sbm_check_validates_inventory_derives_pubkey_and_never_leaks_secrets() {
+fn sbm_check_validates_zero_secret_inventory_and_rejects_untrusted_signing_keys() {
     let dir = env::temp_dir().join(format!("sbm-check-cli-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-
-    let seed = [0x42u8; 32];
-    let seed_b64 = sbm_crypto::encode_key_b64(&seed);
-    let expected_pub = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
+    let xdg_dir = dir.join("xdg");
 
     let valid_cfg = dir.join("valid.yaml");
     fs::write(
         &valid_cfg,
-        format!(
-            r#"sing_box_version: 1.14.3
-client_signing_key: "{seed_b64}"
+        r#"sing_box_version: 1.14.3
 default_protocol: snell
 default_node: n1
 portal:
   node: n1
   host: n1.example.com
-  subscription_secret: super-secret-sub-token
   https:
     mode: acme
     challenge: alpn
 nodes:
   n1:
     name: Main
+    ssh_target: my-vps
     host: n1.example.com
     ip: 198.51.100.10
     billing_multiplier: 2.0
     hysteria2_port: 443
     snell_port: 10443
-    connection_api_secret: super-secret-api-token
-    hysteria2:
-      obfs_password: super-secret-obfs-pw
-    snell:
-      psk: super-secret-snell-psk-value
-"#
-        ),
+"#,
     )
     .unwrap();
 
     let sbm_bin = env!("CARGO_BIN_EXE_sbm");
     let out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CLIENT_SIGNING_KEY")
         .env("NO_COLOR", "1")
         .args(["check", "--config", valid_cfg.to_str().unwrap(), "--json"])
         .output()
@@ -1601,36 +1678,35 @@ nodes:
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for secret in [
-        seed_b64.as_str(),
-        "super-secret-sub-token",
-        "super-secret-api-token",
-        "super-secret-obfs-pw",
-        "super-secret-snell-psk-value",
-    ] {
-        assert!(
-            !stdout.contains(secret),
-            "sbm check --json must never leak secret {secret:?}"
-        );
-    }
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("parse check json");
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["client_signing_public_key"], expected_pub);
+    assert!(parsed["client_signing_public_key"].is_null());
     assert_eq!(parsed["portal"]["origin"], "https://n1.example.com");
-    assert_eq!(parsed["portal"]["subscription_secret_configured"], true);
     assert_eq!(parsed["nodes"][0]["id"], "n1");
+    assert_eq!(parsed["nodes"][0]["snell_enabled"], true);
+    assert_eq!(parsed["nodes"][0]["ssh_target_configured"], true);
     assert_eq!(parsed["nodes"][0]["ports"]["hysteria2"], 443);
 
-    // Human-readable output also stays completely secret-free.
-    let human = Command::new(sbm_bin)
-        .env("NO_COLOR", "1")
-        .args(["check", "--config", valid_cfg.to_str().unwrap()])
+    // Untrusted signing key is caught immediately by `sbm check` without leaking the seed!
+    let seed = [0x42u8; 32];
+    let seed_b64 = sbm_crypto::encode_key_b64(&seed);
+    let untrusted_key = dir.join("untrusted.key");
+    fs::write(&untrusted_key, format!("{seed_b64}\n")).unwrap();
+    let bad_key = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "check",
+            "--config",
+            valid_cfg.to_str().unwrap(),
+            "--signing-key",
+            untrusted_key.to_str().unwrap(),
+        ])
         .output()
-        .expect("run sbm check");
-    assert!(human.status.success());
-    let human_out = String::from_utf8_lossy(&human.stdout);
-    assert!(human_out.contains(&expected_pub));
-    assert!(!human_out.contains("super-secret"));
+        .expect("run sbm check with untrusted key");
+    assert!(!bad_key.status.success());
+    let bad_key_err = String::from_utf8_lossy(&bad_key.stderr);
+    assert!(bad_key_err.contains("TRUSTED_MANIFEST_PUBLIC_KEYS"));
+    assert!(!bad_key_err.contains(&seed_b64));
 
     // Legacy/unknown keys fail cleanly with the offending field name and zero leaked values.
     let legacy_cfg = dir.join("legacy.yaml");
@@ -1647,6 +1723,7 @@ nodes:
     )
     .unwrap();
     let bad = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
         .args(["check", "--config", legacy_cfg.to_str().unwrap()])
         .output()
         .expect("run sbm check on legacy yaml");
