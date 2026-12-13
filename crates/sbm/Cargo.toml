@@ -34,7 +34,6 @@ rcgen.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 sbm-config.workspace = true
 sbm-crypto.workspace = true
 sbm-model.workspace = true
@@ -57,8 +56,9 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tokio-rustls.workspace = true
-webpki-roots.workspace = true
-zip.workspace = true
-
-[dev-dependencies]
 toml.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+zip.workspace = true

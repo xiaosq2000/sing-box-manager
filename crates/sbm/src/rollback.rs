@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use serde::Serialize;
 
-use crate::config::{SERVICE_USER, ServerSettings, extract_preserved_subscription_secret};
+use crate::config::{SERVICE_USER, ServerSettings};
 use crate::deploy::{
     CutoverMutations, DEPLOY_SNAPSHOTS_DIR, DeploySnapshotMeta, REMOTE_RUNTIME_PREV_NAME,
     REMOTE_SBM_BINARY, REMOTE_SBM_BINARY_PREV, RemoteLiveState, auto_rollback_live_cutover,
@@ -331,11 +331,10 @@ pub fn rollback_remote(
     //    `server/sing-box` BEFORE touching any live file or executing any retained binary as root.
     verify_remote_target_release_integrity(session, &target_release_dir, &target.release_dir_name)?;
 
-    // 2. Fail-closed read of live `runtime.yaml` to preserve `web.subscription_secret`,
-    //    live `database_path`, and previous settings for recovery if rollback fails mid-cutover.
+    // 2. Read live `runtime.yaml` to preserve `database_path` and capture previous settings
+    //    for self-healing recovery if rollback fails mid-cutover.
     let live_runtime_path = format!("{remote_root}/config/inventory/runtime.yaml");
     let live_yaml = read_remote_required_file(session, &live_runtime_path)?;
-    let live_secret = extract_preserved_subscription_secret(&live_yaml)?;
     let live_settings =
         ServerSettings::load_from_yaml_str(&live_yaml, "remote:runtime.yaml", None)?;
 
@@ -349,14 +348,13 @@ pub fn rollback_remote(
     )?;
 
     // 4. Prepare target settings (restoring snapshot runtime.yaml if present while strictly
-    //    preserving live `web.subscription_secret` AND live `database_path`).
+    //    preserving live `database_path`).
     let (target_settings, merged_runtime_yaml) = if target.has_runtime_snapshot {
         let snap_yaml = read_remote_required_file(session, &format!("{snap_dir}/runtime.yaml"))?;
         let mut parsed =
             ServerSettings::load_from_yaml_str(&snap_yaml, "remote:snapshot/runtime.yaml", None)?;
         parsed.database_path = live_settings.database_path.clone();
-        parsed.traffic_stats.database_path = live_settings.traffic_stats.database_path.clone();
-        let merged = parsed.derive_remote_runtime_yaml(live_secret.as_deref())?;
+        let merged = parsed.to_remote_runtime_yaml()?;
         let effective = ServerSettings::load_from_yaml_str(
             &merged,
             "remote:merged-rollback-runtime.yaml",
@@ -646,9 +644,9 @@ mod tests {
         }
     }
 
-    fn sample_runtime_yaml(port: u16, secret: &str) -> String {
+    fn sample_runtime_yaml(port: u16) -> String {
         format!(
-            "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  subscription_secret: {secret}\n  health_host: 127.0.0.1\n  health_port: {port}\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+            "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: {port}\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
         )
     }
 
@@ -710,8 +708,8 @@ mod tests {
         let runner = Arc::new(ScriptedRollbackRunner {
             inventory_stdout: inv_stdout,
             target_manifest_json: old_manifest_json,
-            live_runtime_yaml: sample_runtime_yaml(47072, "live-kept-secret"),
-            snap_runtime_yaml: sample_runtime_yaml(47071, "stale-old-secret"),
+            live_runtime_yaml: sample_runtime_yaml(47072),
+            snap_runtime_yaml: sample_runtime_yaml(47071),
             calls: Mutex::new(Vec::new()),
             stdin_payloads: Mutex::new(Vec::new()),
         });
@@ -728,15 +726,12 @@ mod tests {
         assert_eq!(res.to_release, old_rel);
         assert!(res.restored_runtime_snapshot);
 
-        // Live subscription_secret MUST be preserved even if snapshot had an older secret,
-        // and target port 47071 must be restored!
+        // Target port 47071 from snapshot runtime.yaml must be restored cleanly.
         let payloads = runner.stdin_payloads.lock().unwrap();
         let written_rt = payloads
             .iter()
             .find(|p| p.contains("sing_box_version:"))
             .expect("runtime.yaml payload");
-        assert!(written_rt.contains("live-kept-secret"));
-        assert!(!written_rt.contains("stale-old-secret"));
         assert!(written_rt.contains("health_port: 47071"));
 
         let calls = runner.calls.lock().unwrap();
@@ -790,7 +785,7 @@ mod tests {
         let runner = Arc::new(ScriptedRollbackRunner {
             inventory_stdout: inv_stdout,
             target_manifest_json: String::new(),
-            live_runtime_yaml: sample_runtime_yaml(47071, "sec"),
+            live_runtime_yaml: sample_runtime_yaml(47071),
             snap_runtime_yaml: String::new(),
             calls: Mutex::new(Vec::new()),
             stdin_payloads: Mutex::new(Vec::new()),

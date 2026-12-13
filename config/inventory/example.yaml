@@ -1,20 +1,16 @@
 sing_box_version: 1.14.3
 # Optional hard compatibility floor for `sbc` clients (defaults to built-in floor "0.2.0").
 # minimum_sbc_version: 0.2.0
-# Signs the manifest of sbc downloads (stays on the build machine). Generate a
-# 32-byte seed and add its matching Ed25519 public key to crates/sbc-core/src/trust.rs.
-# client_signing_key: base64-of-32-random-bytes
-# Omit this field to prefer Snell when configured, or Trojan otherwise.
+# Omit this field to prefer Snell when snell_port is set on the default node, or Trojan otherwise.
 default_protocol: snell
 default_node: main
 upstream_cache_root: .cache/sing-box-manager/upstream
+# Unified SQLite WAL database (stores accounts, subscription tokens, node secrets, and telemetry).
+# database_path: /var/lib/sing-box-manager/sbm.db
 
 portal:
   node: main
   host: vpn.example.com
-  # Keys subscription links. Deploy generates and retains the server's value
-  # when unset; without it, `sbm serve` disables subscription links.
-  # subscription_secret: change-me-with-a-long-random-secret
   allowed_hosts:
     - localhost
     - 127.0.0.1
@@ -33,8 +29,6 @@ portal:
 
 traffic_stats:
   enabled: true
-  # Unified SQLite WAL database defaults to /var/lib/sing-box-manager/sbm.db.
-  # database_path: data/sbm.db
   timezone: Asia/Shanghai
   billing_day: 1
   # Optional monthly plan cap for subscriber portal quota bar
@@ -50,29 +44,26 @@ routing:
 nodes:
   main:
     name: Main
+    # Local workstation SSH target alias (never shipped to VPS runtime.yaml).
     # ssh_target: vps-main
     host: vpn.example.com
     ip: 8.8.8.8
     billing_multiplier: 2.0
     trojan_port: 8443
-    # Uses the free 443/udp port cleanly alongside 443/tcp HTTPS.
+    # Uses 443/udp alongside 443/tcp HTTPS.
     hysteria2_port: 443
-    # Optional Hysteria2 port hopping range (requires VPS firewall redirect).
+    # Optional Hysteria2 UDP port hopping range (provision configures UFW NAT redirect).
     # hysteria2_port_range: 20000:50000
     naive_port: 9443
-    # Snell v6 TCP listener. Set snell.psk at the same time.
+    # Snell v6 TCP listener (server auto-generates and persists Snell PSK in sbm.db).
     snell_port: 10443
     connection_api_listen: 127.0.0.1:19090
-    # connection_api_secret: change-me
     tls:
       enabled: true
       # Defaults to /var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem
       # key_path: /var/lib/sing-box-manager/tls/vpn.example.com/privkey.pem
       # certificate_path: /var/lib/sing-box-manager/tls/vpn.example.com/fullchain.pem
     hysteria2:
-      obfs_password: change-me-obfs
       # Optional bandwidth (Mbps) to switch congestion control from BBR to Brutal.
       # up_mbps: 50
       # down_mbps: 200
-    snell:
-      psk: replace-with-a-random-private-psk

@@ -206,7 +206,7 @@ fn ship_initial_config(
             ));
         }
     }
-    let yaml = settings.derive_remote_runtime_yaml(None)?;
+    let yaml = settings.to_remote_runtime_yaml_for_root(remote_root)?;
     ssh_write_file(
         session,
         &runtime_path,
@@ -394,8 +394,6 @@ nodes:
     snell_port: 10443
     tls:
       enabled: false
-    snell:
-      psk: synthetic-private-snell-psk
 "#;
         let settings = ServerSettings::load_from_yaml_str(yaml, "test.yaml", None).unwrap();
         let ufw = render_ufw_command(&settings);

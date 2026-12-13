@@ -1,6 +1,6 @@
 //! Deterministic Rust release builder (`sbm release`) producing content-addressed
-//! `releases/rel-<id[:12]>/` bundles, Ed25519-signed `ClientManifest` client downloads,
-//! validated `server/config.json`, and `config/generated/release-info.json`.
+//! `releases/rel-<id[:12]>/` bundles and Ed25519-signed `ClientManifest` client downloads
+//! without embedding plaintext server secrets into `releases/`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -12,10 +12,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use flate2::read::GzDecoder;
-use sbm_config::{
-    ServerApiServiceConfig, ServerConfigInput, ServerRoster, default_rule_sets, synthesize_server,
-};
-use sbm_crypto::{sha256_hex, sign_manifest_b64};
+use sbm_config::{ServerRoster, default_rule_sets, synthesize_server};
+use sbm_crypto::{TRUSTED_MANIFEST_PUBLIC_KEYS, sha256_hex, sign_manifest_b64};
 use sbm_model::{
     ArtifactKind, ClientManifest, MANIFEST_VERSION as CLIENT_MANIFEST_VERSION, ManifestArtifact,
     minimum_sing_box_version,
@@ -26,6 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{ServerSettings, resolve_env_var};
 use crate::http_client::ReleaseHttpClient;
+use crate::operator::LoadedSigningKey;
+use crate::store::NodeSecretSet;
+use crate::sync::build_server_input_from_roster;
 
 pub const RELEASE_MANIFEST_VERSION: u32 = 1;
 pub const RELEASE_DIR_PREFIX: &str = "rel-";
@@ -507,6 +508,10 @@ pub struct ReleaseBuilderOptions {
     pub from_release: Option<String>,
     /// GitHub `owner/repo` hosting `sbm`/`sbc` releases when `from_release` is set.
     pub release_repo: String,
+    /// Offline workstation Ed25519 manifest signing key (`~/.config/sbm/signing.key` or `--signing-key`).
+    pub signing_key: Option<LoadedSigningKey>,
+    /// Public keys trusted by `sbc` (`TRUSTED_MANIFEST_PUBLIC_KEYS`); release fails fast if `signing_key` mismatches.
+    pub trusted_public_keys: Vec<String>,
 }
 
 impl ReleaseBuilderOptions {
@@ -522,6 +527,11 @@ impl ReleaseBuilderOptions {
             sbm_builder: Arc::new(default_build_sbm),
             from_release: None,
             release_repo: DEFAULT_RELEASE_REPO.to_string(),
+            signing_key: None,
+            trusted_public_keys: TRUSTED_MANIFEST_PUBLIC_KEYS
+                .iter()
+                .map(|k| (*k).to_string())
+                .collect(),
         }
     }
 }
@@ -552,6 +562,21 @@ pub fn build_release(
     settings: &ServerSettings,
     opts: &ReleaseBuilderOptions,
 ) -> Result<ReleaseResult, String> {
+    if let Some(ref key) = opts.signing_key
+        && !opts.trusted_public_keys.is_empty()
+        && !opts
+            .trusted_public_keys
+            .iter()
+            .any(|trusted| trusted == &key.public_key_b64)
+    {
+        return Err(format!(
+            "signing key ({}) derives public key {}, which is not in TRUSTED_MANIFEST_PUBLIC_KEYS ({}); update crates/sbm-crypto/src/lib.rs before building signed releases",
+            key.source,
+            key.public_key_b64,
+            opts.trusted_public_keys.join(", ")
+        ));
+    }
+
     let started = Instant::now();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -651,12 +676,12 @@ pub fn build_release(
         ));
     }
 
-    let has_signing_key = settings
-        .client_signing_key
+    let has_signing_key = opts
+        .signing_key
         .as_ref()
-        .is_some_and(|k| !k.expose_secret().trim().is_empty());
+        .is_some_and(|k| !k.seed_b64.expose_secret().trim().is_empty());
 
-    // 3. Prepare initial binary rule-set snapshots (when client_signing_key is configured).
+    // 3. Prepare initial binary rule-set snapshots (when signing_key is available).
     let rule_snapshot_paths = if has_signing_key {
         let rules_dir = staging_dir.join("rules");
         rt.block_on(prepare_rule_sets(
@@ -713,8 +738,8 @@ pub fn build_release(
         &mut payload_digests,
     )?;
 
-    // 5. Build and Ed25519-sign client downloads (`client/`) when `client_signing_key` is set.
-    let (client_members, client_build_id) = if let Some(ref key) = settings.client_signing_key {
+    // 5. Build and Ed25519-sign client downloads (`client/`) when offline signing key is present.
+    let (client_members, client_build_id) = if let Some(ref key) = opts.signing_key {
         let (members, build_id) = build_client_downloads(
             settings,
             opts,
@@ -722,14 +747,16 @@ pub fn build_release(
             &store_root,
             &download_paths,
             &rule_snapshot_paths,
-            key.expose_secret().trim(),
+            key.seed_b64.expose_secret().trim(),
             &release_ver,
             prebuilt_sbc.as_ref(),
             &mut payload_digests,
         )?;
         (members, Some(build_id))
     } else {
-        eprintln!("warning: client_signing_key is unset, so the release carries no sbc downloads.");
+        eprintln!(
+            "warning: no offline signing key found (`sbm key init`), so the release carries no sbc downloads."
+        );
         (Vec::new(), None)
     };
 
@@ -1602,39 +1629,17 @@ fn build_server_package(
         payload_digests.insert(digest);
     }
 
-    // Synthesize & validate bootstrap empty-roster server config via `sbm-config`.
-    let node = settings.portal_node();
-    let api_service = if settings.traffic_stats.enabled {
-        let (listen, listen_port) = settings.connection_api_host_port()?;
-        Some(ServerApiServiceConfig {
-            listen,
-            listen_port,
-            secret: node.connection_api_secret.clone(),
-        })
-    } else {
-        None
-    };
-    let server_cfg = synthesize_server(&ServerConfigInput {
-        trojan_port: node.trojan_port,
-        hysteria2_port: node.hysteria2_port,
-        naive_port: node.naive_port,
-        snell_port: node.snell_port,
-        tls: settings.server_tls(),
-        hysteria2_obfs_password: node.hysteria2.obfs_password.clone(),
-        snell_psk: node.snell.psk.clone(),
-        roster: ServerRoster::default(),
-        api_service,
-    })
-    .map_err(|err| format!("synthesize bootstrap server config: {err}"))?;
+    // Validate synthesized server topology against `sing-box check` in an ephemeral temp dir
+    // using synthetic placeholder secrets; never write `server/config.json` into `releases/`.
+    let input = build_server_input_from_roster(
+        settings,
+        &NodeSecretSet::synthetic_for_validation(),
+        ServerRoster::default(),
+    )?;
+    let server_cfg =
+        synthesize_server(&input).map_err(|err| format!("synthesize server config: {err}"))?;
     let cfg_value = server_cfg.to_value().map_err(|e| e.to_string())?;
     validate_server_config(linux_sing_box, &cfg_value)?;
-
-    let cfg_json = format_json_4space(&cfg_value)?;
-    write_file_with_mode(
-        &server_dir.join("config.json"),
-        cfg_json.as_bytes(),
-        RENDERED_CONFIG_MODE,
-    )?;
 
     // Copy server install/uninstall scripts, systemd unit, and shared UI library.
     let scripts_root = project_root.join("scripts");
@@ -2658,12 +2663,6 @@ pub fn command_exists(name: &str) -> bool {
         }
     }
     false
-}
-
-fn format_json_4space(value: &Value) -> Result<String, String> {
-    let mut s = serde_json::to_string_pretty(value).map_err(|err| format!("format JSON: {err}"))?;
-    s.push('\n');
-    Ok(s)
 }
 
 /// Wait helper for bounded retries/polling.

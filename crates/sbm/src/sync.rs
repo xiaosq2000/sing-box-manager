@@ -15,8 +15,8 @@ use sbm_config::{
 use sbm_model::{Protocol, Secret, serialize_wire_secret};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{SERVICE_USER, ServerSettings, is_loopback_host};
-use crate::store::Store;
+use crate::config::{SERVICE_USER, ServerSettings};
+use crate::store::{NodeSecretSet, Store};
 
 /// Touch the trigger file watched by root `sbm-sync.path`.
 pub fn request_node_sync(trigger_path: &Path) -> Result<(), String> {
@@ -32,13 +32,7 @@ pub fn request_node_sync(trigger_path: &Path) -> Result<(), String> {
 }
 
 fn snell_enabled_in(settings: &ServerSettings) -> bool {
-    let node = settings.portal_node();
-    node.snell_port.is_some()
-        && node
-            .snell
-            .psk
-            .as_ref()
-            .is_some_and(|p| !p.expose_secret().is_empty())
+    settings.portal_node().snell_port.is_some()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,21 +91,90 @@ impl From<WireRoster> for ServerRoster {
     }
 }
 
-/// Export the active node roster as wire JSON (only for internal `runuser -u sbm` IPC pipe).
-pub fn export_roster_json(settings: &ServerSettings, store: &Store) -> Result<String, String> {
-    let roster =
-        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-    serde_json::to_string(&WireRoster::from(roster))
-        .map_err(|err| format!("serialize roster snapshot: {err}"))
+#[derive(Serialize, Deserialize)]
+struct WireNodeSecrets {
+    #[serde(serialize_with = "serialize_wire_secret")]
+    connection_api: Secret<String>,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    hysteria2_obfs: Secret<String>,
+    #[serde(serialize_with = "serialize_wire_secret")]
+    snell_psk: Secret<String>,
 }
 
-/// Read the node roster strictly read-only. When invoked as root against a database owned by
-/// an unprivileged user (e.g. `sbm`), drops to `SERVICE_USER` via `runuser` so root never
-/// opens SQLite WAL files or creates root-owned `-shm`/`-wal` sidecars inside the service dir.
+impl From<NodeSecretSet> for WireNodeSecrets {
+    fn from(s: NodeSecretSet) -> Self {
+        Self {
+            connection_api: s.connection_api,
+            hysteria2_obfs: s.hysteria2_obfs,
+            snell_psk: s.snell_psk,
+        }
+    }
+}
+
+impl From<WireNodeSecrets> for NodeSecretSet {
+    fn from(w: WireNodeSecrets) -> Self {
+        Self {
+            connection_api: w.connection_api,
+            hysteria2_obfs: w.hysteria2_obfs,
+            snell_psk: w.snell_psk,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireSyncSnapshot {
+    node_secrets: WireNodeSecrets,
+    roster: WireRoster,
+}
+
+/// Export `{ node_secrets, roster }` as wire JSON (only for internal `runuser -u sbm` IPC pipe).
+/// When `dry_run` is true, never mutates or creates SQLite state.
+pub fn export_roster_json(settings: &ServerSettings, dry_run: bool) -> Result<String, String> {
+    let (node_secrets, roster) = load_local_snapshot(settings, dry_run)?;
+    let snapshot = WireSyncSnapshot {
+        node_secrets: WireNodeSecrets::from(node_secrets),
+        roster: WireRoster::from(roster),
+    };
+    serde_json::to_string(&snapshot).map_err(|err| format!("serialize roster snapshot: {err}"))
+}
+
+fn load_local_snapshot(
+    settings: &ServerSettings,
+    dry_run: bool,
+) -> Result<(NodeSecretSet, ServerRoster), String> {
+    if dry_run {
+        if !settings.database_path.is_file() {
+            return Ok((
+                NodeSecretSet::synthetic_for_validation(),
+                ServerRoster::default(),
+            ));
+        }
+        let store = Store::open_read_only(&settings.database_path)?;
+        let secrets = store
+            .get_node_secrets(settings.portal_node_id())?
+            .unwrap_or_else(NodeSecretSet::synthetic_for_validation);
+        let roster =
+            store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
+        return Ok((secrets, roster));
+    }
+    let mut store = Store::open(&settings.database_path)?;
+    store.ensure_all_nodes_secrets(settings)?;
+    let node_secrets = store
+        .get_node_secrets(settings.portal_node_id())?
+        .ok_or_else(|| "portal node_secrets missing after initialization".to_string())?;
+    let roster =
+        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
+    Ok((node_secrets, roster))
+}
+
+/// Load `(NodeSecretSet, ServerRoster)` for node sync. When invoked as root, drops to
+/// `SERVICE_USER` (`sbm`) via `runuser` so root never opens SQLite WAL files or creates
+/// root-owned `-shm`/`-wal` sidecars inside `/var/lib/sing-box-manager`.
 pub fn load_roster_for_sync(
     settings: &ServerSettings,
     config_path: Option<&Path>,
-) -> Result<ServerRoster, String> {
+    dry_run: bool,
+) -> Result<(NodeSecretSet, ServerRoster), String> {
     #[cfg(unix)]
     if is_running_as_root() {
         let exe =
@@ -122,6 +185,9 @@ pub fn load_roster_for_sync(
             cmd.arg("--config").arg(cfg);
         }
         cmd.arg("_export-roster");
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
         let output = cmd.output().map_err(|err| {
             format!("invoke runuser -u {SERVICE_USER} for roster snapshot: {err}")
         })?;
@@ -133,51 +199,33 @@ pub fn load_roster_for_sync(
                 stderr.trim()
             ));
         }
-        let wire: WireRoster = serde_json::from_slice(&output.stdout)
+        let wire: WireSyncSnapshot = serde_json::from_slice(&output.stdout)
             .map_err(|err| format!("parse roster snapshot JSON: {err}"))?;
-        return Ok(wire.into());
+        return Ok((wire.node_secrets.into(), wire.roster.into()));
     }
 
     let _ = config_path;
-    if !settings.database_path.is_file() {
-        return Err(format!(
-            "database file does not exist: {}",
-            settings.database_path.display()
-        ));
-    }
-    let store = Store::open_read_only(&settings.database_path)?;
-    store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))
+    load_local_snapshot(settings, dry_run)
 }
 
 #[cfg(unix)]
 fn is_running_as_root() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self")
-        .map(|meta| meta.uid() == 0)
-        .unwrap_or(false)
+    rustix::process::geteuid().is_root()
 }
 
-/// Build the full `ServerConfigInput` from settings + a preloaded `ServerRoster`.
+/// Build the full `ServerConfigInput` from settings + node secrets + preloaded `ServerRoster`.
 pub fn build_server_input_from_roster(
     settings: &ServerSettings,
+    secrets: &NodeSecretSet,
     roster: ServerRoster,
 ) -> Result<ServerConfigInput, String> {
     let node = settings.portal_node();
     let api_service = if settings.traffic_stats.enabled {
         let (listen, listen_port) = settings.connection_api_host_port()?;
-        if !is_loopback_host(&listen)
-            && node.connection_api_secret.expose_secret().trim().is_empty()
-        {
-            return Err(format!(
-                "nodes.{}.connection_api_secret is required when connection_api_listen ({}) is not loopback",
-                settings.portal_node_id(),
-                node.connection_api_listen
-            ));
-        }
         Some(ServerApiServiceConfig {
             listen,
             listen_port,
-            secret: node.connection_api_secret.clone(),
+            secret: secrets.connection_api.clone(),
         })
     } else {
         None
@@ -189,8 +237,8 @@ pub fn build_server_input_from_roster(
         naive_port: node.naive_port,
         snell_port: node.snell_port,
         tls: settings.server_tls(),
-        hysteria2_obfs_password: node.hysteria2.obfs_password.clone(),
-        snell_psk: node.snell.psk.clone(),
+        hysteria2_obfs_password: secrets.hysteria2_obfs.clone(),
+        snell_psk: node.snell_port.map(|_| secrets.snell_psk.clone()),
         roster,
         api_service,
     })
@@ -199,11 +247,12 @@ pub fn build_server_input_from_roster(
 /// Build the full `ServerConfigInput` from settings + SQLite store.
 pub fn build_server_input(
     settings: &ServerSettings,
-    store: &Store,
+    store: &mut Store,
 ) -> Result<ServerConfigInput, String> {
+    let secrets = store.ensure_node_secrets(settings.portal_node_id())?;
     let roster =
         store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-    build_server_input_from_roster(settings, roster)
+    build_server_input_from_roster(settings, &secrets, roster)
 }
 
 /// Options controlling [`sync_node`] and [`sync_node_from_settings`].
@@ -263,15 +312,15 @@ pub fn sync_node_from_settings(
             .ok_or_else(|| format!("invalid server config path: {}", opts.output_path.display()))?;
         Some(acquire_sync_lock(parent)?)
     };
-    let roster = load_roster_for_sync(settings, config_path)?;
-    apply_sync_locked(settings, roster, opts)
+    let (secrets, roster) = load_roster_for_sync(settings, config_path, opts.dry_run)?;
+    apply_sync_locked(settings, &secrets, roster, opts)
 }
 
 /// Synthesize server config from an already-open `Store`, validate via `sing-box check`,
 /// atomically swap with mode `0600`, and optionally reload `sing-box.service`.
 pub fn sync_node(
     settings: &ServerSettings,
-    store: &Store,
+    store: &mut Store,
     opts: &SyncOptions<'_>,
 ) -> Result<String, String> {
     let _lock = if opts.dry_run {
@@ -283,17 +332,19 @@ pub fn sync_node(
             .ok_or_else(|| format!("invalid server config path: {}", opts.output_path.display()))?;
         Some(acquire_sync_lock(parent)?)
     };
+    let secrets = store.ensure_node_secrets(settings.portal_node_id())?;
     let roster =
         store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-    apply_sync_locked(settings, roster, opts)
+    apply_sync_locked(settings, &secrets, roster, opts)
 }
 
 fn apply_sync_locked(
     settings: &ServerSettings,
+    secrets: &NodeSecretSet,
     roster: ServerRoster,
     opts: &SyncOptions<'_>,
 ) -> Result<String, String> {
-    let input = build_server_input_from_roster(settings, roster)?;
+    let input = build_server_input_from_roster(settings, secrets, roster)?;
     let config = synthesize_server(&input).map_err(|err| err.to_string())?;
     let rendered = config.to_json_pretty().map_err(|err| err.to_string())?;
 

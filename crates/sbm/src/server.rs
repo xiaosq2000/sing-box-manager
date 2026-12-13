@@ -313,9 +313,8 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
 }
 
 fn authenticate_token(state: &AppState, token: &str) -> Option<AccountRecord> {
-    let secret = state.settings.subscription_secret()?;
     let guard = state.store.lock().ok()?;
-    guard.find_account_by_token(&secret, token).ok().flatten()
+    guard.find_account_by_token(token).ok().flatten()
 }
 
 fn build_account_envelope(
@@ -325,12 +324,18 @@ fn build_account_envelope(
     let mut nodes = Vec::new();
     let mut held_set = BTreeSet::new();
     {
-        let guard = state.store.lock().ok()?;
+        let mut guard = state.store.lock().ok()?;
         for (node_id, node) in &state.settings.nodes {
             if !account.node_policy.allows_node(node_id) {
                 continue;
             }
-            let protocols = guard.build_node_protocols(account, node_id, node).ok()?;
+            let secrets = match guard.get_node_secrets(node_id).ok()? {
+                Some(s) => s,
+                None => guard.ensure_node_secrets(node_id).ok()?,
+            };
+            let protocols = guard
+                .build_node_protocols(account, node_id, node, &secrets)
+                .ok()?;
             let enabled = protocols.enabled_protocols();
             if enabled.is_empty() {
                 continue;

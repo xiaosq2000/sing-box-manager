@@ -34,11 +34,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::config::{
-    HttpsMode, SERVICE_USER, ServerSettings, extract_preserved_subscription_secret, resolve_env_var,
-};
+use crate::config::{HttpsMode, SERVICE_USER, ServerSettings, resolve_env_var};
 use crate::provision::{
     DEFAULT_REMOTE_ROOT, ProvisionOptions, install_managed_units, loopback_url_host,
     provision_remote, validate_remote_root,
@@ -143,6 +140,7 @@ pub fn deploy_remote(
     let local_release_dir = releases_root.join(&release_info.release_dir_name);
     let local_store_dir = releases_root.join(STORE_DIR_NAME);
     let manifest = verify_local_release_artifacts(
+        settings,
         &release_info,
         &local_release_dir,
         &local_store_dir,
@@ -340,6 +338,7 @@ fn relative_or_default(path: &Path, fallback: &str) -> String {
 /// - every `server_members` & `client_members` file exists, matches size & SHA-256,
 ///   and any symlink resolves strictly inside canonical `store/payload/`.
 pub fn verify_local_release_artifacts(
+    settings: &ServerSettings,
     release_info: &ReleaseInfo,
     local_release_dir: &Path,
     local_store_dir: &Path,
@@ -442,10 +441,7 @@ pub fn verify_local_release_artifacts(
     }
 
     if !protocols.is_empty() {
-        validate_requested_protocols_in_server_config(
-            &local_server_dir.join("config.json"),
-            protocols,
-        )?;
+        validate_requested_protocols_in_settings(settings, protocols)?;
     }
 
     Ok(manifest)
@@ -462,33 +458,15 @@ fn validate_protocols(protocols: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_requested_protocols_in_server_config(
-    config_path: &Path,
+fn validate_requested_protocols_in_settings(
+    settings: &ServerSettings,
     protocols: &[String],
 ) -> Result<(), String> {
-    let raw = fs::read_to_string(config_path)
-        .map_err(|err| format!("read {}: {err}", config_path.display()))?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|err| format!("parse {}: {err}", config_path.display()))?;
-    let present: Vec<&str> = val
-        .get("inbounds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("type").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
-    let missing: Vec<&str> = protocols
-        .iter()
-        .map(String::as_str)
-        .filter(|p| !present.contains(p))
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "requested protocol(s) missing from packaged server/config.json: {}",
-            missing.join(", ")
-        ));
+    if protocols.iter().any(|p| p == "snell") && settings.portal_node().snell_port.is_none() {
+        return Err(
+            "requested protocol 'snell' is not configured (snell_port is unset on portal node)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1165,32 +1143,11 @@ fn sync_remote_runtime_config(
     let remote_staged = format!("{remote_inv_dir}/.runtime.yaml.deploy.tmp");
 
     if dry_run {
-        println!(
-            "[dry-run] sync derived runtime.yaml to {remote_target} (preserving existing remote portal.subscription_secret)"
-        );
+        println!("[dry-run] sync derived zero-secret runtime.yaml to {remote_target}");
         return Ok(());
     }
 
-    // Fail-closed read of existing remote `runtime.yaml`: SSH/sudo failure NEVER falls back to rotating secrets.
-    let probe = session.run_remote(
-        &format!(
-            "set -eu; if sudo test -f {p}; then echo PRESENT; sudo cat {p}; else echo ABSENT; fi",
-            p = shell_quote(&remote_target)
-        ),
-        None,
-    )?;
-    let preserved = if let Some(rest) = probe.stdout.strip_prefix("PRESENT\n") {
-        extract_preserved_subscription_secret(rest)?
-    } else if probe.stdout.trim() == "ABSENT" {
-        None
-    } else {
-        return Err(format!(
-            "unexpected runtime.yaml read response on {}; refusing to risk rotating subscription_secret",
-            session.hostname()
-        ));
-    };
-
-    let derived = settings.derive_remote_runtime_yaml(preserved.as_deref())?;
+    let derived = settings.to_remote_runtime_yaml_for_root(remote_root)?;
     let local_tmp = std::env::temp_dir().join(format!(
         "sbm-runtime-{}-{}.yaml",
         std::process::id(),
@@ -1235,8 +1192,8 @@ fn sync_remote_runtime_config(
     Ok(())
 }
 
-/// Build the remote shell snippet that installs/restarts `sing-box.service` while
-/// preserving database-managed configs when `sbm.db` exists.
+/// Build the remote shell snippet that synthesizes `sing-box` config from `runtime.yaml` + `sbm.db`
+/// (auto-initializing `node_secrets` as `sbm:sbm` on cold boot) and installs/restarts `sing-box.service`.
 pub fn build_node_install_command(
     settings: &ServerSettings,
     remote_root: &str,
@@ -1246,58 +1203,37 @@ pub fn build_node_install_command(
     let server_dir = format!("{remote_release_dir}/{SERVER_DIR_NAME}");
     let runtime_cfg = format!("{remote_root}/config/inventory/runtime.yaml");
     let installer = format!("{remote_root}/scripts/server-install.sh");
-    let db_path = resolve_remote_db_path(settings, remote_root);
     let proto_flags = protocols
         .iter()
         .map(|p| format!("-p {}", shell_quote(p)))
         .collect::<Vec<_>>()
         .join(" ");
-    let fresh_cmd = if proto_flags.is_empty() {
-        format!(
-            "cd {} && sudo ./server-install.sh",
-            shell_quote(&server_dir)
-        )
-    } else {
-        format!(
-            "cd {} && sudo ./server-install.sh {proto_flags}",
-            shell_quote(&server_dir)
-        )
-    };
 
     let db_filter_step = if proto_flags.is_empty() {
         String::new()
     } else {
         format!(
-            "sudo {sbm} _filter-config --input \"$staged\" --output \"$staged\" {proto_flags}; ",
+            "sudo {sbm} _filter-config --input \"$staged\" --output \"$staged.filtered\" {proto_flags}; \
+             sudo mv -f \"$staged.filtered\" \"$staged\"; ",
             sbm = shell_quote(REMOTE_SBM_BINARY),
         )
     };
 
     format!(
         "set -eu; \
-         cd {root}; \
-         if sudo test -f {db}; then \
-           tmp=$(mktemp -d); \
-           trap 'sudo rm -rf \"$tmp\"' EXIT; \
-           staged=\"$tmp/config.json\"; \
-           sudo {sbm} --config {cfg} sync --no-reload --sing-box {sb} --output \"$staged\"; \
-           {db_filter}\
-           sudo bash {inst} --package-dir {srv} --config-file \"$staged\"; \
-         elif sudo test -f /usr/local/etc/sing-box/config.json; then \
-           sudo bash {inst} --package-dir {srv} --preserve-config; \
-         else \
-           ({fresh}); \
-         fi; \
+         tmp=$(mktemp -d); \
+         trap 'sudo rm -rf \"$tmp\"' EXIT; \
+         staged=\"$tmp/config.json\"; \
+         sudo {sbm} --config {cfg} sync --no-reload --sing-box {sb} --output \"$staged\"; \
+         {db_filter}\
+         sudo bash {inst} --package-dir {srv} --config-file \"$staged\"; \
          sudo systemctl is-active --quiet {svc}",
-        root = shell_quote(remote_root),
-        db = shell_quote(&db_path),
         sbm = shell_quote(REMOTE_SBM_BINARY),
         cfg = shell_quote(&runtime_cfg),
         sb = shell_quote(&format!("{server_dir}/sing-box")),
         db_filter = db_filter_step,
         inst = shell_quote(&installer),
         srv = shell_quote(&server_dir),
-        fresh = fresh_cmd,
         svc = shell_quote(&settings.sing_box_service),
     )
 }
@@ -1430,7 +1366,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::release::REGULAR_ARCHIVE_MODE;
     use crate::ssh::{CmdOutput, CmdRunner};
 
     struct ScriptedDeployRunner {
@@ -1534,26 +1469,16 @@ mod tests {
         fs::create_dir_all(&store_payload).unwrap();
         fs::write(store_payload.join("sing-box"), b"fake-sb").unwrap();
 
-        let cfg_bytes = br#"{"inbounds":[{"type":"trojan"},{"type":"hysteria2"}]}"#;
         let sbm_bytes = b"fake-bundled-sbm-binary";
         let manifest = ReleaseManifest::build(
             "1.14.3".to_string(),
-            vec![
-                ManifestMember {
-                    arcname: "config.json".to_string(),
-                    mode: REGULAR_ARCHIVE_MODE,
-                    sha256: sbm_crypto::sha256_hex(cfg_bytes),
-                    size: cfg_bytes.len() as u64,
-                    src: "server/config.json".to_string(),
-                },
-                ManifestMember {
-                    arcname: SERVER_SBM_FILENAME.to_string(),
-                    mode: crate::release::EXECUTABLE_ARCHIVE_MODE,
-                    sha256: sbm_crypto::sha256_hex(sbm_bytes),
-                    size: sbm_bytes.len() as u64,
-                    src: format!("server/{SERVER_SBM_FILENAME}"),
-                },
-            ],
+            vec![ManifestMember {
+                arcname: SERVER_SBM_FILENAME.to_string(),
+                mode: crate::release::EXECUTABLE_ARCHIVE_MODE,
+                sha256: sbm_crypto::sha256_hex(sbm_bytes),
+                size: sbm_bytes.len() as u64,
+                src: format!("server/{SERVER_SBM_FILENAME}"),
+            }],
             Vec::new(),
             vec!["a".repeat(64)],
         )
@@ -1561,7 +1486,6 @@ mod tests {
         let rel_name = format!("rel-{}", &manifest.release_id[..12]);
         let rel_dir = releases.join(&rel_name);
         fs::create_dir_all(rel_dir.join("server")).unwrap();
-        fs::write(rel_dir.join("server/config.json"), cfg_bytes).unwrap();
         fs::write(rel_dir.join("server").join(SERVER_SBM_FILENAME), sbm_bytes).unwrap();
         fs::write(
             rel_dir.join(MANIFEST_FILENAME),
@@ -1619,18 +1543,11 @@ nodes:
             ..DeployOptions::production(dir.clone(), BTreeMap::new())
         };
 
-        // 1. SSH failure reading existing remote runtime.yaml fails CLOSED (never silently rotates secret).
-        let mut read_err = ScriptedDeployRunner::new(None, true);
-        read_err.fail_runtime_read = true;
-        let session_read_err =
-            SshSession::with_runner("vps.example.com", Arc::new(read_err)).unwrap();
-        assert!(deploy_remote(&session_read_err, &settings, &opts).is_err());
-
-        // 2. Clean deploy via non-root sudo user backs up live DB, installs bundled server/sbm,
+        // 1. Clean deploy via non-root sudo user backs up live DB, installs bundled server/sbm,
         //    saves snapshot, uses `--rsync-path=sudo rsync`, and executes in strict order.
         let mut ok_raw = ScriptedDeployRunner::new(
             Some(
-                "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  subscription_secret: keep-me-secret\n  health_host: 127.0.0.1\n  health_port: 47071\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+                "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: 47071\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
                     .into(),
             ),
             false,
@@ -1685,7 +1602,7 @@ nodes:
         // 3. Failing `/health/` during live cutover triggers automatic rollback and never flips `current`.
         let mut fail_raw = ScriptedDeployRunner::new(
             Some(
-                "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  subscription_secret: keep-me-secret\n  health_host: 127.0.0.1\n  health_port: 47070\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+                "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: 47070\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
                     .into(),
             ),
             true,
@@ -1746,8 +1663,9 @@ nodes:
         fs::write(
             dir.join("releases")
                 .join(&rel_dir_name)
-                .join("server/config.json"),
-            b"{\"tampered\":true}",
+                .join("server")
+                .join(SERVER_SBM_FILENAME),
+            b"tampered-sbm-binary",
         )
         .unwrap();
         let tampered_runner = Arc::new(ScriptedDeployRunner::new(None, true));

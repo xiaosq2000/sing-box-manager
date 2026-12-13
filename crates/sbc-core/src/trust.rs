@@ -16,7 +16,7 @@ use crate::storage::AuthMode;
 /// Embedded Base64-encoded Ed25519 public keys trusted to sign `ClientManifest`.
 ///
 /// New signing keys ship here before a release first signs with them.
-pub const TRUSTED_PUBLIC_KEYS: &[&str] = &["eaDFZO3F8e1HG1pfCT03lKZts2R1fe9817b6qsyjCmw="];
+pub const TRUSTED_PUBLIC_KEYS: &[&str] = sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
 
 /// Return the compile-time pinned public keys (plus an optional compile-time
 /// `SBC_E2E_TRUSTED_PUBLIC_KEY` strictly when built with `--features e2e-test-hooks`).

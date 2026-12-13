@@ -1,6 +1,6 @@
 //! Pure-Rust cryptography for `sing-box-manager` (zero C/ASM):
-//! Ed25519 manifest signing/verification, SHA-256 digests, HMAC-SHA256 subscription
-//! tokens, and constant-time equality checks.
+//! Ed25519 manifest signing/verification, SHA-256 digests, per-node HMAC-SHA256
+//! credential derivation, and constant-time equality checks.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -10,8 +10,10 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Number of HMAC-SHA256 bytes retained for a 22-char base64url subscription token.
-const SUBSCRIPTION_TOKEN_BYTES: usize = 16;
+/// Compile-time pinned Ed25519 public keys trusted by `sbc` to verify `ClientManifest`.
+///
+/// New signing keys ship here before a release first signs with them.
+pub const TRUSTED_MANIFEST_PUBLIC_KEYS: &[&str] = &["eaDFZO3F8e1HG1pfCT03lKZts2R1fe9817b6qsyjCmw="];
 
 /// Compute the raw 32-byte SHA-256 digest of `data`.
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -29,21 +31,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Compute a quoted HTTP `ETag` matching `sing_box_manager/subscription.py:encode_envelope`.
+/// Compute a quoted HTTP `ETag` from the first 16 bytes (32 hex chars) of SHA-256.
 pub fn canonical_etag(body: &[u8]) -> String {
     let hex = sha256_hex(body);
     format!("\"{}\"", &hex[..32])
 }
 
-/// Derive the 22-char URL-safe HMAC-SHA256 subscription token for `(secret, username, counter)`.
-pub fn subscription_token(secret: &str, username: &str, counter: u64) -> String {
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
-    mac.update(username.as_bytes());
-    mac.update(b"\n");
-    mac.update(counter.to_string().as_bytes());
-    let digest = mac.finalize().into_bytes();
-    URL_SAFE_NO_PAD.encode(&digest[..SUBSCRIPTION_TOKEN_BYTES])
+/// Encode 16 random bytes (128-bit CSPRNG entropy) as a 22-character URL-safe subscription token.
+pub fn encode_subscription_token_bytes(bytes: &[u8; 16]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Deterministically derive a node-scoped 32-char URL-safe proxy credential from an account's
@@ -157,23 +153,10 @@ mod tests {
     }
 
     #[test]
-    fn subscription_token_matches_python_baseline_vectors() {
-        // Vectors verified directly against sing_box_manager.subscription.subscription_token.
-        let cases = [
-            ("test-secret", "alice", 0u64, "Gs7Ne0JyRFlItsrdAAky8w"),
-            ("test-secret", "alice", 42u64, "ZY3JCODrsDneON5Luarfcg"),
-            (
-                "super-long-key-123",
-                "bob_01",
-                1_234_567_890_123u64,
-                "VE04EfLaSqK76FY5daRSwg",
-            ),
-        ];
-        for (secret, user, counter, expected) in cases {
-            let actual = subscription_token(secret, user, counter);
-            assert_eq!(actual, expected);
-            assert!(is_valid_subscription_token(&actual));
-        }
+    fn encode_subscription_token_produces_valid_22_char_url_safe_token() {
+        let tok = encode_subscription_token_bytes(&[0x5au8; 16]);
+        assert_eq!(tok.len(), 22);
+        assert!(is_valid_subscription_token(&tok));
     }
 
     #[test]

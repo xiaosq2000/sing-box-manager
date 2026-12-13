@@ -2,24 +2,26 @@
 //! and traffic statistics.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sbm_config::{ServerRoster, ServerUserCredential};
-use sbm_crypto::{constant_time_eq, derive_node_credential, subscription_token};
+use sbm_crypto::{constant_time_eq, derive_node_credential, encode_subscription_token_bytes};
 use sbm_model::{
     DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, Hysteria2Endpoint, NaiveEndpoint,
     NodeProtocols, NodeSelectionMode, NodeUsageSummary, Protocol, SUPPORTED_PROTOCOLS, Secret,
     SnellEndpoint, TrojanEndpoint, Usage, is_valid_subscription_token, parse_version,
-    validate_username,
+    validate_node_id, validate_username,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{NodeSettings, ServerSettings};
+use crate::config::{NodeSettings, ServerSettings, generate_hex_secret};
 use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dates};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -33,7 +35,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1,
-    subscription_counter INTEGER NOT NULL,
+    subscription_token TEXT NOT NULL UNIQUE,
     node_policy TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -95,12 +97,89 @@ CREATE TABLE IF NOT EXISTS daily_domains (
 CREATE INDEX IF NOT EXISTS idx_daily_domains_user_date
     ON daily_domains (username, usage_date);
 
-CREATE TABLE IF NOT EXISTS stats_metadata (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS node_secrets (
+    node_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (node_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS deleted_accounts (
+    username TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
 );
 "#;
+
+/// Server-owned per-node shared secret categories persisted in `sbm.db` (`node_secrets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeSecretKind {
+    ConnectionApi,
+    Hysteria2Obfs,
+    SnellPsk,
+}
+
+impl NodeSecretKind {
+    pub const ALL: [Self; 3] = [Self::ConnectionApi, Self::Hysteria2Obfs, Self::SnellPsk];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectionApi => "connection_api",
+            Self::Hysteria2Obfs => "hysteria2_obfs",
+            Self::SnellPsk => "snell_psk",
+        }
+    }
+}
+
+impl fmt::Display for NodeSecretKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NodeSecretKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "connection_api" | "connection-api" | "api" => Ok(Self::ConnectionApi),
+            "hysteria2_obfs" | "hysteria2-obfs" | "obfs" => Ok(Self::Hysteria2Obfs),
+            "snell_psk" | "snell-psk" | "snell" => Ok(Self::SnellPsk),
+            other => Err(format!(
+                "unknown secret kind {other:?}; expected connection_api, hysteria2_obfs, snell_psk, or all"
+            )),
+        }
+    }
+}
+
+/// Complete per-node shared secret bundle loaded from `node_secrets` (redacted on default `Serialize`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSecretSet {
+    pub connection_api: Secret<String>,
+    pub hysteria2_obfs: Secret<String>,
+    pub snell_psk: Secret<String>,
+}
+
+impl NodeSecretSet {
+    /// Deterministic placeholder values used strictly for offline schema/config validation
+    /// (`sbm check` and `sbm release` `sing-box check`) where no `sbm.db` exists.
+    pub fn synthetic_for_validation() -> Self {
+        Self {
+            connection_api: Secret::from("validation-only-connection-api-secret"),
+            hysteria2_obfs: Secret::from("validation-only-hysteria2-obfs-secret"),
+            snell_psk: Secret::from("validation-only-snell-v6-psk-placeholder"),
+        }
+    }
+}
+
+/// Redacted metadata row returned by `sbm secret list` (never includes raw secret material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSecretMeta {
+    pub node_id: String,
+    pub kind: String,
+    pub updated_at: String,
+}
 
 /// Per-account node authorization & selection policy persisted as JSON in `accounts.node_policy`.
 ///
@@ -137,13 +216,13 @@ fn parse_node_policy(raw: &str) -> Result<AccountNodePolicy, String> {
     serde_json::from_str(trimmed).map_err(|err| format!("invalid stored node_policy JSON: {err}"))
 }
 
-/// Stored proxy account metadata.
+/// Stored proxy account metadata (`subscription_token` auto-redacts on JSON serialization).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccountRecord {
     pub id: i64,
     pub username: String,
     pub enabled: bool,
-    pub subscription_counter: u64,
+    pub subscription_token: Secret<String>,
     pub node_policy: AccountNodePolicy,
     pub created_at: String,
     pub updated_at: String,
@@ -205,12 +284,11 @@ pub struct UserCycleTotals {
     pub by_protocol: BTreeMap<String, u64>,
 }
 
-/// Generate a cryptographically random positive 48-bit `subscription_counter`.
-pub fn random_subscription_counter() -> Result<u64, String> {
-    let mut buf = [0u8; 8];
+/// Generate a cryptographically random 128-bit Base64URL (22-char) subscription token.
+pub fn random_subscription_token() -> Result<Secret<String>, String> {
+    let mut buf = [0u8; 16];
     getrandom::getrandom(&mut buf).map_err(|err| format!("getrandom failed: {err}"))?;
-    let raw = u64::from_le_bytes(buf) & ((1u64 << 48) - 1);
-    Ok(raw + 1)
+    Ok(Secret::new(encode_subscription_token_bytes(&buf)))
 }
 
 /// Generate a cryptographically random URL-safe credential secret.
@@ -248,6 +326,17 @@ pub struct Store {
 impl Store {
     /// Open (and initialize if new) the unified SQLite WAL database at `path`.
     pub fn open(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        if rustix::process::geteuid().is_root()
+            && path.starts_with(crate::config::DEFAULT_STATE_DIR)
+        {
+            return Err(format!(
+                "refusing to open service database {} as root (would create root-owned WAL files); run as `{}` (`sudo -u {} sbm ...`)",
+                path.display(),
+                crate::config::SERVICE_USER,
+                crate::config::SERVICE_USER,
+            ));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -351,14 +440,151 @@ impl Store {
             .map_err(|err| format!("clear checkpoint domains: {err}"))
     }
 
-    /// Create a new account with generated credentials for the specified protocols.
+    /// Ensure all 3 server-owned secrets (`connection_api`, `hysteria2_obfs`, `snell_psk`)
+    /// exist for `node_id` via `INSERT OR IGNORE`, preserving any previously generated values.
+    pub fn ensure_node_secrets(&mut self, node_id: &str) -> Result<NodeSecretSet, String> {
+        validate_node_id(node_id)?;
+        let ts = now_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin ensure_node_secrets tx for {node_id}: {err}"))?;
+        for kind in NodeSecretKind::ALL {
+            let candidate = generate_hex_secret(24)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO node_secrets (node_id, kind, secret, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![node_id, kind.as_str(), &candidate, &ts],
+            )
+            .map_err(|err| format!("ensure node_secret {node_id}/{kind}: {err}"))?;
+        }
+        tx.commit()
+            .map_err(|err| format!("commit ensure_node_secrets for {node_id}: {err}"))?;
+        self.get_node_secrets(node_id)?
+            .ok_or_else(|| format!("node_secrets missing after initialization for {node_id}"))
+    }
+
+    /// Ensure server-owned secrets exist for every configured node in `settings`.
+    pub fn ensure_all_nodes_secrets(
+        &mut self,
+        settings: &ServerSettings,
+    ) -> Result<BTreeMap<String, NodeSecretSet>, String> {
+        let mut out = BTreeMap::new();
+        for node_id in settings.nodes.keys() {
+            let set = self.ensure_node_secrets(node_id)?;
+            out.insert(node_id.clone(), set);
+        }
+        Ok(out)
+    }
+
+    /// Read the complete `NodeSecretSet` for `node_id` if all 3 kinds are present.
+    pub fn get_node_secrets(&self, node_id: &str) -> Result<Option<NodeSecretSet>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, secret FROM node_secrets WHERE node_id = ?1")
+            .map_err(|err| format!("prepare get_node_secrets: {err}"))?;
+        let rows = stmt
+            .query_map(params![node_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|err| format!("query get_node_secrets for {node_id}: {err}"))?;
+
+        let mut conn_api: Option<Secret<String>> = None;
+        let mut hy2_obfs: Option<Secret<String>> = None;
+        let mut snell_psk: Option<Secret<String>> = None;
+        for item in rows {
+            let (kind_raw, secret_raw) =
+                item.map_err(|err| format!("read node_secret row for {node_id}: {err}"))?;
+            match kind_raw.as_str() {
+                "connection_api" => conn_api = Some(Secret::new(secret_raw)),
+                "hysteria2_obfs" => hy2_obfs = Some(Secret::new(secret_raw)),
+                "snell_psk" => snell_psk = Some(Secret::new(secret_raw)),
+                _ => {}
+            }
+        }
+        match (conn_api, hy2_obfs, snell_psk) {
+            (Some(connection_api), Some(hysteria2_obfs), Some(snell_psk)) => {
+                Ok(Some(NodeSecretSet {
+                    connection_api,
+                    hysteria2_obfs,
+                    snell_psk,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// List redacted metadata (`node_id`, `kind`, `updated_at`) for all stored node secrets.
+    pub fn list_node_secrets(&self) -> Result<Vec<NodeSecretMeta>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT node_id, kind, updated_at
+                 FROM node_secrets
+                 ORDER BY node_id ASC, kind ASC",
+            )
+            .map_err(|err| format!("prepare list_node_secrets: {err}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(NodeSecretMeta {
+                    node_id: r.get(0)?,
+                    kind: r.get(1)?,
+                    updated_at: r.get(2)?,
+                })
+            })
+            .map_err(|err| format!("query list_node_secrets: {err}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("read node_secret meta: {err}"))
+    }
+
+    /// Atomically rotate one or more `NodeSecretKind` entries for `node_id`.
+    pub fn rotate_node_secrets(
+        &mut self,
+        node_id: &str,
+        kinds: &[NodeSecretKind],
+    ) -> Result<Vec<NodeSecretMeta>, String> {
+        validate_node_id(node_id)?;
+        if kinds.is_empty() {
+            return Err("no node secret kinds specified for rotation".to_string());
+        }
+        // First ensure unrotated sibling kinds exist too.
+        self.ensure_node_secrets(node_id)?;
+        let ts = now_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin rotate_node_secrets tx for {node_id}: {err}"))?;
+        let mut rotated = Vec::with_capacity(kinds.len());
+        for &kind in kinds {
+            let fresh = generate_hex_secret(24)?;
+            tx.execute(
+                "INSERT INTO node_secrets (node_id, kind, secret, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(node_id, kind) DO UPDATE SET
+                   secret = excluded.secret,
+                   updated_at = excluded.updated_at",
+                params![node_id, kind.as_str(), &fresh, &ts],
+            )
+            .map_err(|err| format!("rotate node_secret {node_id}/{kind}: {err}"))?;
+            rotated.push(NodeSecretMeta {
+                node_id: node_id.to_string(),
+                kind: kind.as_str().to_string(),
+                updated_at: ts.clone(),
+            });
+        }
+        tx.commit()
+            .map_err(|err| format!("commit rotate_node_secrets for {node_id}: {err}"))?;
+        Ok(rotated)
+    }
+
+    /// Create a new account with generated per-account subscription token and protocol credentials.
     pub fn create_account(
         &mut self,
         username: &str,
         protocols: &[Protocol],
     ) -> Result<AccountRecord, String> {
         validate_username(username)?;
-        let counter = random_subscription_counter()?;
+        let token = random_subscription_token()?;
         let ts = now_rfc3339();
         let tx = self
             .conn
@@ -366,9 +592,14 @@ impl Store {
             .map_err(|err| format!("begin create_account tx: {err}"))?;
 
         tx.execute(
-            "INSERT INTO accounts (username, enabled, subscription_counter, created_at, updated_at)
+            "DELETE FROM deleted_accounts WHERE username = ?1",
+            params![username],
+        )
+        .map_err(|err| format!("clear deleted tombstone for {username}: {err}"))?;
+        tx.execute(
+            "INSERT INTO accounts (username, enabled, subscription_token, created_at, updated_at)
              VALUES (?1, 1, ?2, ?3, ?4)",
-            params![username, counter as i64, &ts, &ts],
+            params![username, token.expose_secret(), &ts, &ts],
         )
         .map_err(|err| format!("insert account {username}: {err}"))?;
         let account_id = tx.last_insert_rowid();
@@ -394,7 +625,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, username, enabled, subscription_counter, node_policy, created_at, updated_at
+                "SELECT id, username, enabled, subscription_token, node_policy, created_at, updated_at
                  FROM accounts WHERE username = ?1",
                 params![username],
                 |r| {
@@ -402,7 +633,7 @@ impl Store {
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)? != 0,
-                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
                         r.get::<_, String>(6)?,
@@ -412,7 +643,7 @@ impl Store {
             .optional()
             .map_err(|err| format!("query account {username}: {err}"))?;
 
-        let Some((id, uname, enabled, counter, policy_raw, created_at, updated_at)) = row else {
+        let Some((id, uname, enabled, sub_token, policy_raw, created_at, updated_at)) = row else {
             return Ok(None);
         };
         let creds = self.account_credentials(id)?;
@@ -425,7 +656,7 @@ impl Store {
             id,
             username: uname,
             enabled,
-            subscription_counter: counter,
+            subscription_token: Secret::new(sub_token),
             node_policy: parse_node_policy(&policy_raw)?,
             created_at,
             updated_at,
@@ -438,7 +669,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, username, enabled, subscription_counter, node_policy, created_at, updated_at
+                "SELECT id, username, enabled, subscription_token, node_policy, created_at, updated_at
                  FROM accounts ORDER BY id ASC",
             )
             .map_err(|err| format!("prepare list_accounts: {err}"))?;
@@ -449,7 +680,7 @@ impl Store {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)? != 0,
-                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
@@ -459,7 +690,7 @@ impl Store {
 
         let mut out = Vec::new();
         for item in rows {
-            let (id, username, enabled, subscription_counter, policy_raw, created_at, updated_at) =
+            let (id, username, enabled, sub_token, policy_raw, created_at, updated_at) =
                 item.map_err(|err| format!("read account row: {err}"))?;
             let creds = self.account_credentials(id)?;
             let protocols = creds
@@ -471,7 +702,7 @@ impl Store {
                 id,
                 username,
                 enabled,
-                subscription_counter,
+                subscription_token: Secret::new(sub_token),
                 node_policy: parse_node_policy(&policy_raw)?,
                 created_at,
                 updated_at,
@@ -591,11 +822,12 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Delete an account (cascading to credentials), optionally purging its traffic history.
-    pub fn delete_account(&mut self, username: &str, purge_traffic: bool) -> Result<bool, String> {
+    /// Atomically delete an account, its credentials (`ON DELETE CASCADE`), and all associated
+    /// `daily_usage`, `daily_domains`, and `connection_checkpoints` rows in one transaction.
+    pub fn delete_account(&mut self, username: &str) -> Result<bool, String> {
         let tx = self
             .conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|err| format!("begin delete_account tx: {err}"))?;
         let changed = tx
             .execute(
@@ -603,7 +835,12 @@ impl Store {
                 params![username],
             )
             .map_err(|err| format!("delete account {username}: {err}"))?;
-        if changed > 0 && purge_traffic {
+        if changed > 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_accounts (username, deleted_at) VALUES (?1, ?2)",
+                params![username, now_rfc3339()],
+            )
+            .map_err(|err| format!("record deleted tombstone for {username}: {err}"))?;
             for table in ["daily_usage", "daily_domains", "connection_checkpoints"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE username = ?1"),
@@ -669,36 +906,32 @@ impl Store {
         Ok(targets)
     }
 
-    /// Rotate `subscription_counter`, immediately invalidating previous subscription links.
-    pub fn reset_subscription_link(&self, username: &str) -> Result<u64, String> {
-        let new_counter = random_subscription_counter()?;
+    /// Rotate `subscription_token` to a fresh 128-bit CSPRNG token, immediately invalidating previous links.
+    pub fn reset_subscription_link(&self, username: &str) -> Result<Secret<String>, String> {
+        let new_token = random_subscription_token()?;
         let changed = self
             .conn
             .execute(
-                "UPDATE accounts SET subscription_counter = ?1, updated_at = ?2 WHERE username = ?3",
-                params![new_counter as i64, now_rfc3339(), username],
+                "UPDATE accounts SET subscription_token = ?1, updated_at = ?2 WHERE username = ?3",
+                params![new_token.expose_secret(), now_rfc3339(), username],
             )
             .map_err(|err| format!("reset link for {username}: {err}"))?;
         if changed == 0 {
             return Err(format!("account not found: {username}"));
         }
-        Ok(new_counter)
+        Ok(new_token)
     }
 
     /// Find the enabled account matching `token` in constant time across all enabled accounts
     /// without loading unrelated credentials.
-    pub fn find_account_by_token(
-        &self,
-        secret: &str,
-        token: &str,
-    ) -> Result<Option<AccountRecord>, String> {
-        if secret.is_empty() || !is_valid_subscription_token(token) {
+    pub fn find_account_by_token(&self, token: &str) -> Result<Option<AccountRecord>, String> {
+        if !is_valid_subscription_token(token) {
             return Ok(None);
         }
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, username, enabled, subscription_counter, node_policy, created_at, updated_at
+                "SELECT id, username, enabled, subscription_token, node_policy, created_at, updated_at
                  FROM accounts
                  WHERE enabled = 1
                  ORDER BY id ASC",
@@ -710,7 +943,7 @@ impl Store {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)? != 0,
-                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
@@ -718,16 +951,14 @@ impl Store {
             })
             .map_err(|err| format!("query find_account_by_token: {err}"))?;
 
-        let mut matched: Option<(i64, String, bool, u64, String, String, String)> = None;
+        let mut matched: Option<(i64, String, bool, String, String, String, String)> = None;
         for item in rows {
             let row = item.map_err(|err| format!("read enabled account row: {err}"))?;
-            let expected = subscription_token(secret, &row.1, row.3);
-            if constant_time_eq(expected.as_bytes(), token.as_bytes()) {
+            if constant_time_eq(row.3.as_bytes(), token.as_bytes()) {
                 matched = Some(row);
             }
         }
-        let Some((id, username, enabled, subscription_counter, policy_raw, created_at, updated_at)) =
-            matched
+        let Some((id, username, enabled, sub_token, policy_raw, created_at, updated_at)) = matched
         else {
             return Ok(None);
         };
@@ -741,7 +972,7 @@ impl Store {
             id,
             username,
             enabled,
-            subscription_counter,
+            subscription_token: Secret::new(sub_token),
             node_policy: parse_node_policy(&policy_raw)?,
             created_at,
             updated_at,
@@ -793,6 +1024,7 @@ impl Store {
         account: &AccountRecord,
         node_id: &str,
         node: &NodeSettings,
+        secrets: &NodeSecretSet,
     ) -> Result<NodeProtocols, String> {
         if !account.enabled || !account.node_policy.allows_node(node_id) {
             return Ok(NodeProtocols::default());
@@ -825,7 +1057,7 @@ impl Store {
                             .map(|_| "30s".to_string()),
                         password: derived,
                         obfs_type: "salamander".to_string(),
-                        obfs_password: node.hysteria2.obfs_password.clone(),
+                        obfs_password: secrets.hysteria2_obfs.clone(),
                         up_mbps: node.hysteria2.up_mbps,
                         down_mbps: node.hysteria2.down_mbps,
                     });
@@ -838,12 +1070,10 @@ impl Store {
                     });
                 }
                 Protocol::Snell => {
-                    if let (Some(port), Some(psk)) = (node.snell_port, node.snell.psk.as_ref())
-                        && !psk.expose_secret().is_empty()
-                    {
+                    if let Some(port) = node.snell_port {
                         out.snell = Some(SnellEndpoint {
                             port,
-                            psk: psk.clone(),
+                            psk: secrets.snell_psk.clone(),
                             userkey: derived,
                             version: 6,
                         });
@@ -923,8 +1153,22 @@ impl Store {
             .transaction()
             .map_err(|err| format!("begin traffic batch tx: {err}"))?;
 
+        let is_deleted_account = |uname: &str| -> Result<bool, String> {
+            tx.query_row(
+                "SELECT 1 FROM deleted_accounts WHERE username = ?1",
+                params![uname],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|opt| opt.is_some())
+            .map_err(|err| format!("check deleted tombstone for {uname}: {err}"))
+        };
+
         for delta in &batch.deltas {
             if delta.upload_bytes == 0 && delta.download_bytes == 0 && delta.connections == 0 {
+                continue;
+            }
+            if is_deleted_account(&delta.username)? {
                 continue;
             }
             let date_str = delta.usage_date.to_string();
@@ -977,6 +1221,9 @@ impl Store {
         }
 
         for cp in &batch.upsert_checkpoints {
+            if is_deleted_account(&cp.username)? {
+                continue;
+            }
             let stored_domain = if batch.record_domains {
                 cp.domain.as_str()
             } else {
