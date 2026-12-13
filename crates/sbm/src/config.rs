@@ -213,8 +213,6 @@ pub struct ServerSettings {
         skip_serializing_if = "is_default_sing_box_service"
     )]
     pub sing_box_service: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_script_dir: Option<PathBuf>,
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
 }
@@ -880,6 +878,25 @@ impl ServerSettings {
         if self.database_path.as_os_str().is_empty() {
             self.database_path = default_db_path();
         }
+        if self.database_path.is_relative() {
+            let comps: Vec<String> = self
+                .database_path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            if comps.len() < 2
+                || comps.iter().any(|c| c == "..")
+                || matches!(
+                    comps.first().map(String::as_str),
+                    Some("config" | "releases" | "deployments" | ".")
+                )
+            {
+                return Err(format!(
+                    "relative database_path ({}) must reside inside a dedicated state subdirectory (e.g. `data/sbm.db`), never at the deployment root or under config/releases/deployments",
+                    self.database_path.display()
+                ));
+            }
+        }
 
         // Validate nodes map (non-empty, valid node IDs).
         if self.nodes.is_empty() {
@@ -1305,21 +1322,6 @@ impl ServerSettings {
         hosts
     }
 
-    /// Generated metadata directory (`<config_root>/generated`).
-    pub fn generated_root(&self) -> PathBuf {
-        self.config_root.join("generated")
-    }
-
-    /// Local/remote release pointer (`<config_root>/generated/release-info.json`).
-    pub fn release_info_path(&self) -> PathBuf {
-        self.generated_root().join("release-info.json")
-    }
-
-    /// Remote deployment metadata (`<config_root>/generated/deployment-info.json`).
-    pub fn deployment_info_path(&self) -> PathBuf {
-        self.generated_root().join("deployment-info.json")
-    }
-
     /// Parse the portal node's `connection_api_listen` (`host:port`) into `(host, port)`.
     pub fn connection_api_host_port(&self) -> Result<(String, u16), String> {
         split_host_port(&self.portal_node().connection_api_listen)
@@ -1341,7 +1343,7 @@ impl ServerSettings {
     }
 
     /// Serialize a VPS-safe `runtime.yaml` directly from validated zero-secret [`ServerSettings`],
-    /// stripping workstation-only fields (`ssh_target`, `upstream_cache_root`, `install_script_dir`),
+    /// stripping workstation-only fields (`ssh_target`, `upstream_cache_root`),
     /// resetting privileged execution paths to canonical VPS defaults, and resolving relative
     /// `database_path` under `/opt/sing-box-manager`.
     pub fn to_remote_runtime_yaml(&self) -> Result<String, String> {
@@ -1353,7 +1355,6 @@ impl ServerSettings {
         let mut remote = self.clone();
         remote.config_path = None;
         remote.upstream_cache_root = default_upstream_cache_root();
-        remote.install_script_dir = None;
         remote.sync_trigger_path = default_sync_trigger();
         remote.server_config_path = default_server_config_path();
         remote.sing_box_binary = default_sing_box_binary();
@@ -1591,6 +1592,23 @@ nodes:
         assert_eq!(parsed.database_path, PathBuf::from("/custom/state/sbm.db"));
         assert_eq!(parsed.portal_node_id(), "main");
         assert_eq!(parsed.portal.host, "vpn.example.com");
+
+        for bad_rel_db in [
+            "sbm.db",
+            "config/sbm.db",
+            "releases/sbm.db",
+            "deployments/sbm.db",
+        ] {
+            let mut bad_db = parsed.clone();
+            bad_db.database_path = PathBuf::from(bad_rel_db);
+            assert!(
+                bad_db.validate().is_err(),
+                "relative database_path {bad_rel_db:?} must be rejected"
+            );
+        }
+        let mut ok_rel_db = parsed.clone();
+        ok_rel_db.database_path = PathBuf::from("data/sbm.db");
+        assert!(ok_rel_db.validate().is_ok());
 
         // Reject public health bind
         let mut bad_bind = parsed.clone();

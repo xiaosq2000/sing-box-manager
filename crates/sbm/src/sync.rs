@@ -1,9 +1,9 @@
-//! Transactional node config synchronization (`sbm sync`) and trigger file writer.
+//! Transactional node config synchronization (`sbm sync`), pure-Rust VPS node installer
+//! (`sbm _apply-node`), and trigger file writer.
 
-use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -12,11 +12,14 @@ use sbm_config::{
     ServerApiServiceConfig, ServerConfigInput, ServerRoster, ServerUserCredential,
     synthesize_server,
 };
-use sbm_model::{Protocol, Secret, serialize_wire_secret};
+use sbm_model::{Secret, serialize_wire_secret};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{SERVICE_USER, ServerSettings};
+use crate::config::{
+    DEFAULT_SERVER_CONFIG_PATH, DEFAULT_SING_BOX_BINARY, SERVICE_USER, ServerSettings,
+};
 use crate::store::{NodeSecretSet, Store};
+use crate::systemd::{DEFAULT_SING_BOX_STATE_DIR, render_sing_box_unit};
 
 /// Touch the trigger file watched by root `sbm-sync.path`.
 pub fn request_node_sync(trigger_path: &Path) -> Result<(), String> {
@@ -265,7 +268,7 @@ pub struct SyncOptions<'a> {
     pub reload_service: bool,
 }
 
-/// Acquire the shared `.sync.lock` exclusive file lock (matching `scripts/server-install.sh`)
+/// Acquire the shared `.sync.lock` exclusive file lock (coordinating `sbm sync` and `sbm _apply-node`)
 /// before reading roster state or touching `/usr/local/etc/sing-box/config.json`.
 fn acquire_sync_lock(config_dir: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(config_dir)
@@ -521,83 +524,356 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Filter `inbounds` in a packaged `sing-box` server `config.json` by `protocols` and
-/// write the result exclusively (`O_EXCL`, mode `0600`) to `output_path`.
-pub fn filter_server_config_inbounds(
-    input_path: &Path,
-    output_path: &Path,
-    protocols: &[Protocol],
-) -> Result<(), String> {
-    let raw = fs::read_to_string(input_path)
-        .map_err(|err| format!("read server config {}: {err}", input_path.display()))?;
-    let mut config: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|err| format!("parse server config JSON: {err}"))?;
+/// Options controlling [`apply_node`] (`sbm _apply-node`).
+#[derive(Debug, Clone)]
+pub struct ApplyNodeOptions<'a> {
+    pub package_dir: &'a Path,
+    pub config_path: Option<&'a Path>,
+    /// Optional scratch filesystem root for non-root integration testing.
+    pub sysroot: Option<&'a Path>,
+}
 
-    if !protocols.is_empty() {
-        let selected: BTreeSet<&str> = protocols.iter().map(|p| p.as_str()).collect();
-        let inbounds = config
-            .get_mut("inbounds")
-            .and_then(serde_json::Value::as_array_mut)
-            .ok_or_else(|| "server config is missing an `inbounds` array".to_string())?;
-        for (idx, entry) in inbounds.iter().enumerate() {
-            if entry
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_none()
-            {
-                return Err(format!(
-                    "server config inbound[{idx}] is missing a string `type` field"
-                ));
-            }
-        }
-        inbounds.retain(|entry| {
-            entry
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| selected.contains(t))
-        });
-        let present: BTreeSet<&str> = inbounds
-            .iter()
-            .filter_map(|entry| entry.get("type").and_then(serde_json::Value::as_str))
-            .collect();
-        let missing: Vec<&str> = selected.difference(&present).copied().collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "Selected protocol missing from server config: {}",
-                missing.join(", ")
-            ));
-        }
+fn sysroot_join(sysroot: Option<&Path>, abs_path: &str) -> PathBuf {
+    match sysroot {
+        Some(root) => root.join(abs_path.trim_start_matches('/')),
+        None => PathBuf::from(abs_path),
     }
+}
 
-    let bytes = serde_json::to_vec(&config)
-        .map_err(|err| format!("serialize filtered server config: {err}"))?;
+fn read_optional_backup(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "read existing {} before update: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(output_path)
-            .map_err(|err| format!("create {}: {err}", output_path.display()))?;
-        file.write_all(&bytes)
-            .map_err(|err| format!("write {}: {err}", output_path.display()))?;
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)
+            .map_err(|err| format!("open {}: {err}", path.display()))?;
+        file.write_all(content)
+            .map_err(|err| format!("write {}: {err}", path.display()))?;
         file.sync_all()
-            .map_err(|err| format!("fsync {}: {err}", output_path.display()))?;
-        fs::set_permissions(output_path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("chmod 0600 {}: {err}", output_path.display()))?;
+            .map_err(|err| format!("fsync {}: {err}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| format!("chmod {:04o} {}: {err}", mode, path.display()))?;
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output_path)
-            .map_err(|err| format!("create {}: {err}", output_path.display()))?;
-        file.write_all(&bytes)
-            .map_err(|err| format!("write {}: {err}", output_path.display()))
+        let _ = mode;
+        fs::write(path, content).map_err(|err| format!("write {}: {err}", path.display()))
     }
+}
+
+/// Pure-Rust transactional VPS dataplane installer (`sbm _apply-node`):
+/// - Acquires `.sync.lock` so control-plane `sbm sync` never races binary/unit swaps.
+/// - Synthesizes `sing-box` server config from `runtime.yaml` + `sbm.db` (via `runuser -u sbm`).
+/// - Validates the staged binary + staged config via `sing-box check` BEFORE stopping or mutating live state.
+/// - Writes Hysteria2 UDP buffer sysctl (`99-sing-box-hysteria2.conf`).
+/// - Atomically installs `/usr/local/bin/sing-box`, `/usr/local/etc/sing-box/config.json` (`0600`),
+///   and `/etc/systemd/system/sing-box.service` (`0644`), reloads & verifies `sing-box.service`,
+///   and automatically rolls back binary, config, unit, and active/enabled service state on failure.
+pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Result<(), String> {
+    #[cfg(unix)]
+    if opts.sysroot.is_none() && !is_running_as_root() {
+        return Err("sbm _apply-node must run as root".to_string());
+    }
+
+    let pkg_sing_box = opts.package_dir.join("sing-box");
+    if !pkg_sing_box.is_file() {
+        return Err(format!(
+            "packaged sing-box binary missing at {}",
+            pkg_sing_box.display()
+        ));
+    }
+
+    let binary_target = sysroot_join(opts.sysroot, DEFAULT_SING_BOX_BINARY);
+    let config_target = sysroot_join(opts.sysroot, DEFAULT_SERVER_CONFIG_PATH);
+    let config_dir = config_target
+        .parent()
+        .ok_or_else(|| format!("invalid config target: {}", config_target.display()))?
+        .to_path_buf();
+    let bin_dir = binary_target
+        .parent()
+        .ok_or_else(|| format!("invalid binary target: {}", binary_target.display()))?;
+    let units_dir = sysroot_join(opts.sysroot, "/etc/systemd/system");
+    let unit_name = settings.sing_box_service.as_str();
+    let unit_target = units_dir.join(unit_name);
+    let state_dir = sysroot_join(opts.sysroot, DEFAULT_SING_BOX_STATE_DIR);
+    let sysctl_dir = sysroot_join(opts.sysroot, "/etc/sysctl.d");
+    let sysctl_target = sysctl_dir.join("99-sing-box-hysteria2.conf");
+
+    for dir in [
+        &config_dir,
+        &bin_dir.to_path_buf(),
+        &units_dir,
+        &state_dir,
+        &sysctl_dir,
+    ] {
+        fs::create_dir_all(dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("chmod 0700 {}: {err}", config_dir.display()))?;
+    }
+
+    let _lock = acquire_sync_lock(&config_dir)?;
+
+    let (secrets, roster) = load_roster_for_sync(settings, opts.config_path, false)?;
+    let input = build_server_input_from_roster(settings, &secrets, roster)?;
+    let rendered = synthesize_server(&input)
+        .map_err(|err| err.to_string())?
+        .to_json_pretty()
+        .map_err(|err| err.to_string())?;
+
+    let work_dir = config_dir.join(format!(
+        ".apply-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::create_dir_all(&work_dir)
+        .map_err(|err| format!("create staging dir {}: {err}", work_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700));
+    }
+    struct WorkGuard(PathBuf);
+    impl Drop for WorkGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _work_guard = WorkGuard(work_dir.clone());
+
+    let staged_bin = work_dir.join("sing-box");
+    fs::copy(&pkg_sing_box, &staged_bin).map_err(|err| {
+        format!(
+            "stage sing-box {} -> {}: {err}",
+            pkg_sing_box.display(),
+            staged_bin.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|err| format!("chmod 0755 {}: {err}", staged_bin.display()))?;
+    }
+
+    let staged_cfg = work_dir.join("config.json");
+    write_private_file(&staged_cfg, rendered.as_bytes())?;
+
+    // Validate with the staged sing-box binary BEFORE touching live files or services.
+    // Discard stdout/stderr so credentials never leak on check failure.
+    let check_status = Command::new(&staged_bin)
+        .args(["check", "-D"])
+        .arg(&state_dir)
+        .arg("-c")
+        .arg(&staged_cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| format!("run {} check: {err}", staged_bin.display()))?;
+    if !check_status.success() {
+        return Err("sing-box check failed; no live files or services were modified".to_string());
+    }
+
+    let prev_bin = read_optional_backup(&binary_target)?;
+    let prev_cfg = read_optional_backup(&config_target)?;
+    let prev_unit = read_optional_backup(&unit_target)?;
+    let prev_sysctl = read_optional_backup(&sysctl_target)?;
+    let was_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", unit_name])
+        .status()
+        .map_err(|err| format!("probe systemctl is-active {unit_name}: {err}"))?
+        .success();
+    let was_enabled = Command::new("systemctl")
+        .args(["is-enabled", "--quiet", unit_name])
+        .status()
+        .map_err(|err| format!("probe systemctl is-enabled {unit_name}: {err}"))?
+        .success();
+
+    let unit_body = render_sing_box_unit(
+        DEFAULT_SING_BOX_BINARY,
+        DEFAULT_SING_BOX_STATE_DIR,
+        DEFAULT_SERVER_CONFIG_PATH,
+    );
+    let sysctl_body =
+        b"# Managed by sing-box-manager.\nnet.core.rmem_max=16777216\nnet.core.wmem_max=16777216\n";
+
+    let apply_res: Result<(), String> = (|| {
+        if was_active {
+            let st = Command::new("systemctl")
+                .args(["stop", unit_name])
+                .status()
+                .map_err(|err| format!("systemctl stop {unit_name}: {err}"))?;
+            if !st.success() {
+                return Err(format!("systemctl stop {unit_name} failed ({st})"));
+            }
+        }
+        // Copy across filesystems when needed, then atomically rename within target parent dir.
+        let bin_tmp = bin_dir.join(format!(".sing-box.apply.{}.tmp", std::process::id()));
+        fs::copy(&staged_bin, &bin_tmp)
+            .map_err(|err| format!("stage {}: {err}", bin_tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bin_tmp, fs::Permissions::from_mode(0o755));
+        }
+        fs::rename(&bin_tmp, &binary_target).map_err(|err| {
+            let _ = fs::remove_file(&bin_tmp);
+            format!("install {}: {err}", binary_target.display())
+        })?;
+
+        fs::rename(&staged_cfg, &config_target)
+            .map_err(|err| format!("install {}: {err}", config_target.display()))?;
+
+        let unit_tmp = units_dir.join(format!(".{unit_name}.apply.{}.tmp", std::process::id()));
+        write_mode_file(&unit_tmp, unit_body.as_bytes(), 0o644)?;
+        fs::rename(&unit_tmp, &unit_target).map_err(|err| {
+            let _ = fs::remove_file(&unit_tmp);
+            format!("install {}: {err}", unit_target.display())
+        })?;
+
+        write_mode_file(&sysctl_target, sysctl_body, 0o644)?;
+        if opts.sysroot.is_none() {
+            let _ = Command::new("sysctl")
+                .args(["-p", "/etc/sysctl.d/99-sing-box-hysteria2.conf"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        for args in [
+            vec!["daemon-reload"],
+            vec!["enable", unit_name],
+            vec!["restart", unit_name],
+        ] {
+            let st = Command::new("systemctl")
+                .args(&args)
+                .status()
+                .map_err(|err| format!("systemctl {}: {err}", args.join(" ")))?;
+            if !st.success() {
+                return Err(format!("systemctl {} failed ({st})", args.join(" ")));
+            }
+        }
+        let settle = if opts.sysroot.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        };
+        thread::sleep(settle);
+        let active = Command::new("systemctl")
+            .args(["is-active", "--quiet", unit_name])
+            .status()
+            .map_err(|err| format!("systemctl is-active {unit_name}: {err}"))?;
+        if !active.success() {
+            return Err(format!(
+                "{unit_name} is not active after restart ({active})"
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(apply_err) = apply_res {
+        let mut rb_errors = Vec::new();
+        let _ = Command::new("systemctl").args(["stop", unit_name]).status();
+        let _ = Command::new("systemctl")
+            .args(["disable", unit_name])
+            .status();
+
+        let restore_one = |target: &Path, prev: Option<&[u8]>, mode: u32| -> Result<(), String> {
+            match prev {
+                Some(bytes) => {
+                    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+                    let tmp = parent.join(format!(
+                        ".rb-{}-{}.tmp",
+                        target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file"),
+                        std::process::id()
+                    ));
+                    write_mode_file(&tmp, bytes, mode)?;
+                    fs::rename(&tmp, target).map_err(|err| {
+                        let _ = fs::remove_file(&tmp);
+                        format!("restore {}: {err}", target.display())
+                    })
+                }
+                None => {
+                    if target.exists() {
+                        fs::remove_file(target)
+                            .map_err(|err| format!("remove {}: {err}", target.display()))?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+
+        if let Err(e) = restore_one(&binary_target, prev_bin.as_deref(), 0o755) {
+            rb_errors.push(e);
+        }
+        if let Err(e) = restore_one(&config_target, prev_cfg.as_deref(), 0o600) {
+            rb_errors.push(e);
+        }
+        if let Err(e) = restore_one(&unit_target, prev_unit.as_deref(), 0o644) {
+            rb_errors.push(e);
+        }
+        if let Err(e) = restore_one(&sysctl_target, prev_sysctl.as_deref(), 0o644) {
+            rb_errors.push(e);
+        }
+        if !Command::new("systemctl")
+            .arg("daemon-reload")
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            rb_errors.push("systemctl daemon-reload failed".to_string());
+        }
+        if was_enabled
+            && !Command::new("systemctl")
+                .args(["enable", unit_name])
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            rb_errors.push(format!("systemctl enable {unit_name} failed"));
+        }
+        if was_active
+            && !Command::new("systemctl")
+                .args(["restart", unit_name])
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            rb_errors.push(format!("systemctl restart {unit_name} failed"));
+        }
+
+        if rb_errors.is_empty() {
+            return Err(format!(
+                "{apply_err}; restored previous files and {unit_name} service state"
+            ));
+        }
+        return Err(format!(
+            "{apply_err}; rollback ALSO encountered errors: {}",
+            rb_errors.join("; ")
+        ));
+    }
+
+    Ok(())
 }

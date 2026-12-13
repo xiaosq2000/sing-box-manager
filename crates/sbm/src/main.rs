@@ -29,12 +29,12 @@ use sbm::provision::{
     DEFAULT_REMOTE_ROOT, ProvisionOptions, provision_remote, validate_remote_root,
 };
 use sbm::release::{DEFAULT_RELEASE_REPO, ReleaseBuilderOptions, build_release};
-use sbm::rollback::{RollbackOptions, list_remote_releases, rollback_remote};
+use sbm::rollback::{RollbackOptions, list_remote_generations, rollback_remote};
 use sbm::server::{AppState, build_health_router, build_public_router, build_router};
 use sbm::ssh::SshSession;
 use sbm::store::{AccountNodePolicy, NodeSecretKind, NodeSecretSet, Store};
 use sbm::sync::{
-    SyncOptions, build_server_input_from_roster, export_roster_json, filter_server_config_inbounds,
+    ApplyNodeOptions, SyncOptions, apply_node, build_server_input_from_roster, export_roster_json,
     redact_server_config_json, request_node_sync, sync_node_from_settings,
 };
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
@@ -108,15 +108,13 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Internal JSON protocol filter helper invoked by `scripts/server-install.sh`.
-    #[command(name = "_filter-config", hide = true)]
-    FilterConfig {
+    /// Internal pure-Rust VPS dataplane installer invoked by `sbm deploy` / `sbm rollback`.
+    #[command(name = "_apply-node", hide = true)]
+    ApplyNode {
         #[arg(long)]
-        input: PathBuf,
+        package_dir: PathBuf,
         #[arg(long)]
-        output: PathBuf,
-        #[arg(short = 'p', long = "protocol")]
-        protocols: Vec<String>,
+        sysroot: Option<PathBuf>,
     },
 
     /// Internal WAL-safe SQLite hot backup helper invoked as `sudo -u sbm` before deploy/rollback.
@@ -250,28 +248,37 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Atomically deploy the built release, static Rust `sbm` binary, and 3 hardened units to a VPS.
+    /// Atomically deploy a release (or build & deploy in one step via `--from-release`) and commit a sequential generation.
     Deploy {
         /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
         hostname: Option<String>,
+        /// Fetch & SHA-256 verify prebuilt binaries from a GitHub Release tag (`v0.3.0` or `latest`), sign locally, and deploy in one step.
+        #[arg(long, conflicts_with = "release")]
+        from_release: Option<String>,
+        /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
+        #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
+        release_repo: String,
+        /// Optional path to offline Ed25519 manifest signing key when `--from-release` is set.
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+        /// Explicit local `rel-<12hex>` directory under `releases/` (defaults to `releases/latest`).
+        #[arg(long)]
+        release: Option<String>,
         /// Remote deploy root directory.
         #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
         remote_root: String,
-        /// Restrict initial sing-box node install to specific protocol(s) (repeatable).
-        #[arg(short = 'p', long = "protocol")]
-        protocol: Vec<String>,
         /// Run idempotent VPS provisioning before deploying.
         #[arg(long)]
         bootstrap: bool,
         /// Use Let's Encrypt staging CA for ACME issuance during rehearsal deploys.
         #[arg(long)]
         acme_staging: bool,
-        /// Skip building and uploading the `sbm` binary and support scripts.
-        #[arg(long)]
-        skip_code: bool,
         /// Rehearse transfers (`rsync --dry-run`) and print remote commands without mutating the VPS.
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Inspect or issue built-in ACME TLS certificates (`sbm tls status|ensure`).
@@ -280,14 +287,14 @@ enum Commands {
         action: TlsAction,
     },
 
-    /// Atomically roll back a deployed VPS to the previous or a chosen retained release.
+    /// Atomically roll back a deployed VPS to `deployments/previous` or a chosen generation/release.
     Rollback {
         /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
         hostname: Option<String>,
-        /// Optional release directory (`rel-<id>` or 12-char hex prefix); defaults to the previous release.
-        #[arg(long)]
+        /// Optional target generation (`dep-000001` or `1`) or release (`rel-<id>`); defaults to `deployments/previous`.
+        #[arg(long, visible_alias = "to")]
         release: Option<String>,
-        /// List retained releases and rollback readiness on the VPS without mutating anything.
+        /// List retained deployment generations and rollback readiness on the VPS without mutating anything.
         #[arg(long)]
         list: bool,
         /// Remote deploy root directory.
@@ -301,7 +308,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Render the 3 hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+    /// Render the 4 hardened systemd units (`sing-box.service`, `sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
     Units {
         #[arg(long, default_value = "/usr/local/bin/sbm")]
         binary: String,
@@ -2043,16 +2050,20 @@ fn run() -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
-        Commands::FilterConfig {
-            input,
-            output,
-            protocols,
+        Commands::ApplyNode {
+            package_dir,
+            sysroot,
         } => {
-            let parsed: Result<Vec<Protocol>, String> = protocols
-                .iter()
-                .map(|p| p.trim().parse::<Protocol>())
-                .collect();
-            filter_server_config_inbounds(&input, &output, &parsed?)
+            let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
+            let settings = ServerSettings::load(Some(&resolved_cfg))?;
+            apply_node(
+                &settings,
+                &ApplyNodeOptions {
+                    package_dir: &package_dir,
+                    config_path: Some(&resolved_cfg),
+                    sysroot: sysroot.as_deref(),
+                },
+            )
         }
         Commands::BackupDb { output, keep } => {
             let settings = ServerSettings::load(cli.config.as_deref())?;
@@ -2482,12 +2493,15 @@ fn run() -> Result<(), String> {
         }
         Commands::Deploy {
             hostname,
+            from_release,
+            release_repo,
+            signing_key,
+            release,
             remote_root,
-            protocol,
             bootstrap,
             acme_staging,
-            skip_code,
             dry_run,
+            json,
         } => {
             if cli.remote.is_some() {
                 return Err(
@@ -2507,25 +2521,50 @@ fn run() -> Result<(), String> {
                     settings.portal_node_id()
                 ));
             }
+
+            let selected_release = if let Some(tag_spec) = from_release {
+                let loaded_key = load_signing_key(
+                    signing_key.as_deref(),
+                    &dotenv,
+                    default_operator_dir().as_deref(),
+                )?;
+                let mut rel_opts =
+                    ReleaseBuilderOptions::production(project_root.clone(), dotenv.clone());
+                rel_opts.from_release = Some(tag_spec);
+                rel_opts.release_repo = release_repo;
+                rel_opts.signing_key = loaded_key;
+                let built = build_release(&settings, &rel_opts)?;
+                Some(built.release_dir_name)
+            } else {
+                release
+            };
+
             let session = SshSession::connect(&target_host)?;
             let mut opts = DeployOptions::production(project_root, dotenv);
             opts.remote_root = remote_root;
-            opts.protocols = protocol;
+            opts.release = selected_release;
             opts.bootstrap = bootstrap;
             opts.acme_staging = acme_staging;
-            opts.skip_code = skip_code;
             opts.dry_run = dry_run;
             let res = deploy_remote(&session, &settings, &opts)?;
-            println!(
-                "{}",
-                ui.ok(&format!(
-                    "Deployed {} to {} ({}){}",
-                    res.release_dir_name,
-                    res.hostname,
-                    res.remote_root,
-                    if res.dry_run { " [dry-run]" } else { "" }
-                ))
-            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "Deployed {} ({}) to {} ({}){}",
+                        res.generation_id,
+                        res.release_dir_name,
+                        res.hostname,
+                        res.remote_root,
+                        if res.dry_run { " [dry-run]" } else { "" }
+                    ))
+                );
+            }
             Ok(())
         }
         Commands::Tls { action } => {
@@ -2581,34 +2620,40 @@ fn run() -> Result<(), String> {
             };
             let session = SshSession::connect(&target_host)?;
             if list {
-                let inv = list_remote_releases(&session, &remote_root)?;
+                let inv = list_remote_generations(&session, &remote_root)?;
                 if json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())?
                     );
-                } else if inv.releases.is_empty() {
+                } else if inv.generations.is_empty() {
                     println!(
                         "{}",
-                        ui.warn(&format!("no retained releases found on {target_host}"))
+                        ui.warn(&format!(
+                            "no retained deployment generations found on {target_host}"
+                        ))
                     );
                 } else {
                     let rows: Vec<Vec<String>> = inv
-                        .releases
+                        .generations
                         .iter()
-                        .map(|r| {
+                        .map(|g| {
+                            let label = if g.active {
+                                format!("* {}", g.generation_id)
+                            } else if g.is_previous {
+                                format!("  {} (prev)", g.generation_id)
+                            } else {
+                                format!("  {}", g.generation_id)
+                            };
                             vec![
-                                if r.active {
-                                    format!("* {}", r.release_dir_name)
-                                } else {
-                                    r.release_dir_name.clone()
-                                },
-                                r.sbm_version.clone().unwrap_or_else(|| "-".to_string()),
-                                r.upstream_version
+                                label,
+                                g.release_dir_name.clone(),
+                                g.sbm_version.clone().unwrap_or_else(|| "-".to_string()),
+                                g.upstream_version
                                     .clone()
                                     .unwrap_or_else(|| "-".to_string()),
-                                r.deployed_at.clone().unwrap_or_else(|| "-".to_string()),
-                                if r.rollback_ready {
+                                g.deployed_at.clone().unwrap_or_else(|| "-".to_string()),
+                                if g.rollback_ready {
                                     "ready".to_string()
                                 } else {
                                     "incomplete".to_string()
@@ -2619,7 +2664,14 @@ fn run() -> Result<(), String> {
                     println!(
                         "{}",
                         ui.table(
-                            &["Release", "sbm", "sing-box", "Deployed (UTC)", "Status"],
+                            &[
+                                "Generation",
+                                "Release",
+                                "sbm",
+                                "sing-box",
+                                "Deployed (UTC)",
+                                "Status",
+                            ],
                             &rows
                         )
                     );
@@ -2649,9 +2701,10 @@ fn run() -> Result<(), String> {
                 println!(
                     "{}",
                     ui.ok(&format!(
-                        "Rolled back {} from {} to {}{ver_note}{}",
+                        "Rolled back {} from {} to {} ({}){ver_note}{}",
                         res.hostname,
-                        res.from_release.as_deref().unwrap_or("(none)"),
+                        res.from_generation.as_deref().unwrap_or("(none)"),
+                        res.to_generation,
                         res.to_release,
                         if res.dry_run { " [dry-run]" } else { "" }
                     ))
@@ -2679,6 +2732,8 @@ fn run() -> Result<(), String> {
             if let Some(dir) = out_dir {
                 fs::create_dir_all(&dir)
                     .map_err(|err| format!("create {}: {err}", dir.display()))?;
+                fs::write(dir.join("sing-box.service"), &units.sing_box_service)
+                    .map_err(|err| format!("write sing-box.service: {err}"))?;
                 fs::write(dir.join("sbm.service"), &units.sbm_service)
                     .map_err(|err| format!("write sbm.service: {err}"))?;
                 fs::write(dir.join("sbm-sync.path"), &units.sync_path)
@@ -2690,6 +2745,7 @@ fn run() -> Result<(), String> {
                     ui.ok(&format!("wrote systemd units to {}", dir.display()))
                 );
             } else {
+                println!("# --- sing-box.service ---\n{}", units.sing_box_service);
                 println!("# --- sbm.service ---\n{}", units.sbm_service);
                 println!("# --- sbm-sync.path ---\n{}", units.sync_path);
                 println!("# --- sbm-sync.service ---\n{}", units.sync_service);

@@ -1,7 +1,7 @@
 //! Contract & public-repository policy tests ported to Rust for M3.2 (100% Python removal):
 //! - `scripts/client/install.sh` POSIX syntax, credential-off-cmdline (curl + wget), download/redirect/empty failures
 //! - `scripts/client/install.ps1` Windows PowerShell 5.1 compatibility, ASCII/no-BOM, `-UseBasicParsing`, naming & no-exit
-//! - `scripts/server-install.sh` stateful scratch-sysroot (`SBM_SERVER_ROOT`) rollback, `-p`, `--config-file`, `--preserve-config`
+//! - `sbm _apply-node` pure-Rust stateful scratch-sysroot (`--sysroot`) rollback, check, and synthesis
 //! - Public repository safeguards (parsed `.gitleaks.toml` allowlists, `check-public-tree.py --history` synthetic history test,
 //!   strict workflow permissions/triggers/matrix/SHA-pins, zero Go/Python package files, zero mutating git, valid Markdown links)
 
@@ -383,47 +383,45 @@ fn install_ps1_preserves_windows_powershell_51_compatibility() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn server_install_sh_handles_stateful_rollback_filtering_and_config_file() {
+fn sbm_apply_node_handles_stateful_rollback_and_synthesis_in_scratch_sysroot() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = workspace_root();
-    let work = std::env::temp_dir().join(format!("sbm-srv-inst-test-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("sbm-apply-node-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     let sysroot = work.join("sysroot");
     let pkg = work.join("package");
     let tools = work.join("tools");
-    fs::create_dir_all(pkg.join("lib")).unwrap();
+    fs::create_dir_all(&pkg).unwrap();
     fs::create_dir_all(&tools).unwrap();
 
-    for name in [
-        "server-install.sh",
-        "server-uninstall.sh",
-        "sing-box.service",
-    ] {
-        fs::copy(root.join("scripts").join(name), pkg.join(name)).unwrap();
-    }
-    fs::copy(root.join("scripts/lib/ui.sh"), pkg.join("lib/ui.sh")).unwrap();
-    let inst_path = pkg.join("server-install.sh");
-    let inst_raw = fs::read_to_string(&inst_path).unwrap();
-    assert!(
-        !inst_raw.contains("python3"),
-        "server-install.sh must not depend on python3"
-    );
-    let patched = inst_raw.replace("if [[ $EUID -ne 0 ]]; then", "if false; then");
-    write_executable(&inst_path, &patched);
-
-    // Trap any accidental python3 invocation in PATH.
-    write_executable(&tools.join("python3"), "#!/usr/bin/env bash\nexit 99\n");
-
-    fs::write(
-        pkg.join("config.json"),
-        r#"{"inbounds":[{"type":"trojan","tag":"trojan"},{"type":"hysteria2","tag":"hysteria2"}]}"#,
-    )
-    .unwrap();
     write_executable(
         &pkg.join("sing-box"),
         "#!/usr/bin/env bash\n[[ \"${CHECK_FAIL:-0}\" != 1 ]]\n",
     );
+
+    let db_path = work.join("sbm.db");
+    let cfg_yaml = work.join("runtime.yaml");
+    fs::write(
+        &cfg_yaml,
+        format!(
+            r#"sing_box_version: 1.14.3
+database_path: {}
+portal:
+  host: vpn.example.com
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    snell_port: 10443
+    tls:
+      enabled: true
+      key_path: /tmp/dummy.key
+      certificate_path: /tmp/dummy.crt
+"#,
+            db_path.display()
+        ),
+    )
+    .unwrap();
 
     // Seed existing node state in scratch sysroot.
     fs::create_dir_all(sysroot.join("etc/systemd/system")).unwrap();
@@ -437,7 +435,7 @@ fn server_install_sh_handles_stateful_rollback_filtering_and_config_file() {
     fs::write(sysroot.join("usr/local/bin/sing-box"), "old-binary").unwrap();
     fs::write(
         sysroot.join("usr/local/etc/sing-box/config.json"),
-        r#"{"inbounds":[{"type":"snell","tag":"snell"}]}"#,
+        r#"{"inbounds":[{"type":"trojan","tag":"old-cfg"}]}"#,
     )
     .unwrap();
 
@@ -480,27 +478,30 @@ esac
         tools.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let run_inst = |args: &[&str], extra: &[(&str, &str)]| {
-        let mut cmd = Command::new("bash");
-        cmd.arg(&inst_path)
-            .args(args)
-            .env("PATH", &path_env)
-            .env("SBM_BIN", env!("CARGO_BIN_EXE_sbm"))
-            .env("SBM_SERVER_ROOT", &sysroot)
-            .env("ACTIVE_FLAG", &active_flag)
-            .env("ENABLED_FLAG", &enabled_flag)
-            .env("RESTART_COUNT", &restart_count);
+    let sbm_bin = env!("CARGO_BIN_EXE_sbm");
+    let run_apply = |extra: &[(&str, &str)]| {
+        let mut cmd = Command::new(sbm_bin);
+        cmd.args([
+            "--config",
+            cfg_yaml.to_str().unwrap(),
+            "_apply-node",
+            "--package-dir",
+            pkg.to_str().unwrap(),
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+        ])
+        .env("PATH", &path_env)
+        .env("ACTIVE_FLAG", &active_flag)
+        .env("ENABLED_FLAG", &enabled_flag)
+        .env("RESTART_COUNT", &restart_count);
         for (k, v) in extra {
             cmd.env(k, v);
         }
         cmd.output().unwrap()
     };
 
-    // 1. Failing `sing-box check` leaves old binary & active service untouched.
-    let fail_check = run_inst(
-        &["--package-dir", pkg.to_str().unwrap()],
-        &[("CHECK_FAIL", "1")],
-    );
+    // 1. Failing `sing-box check` leaves old binary, old config, & active service untouched.
+    let fail_check = run_apply(&[("CHECK_FAIL", "1")]);
     assert!(!fail_check.status.success());
     assert_eq!(
         fs::read_to_string(sysroot.join("usr/local/bin/sing-box")).unwrap(),
@@ -508,12 +509,9 @@ esac
     );
     assert!(active_flag.is_file());
 
-    // 2. Post-swap first `systemctl restart` failure rolls back files AND restarts previously active unit!
+    // 2. Post-swap first `systemctl restart` failure rolls back binary, config, unit, AND restarts previously active unit!
     fs::write(&restart_count, "0").unwrap();
-    let fail_start = run_inst(
-        &["--package-dir", pkg.to_str().unwrap()],
-        &[("FAIL_FIRST_RESTART", "1")],
-    );
+    let fail_start = run_apply(&[("FAIL_FIRST_RESTART", "1")]);
     assert!(!fail_start.status.success());
     assert_eq!(
         fs::read_to_string(sysroot.join("usr/local/bin/sing-box")).unwrap(),
@@ -522,6 +520,11 @@ esac
     assert_eq!(
         fs::read_to_string(sysroot.join("etc/systemd/system/sing-box.service")).unwrap(),
         "old-unit"
+    );
+    assert!(
+        fs::read_to_string(sysroot.join("usr/local/etc/sing-box/config.json"))
+            .unwrap()
+            .contains("old-cfg")
     );
     assert!(
         active_flag.is_file() && enabled_flag.is_file(),
@@ -533,66 +536,41 @@ esac
         "expected initial failed restart + rollback restart"
     );
 
-    // 3. `--preserve-config` succeeds and retains existing config with mode 0600 + `.sync.lock`.
-    let ok_preserve = run_inst(
-        &["--package-dir", pkg.to_str().unwrap(), "--preserve-config"],
-        &[],
+    // 3. Clean apply synthesizes config from SQLite `node_secrets` + account roster, installs
+    //    `sing-box.service` + Hysteria2 sysctl + `0600` `config.json` + `.sync.lock`.
+    sbm::store::Store::open(&db_path)
+        .unwrap()
+        .create_account("alice", &sbm_model::SUPPORTED_PROTOCOLS)
+        .unwrap();
+    let ok_apply = run_apply(&[]);
+    assert!(
+        ok_apply.status.success(),
+        "_apply-node failed: {}",
+        String::from_utf8_lossy(&ok_apply.stderr)
     );
-    assert!(ok_preserve.status.success());
     let live_cfg = sysroot.join("usr/local/etc/sing-box/config.json");
-    assert!(fs::read_to_string(&live_cfg).unwrap().contains("\"snell\""));
+    let rendered = fs::read_to_string(&live_cfg).unwrap();
+    assert!(
+        rendered.contains("\"snell\"")
+            && rendered.contains("\"trojan\"")
+            && rendered.contains("\"hysteria2\"")
+            && rendered.contains("\"naive\"")
+    );
     assert_eq!(
         fs::metadata(&live_cfg).unwrap().permissions().mode() & 0o777,
         0o600
     );
     assert!(sysroot.join("usr/local/etc/sing-box/.sync.lock").is_file());
-
-    // 4. `-p trojan` filters packaged inbounds strictly to trojan via `sbm _filter-config`;
-    //    missing protocol (`-p snell`) fails closed without modifying live config.
-    let ok_proto = run_inst(
-        &["--package-dir", pkg.to_str().unwrap(), "-p", "trojan"],
-        &[],
+    assert!(
+        sysroot
+            .join("etc/sysctl.d/99-sing-box-hysteria2.conf")
+            .is_file()
     );
     assert!(
-        ok_proto.status.success(),
-        "server-install.sh -p trojan failed: {}",
-        String::from_utf8_lossy(&ok_proto.stderr)
-    );
-    let filtered = fs::read_to_string(&live_cfg).unwrap();
-    assert!(filtered.contains("\"trojan\"") && !filtered.contains("\"hysteria2\""));
-    assert_eq!(
-        fs::metadata(&live_cfg).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-
-    let bad_proto = run_inst(
-        &["--package-dir", pkg.to_str().unwrap(), "-p", "snell"],
-        &[],
-    );
-    assert!(!bad_proto.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_proto.stderr)
-            .contains("Selected protocol missing from server config: snell")
-    );
-    assert!(
-        fs::read_to_string(&live_cfg)
+        fs::read_to_string(sysroot.join("etc/systemd/system/sing-box.service"))
             .unwrap()
-            .contains("\"trojan\"")
+            .contains("ExecStart=/usr/local/bin/sing-box run")
     );
-
-    let custom = work.join("db-synced.json");
-    fs::write(&custom, r#"{"inbounds":[{"type":"naive","tag":"naive"}]}"#).unwrap();
-    let ok_custom = run_inst(
-        &[
-            "--package-dir",
-            pkg.to_str().unwrap(),
-            "--config-file",
-            custom.to_str().unwrap(),
-        ],
-        &[],
-    );
-    assert!(ok_custom.status.success());
-    assert!(fs::read_to_string(&live_cfg).unwrap().contains("\"naive\""));
 
     let _ = fs::remove_dir_all(&work);
 }
@@ -613,6 +591,10 @@ fn public_repository_and_clean_slate_invariants_hold() {
                 || *p == ".python-version"
                 || p.starts_with("sing_box_manager/")
                 || (p.starts_with("tests/") && p.ends_with(".py"))
+                || *p == "scripts/server-install.sh"
+                || *p == "scripts/server-uninstall.sh"
+                || *p == "scripts/sing-box.service"
+                || *p == "scripts/lib/ui.sh"
         })
         .collect();
     assert!(

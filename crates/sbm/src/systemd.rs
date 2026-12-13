@@ -1,15 +1,22 @@
 //! Hardened systemd unit templates preserving strict privilege separation:
-//! - `sbm.service`: unprivileged `sbm` (with `CAP_NET_BIND_SERVICE` only), built-in pure-Rust
+//! - `sing-box.service`: proxy dataplane (`CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH`).
+//! - `sbm.service`: unprivileged `sbm` (`CAP_NET_BIND_SERVICE` only), built-in pure-Rust
 //!   TLS 1.3 / HTTP/2 + ACME renewal, 100% read-only `GET` portal, and SQLite WAL writer.
 //! - `sbm-sync.path` & `sbm-sync.service`: root-only trigger unit running `sbm sync`.
 
 use std::path::Path;
 
-use crate::config::{DEFAULT_CONFIG_PATHS, DEFAULT_STATE_DIR, SERVICE_USER};
+use crate::config::{
+    DEFAULT_CONFIG_PATHS, DEFAULT_SERVER_CONFIG_PATH, DEFAULT_SING_BOX_BINARY, DEFAULT_STATE_DIR,
+    SERVICE_USER,
+};
 
-/// Rendered hardened systemd unit files for a VPS deployment (3 units total; zero Nginx/Certbot).
+pub const DEFAULT_SING_BOX_STATE_DIR: &str = "/var/lib/sing-box";
+
+/// Rendered hardened systemd unit files for a VPS deployment (4 units total; zero Nginx/Certbot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedSystemdUnits {
+    pub sing_box_service: String,
     pub sbm_service: String,
     pub sync_path: String,
     pub sync_service: String,
@@ -86,7 +93,37 @@ fn systemd_quote_value(raw: &str) -> String {
     }
 }
 
-/// Render hardened `sbm.service`, `sbm-sync.path`, and `sbm-sync.service`.
+/// Render the standalone `sing-box.service` systemd unit.
+pub fn render_sing_box_unit(sing_box_binary: &str, state_dir: &str, config_path: &str) -> String {
+    let bin = systemd_quote_value(sing_box_binary);
+    let state = systemd_quote_value(state_dir);
+    let cfg = systemd_quote_value(config_path);
+    format!(
+        r#"[Unit]
+Description=sing-box node service
+Documentation=https://sing-box.sagernet.org
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+StateDirectory=sing-box
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
+ExecStartPre={bin} check -D {state} -c {cfg}
+ExecStart={bin} run -D {state} -c {cfg}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target
+"#
+    )
+}
+
+/// Render hardened `sing-box.service`, `sbm.service`, `sbm-sync.path`, and `sbm-sync.service`.
 pub fn render_systemd_units(params: &UnitRenderParams) -> RenderedSystemdUnits {
     let mut rw_paths = vec![systemd_quote_value(&params.state_dir)];
     for extra in &params.extra_read_write_paths {
@@ -179,7 +216,14 @@ ProtectControlGroups=true
         cfg = cfg,
     );
 
+    let sing_box_service = render_sing_box_unit(
+        DEFAULT_SING_BOX_BINARY,
+        DEFAULT_SING_BOX_STATE_DIR,
+        DEFAULT_SERVER_CONFIG_PATH,
+    );
+
     RenderedSystemdUnits {
+        sing_box_service,
         sbm_service,
         sync_path,
         sync_service,
@@ -193,6 +237,14 @@ mod tests {
     #[test]
     fn units_preserve_strict_privilege_separation() {
         let units = render_systemd_units(&UnitRenderParams::default());
+        assert!(units.sing_box_service.contains(
+            "ExecStart=/usr/local/bin/sing-box run -D /var/lib/sing-box -c /usr/local/etc/sing-box/config.json"
+        ));
+        assert!(
+            units
+                .sing_box_service
+                .contains("CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH")
+        );
         assert!(units.sbm_service.contains("User=sbm"));
         assert!(
             units

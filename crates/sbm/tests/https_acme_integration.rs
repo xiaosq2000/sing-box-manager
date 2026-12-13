@@ -581,7 +581,6 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
         server_config_path: dir.join("server.json"),
         sing_box_binary: Path::new("/usr/local/bin/sing-box").to_path_buf(),
         sing_box_service: "sing-box.service".to_string(),
-        install_script_dir: None,
         config_path: None,
     };
     s.validate().unwrap();

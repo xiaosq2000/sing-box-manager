@@ -40,7 +40,7 @@ pub const UPSTREAM_DIR_NAME: &str = "upstream";
 pub const UPSTREAM_VERSION_MARKER: &str = ".upstream-version";
 pub const CLIENT_MANIFEST_NAME: &str = "manifest.json";
 pub const CLIENT_SIGNATURE_NAME: &str = "manifest.json.sig";
-pub const RULE_FILES_MANIFEST: &str = "files.txt";
+pub const LATEST_RELEASE_SYMLINK: &str = "latest";
 
 pub const DEFAULT_RELEASE_REPO: &str = "xiaosq2000/sing-box-manager";
 pub const SERVER_SBM_FILENAME: &str = "sbm";
@@ -137,14 +137,21 @@ struct ReleaseManifestPayload<'a> {
 }
 
 /// Top-level release manifest (`releases/rel-<id[:12]>/manifest.json`).
+///
+/// Optional descriptive build metadata (`sbm_version`, `client_build_id`) sits outside
+/// `ReleaseManifestPayload` so content-addressed `release_id` remains strictly deterministic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_build_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_members: Vec<ManifestMember>,
     pub manifest_version: u32,
     #[serde(default)]
     pub payload_digests: Vec<String>,
     pub release_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbm_version: Option<String>,
     #[serde(default)]
     pub server_members: Vec<ManifestMember>,
     pub upstream_version: String,
@@ -180,18 +187,34 @@ impl ReleaseManifest {
             .map_err(|err| format!("serialize canonical release manifest: {err}"))?;
         let release_id = sha256_hex(&canonical);
         Ok(Self {
+            client_build_id: None,
             client_members,
             manifest_version: RELEASE_MANIFEST_VERSION,
             payload_digests,
             release_id,
+            sbm_version: None,
             server_members,
             upstream_version,
         })
     }
 
-    /// Format pretty sorted JSON with trailing newline matching Python `Manifest.to_json()`.
+    /// Attach optional descriptive build metadata (`sbm_version`, `client_build_id`).
+    pub fn with_metadata(
+        mut self,
+        sbm_version: Option<String>,
+        client_build_id: Option<String>,
+    ) -> Self {
+        self.sbm_version = sbm_version;
+        self.client_build_id = client_build_id;
+        self
+    }
+
+    /// Format pretty sorted JSON with trailing newline.
     pub fn to_pretty_json(&self) -> Result<String, String> {
         let mut map = serde_json::Map::new();
+        if let Some(ref cid) = self.client_build_id {
+            map.insert("client_build_id".to_string(), Value::String(cid.clone()));
+        }
         if !self.client_members.is_empty() {
             map.insert(
                 "client_members".to_string(),
@@ -210,6 +233,9 @@ impl ReleaseManifest {
             "release_id".to_string(),
             Value::String(self.release_id.clone()),
         );
+        if let Some(ref ver) = self.sbm_version {
+            map.insert("sbm_version".to_string(), Value::String(ver.clone()));
+        }
         map.insert(
             "server_members".to_string(),
             serde_json::to_value(&self.server_members).map_err(|e| e.to_string())?,
@@ -303,11 +329,26 @@ impl ReleaseManifest {
             ));
         }
 
+        let sbm_version = obj
+            .get("sbm_version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let client_build_id = obj
+            .get("client_build_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         Ok(Self {
+            client_build_id,
             client_members,
             manifest_version: version,
             payload_digests,
             release_id: recorded_id.to_string(),
+            sbm_version,
             server_members,
             upstream_version,
         })
@@ -319,6 +360,13 @@ fn validate_member_list(label: &str, members: &[ManifestMember]) -> Result<(), S
     for m in members {
         if m.arcname.trim().is_empty() {
             return Err(format!("{label} contains empty arcname"));
+        }
+        if label == "server_members"
+            && (m.arcname == "config.json" || m.src.ends_with("/config.json"))
+        {
+            return Err(
+                "server_members must never package plaintext server/config.json".to_string(),
+            );
         }
         if !seen.insert(m.arcname.as_str()) {
             return Err(format!(
@@ -333,8 +381,7 @@ fn validate_member_list(label: &str, members: &[ManifestMember]) -> Result<(), S
     Ok(())
 }
 
-/// Canonical recursively sorted compact ASCII JSON matching Python
-/// `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+/// Canonical recursively sorted compact UTF-8 JSON bytes.
 fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
     fn sort_value(v: &Value) -> Value {
         match v {
@@ -351,21 +398,7 @@ fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
             other => other.clone(),
         }
     }
-    let raw = serde_json::to_string(&sort_value(value))
-        .map_err(|err| format!("canonical JSON: {err}"))?;
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii() {
-            out.push(ch);
-        } else {
-            let mut buf = [0u16; 2];
-            for unit in ch.encode_utf16(&mut buf) {
-                use std::fmt::Write as _;
-                let _ = write!(&mut out, "\\u{unit:04x}");
-            }
-        }
-    }
-    Ok(out.into_bytes())
+    serde_json::to_vec(&sort_value(value)).map_err(|err| format!("canonical JSON: {err}"))
 }
 
 /// Validate a safe single-component release directory name (`rel-<hex>`).
@@ -407,70 +440,65 @@ pub fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Metadata written to `config/generated/release-info.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseInfo {
-    pub release_dir_name: String,
-    pub commit_sha: String,
-    pub dirty: bool,
-    pub date: String,
-    pub upstream_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sbm_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deployment_host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_build_id: Option<String>,
-}
-
-impl ReleaseInfo {
-    pub fn read(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|err| format!("read release-info {}: {err}", path.display()))?;
-        let info: Self = serde_json::from_str(&raw)
-            .map_err(|err| format!("parse release-info {}: {err}", path.display()))?;
-        validate_release_dir_name(&info.release_dir_name)?;
-        if let Some(ref rid) = info.release_id
-            && !is_sha256_hex(rid)
-        {
-            return Err(format!("release-info.json has invalid release_id: {rid:?}"));
-        }
-        Ok(info)
+/// Atomically update `<releases_root>/latest -> <release_dir_name>`.
+pub fn update_latest_release_symlink(
+    releases_root: &Path,
+    release_dir_name: &str,
+) -> Result<(), String> {
+    validate_release_dir_name(release_dir_name)?;
+    let link_path = releases_root.join(LATEST_RELEASE_SYMLINK);
+    #[cfg(unix)]
+    {
+        let tmp_link = releases_root.join(format!(
+            ".{LATEST_RELEASE_SYMLINK}.tmp.{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(release_dir_name, &tmp_link)
+            .map_err(|err| format!("create temp latest symlink {}: {err}", tmp_link.display()))?;
+        fs::rename(&tmp_link, &link_path).map_err(|err| {
+            let _ = fs::remove_file(&tmp_link);
+            format!("update latest symlink {}: {err}", link_path.display())
+        })
     }
-
-    pub fn write(&self, path: &Path) -> Result<(), String> {
-        let mut pretty = serde_json::to_string_pretty(self)
-            .map_err(|err| format!("serialize ReleaseInfo: {err}"))?;
-        pretty.push('\n');
-        write_file_with_mode(path, pretty.as_bytes(), REGULAR_ARCHIVE_MODE)
+    #[cfg(not(unix))]
+    {
+        write_file_with_mode(
+            &link_path,
+            format!("{release_dir_name}\n").as_bytes(),
+            REGULAR_ARCHIVE_MODE,
+        )
     }
 }
 
-/// Metadata written to remote `config/generated/deployment-info.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeploymentInfo {
-    pub release_id: String,
-    pub commit_sha: String,
-    pub dirty: bool,
-    pub deployed_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_build_id: Option<String>,
-}
-
-impl DeploymentInfo {
-    pub fn to_pretty_json(&self) -> Result<String, String> {
-        if !is_sha256_hex(&self.release_id) {
-            return Err(format!(
-                "invalid deployment release_id: {:?}",
-                self.release_id
-            ));
+/// Resolve the `rel-<id[:12]>` directory name referenced by `<releases_root>/latest` (if present).
+pub fn resolve_latest_release_dir_name(releases_root: &Path) -> Result<Option<String>, String> {
+    let link_path = releases_root.join(LATEST_RELEASE_SYMLINK);
+    match fs::symlink_metadata(&link_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = fs::read_link(&link_path)
+                .map_err(|err| format!("read {}: {err}", link_path.display()))?;
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("invalid latest symlink target: {}", target.display()))?
+                .to_string();
+            validate_release_dir_name(&name)?;
+            Ok(Some(name))
         }
-        let mut pretty = serde_json::to_string_pretty(self)
-            .map_err(|err| format!("serialize DeploymentInfo: {err}"))?;
-        pretty.push('\n');
-        Ok(pretty)
+        Ok(meta) if meta.is_file() => {
+            let text = fs::read_to_string(&link_path)
+                .map_err(|err| format!("read {}: {err}", link_path.display()))?;
+            let name = text.trim().to_string();
+            validate_release_dir_name(&name)?;
+            Ok(Some(name))
+        }
+        Ok(_) => Err(format!(
+            "{} is neither a symlink nor a regular pointer file",
+            link_path.display()
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("inspect {}: {err}", link_path.display())),
     }
 }
 
@@ -478,6 +506,7 @@ impl DeploymentInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseResult {
     pub release_id: String,
+    pub release_dir_name: String,
     pub release_dir: PathBuf,
     pub server_package_dir: PathBuf,
     pub reused_existing_release: bool,
@@ -585,8 +614,6 @@ pub fn build_release(
 
     let releases_root = resolve_under_root(&opts.project_root, &settings.releases_root);
     let upstream_cache_root = resolve_under_root(&opts.project_root, &settings.upstream_cache_root);
-    let config_root = resolve_under_root(&opts.project_root, &settings.config_root);
-    let release_info_path = config_root.join("generated").join("release-info.json");
     let store_root = releases_root.join(STORE_DIR_NAME);
     let staging_dir = releases_root.join(format!(
         ".staging-{}-{}",
@@ -726,10 +753,9 @@ pub fn build_release(
         (local_ver, staged_sbm, None)
     };
 
-    // 4. Build and validate server package (`server/`, bundling verified `server/sbm`).
+    // 4. Build and validate server package (`server/`, bundling verified `server/sbm` + `sing-box`).
     let server_members = build_server_package(
         settings,
-        &opts.project_root,
         &staging_dir,
         &store_root,
         linux_amd64_dir,
@@ -766,19 +792,23 @@ pub fn build_release(
         let _ = fs::remove_file(&temp_built_sbm);
     }
 
-    // 6. Compute deterministic release manifest and atomically publish `rel-<id[:12]>`.
+    // 6. Compute deterministic release manifest, atomically publish `rel-<id[:12]>`,
+    //    and flip `<releases_root>/latest -> rel-<id[:12]>`.
     let manifest = ReleaseManifest::build(
         settings.sing_box_version.clone(),
         server_members,
         client_members,
         payload_digests.into_iter().collect(),
-    )?;
+    )?
+    .with_metadata(Some(release_ver.clone()), client_build_id);
     let release_dir_name = format!(
         "{RELEASE_DIR_PREFIX}{}",
         &manifest.release_id[..RELEASE_ID_SHORT_LEN]
     );
     let release_dir = releases_root.join(&release_dir_name);
     let reused_existing_release = if release_dir.join(MANIFEST_FILENAME).is_file() {
+        // Verify existing manifest integrity before reusing!
+        ReleaseManifest::load_and_verify(&release_dir.join(MANIFEST_FILENAME))?;
         true
     } else {
         if release_dir.exists() {
@@ -802,21 +832,11 @@ pub fn build_release(
         false
     };
 
-    let release_info = ReleaseInfo {
-        release_dir_name: release_dir_name.clone(),
-        commit_sha: git_meta.commit_sha,
-        dirty: git_meta.dirty,
-        date: git_meta.date,
-        upstream_version: settings.sing_box_version.clone(),
-        sbm_version: Some(release_ver.clone()),
-        deployment_host: Some(settings.portal.host.clone()),
-        release_id: Some(manifest.release_id.clone()),
-        client_build_id,
-    };
-    release_info.write(&release_info_path)?;
+    update_latest_release_symlink(&releases_root, &release_dir_name)?;
 
     Ok(ReleaseResult {
         release_id: manifest.release_id,
+        release_dir_name,
         server_package_dir: release_dir.join(SERVER_DIR_NAME),
         release_dir,
         reused_existing_release,
@@ -924,7 +944,6 @@ fn sort_json_value(v: &Value) -> Value {
 struct GitMetadata {
     commit_sha: String,
     dirty: bool,
-    date: String,
 }
 
 fn read_git_metadata(root: &Path) -> GitMetadata {
@@ -944,12 +963,7 @@ fn read_git_metadata(root: &Path) -> GitMetadata {
         .ok()
         .filter(|o| o.status.success())
         .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
-    let date = Utc::now().format("%Y%m%d").to_string();
-    GitMetadata {
-        commit_sha,
-        dirty,
-        date,
-    }
+    GitMetadata { commit_sha, dirty }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1417,8 +1431,6 @@ async fn prepare_rule_sets(
 ) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(rules_dir)
         .map_err(|err| format!("create rules dir {}: {err}", rules_dir.display()))?;
-    let files_txt = rules_dir.join(RULE_FILES_MANIFEST);
-    let _ = fs::remove_file(&files_txt);
 
     let specs = default_rule_sets();
     let mut parsed_sources = Vec::with_capacity(specs.len());
@@ -1470,8 +1482,7 @@ async fn prepare_rule_sets(
     }
 
     // Download each `.srs` from raw.githubusercontent.com WITHOUT Authorization header and verify via `sing-box check`.
-    let mut out_paths = Vec::with_capacity(parsed_sources.len() + 1);
-    let mut written_names = Vec::with_capacity(parsed_sources.len());
+    let mut out_paths = Vec::with_capacity(parsed_sources.len());
     for (leaf, repo, revision, rel_path) in parsed_sources {
         let commit = commit_shas
             .get(&(repo.clone(), revision.clone()))
@@ -1491,14 +1502,9 @@ async fn prepare_rule_sets(
         let dest = rules_dir.join(&leaf);
         write_file_with_mode(&dest, &resp.body, REGULAR_ARCHIVE_MODE)?;
         validate_srs_file(sing_box, &dest)?;
-        written_names.push(leaf);
         out_paths.push(dest);
     }
 
-    written_names.sort();
-    let manifest_body = format!("{}\n", written_names.join("\n"));
-    write_file_with_mode(&files_txt, manifest_body.as_bytes(), REGULAR_ARCHIVE_MODE)?;
-    out_paths.push(files_txt);
     Ok(out_paths)
 }
 
@@ -1595,7 +1601,6 @@ fn validate_srs_file(sing_box: &Path, srs_path: &Path) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn build_server_package(
     settings: &ServerSettings,
-    project_root: &Path,
     staging_dir: &Path,
     store_root: &Path,
     linux_amd64_dir: &Path,
@@ -1640,28 +1645,6 @@ fn build_server_package(
         synthesize_server(&input).map_err(|err| format!("synthesize server config: {err}"))?;
     let cfg_value = server_cfg.to_value().map_err(|e| e.to_string())?;
     validate_server_config(linux_sing_box, &cfg_value)?;
-
-    // Copy server install/uninstall scripts, systemd unit, and shared UI library.
-    let scripts_root = project_root.join("scripts");
-    for (src_rel, dst_rel, mode) in [
-        (
-            "server-install.sh",
-            "server-install.sh",
-            EXECUTABLE_ARCHIVE_MODE,
-        ),
-        (
-            "server-uninstall.sh",
-            "server-uninstall.sh",
-            EXECUTABLE_ARCHIVE_MODE,
-        ),
-        ("sing-box.service", "sing-box.service", REGULAR_ARCHIVE_MODE),
-        ("lib/ui.sh", "lib/ui.sh", REGULAR_ARCHIVE_MODE),
-    ] {
-        let src = scripts_root.join(src_rel);
-        let bytes =
-            fs::read(&src).map_err(|err| format!("read script {}: {err}", src.display()))?;
-        write_file_with_mode(&server_dir.join(dst_rel), &bytes, mode)?;
-    }
 
     // Collect normalized server_members across `server/`.
     let mut members = Vec::new();
@@ -2682,11 +2665,11 @@ mod tests {
         let m1 = ReleaseManifest::build(
             "1.14.3".to_string(),
             vec![ManifestMember {
-                arcname: "config.json".to_string(),
-                mode: REGULAR_ARCHIVE_MODE,
+                arcname: "sbm".to_string(),
+                mode: EXECUTABLE_ARCHIVE_MODE,
                 sha256: "a".repeat(64),
                 size: 42,
-                src: "server/config.json".to_string(),
+                src: "server/sbm".to_string(),
             }],
             Vec::new(),
             vec!["b".repeat(64)],
@@ -2696,6 +2679,23 @@ mod tests {
         assert!(!pretty.contains("client_members"));
         let verified = ReleaseManifest::parse_and_verify(&pretty).unwrap();
         assert_eq!(verified, m1);
+
+        // Packaging server/config.json is explicitly rejected!
+        assert!(
+            ReleaseManifest::build(
+                "1.14.3".to_string(),
+                vec![ManifestMember {
+                    arcname: "config.json".to_string(),
+                    mode: REGULAR_ARCHIVE_MODE,
+                    sha256: "a".repeat(64),
+                    size: 42,
+                    src: "server/config.json".to_string(),
+                }],
+                Vec::new(),
+                vec!["b".repeat(64)],
+            )
+            .is_err()
+        );
 
         // Tampering with release_id or any field fails closed.
         let tampered = pretty.replace("1.14.3", "1.14.4");
@@ -2786,16 +2786,20 @@ mod tests {
         let m1 = ReleaseManifest::build(
             "1.14.3".to_string(),
             vec![ManifestMember {
-                arcname: "config.json".to_string(),
-                mode: REGULAR_ARCHIVE_MODE,
+                arcname: "sbm".to_string(),
+                mode: EXECUTABLE_ARCHIVE_MODE,
                 sha256: "a".repeat(64),
                 size: 42,
-                src: "server/config.json".to_string(),
+                src: "server/sbm".to_string(),
             }],
             Vec::new(),
             vec!["b".repeat(64)],
         )
-        .unwrap();
+        .unwrap()
+        .with_metadata(
+            Some("0.3.0".to_string()),
+            Some("0123456789abcdef".to_string()),
+        );
         assert_eq!(m1.manifest_version, RELEASE_MANIFEST_VERSION);
         let raw = m1.to_pretty_json().unwrap();
         let m2 = ReleaseManifest::parse_and_verify(&raw).unwrap();

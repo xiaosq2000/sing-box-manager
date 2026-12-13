@@ -105,7 +105,6 @@ fn test_settings(dir: &Path) -> ServerSettings {
         server_config_path: dir.join("server-config.json"),
         sing_box_binary: PathBuf::from("/usr/local/bin/sing-box"),
         sing_box_service: "sing-box.service".to_string(),
-        install_script_dir: Some(workspace_root().join("scripts/client")),
         config_path: None,
     };
     s.validate().expect("valid test settings");

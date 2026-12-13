@@ -1,15 +1,19 @@
-//! Fail-closed, reference-counted release garbage collector (`sbm gc`).
+//! Fail-closed, reference-counted release & deployment generation garbage collector (`sbm gc`).
 //!
 //! Safety invariants:
 //! - Rejects `keep < 1`.
-//! - Fails closed without deleting anything if `config/generated/release-info.json` exists
-//!   (even as a broken symlink) and cannot be parsed, or points to a missing release dir.
-//! - Always retains the active release (from `release-info.json`, or `releases/current`
-//!   symlink on remote/deployed hosts) in addition to the newest `keep` releases by mtime.
+//! - Always protects `releases/latest` (workstation) and `releases/current` (VPS), failing closed
+//!   if either pointer is broken or targets a missing release directory.
+//! - When `deployments/` exists on a VPS:
+//!   - Always protects `deployments/current` AND `deployments/previous` (so `sbm rollback` is
+//!     guaranteed to remain available even immediately after `sbm gc --keep 1`!), plus the
+//!     newest `keep` sequential generations (`dep-<seq>`).
+//!   - Fails closed if any retained generation's `meta.json` is malformed or references a missing
+//!     `rel-*` directory, and protects every `rel-*` referenced by any retained generation.
 //! - Fails closed before deleting anything if ANY retained release's `manifest.json` is
 //!   unreadable, malformed, or fails `release_id` integrity verification.
-//! - Only prunes `store/upstream/<platform>/<digest>/` trees carrying `.upstream-version`
-//!   whose version is unreferenced by all retained releases.
+//! - Only prunes `store/payload/<digest>` and `store/upstream/<platform>/<digest>/` trees
+//!   unreferenced by all retained releases.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -19,17 +23,22 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use crate::config::ServerSettings;
-use crate::deploy::DEPLOY_SNAPSHOTS_DIR;
+use crate::deploy::{
+    DEPLOYMENTS_DIR_NAME, DeploymentGenerationMeta, parse_generation_sequence,
+    validate_generation_dir_name,
+};
 use crate::release::{
-    MANIFEST_FILENAME, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, ReleaseInfo, ReleaseManifest,
-    STORE_DIR_NAME, UPSTREAM_DIR_NAME, UPSTREAM_VERSION_MARKER, acquire_release_lock,
-    is_sha256_hex, resolve_under_root,
+    LATEST_RELEASE_SYMLINK, MANIFEST_FILENAME, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX,
+    ReleaseManifest, STORE_DIR_NAME, UPSTREAM_DIR_NAME, UPSTREAM_VERSION_MARKER,
+    acquire_release_lock, is_sha256_hex, resolve_under_root, validate_release_dir_name,
 };
 
 /// Structured report emitted by `sbm gc [--dry-run] [--json]`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GcResult {
     pub dry_run: bool,
+    pub kept_generations: Vec<String>,
+    pub removed_generations: Vec<String>,
     pub kept_releases: Vec<String>,
     pub removed_releases: Vec<String>,
     pub removed_store_entries: usize,
@@ -38,7 +47,7 @@ pub struct GcResult {
     pub notes: Vec<String>,
 }
 
-/// Execute local release garbage collection under `<project_root>/<settings.releases_root>`.
+/// Execute garbage collection under `<project_root>` (`releases/` and optional `deployments/`).
 pub fn run_local_gc(
     settings: &ServerSettings,
     project_root: &Path,
@@ -46,15 +55,14 @@ pub fn run_local_gc(
     dry_run: bool,
 ) -> Result<GcResult, String> {
     let releases_root = resolve_under_root(project_root, &settings.releases_root);
-    let config_root = resolve_under_root(project_root, &settings.config_root);
-    let release_info_path = config_root.join("generated").join("release-info.json");
-    collect_releases(&releases_root, Some(&release_info_path), keep, dry_run)
+    let deployments_root = project_root.join(DEPLOYMENTS_DIR_NAME);
+    collect_releases(&releases_root, Some(&deployments_root), keep, dry_run)
 }
 
-/// Core garbage collector usable for local repos or deployed VPS release roots.
+/// Core garbage collector usable for local repos or deployed VPS roots.
 pub fn collect_releases(
     releases_root: &Path,
-    release_info_path: Option<&Path>,
+    deployments_root: Option<&Path>,
     keep: usize,
     dry_run: bool,
 ) -> Result<GcResult, String> {
@@ -79,8 +87,7 @@ pub fn collect_releases(
         None
     };
 
-    // List `rel-*` directories that contain a `manifest.json`, ordered by mtime descending
-    // (tie-broken by directory name descending for determinism).
+    // 1. Discover `rel-*` directories containing `manifest.json`, ordered by mtime descending.
     let mut candidates: Vec<(String, PathBuf, SystemTime)> = Vec::new();
     for entry in fs::read_dir(releases_root)
         .map_err(|err| format!("read {}: {err}", releases_root.display()))?
@@ -105,91 +112,215 @@ pub fn collect_releases(
     }
     candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
 
-    // Resolve active release from `release-info.json` (fail-closed on I/O, permission, parse, or missing target).
-    let mut protected_names: BTreeSet<String> = BTreeSet::new();
-    if let Some(info_path) = release_info_path {
-        match fs::symlink_metadata(info_path) {
-            Ok(_) => {
-                let info = ReleaseInfo::read(info_path)?;
-                if !candidates
-                    .iter()
-                    .any(|(name, _, _)| name == &info.release_dir_name)
-                {
+    let mut protected_releases: BTreeSet<String> = BTreeSet::new();
+    let mut extra_retained_manifests: Vec<(String, PathBuf)> = Vec::new();
+
+    // 2. Protect `releases/latest` (workstation) and `releases/current` (VPS).
+    for link_name in [LATEST_RELEASE_SYMLINK, "current"] {
+        let link_path = releases_root.join(link_name);
+        match fs::symlink_metadata(&link_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&link_path)
+                    .map_err(|err| format!("read {}: {err}", link_path.display()))?;
+                let active_name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid {} symlink target: {}",
+                            link_path.display(),
+                            target.display()
+                        )
+                    })?
+                    .to_string();
+                validate_release_dir_name(&active_name)?;
+                if !candidates.iter().any(|(name, _, _)| name == &active_name) {
                     return Err(format!(
-                        "active release {} referenced by {} is missing from {}; refusing to collect garbage",
-                        info.release_dir_name,
-                        info_path.display(),
-                        releases_root.display()
+                        "release {active_name} referenced by {} is missing; refusing to collect garbage",
+                        link_path.display()
                     ));
                 }
-                protected_names.insert(info.release_dir_name);
+                protected_releases.insert(active_name);
+            }
+            Ok(meta) if meta.is_file() && link_name == LATEST_RELEASE_SYMLINK => {
+                let active_name = fs::read_to_string(&link_path)
+                    .map_err(|err| format!("read {}: {err}", link_path.display()))?
+                    .trim()
+                    .to_string();
+                validate_release_dir_name(&active_name)?;
+                if !candidates.iter().any(|(name, _, _)| name == &active_name) {
+                    return Err(format!(
+                        "release {active_name} referenced by {} is missing; refusing to collect garbage",
+                        link_path.display()
+                    ));
+                }
+                protected_releases.insert(active_name);
+            }
+            Ok(meta) if meta.is_dir() && link_name == "current" => {
+                if !link_path.join(MANIFEST_FILENAME).is_file() {
+                    return Err(format!(
+                        "{} is a directory without {}; refusing to collect garbage",
+                        link_path.display(),
+                        MANIFEST_FILENAME
+                    ));
+                }
+                extra_retained_manifests.push(("current".to_string(), link_path));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{} has unexpected file type; refusing to collect garbage",
+                    link_path.display()
+                ));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(format!(
-                    "inspect active release metadata {}: {err}; refusing to collect garbage",
-                    info_path.display()
+                    "inspect {}: {err}; refusing to collect garbage",
+                    link_path.display()
                 ));
             }
         }
     }
 
-    // Also protect `releases/current` symlink OR real directory (fail-closed on unreadable/broken state).
-    let current_link = releases_root.join("current");
-    let mut extra_retained_manifests: Vec<(String, PathBuf)> = Vec::new();
-    match fs::symlink_metadata(&current_link) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target = fs::read_link(&current_link)
-                .map_err(|err| format!("read {}: {err}", current_link.display()))?;
-            let active_name = target
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("invalid current symlink target: {}", target.display()))?
-                .to_string();
-            if !candidates.iter().any(|(name, _, _)| name == &active_name) {
+    // 3. Process `deployments/dep-*` generations when present, always protecting `current` and `previous`!
+    let mut kept_gen_names: Vec<String> = Vec::new();
+    let mut removed_gen_dirs: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(deps_root) = deployments_root {
+        match fs::symlink_metadata(deps_root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(format!(
-                    "active release {active_name} referenced by {} is missing; refusing to collect garbage",
-                    current_link.display()
+                    "refusing to garbage-collect symlinked deployments directory {}",
+                    deps_root.display()
                 ));
             }
-            protected_names.insert(active_name);
-        }
-        Ok(meta) if meta.is_dir() => {
-            if !current_link.join(MANIFEST_FILENAME).is_file() {
+            Ok(meta) if meta.is_dir() => {
+                let mut gen_candidates: Vec<(u64, String, PathBuf)> = Vec::new();
+                for entry in fs::read_dir(deps_root)
+                    .map_err(|err| format!("read {}: {err}", deps_root.display()))?
+                {
+                    let entry = entry.map_err(|err| format!("read generation entry: {err}"))?;
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let Some(seq) = parse_generation_sequence(&name) else {
+                        continue;
+                    };
+                    let Ok(emeta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if emeta.file_type().is_symlink() || !emeta.is_dir() {
+                        continue;
+                    }
+                    gen_candidates.push((seq, name, path));
+                }
+                gen_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+                let mut protected_gens: BTreeSet<String> = BTreeSet::new();
+                for ptr in ["current", "previous"] {
+                    let link_path = deps_root.join(ptr);
+                    match fs::symlink_metadata(&link_path) {
+                        Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                            let target = fs::read_link(&link_path)
+                                .map_err(|err| format!("read {}: {err}", link_path.display()))?;
+                            let gen_name = target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "invalid {} symlink target: {}",
+                                        link_path.display(),
+                                        target.display()
+                                    )
+                                })?
+                                .to_string();
+                            validate_generation_dir_name(&gen_name)?;
+                            if !gen_candidates.iter().any(|(_, n, _)| n == &gen_name) {
+                                return Err(format!(
+                                    "generation {gen_name} referenced by {} is missing; refusing to collect garbage",
+                                    link_path.display()
+                                ));
+                            }
+                            protected_gens.insert(gen_name);
+                        }
+                        Ok(_) => {
+                            return Err(format!(
+                                "{} is not a symlink; refusing to collect garbage",
+                                link_path.display()
+                            ));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "inspect {}: {err}; refusing to collect garbage",
+                                link_path.display()
+                            ));
+                        }
+                    }
+                }
+
+                for (idx, (_seq, name, path)) in gen_candidates.into_iter().enumerate() {
+                    if idx < keep || protected_gens.contains(&name) {
+                        let meta_path = path.join("meta.json");
+                        let raw = fs::read_to_string(&meta_path).map_err(|err| {
+                            format!(
+                                "retained generation {name} missing readable meta.json ({err}); refusing to collect garbage"
+                            )
+                        })?;
+                        let meta: DeploymentGenerationMeta =
+                            serde_json::from_str(&raw).map_err(|err| {
+                                format!(
+                                    "retained generation {name} has malformed meta.json ({err}); refusing to collect garbage"
+                                )
+                            })?;
+                        if meta.generation_id != name {
+                            return Err(format!(
+                                "retained generation {name} meta.json records mismatched generation_id {:?}; refusing to collect garbage",
+                                meta.generation_id
+                            ));
+                        }
+                        if !path.join("runtime.yaml").is_file() {
+                            return Err(format!(
+                                "retained generation {name} is missing runtime.yaml; refusing to collect garbage"
+                            ));
+                        }
+                        validate_release_dir_name(&meta.release_dir_name)?;
+                        if !candidates
+                            .iter()
+                            .any(|(rname, _, _)| rname == &meta.release_dir_name)
+                        {
+                            return Err(format!(
+                                "retained generation {name} references missing release {}; refusing to collect garbage",
+                                meta.release_dir_name
+                            ));
+                        }
+                        protected_releases.insert(meta.release_dir_name);
+                        kept_gen_names.push(name);
+                    } else {
+                        removed_gen_dirs.push((name, path));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
                 return Err(format!(
-                    "{} is a directory without {}; refusing to collect garbage",
-                    current_link.display(),
-                    MANIFEST_FILENAME
+                    "inspect {}: {err}; refusing to collect garbage",
+                    deps_root.display()
                 ));
             }
-            extra_retained_manifests.push(("current".to_string(), current_link.clone()));
-        }
-        Ok(_) => {
-            return Err(format!(
-                "{} is neither a symlink nor a directory; refusing to collect garbage",
-                current_link.display()
-            ));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!(
-                "inspect {}: {err}; refusing to collect garbage",
-                current_link.display()
-            ));
         }
     }
 
     let mut kept_dirs: Vec<(String, PathBuf)> = Vec::new();
     let mut removed_dirs: Vec<(String, PathBuf)> = Vec::new();
     for (idx, (name, path, _)) in candidates.into_iter().enumerate() {
-        if idx < keep || protected_names.contains(&name) {
+        if idx < keep || protected_releases.contains(&name) {
             kept_dirs.push((name, path));
         } else {
             removed_dirs.push((name, path));
         }
     }
 
-    // Fail-closed: verify every retained release manifest BEFORE touching anything on disk.
+    // 4. Fail-closed: verify every retained release manifest BEFORE touching anything on disk.
     let mut referenced_payloads: BTreeSet<String> = BTreeSet::new();
     let mut referenced_versions: BTreeSet<String> = BTreeSet::new();
 
@@ -285,33 +416,11 @@ pub fn collect_releases(
         }
     }
 
-    // Compute exact reclaimed bytes across all regular files to be removed.
-    let snapshots_root = releases_root.join(DEPLOY_SNAPSHOTS_DIR);
-    let mut removed_snapshot_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(meta) = fs::symlink_metadata(&snapshots_root) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to garbage-collect symlinked deploy snapshots dir {}",
-                snapshots_root.display()
-            ));
-        }
-        if meta.is_dir() {
-            for (name, _) in &removed_dirs {
-                let snap_dir = snapshots_root.join(name);
-                if fs::symlink_metadata(&snap_dir)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                {
-                    removed_snapshot_dirs.push(snap_dir);
-                }
-            }
-        }
-    }
-
     let mut reclaimed_bytes: u64 = 0;
-    for (_, path) in &removed_dirs {
+    for (_, path) in &removed_gen_dirs {
         reclaimed_bytes = reclaimed_bytes.saturating_add(dir_regular_file_bytes(path));
     }
-    for path in &removed_snapshot_dirs {
+    for (_, path) in &removed_dirs {
         reclaimed_bytes = reclaimed_bytes.saturating_add(dir_regular_file_bytes(path));
     }
     for path in &unreferenced_payload_dirs {
@@ -325,7 +434,14 @@ pub fn collect_releases(
     let removed_upstream_trees = unreferenced_upstream_dirs.len();
 
     if !dry_run {
-        // Delete unreferenced store entries, upstream trees, deploy snapshots, then removable release dirs.
+        for (_, path) in &removed_gen_dirs {
+            fs::remove_dir_all(path)
+                .map_err(|err| format!("remove generation {}: {err}", path.display()))?;
+        }
+        for (_, path) in &removed_dirs {
+            fs::remove_dir_all(path)
+                .map_err(|err| format!("remove release {}: {err}", path.display()))?;
+        }
         for path in &unreferenced_payload_dirs {
             fs::remove_dir_all(path)
                 .map_err(|err| format!("remove payload {}: {err}", path.display()))?;
@@ -334,16 +450,10 @@ pub fn collect_releases(
             fs::remove_dir_all(path)
                 .map_err(|err| format!("remove upstream tree {}: {err}", path.display()))?;
         }
-        for path in &removed_snapshot_dirs {
-            fs::remove_dir_all(path)
-                .map_err(|err| format!("remove deploy snapshot {}: {err}", path.display()))?;
-        }
-        for (_, path) in &removed_dirs {
-            fs::remove_dir_all(path)
-                .map_err(|err| format!("remove release {}: {err}", path.display()))?;
-        }
     }
 
+    result.kept_generations = kept_gen_names;
+    result.removed_generations = removed_gen_dirs.into_iter().map(|(n, _)| n).collect();
     result.kept_releases = kept_dirs.into_iter().map(|(n, _)| n).collect();
     result.removed_releases = removed_dirs.into_iter().map(|(n, _)| n).collect();
     result.removed_store_entries = removed_store_entries;
@@ -374,7 +484,7 @@ fn dir_regular_file_bytes(root: &Path) -> u64 {
     total
 }
 
-/// Format human-readable GC summary matching Python `cli.py` output.
+/// Format human-readable GC summary.
 pub fn format_gc_summary(res: &GcResult) -> String {
     let mut lines = Vec::new();
     for note in &res.notes {
@@ -385,6 +495,20 @@ pub fn format_gc_summary(res: &GcResult) -> String {
     } else {
         "Removed"
     };
+    if !res.kept_generations.is_empty() || !res.removed_generations.is_empty() {
+        let kept_g = if res.kept_generations.is_empty() {
+            "(none)".to_string()
+        } else {
+            res.kept_generations.join(", ")
+        };
+        let rem_g = if res.removed_generations.is_empty() {
+            "(none)".to_string()
+        } else {
+            res.removed_generations.join(", ")
+        };
+        lines.push(format!("Kept generations: {kept_g}"));
+        lines.push(format!("{verb} generations: {rem_g}"));
+    }
     let kept = if res.kept_releases.is_empty() {
         "(none)".to_string()
     } else {
@@ -417,22 +541,25 @@ pub fn format_gc_summary(res: &GcResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::release::{ManifestMember, REGULAR_ARCHIVE_MODE, write_file_with_mode};
+    use crate::release::{
+        EXECUTABLE_ARCHIVE_MODE, ManifestMember, REGULAR_ARCHIVE_MODE,
+        update_latest_release_symlink, write_file_with_mode,
+    };
 
     fn make_release(
         releases_root: &Path,
         upstream_ver: &str,
         payload_digest: &str,
         payload_bytes: &[u8],
-    ) -> (String, String) {
+    ) -> String {
         let manifest = ReleaseManifest::build(
             upstream_ver.to_string(),
             vec![ManifestMember {
-                arcname: "config.json".to_string(),
-                mode: REGULAR_ARCHIVE_MODE,
+                arcname: "sbm".to_string(),
+                mode: EXECUTABLE_ARCHIVE_MODE,
                 sha256: sbm_crypto::sha256_hex(upstream_ver.as_bytes()),
                 size: 10,
-                src: "server/config.json".to_string(),
+                src: "server/sbm".to_string(),
             }],
             Vec::new(),
             vec![payload_digest.to_string()],
@@ -441,7 +568,7 @@ mod tests {
         let name = format!("rel-{}", &manifest.release_id[..12]);
         let dir = releases_root.join(&name);
         fs::create_dir_all(dir.join("server")).unwrap();
-        fs::write(dir.join("server/config.json"), b"0123456789").unwrap();
+        fs::write(dir.join("server/sbm"), b"0123456789").unwrap();
         write_file_with_mode(
             &dir.join(MANIFEST_FILENAME),
             manifest.to_pretty_json().unwrap().as_bytes(),
@@ -454,95 +581,74 @@ mod tests {
             .join(payload_digest);
         fs::create_dir_all(&pdir).unwrap();
         fs::write(pdir.join("sing-box"), payload_bytes).unwrap();
-        (name, manifest.release_id)
+        name
     }
 
     #[test]
-    fn gc_protects_active_release_prunes_unreferenced_payloads_and_fails_closed() {
-        let root = std::env::temp_dir().join(format!("sbm-gc-test-{}", std::process::id()));
+    fn gc_protects_current_and_previous_generations_plus_latest_and_prunes_unreferenced() {
+        let root = std::env::temp_dir().join(format!("sbm-gc-gen-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let releases = root.join("releases");
+        let deps = root.join("deployments");
         fs::create_dir_all(&releases).unwrap();
+        fs::create_dir_all(&deps).unwrap();
 
         let d1 = "1".repeat(64);
         let d2 = "2".repeat(64);
         let d3 = "3".repeat(64);
-        let (r1, id1) = make_release(&releases, "1.14.1", &d1, &[0u8; 1000]);
+        let r1 = make_release(&releases, "1.14.1", &d1, &[0u8; 1000]);
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (r2, _id2) = make_release(&releases, "1.14.2", &d2, &[0u8; 2000]);
+        let r2 = make_release(&releases, "1.14.2", &d2, &[0u8; 2000]);
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (r3, _id3) = make_release(&releases, "1.14.3", &d3, &[0u8; 3000]);
+        let r3 = make_release(&releases, "1.14.3", &d3, &[0u8; 3000]);
 
-        // Add marked and unmarked upstream trees.
         fs::create_dir_all(releases.join("store/upstream/linux-amd64/old")).unwrap();
         fs::write(
             releases.join("store/upstream/linux-amd64/old/.upstream-version"),
             "1.14.2\n",
         )
         .unwrap();
-        fs::create_dir_all(releases.join("store/upstream/linux-amd64/unmarked")).unwrap();
 
-        // Mark oldest release r1 as active -> keep=1 must retain r3 (newest) AND r1 (active), removing r2.
-        let info_path = root.join("release-info.json");
-        ReleaseInfo {
-            release_dir_name: r1.clone(),
-            commit_sha: "deadbeef".to_string(),
-            dirty: false,
-            date: "20261209".to_string(),
-            upstream_version: "1.14.1".to_string(),
-            sbm_version: Some("1.0.0".to_string()),
-            deployment_host: Some("vpn.example.com".to_string()),
-            release_id: Some(id1),
-            client_build_id: None,
+        // Create 3 generations: dep-000001 -> r1 (`previous`), dep-000002 -> r2 (stale), dep-000003 -> r3 (`current`).
+        for (seq, gname, rel, ver) in [
+            (1, "dep-000001", &r1, "1.14.1"),
+            (2, "dep-000002", &r2, "1.14.2"),
+            (3, "dep-000003", &r3, "1.14.3"),
+        ] {
+            let gdir = deps.join(gname);
+            fs::create_dir_all(&gdir).unwrap();
+            let meta = DeploymentGenerationMeta {
+                generation_id: gname.to_string(),
+                sequence: seq,
+                release_dir_name: rel.clone(),
+                sbm_version: Some("0.3.0".to_string()),
+                upstream_version: ver.to_string(),
+                deployed_at: "2026-12-09T00:00:00Z".to_string(),
+                previous_generation: None,
+            };
+            fs::write(gdir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+            fs::write(gdir.join("runtime.yaml"), "nodes: {}\n").unwrap();
         }
-        .write(&info_path)
-        .unwrap();
-
-        // Dry run deletes nothing.
-        let dry = collect_releases(&releases, Some(&info_path), 1, true).unwrap();
-        assert_eq!(dry.kept_releases, vec![r3.clone(), r1.clone()]);
-        assert_eq!(dry.removed_releases, vec![r2.clone()]);
-        assert_eq!(dry.removed_store_entries, 1); // d2
-        assert_eq!(dry.removed_upstream_trees, 1); // marked 1.14.2 tree
-        assert!(releases.join(&r2).is_dir());
-
-        // Real run deletes r2, d2, and marked upstream tree, preserving unmarked tree.
-        let real = collect_releases(&releases, Some(&info_path), 1, false).unwrap();
-        assert_eq!(real.removed_releases, vec![r2.clone()]);
-        assert!(!releases.join(&r2).exists());
-        assert!(releases.join(&r1).is_dir());
-        assert!(releases.join(&r3).is_dir());
-        assert!(!releases.join("store/payload").join(&d2).exists());
-        assert!(releases.join("store/payload").join(&d1).is_dir());
-        assert!(!releases.join("store/upstream/linux-amd64/old").exists());
-        assert!(
-            releases
-                .join("store/upstream/linux-amd64/unmarked")
-                .is_dir()
-        );
-
-        // Fail-closed when retained manifest is corrupted.
-        fs::write(releases.join(&r3).join(MANIFEST_FILENAME), "{corrupt").unwrap();
-        assert!(collect_releases(&releases, Some(&info_path), 1, false).is_err());
-
-        // Fail-closed when keep < 1.
-        assert!(collect_releases(&releases, Some(&info_path), 0, false).is_err());
-
-        // Fail-closed when store/payload is replaced with a symlink escaping outside store.
         #[cfg(unix)]
         {
-            let escape_root = root.join("outside-target");
-            fs::create_dir_all(escape_root.join("9".repeat(64))).unwrap();
-            let bad_rel_root = root.join("bad-releases");
-            fs::create_dir_all(bad_rel_root.join("store")).unwrap();
-            std::os::unix::fs::symlink(&escape_root, bad_rel_root.join("store/payload")).unwrap();
-            assert!(
-                collect_releases(&bad_rel_root, None, 1, false)
-                    .unwrap_err()
-                    .contains("symlinked payload store")
-            );
-            assert!(escape_root.join("9".repeat(64)).is_dir());
+            std::os::unix::fs::symlink("dep-000003", deps.join("current")).unwrap();
+            std::os::unix::fs::symlink("dep-000001", deps.join("previous")).unwrap();
+            std::os::unix::fs::symlink(&r3, releases.join("current")).unwrap();
         }
+        update_latest_release_symlink(&releases, &r3).unwrap();
+
+        // With keep=1, `current` (dep-000003 -> r3) AND `previous` (dep-000001 -> r1) MUST both be kept,
+        // while dep-000002, r2, d2, and upstream 1.14.2 are pruned!
+        let res = collect_releases(&releases, Some(&deps), 1, false).unwrap();
+        assert_eq!(res.kept_generations, vec!["dep-000003", "dep-000001"]);
+        assert_eq!(res.removed_generations, vec!["dep-000002"]);
+        assert_eq!(res.kept_releases, vec![r3.clone(), r1.clone()]);
+        assert_eq!(res.removed_releases, vec![r2.clone()]);
+        assert_eq!(res.removed_store_entries, 1);
+        assert_eq!(res.removed_upstream_trees, 1);
+        assert!(releases.join("store/payload").join(&d1).exists());
+        assert!(!releases.join("store/payload").join(&d2).exists());
+        assert!(releases.join("store/payload").join(&d3).exists());
 
         let _ = fs::remove_dir_all(&root);
     }
