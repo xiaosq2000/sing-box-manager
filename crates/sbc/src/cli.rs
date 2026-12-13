@@ -263,7 +263,6 @@ pub const fn upgrade_mode_str(mode: UpgradeMode) -> &'static str {
     match mode {
         UpgradeMode::Off => "off",
         UpgradeMode::Check => "check",
-        UpgradeMode::Auto => "auto",
     }
 }
 
@@ -271,7 +270,6 @@ pub const fn upgrade_mode_str(mode: UpgradeMode) -> &'static str {
 pub enum UpgradeModeArg {
     Off,
     Check,
-    Auto,
 }
 
 impl From<UpgradeModeArg> for UpgradeMode {
@@ -279,7 +277,6 @@ impl From<UpgradeModeArg> for UpgradeMode {
         match value {
             UpgradeModeArg::Off => Self::Off,
             UpgradeModeArg::Check => Self::Check,
-            UpgradeModeArg::Auto => Self::Auto,
         }
     }
 }
@@ -470,9 +467,9 @@ pub enum ScheduleCommand {
         #[arg(long)]
         interval: Option<String>,
     },
-    /// Configure binary upgrade check/apply schedule
+    /// Configure binary upgrade check schedule
     Upgrade {
-        /// Upgrade mode (`off`, `check`, `auto`)
+        /// Upgrade check mode (`off`, `check`)
         mode: Option<UpgradeModeArg>,
         /// Check interval (e.g. `24h`, `12h`, `3600s`)
         #[arg(long)]

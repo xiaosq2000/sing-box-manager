@@ -100,7 +100,6 @@ fn test_settings(dir: &Path) -> ServerSettings {
         routing: RoutingSettings {
             direct_domain_suffixes: vec!["portal.example.net".to_string()],
         },
-        client_upgrade: Default::default(),
         traffic_stats: TrafficStatsSettings {
             enabled: true,
             timezone: "Asia/Shanghai".to_string(),
@@ -1348,12 +1347,29 @@ nodes:
 }
 
 #[test]
-fn default_minimum_sbc_version_matches_workspace_package_version() {
-    let parsed: ServerSettings = serde_yaml_ng::from_str(
+fn default_minimum_sbc_version_uses_explicit_floor_and_rejects_removed_client_upgrade() {
+    let parsed = ServerSettings::load_from_yaml_str(
         "portal:\n  host: vpn.example.com\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 203.0.113.10\n",
+        "minimal.yaml",
+        None,
     )
     .expect("parse minimal ServerSettings");
-    assert_eq!(parsed.minimum_sbc_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        parsed.minimum_sbc_version,
+        sbm::config::DEFAULT_MINIMUM_SBC_VERSION
+    );
+
+    // Custom minimum_sbc_version propagates cleanly into derived remote runtime.yaml.
+    let mut custom = parsed;
+    custom.minimum_sbc_version = "0.3.0".to_string();
+    let derived = custom.derive_remote_runtime_yaml(None).unwrap();
+    let reloaded = ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();
+    assert_eq!(reloaded.minimum_sbc_version, "0.3.0");
+
+    // Removed legacy `client_upgrade:` block is rejected cleanly.
+    let with_legacy = "client_upgrade:\n  policy: suggested\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 203.0.113.10\n";
+    let err = ServerSettings::load_from_yaml_str(with_legacy, "legacy.yaml", None).unwrap_err();
+    assert!(err.contains("client_upgrade"), "unexpected error: {err}");
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::process::Command;
 
 use sbm_config::ServerTlsConfig;
 use sbm_crypto::decode_key_b64;
-use sbm_model::{Protocol, Secret, validate_node_id};
+use sbm_model::{Protocol, Secret, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
@@ -23,6 +23,8 @@ pub const DEFAULT_SYNC_TRIGGER_PATH: &str = "/var/lib/sing-box-manager/node-sync
 pub const DEFAULT_SERVER_CONFIG_PATH: &str = "/usr/local/etc/sing-box/config.json";
 pub const DEFAULT_SING_BOX_BINARY: &str = "/usr/local/bin/sing-box";
 pub const DEFAULT_SING_BOX_SERVICE: &str = "sing-box.service";
+/// Explicit `sbc` compatibility floor (bumped ONLY on breaking Envelope/client changes).
+pub const DEFAULT_MINIMUM_SBC_VERSION: &str = "0.2.0";
 /// Default installed runtime config search order when `--config` and `SBM_CONFIG` are omitted.
 pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
     "/opt/sing-box-manager/config/inventory/runtime.yaml",
@@ -188,8 +190,6 @@ pub struct ServerSettings {
     #[serde(default)]
     pub portal: PortalSettings,
     #[serde(default)]
-    pub client_upgrade: ClientUpgradeSettings,
-    #[serde(default)]
     pub traffic_stats: TrafficStatsSettings,
     #[serde(default)]
     pub routing: RoutingSettings,
@@ -215,7 +215,7 @@ fn default_sing_box_version() -> String {
 }
 
 fn default_minimum_sbc_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    DEFAULT_MINIMUM_SBC_VERSION.to_string()
 }
 
 const fn default_protocol() -> Protocol {
@@ -252,28 +252,6 @@ fn default_sing_box_binary() -> PathBuf {
 
 fn default_sing_box_service() -> String {
     DEFAULT_SING_BOX_SERVICE.to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientUpgradeSettings {
-    #[serde(default = "default_upgrade_policy")]
-    pub policy: String,
-    #[serde(default)]
-    pub message: String,
-}
-
-impl Default for ClientUpgradeSettings {
-    fn default() -> Self {
-        Self {
-            policy: default_upgrade_policy(),
-            message: String::new(),
-        }
-    }
-}
-
-fn default_upgrade_policy() -> String {
-    "suggested".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1026,27 +1004,13 @@ impl ServerSettings {
             HttpsMode::Off => {}
         }
 
-        // Validate client_upgrade.
-        let policy = self.client_upgrade.policy.trim().to_ascii_lowercase();
-        if !matches!(policy.as_str(), "off" | "suggested" | "required") {
+        // Validate minimum_sbc_version compatibility floor.
+        self.minimum_sbc_version = self.minimum_sbc_version.trim().to_string();
+        if parse_version(&self.minimum_sbc_version).is_none() {
             return Err(format!(
-                "client_upgrade.policy must be off, suggested, or required (got '{}')",
-                self.client_upgrade.policy
+                "invalid minimum_sbc_version SemVer: '{}'",
+                self.minimum_sbc_version
             ));
-        }
-        self.client_upgrade.policy = policy;
-        self.client_upgrade.message = self.client_upgrade.message.trim().to_string();
-        if self.client_upgrade.message.chars().count() > 200
-            || self
-                .client_upgrade
-                .message
-                .chars()
-                .any(|c| (c as u32) < 32 || (c as u32) == 127)
-        {
-            return Err(
-                "client_upgrade.message must be a single line of at most 200 printable characters"
-                    .to_string(),
-            );
         }
 
         // Validate traffic_stats.
@@ -1462,6 +1426,10 @@ impl ServerSettings {
             Value::String(self.sing_box_version.clone()),
         );
         root.insert(
+            Value::String("minimum_sbc_version".into()),
+            Value::String(self.minimum_sbc_version.clone()),
+        );
+        root.insert(
             Value::String("default_protocol".into()),
             Value::String(self.default_protocol.as_str().to_string()),
         );
@@ -1553,17 +1521,6 @@ impl ServerSettings {
             Value::Number(self.portal.health_port.into()),
         );
         root.insert(Value::String("portal".into()), Value::Mapping(portal));
-
-        let mut cu = Mapping::new();
-        cu.insert(
-            Value::String("policy".into()),
-            Value::String(self.client_upgrade.policy.clone()),
-        );
-        cu.insert(
-            Value::String("message".into()),
-            Value::String(self.client_upgrade.message.clone()),
-        );
-        root.insert(Value::String("client_upgrade".into()), Value::Mapping(cu));
 
         let mut ts = Mapping::new();
         ts.insert(

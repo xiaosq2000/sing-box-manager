@@ -70,14 +70,13 @@ pub enum ThemeSetting {
     RosePineDawn,
 }
 
-/// Built-in supervisor upgrade schedule policy.
+/// Built-in supervisor upgrade check schedule policy (`off` or `check`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpgradeMode {
     Off,
     #[default]
     Check,
-    Auto,
 }
 
 /// Saved scopes applied when `CaptureMode::Proxy` is active.

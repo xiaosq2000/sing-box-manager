@@ -163,7 +163,7 @@ pub fn jittered_duration(base: Duration, pct: u8) -> Duration {
 /// Maintenance callbacks invoked by `sbc run`'s jittered scheduler loops.
 pub trait MaintenanceRunner: Send + Sync {
     fn run_refresh(&self) -> Result<(), String>;
-    fn run_upgrade_check(&self, auto_apply: bool) -> Result<(), String>;
+    fn run_upgrade_check(&self) -> Result<(), String>;
 }
 
 /// Production maintenance runner backed by [`PortalClient`] and [`ClientStorage`].
@@ -250,7 +250,7 @@ impl MaintenanceRunner for PortalMaintenanceRunner {
         Ok(())
     }
 
-    fn run_upgrade_check(&self, _auto_apply: bool) -> Result<(), String> {
+    fn run_upgrade_check(&self) -> Result<(), String> {
         let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
             return Ok(());
         };
@@ -302,7 +302,7 @@ impl MaintenanceRunner for NoopMaintenance {
     fn run_refresh(&self) -> Result<(), String> {
         Ok(())
     }
-    fn run_upgrade_check(&self, _auto_apply: bool) -> Result<(), String> {
+    fn run_upgrade_check(&self) -> Result<(), String> {
         Ok(())
     }
 }
@@ -400,7 +400,6 @@ pub async fn run_supervisor(
 
     let upgrade_task = if config.schedules.upgrade_mode != UpgradeMode::Off {
         let base = Duration::from_secs(config.schedules.upgrade_interval_secs);
-        let auto_apply = config.schedules.upgrade_mode == UpgradeMode::Auto;
         let maint = Arc::clone(&opts.maintenance);
         let log_c = log.clone();
         let mut rx = shutdown.clone();
@@ -411,7 +410,7 @@ pub async fn run_supervisor(
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {
                         let m = Arc::clone(&maint);
-                        let res = tokio::task::spawn_blocking(move || m.run_upgrade_check(auto_apply)).await;
+                        let res = tokio::task::spawn_blocking(move || m.run_upgrade_check()).await;
                         if let Ok(Err(err)) = res {
                             log_c.write_event(&format!("scheduled upgrade check failed: {err}"));
                         }
@@ -611,10 +610,7 @@ async fn run_timer_only_loop(
         None
     };
     let upgrade_base = if config.schedules.upgrade_mode != UpgradeMode::Off {
-        Some((
-            Duration::from_secs(config.schedules.upgrade_interval_secs),
-            config.schedules.upgrade_mode == UpgradeMode::Auto,
-        ))
+        Some(Duration::from_secs(config.schedules.upgrade_interval_secs))
     } else {
         None
     };
@@ -622,7 +618,7 @@ async fn run_timer_only_loop(
     let mut next_refresh =
         refresh_base.map(|b| tokio::time::Instant::now() + jittered_duration(b, jitter_pct));
     let mut next_upgrade =
-        upgrade_base.map(|(b, _)| tokio::time::Instant::now() + jittered_duration(b, jitter_pct));
+        upgrade_base.map(|b| tokio::time::Instant::now() + jittered_duration(b, jitter_pct));
 
     loop {
         if *shutdown.borrow() {
@@ -651,13 +647,11 @@ async fn run_timer_only_loop(
                             }
                             next_refresh = Some(tokio::time::Instant::now() + jittered_duration(base, jitter_pct));
                         }
-                        if let (Some(t), Some((base, _auto_apply))) = (next_upgrade, upgrade_base)
+                        if let (Some(t), Some(base)) = (next_upgrade, upgrade_base)
                             && now >= t
                         {
-                            // In TUN timer-only mode, NEVER auto-apply binaries: strictly check
-                            // and record `tun_update_available` in state.json.
                             let m = Arc::clone(&maintenance);
-                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || m.run_upgrade_check(false)).await {
+                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || m.run_upgrade_check()).await {
                                 log.write_event(&format!("TUN timer upgrade check failed: {err}"));
                             }
                             next_upgrade = Some(tokio::time::Instant::now() + jittered_duration(base, jitter_pct));

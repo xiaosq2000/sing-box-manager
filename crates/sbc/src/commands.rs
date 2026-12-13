@@ -2446,25 +2446,9 @@ impl MaintenanceRunner for CliMaintenanceRunner {
         Ok(())
     }
 
-    fn run_upgrade_check(&self, auto_apply: bool) -> Result<(), String> {
-        let cfg = self.storage.load_config().unwrap_or_default();
-        if !auto_apply || cfg.capture_mode != CaptureMode::Proxy {
-            // Check-only mode (and always check-only in TUN mode to avoid background sudo).
-            let checker = PortalMaintenanceRunner::new(self.storage.clone(), build_version());
-            return checker.run_upgrade_check(false);
-        }
-        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
-            return Ok(());
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("build maintenance runtime: {err}"))?;
-        let summary = rt.block_on(perform_upgrade_locked(&self.storage, false))?;
-        if summary.sing_box_updated || summary.rules_updated > 0 {
-            self.reload.notify_one();
-        }
-        Ok(())
+    fn run_upgrade_check(&self) -> Result<(), String> {
+        let checker = PortalMaintenanceRunner::new(self.storage.clone(), build_version());
+        checker.run_upgrade_check()
     }
 }
 

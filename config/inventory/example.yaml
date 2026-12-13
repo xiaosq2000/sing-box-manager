@@ -1,4 +1,6 @@
 sing_box_version: 1.14.3
+# Optional hard compatibility floor for `sbc` clients (defaults to built-in floor "0.2.0").
+# minimum_sbc_version: 0.2.0
 # Signs the manifest of sbc downloads (stays on the build machine). Generate a
 # 32-byte seed and add its matching Ed25519 public key to crates/sbc-core/src/trust.rs.
 # client_signing_key: base64-of-32-random-bytes
@@ -28,10 +30,6 @@ portal:
   # static_dir: /opt/sing-box-manager/public
   health_host: 127.0.0.1
   health_port: 47071
-
-client_upgrade:
-  policy: suggested
-  message: ""
 
 traffic_stats:
   enabled: true

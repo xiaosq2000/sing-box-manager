@@ -576,7 +576,6 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
             health_port: 0,
         },
         routing: RoutingSettings::default(),
-        client_upgrade: Default::default(),
         traffic_stats: TrafficStatsSettings {
             enabled: false,
             ..TrafficStatsSettings::default()
