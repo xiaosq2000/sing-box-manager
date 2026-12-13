@@ -42,8 +42,8 @@ use crate::store::{AccountRecord, Store};
 use crate::time::{billing_cycle_for_date, local_date};
 use crate::tls::TlsRuntime;
 
-const FALLBACK_INSTALL_SH: &str = include_str!("../../../scripts/client/install.sh");
-const FALLBACK_INSTALL_PS1: &str = include_str!("../../../scripts/client/install.ps1");
+const EMBEDDED_INSTALL_SH: &str = include_str!("../../../scripts/client/install.sh");
+const EMBEDDED_INSTALL_PS1: &str = include_str!("../../../scripts/client/install.ps1");
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Shared application state for `sbm serve`.
@@ -570,28 +570,16 @@ async fn serve_static_candidate(canon_root: &Path, rel_path: &str, head_only: bo
     }
 }
 
-fn read_install_script(settings: &ServerSettings, filename: &str, fallback: &str) -> String {
-    if let Some(dir) = &settings.install_script_dir
-        && let Ok(text) = fs::read_to_string(dir.join(filename))
-    {
-        return text;
-    }
-    let repo_candidate = Path::new("scripts/client").join(filename);
-    fs::read_to_string(repo_candidate).unwrap_or_else(|_| fallback.to_string())
-}
-
-async fn install_sh(State(state): State<AppState>) -> Response {
-    let body = read_install_script(&state.settings, "install.sh", FALLBACK_INSTALL_SH);
+async fn install_sh() -> Response {
     let mut headers = private_headers(None);
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    (StatusCode::OK, headers, body).into_response()
+    (StatusCode::OK, headers, EMBEDDED_INSTALL_SH).into_response()
 }
 
-async fn install_ps1(State(state): State<AppState>) -> Response {
-    let body = read_install_script(&state.settings, "install.ps1", FALLBACK_INSTALL_PS1);
+async fn install_ps1() -> Response {
     let mut headers = private_headers(None);
     headers.insert(
         header::CONTENT_TYPE,
@@ -601,7 +589,7 @@ async fn install_ps1(State(state): State<AppState>) -> Response {
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static(r#"inline; filename="install.ps1""#),
     );
-    (StatusCode::OK, headers, body).into_response()
+    (StatusCode::OK, headers, EMBEDDED_INSTALL_PS1).into_response()
 }
 
 async fn subscription(

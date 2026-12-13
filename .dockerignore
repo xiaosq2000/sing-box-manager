@@ -1,8 +1,9 @@
 .git/
 .env
 .env.*
-config/sbm.yaml
 .pixi/
-.pytest_cache/
 .worktrees/
 **/__pycache__
+releases/
+deployments/
+target/

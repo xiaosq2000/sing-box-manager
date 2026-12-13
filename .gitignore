@@ -16,21 +16,13 @@
 
 .cache
 **/__pycache__
-
 .pixi/
-
-# Pi installs project packages into the checkout.
 /.pi/git/
 
 /releases/
-
+/deployments/
 .worktrees/
-
 data
-
-# go build ./cmd/sbc writes the binary here.
-/sbc
-/sbc.exe
 
 # Cargo build artifacts.
 /target/

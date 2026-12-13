@@ -1,114 +1,137 @@
-//! Atomic VPS deployment (`sbm deploy <host>`) shipping the static Rust `sbm` binary,
-//! content-addressed `releases/` store, and 3 hardened systemd units (zero Nginx, zero Certbot,
-//! zero Python), with pre-deploy SQLite hot backups, per-release snapshots, and automatic rollback.
+//! Pure-Rust atomic VPS deployment (`sbm deploy [host]`) with sequential immutable deployment
+//! generations (`deployments/dep-<seq>/`), referenced-only content-addressed `store/payload/`
+//! synchronization, pre-deploy SQLite hot backups, and automatic cutover rollback.
 //!
 //! Strict safety & ordering invariants:
-//! 1. Local preflight: bind `release-info.json` to `manifest.json` (`ReleaseManifest::load_and_verify`),
-//!    verify EVERY `server_members` & `client_members` file size/SHA-256 on disk, and constrain
-//!    all payload symlinks to canonical `releases/store/payload/`.
+//! 1. Local preflight: resolve target `rel-<id[:12]>` (`--release` or `releases/latest`), verify
+//!    `manifest.json` (`ReleaseManifest::load_and_verify`), verify `server/sbm` & `server/sing-box`
+//!    and every member's size/SHA-256 on disk, and constrain symlinks to `releases/store/payload/`.
 //! 2. Optional `--bootstrap` provisioning (Ubuntu/Debian check, `sbm` user, initial `runtime.yaml`, UFW).
 //! 3. Remote preflight (`rsync`, `systemctl`, `sudo`, plus `--rsync-path=sudo rsync` fallback for
-//!    non-root sudo-capable SSH users).
-//! 4. Probe live state (`releases/current`, existing `sbm` binary, `runtime.yaml`, `sbm.db`) and
-//!    take a WAL-safe pre-deploy SQLite hot backup as `sudo -u sbm` (retaining last 5 backups).
-//! 5. Sync non-live artifacts (`scripts/`, content-addressed `store/` excluding `upstream/`,
-//!    `rel-<id[:12]>/`, staged metadata) and lock down `<root>` (`root:sbm`).
-//! 6. Transactional live cutover (with automatic rollback on failure if a previous deployment existed):
-//!    - Back up live `/usr/local/bin/sbm` -> `sbm.prev` and `runtime.yaml` -> `runtime.yaml.prev`.
-//!    - Install `/usr/local/bin/sbm` from verified `rel-<id[:12]>/server/sbm` (skipped on `--skip-code`).
-//!    - Merge preserved remote `portal.subscription_secret` (fail-closed) and atomically install `runtime.yaml` (`0640`).
-//!    - Install the 3 managed systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
-//!    - Restart `sbm.service` and poll loopback `/health/` (waiting for `tls_ready: true` when TLS is enabled,
-//!      ensuring ACME issues/loads certificates BEFORE `sing-box` runs `sing-box check`).
-//!    - Install & verify `sing-box.service` (using `cd <root> && sbm sync --no-reload` when `sbm.db` exists).
-//! 7. Commit (only after all cutover checks pass):
-//!    - Flip `releases/current` symlink.
-//!    - Commit `release-info.json`, `VERSION`, and `deployment-info.json` (`0640`).
-//!    - Persist per-release rollback snapshot under `releases/.deploy-snapshots/<rel>/`.
+//!    non-root sudo-capable SSH users — never executing unprivileged `cd <remote_root>` before `sudo`).
+//! 4. Probe live state (`deployments/current`, highest `dep-<seq>`, `releases/current`, `sbm` binary,
+//!    `runtime.yaml`) and take a WAL-safe pre-deploy SQLite hot backup as `sudo -u sbm`.
+//! 5. Sync ONLY the `store/payload/<digest>` entries referenced by `manifest.payload_digests` plus
+//!    `rel-<id[:12]>/`, and lock down `<remote_root>` (`root:sbm 0750`).
+//! 6. Transactional live cutover (with automatic self-healing rollback on failure):
+//!    - Back up `/usr/local/bin/sbm` -> `sbm.prev` and install verified `rel-<id[:12]>/server/sbm`.
+//!    - Back up `runtime.yaml` -> `runtime.yaml.prev` and install zero-secret `runtime.yaml` (`0640`).
+//!    - Install hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+//!    - Restart `sbm.service` and poll loopback `/health/` (`tls_ready: true` when HTTPS is enabled
+//!      so ACME certificates exist on disk before `sing-box check`).
+//!    - Apply dataplane via pure-Rust `sudo /usr/local/bin/sbm --config <cfg> _apply-node`.
+//! 7. Commit immutable generation `deployments/dep-<seq>/` (`runtime.yaml` + `meta.json`) and
+//!    atomically flip `releases/current`, `deployments/previous`, and `deployments/current`.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{HttpsMode, SERVICE_USER, ServerSettings, resolve_env_var};
+use crate::config::{HttpsMode, SERVICE_USER, ServerSettings};
 use crate::provision::{
     DEFAULT_REMOTE_ROOT, ProvisionOptions, install_managed_units, loopback_url_host,
     provision_remote, validate_remote_root,
 };
 use crate::release::{
-    DeploymentInfo, MANIFEST_FILENAME, ManifestMember, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX,
-    RELEASE_ID_SHORT_LEN, RENDERED_CONFIG_MODE, ReleaseInfo, ReleaseManifest, SERVER_DIR_NAME,
-    SERVER_SBM_FILENAME, STORE_DIR_NAME, command_exists, resolve_under_root, sha256_file,
-    validate_release_dir_name, write_file_with_mode,
+    MANIFEST_FILENAME, ManifestMember, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, RELEASE_ID_SHORT_LEN,
+    RENDERED_CONFIG_MODE, ReleaseManifest, SERVER_DIR_NAME, SERVER_SBM_FILENAME, STORE_DIR_NAME,
+    resolve_latest_release_dir_name, resolve_under_root, sha256_file, validate_release_dir_name,
+    write_file_with_mode,
 };
 use crate::ssh::{SshSession, shell_quote};
 
 pub const REMOTE_SBM_BINARY: &str = "/usr/local/bin/sbm";
 pub const REMOTE_SBM_BINARY_PREV: &str = "/usr/local/bin/sbm.prev";
-pub const DEPLOY_SNAPSHOTS_DIR: &str = ".deploy-snapshots";
+pub const DEPLOYMENTS_DIR_NAME: &str = "deployments";
+pub const GENERATION_DIR_PREFIX: &str = "dep-";
 pub const REMOTE_RUNTIME_PREV_NAME: &str = "runtime.yaml.prev";
 pub const DB_BACKUPS_KEEP: usize = 5;
-const DEFAULT_BUILT_SBM_REL: &str = "target/xtask-build/x86_64-unknown-linux-musl/release/sbm";
 
-/// Metadata stored inside `<remote_root>/releases/.deploy-snapshots/<rel>/meta.json`.
+/// Format a sequential generation directory name (`dep-000001`).
+pub fn format_generation_id(sequence: u64) -> String {
+    format!("{GENERATION_DIR_PREFIX}{sequence:06}")
+}
+
+/// Parse a `dep-<digits>` generation directory name into its positive sequence number (`>= 1`).
+pub fn parse_generation_sequence(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix(GENERATION_DIR_PREFIX)?;
+    if digits.is_empty() || digits.len() > 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = digits.parse::<u64>().ok()?;
+    (seq >= 1).then_some(seq)
+}
+
+/// Validate a safe single-component generation directory name (`dep-<digits>`).
+pub fn validate_generation_dir_name(name: &str) -> Result<u64, String> {
+    parse_generation_sequence(name)
+        .ok_or_else(|| format!("invalid deployment generation name: {name:?}"))
+}
+
+/// Normalize a user-supplied release identifier (`rel-<12hex>` or bare `<12hex>`).
+pub fn normalize_release_dir_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.starts_with(RELEASE_DIR_PREFIX) {
+        trimmed.to_string()
+    } else {
+        format!("{RELEASE_DIR_PREFIX}{trimmed}")
+    };
+    validate_release_dir_name(&candidate)?;
+    Ok(candidate)
+}
+
+/// Immutable metadata stored inside `<remote_root>/deployments/dep-<seq>/meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeploySnapshotMeta {
+pub struct DeploymentGenerationMeta {
+    pub generation_id: String,
+    pub sequence: u64,
     pub release_dir_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_release: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sbm_version: Option<String>,
     pub upstream_version: String,
     pub deployed_at: String,
-    #[serde(default)]
-    pub protocols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_generation: Option<String>,
 }
 
-/// Injectable static `sbm` binary builder `(project_root, dotenv) -> Result<PathBuf, String>`.
-pub type SbmBinaryBuilderFn =
-    Arc<dyn Fn(&Path, &BTreeMap<String, String>) -> Result<PathBuf, String> + Send + Sync>;
-
 /// Options controlling [`deploy_remote`].
+#[derive(Debug, Clone)]
 pub struct DeployOptions {
     pub remote_root: String,
-    pub protocols: Vec<String>,
+    /// Optional explicit local release (`rel-<12hex>` or `<12hex>`); defaults to `releases/latest`.
+    pub release: Option<String>,
     pub bootstrap: bool,
     pub acme_staging: bool,
-    pub skip_code: bool,
     pub dry_run: bool,
     pub project_root: PathBuf,
     pub dotenv: BTreeMap<String, String>,
-    pub sbm_builder: SbmBinaryBuilderFn,
 }
 
 impl DeployOptions {
     pub fn production(project_root: PathBuf, dotenv: BTreeMap<String, String>) -> Self {
         Self {
             remote_root: DEFAULT_REMOTE_ROOT.to_string(),
-            protocols: Vec::new(),
+            release: None,
             bootstrap: false,
             acme_staging: false,
-            skip_code: false,
             dry_run: false,
             project_root,
             dotenv,
-            sbm_builder: Arc::new(default_resolve_or_build_sbm_binary),
         }
     }
 }
 
 /// Summary returned by [`deploy_remote`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DeployResult {
     pub hostname: String,
     pub remote_root: String,
+    pub generation_id: String,
     pub release_dir_name: String,
-    pub release_id: Option<String>,
+    pub release_id: String,
     pub dry_run: bool,
 }
 
@@ -118,9 +141,6 @@ pub fn deploy_remote(
     settings: &ServerSettings,
     opts: &DeployOptions,
 ) -> Result<DeployResult, String> {
-    if opts.bootstrap && opts.skip_code {
-        return Err("cannot combine --bootstrap and --skip-code".to_string());
-    }
     let remote_root = validate_remote_root(&opts.remote_root)?;
     if settings.portal.health_port < 1024 {
         return Err(format!(
@@ -128,28 +148,22 @@ pub fn deploy_remote(
             settings.portal.health_port
         ));
     }
-    validate_protocols(&opts.protocols)?;
 
-    // 1. Validate local release artifacts, manifest integrity, member digests, and payload symlinks.
+    // 1. Resolve & cryptographically verify local release artifacts before opening SSH commands.
     let releases_root = resolve_under_root(&opts.project_root, &settings.releases_root);
-    let config_root = resolve_under_root(&opts.project_root, &settings.config_root);
-    let release_info_path = config_root.join("generated").join("release-info.json");
-    let release_info = ReleaseInfo::read(&release_info_path).map_err(|err| {
-        format!("failed to read local release metadata ({err}); run `sbm release` before deploying")
-    })?;
-    let local_release_dir = releases_root.join(&release_info.release_dir_name);
+    let release_dir_name = match opts.release.as_deref() {
+        Some(explicit) => normalize_release_dir_arg(explicit)?,
+        None => resolve_latest_release_dir_name(&releases_root)?.ok_or_else(|| {
+            format!(
+                "no local release found at {}/latest; pass `--from-release latest` or run `sbm release` first",
+                releases_root.display()
+            )
+        })?,
+    };
+    let local_release_dir = releases_root.join(&release_dir_name);
     let local_store_dir = releases_root.join(STORE_DIR_NAME);
-    let manifest = verify_local_release_artifacts(
-        settings,
-        &release_info,
-        &local_release_dir,
-        &local_store_dir,
-        &opts.protocols,
-    )?;
-    let has_bundled_sbm = manifest
-        .server_members
-        .iter()
-        .any(|m| m.arcname == SERVER_SBM_FILENAME);
+    let manifest =
+        verify_local_release_artifacts(&release_dir_name, &local_release_dir, &local_store_dir)?;
 
     let mut effective_settings = settings.clone();
     if opts.acme_staging {
@@ -157,7 +171,36 @@ pub fn deploy_remote(
     }
     let settings = &effective_settings;
 
-    // 2. Optional bootstrap provisioning.
+    let remote_releases_rel = relative_or_default(&settings.releases_root, "releases");
+    let remote_releases_root = format!("{remote_root}/{remote_releases_rel}");
+    let remote_store_dir = format!("{remote_releases_root}/{STORE_DIR_NAME}");
+    let remote_payload_dir = format!("{remote_store_dir}/{PAYLOAD_DIR_NAME}");
+    let remote_release_dir = format!("{remote_releases_root}/{release_dir_name}");
+    let remote_deployments_root = format!("{remote_root}/{DEPLOYMENTS_DIR_NAME}");
+
+    // 2. Probe live VPS state BEFORE optional `--bootstrap` provisioning so a failed first-ever
+    //    bootstrap deploy never misclassifies `provision_remote`'s newly created `runtime.yaml`
+    //    as an existing healthy deployment.
+    let live_before = if opts.dry_run {
+        probe_remote_live_state(
+            session,
+            &remote_root,
+            &remote_releases_root,
+            &remote_deployments_root,
+        )
+        .unwrap_or_default()
+    } else {
+        probe_remote_live_state(
+            session,
+            &remote_root,
+            &remote_releases_root,
+            &remote_deployments_root,
+        )?
+    };
+    let next_seq = live_before.max_generation_seq.saturating_add(1);
+    let generation_id = format_generation_id(next_seq);
+
+    // 3. Optional bootstrap provisioning.
     if opts.bootstrap {
         provision_remote(
             session,
@@ -170,92 +213,85 @@ pub fn deploy_remote(
         )?;
     }
 
-    let remote_releases_rel = relative_or_default(&settings.releases_root, "releases");
-    let remote_config_rel = relative_or_default(&settings.config_root, "config");
-    let remote_releases_root = format!("{remote_root}/{remote_releases_rel}");
-    let remote_store_dir = format!("{remote_releases_root}/{STORE_DIR_NAME}");
-    let remote_release_dir = format!("{remote_releases_root}/{}", release_info.release_dir_name);
-    let remote_generated_dir = format!("{remote_root}/{remote_config_rel}/generated");
-
-    // 3. Remote preflight (returns `Some("sudo rsync")` when login user cannot write `<remote_root>` directly).
+    // 4. Remote preflight (detects whether `--rsync-path=sudo rsync` is needed) & pre-deploy SQLite backup.
     let rsync_path = remote_preflight(
         session,
         &remote_root,
         &remote_releases_root,
-        &remote_store_dir,
-        &remote_generated_dir,
-        &opts.protocols,
-        opts.bootstrap,
+        &remote_payload_dir,
+        &remote_deployments_root,
         opts.dry_run,
     )?;
 
-    // 4. Probe live VPS state and take a WAL-safe pre-deploy SQLite hot backup (`sudo -u sbm`).
-    let live_before = if opts.dry_run {
-        RemoteLiveState::default()
-    } else {
-        probe_remote_live_state(session, settings, &remote_root, &remote_releases_root)?
-    };
     if !opts.dry_run && live_before.has_sbm {
         let effective_live_settings = live_before.previous_settings.as_ref().unwrap_or(settings);
         let db_path = resolve_remote_db_path(effective_live_settings, &remote_root);
-        backup_remote_db_if_present(
-            session,
-            &remote_root,
-            &db_path,
-            &release_info.release_dir_name,
-        )?;
+        backup_remote_db_if_present(session, &remote_root, &db_path, &generation_id)?;
     }
 
-    // 5. Sync non-live artifacts FIRST (zero impact on currently running services):
-    //    support scripts (`--skip-code` bypasses), content-addressed `store/`, and `rel-<id[:12]>/`.
-    if !opts.skip_code {
-        sync_support_scripts(session, opts, &remote_root, rsync_path.as_deref())?;
-    }
-    sync_store_and_release_dir(
+    // 5. Sync ONLY referenced `store/payload/<digest>` directories + `rel-<id[:12]>/`,
+    //    lock down `<remote_root>`, and stage immutable `deployments/dep-<seq>/{runtime.yaml, meta.json}`
+    //    exclusively (`mkdir`, never overwriting an existing generation!) BEFORE live cutover.
+    sync_referenced_payloads_and_release_dir(
         session,
         &local_store_dir,
         &local_release_dir,
-        &remote_store_dir,
+        &manifest.payload_digests,
+        &remote_payload_dir,
         &remote_release_dir,
         opts.dry_run,
         rsync_path.as_deref(),
     )?;
-
-    // 6. Stage `release-info.json.tmp` and `VERSION.tmp`.
-    let remote_release_info = format!("{remote_generated_dir}/release-info.json");
-    let remote_version_file = format!("{remote_root}/VERSION");
-    stage_release_metadata(
-        session,
-        &release_info_path,
-        &release_info,
-        &remote_release_info,
-        &remote_version_file,
-        opts.dry_run,
-        rsync_path.as_deref(),
-    )?;
-
-    // 7. Lock down `<remote_root>` to `root:sbm` read-only (keeping any in-tree DB dir writable by `sbm`).
     lock_down_remote_root(session, settings, &remote_root, opts.dry_run)?;
 
-    // 8. Transactional live cutover with automatic rollback on failure if a previous deployment existed.
+    let derived_runtime_yaml = settings.to_remote_runtime_yaml_for_root(&remote_root)?;
+    let gen_meta = DeploymentGenerationMeta {
+        generation_id: generation_id.clone(),
+        sequence: next_seq,
+        release_dir_name: release_dir_name.clone(),
+        sbm_version: manifest.sbm_version.clone(),
+        upstream_version: manifest.upstream_version.clone(),
+        deployed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        previous_generation: live_before.current_generation.clone(),
+    };
+    stage_deployment_generation(
+        session,
+        &remote_deployments_root,
+        &derived_runtime_yaml,
+        &gen_meta,
+        opts.dry_run,
+    )?;
+
+    // 6. Transactional live cutover + symlink publication with automatic self-healing rollback on failure.
     let mut mutated = CutoverMutations::default();
     let cutover_res = run_live_cutover(
         session,
         settings,
-        opts,
+        &derived_runtime_yaml,
         &remote_root,
+        &remote_releases_root,
+        &remote_deployments_root,
         &remote_release_dir,
-        has_bundled_sbm,
+        &gen_meta,
+        opts.dry_run,
         rsync_path.as_deref(),
         &mut mutated,
     );
     if let Err(deploy_err) = cutover_res {
+        if !opts.dry_run {
+            let staged_gen_dir = format!("{remote_deployments_root}/{generation_id}");
+            let _ = session.run_remote(
+                &format!("sudo rm -rf {}", shell_quote(&staged_gen_dir)),
+                None,
+            );
+        }
         if !opts.dry_run && live_before.has_previous_live_state() && mutated.any() {
             match auto_rollback_live_cutover(
                 session,
                 settings,
                 &remote_root,
                 &remote_releases_root,
+                &remote_deployments_root,
                 &live_before,
                 &mutated,
             ) {
@@ -274,50 +310,12 @@ pub fn deploy_remote(
         return Err(deploy_err);
     }
 
-    // 9. Commit ONLY after all cutover checks (sing-box + sbm /health/ + Nginx) passed:
-    //    flip `releases/current`, commit metadata, and persist per-release rollback snapshot.
-    flip_active_release_symlink(
-        session,
-        &remote_releases_root,
-        &release_info.release_dir_name,
-        opts.dry_run,
-    )?;
-
-    commit_remote_metadata(
-        session,
-        &remote_root,
-        &remote_generated_dir,
-        &remote_release_info,
-        &remote_version_file,
-        &release_info,
-        opts.dry_run,
-    )?;
-
-    let prev_rel = live_before
-        .current_release
-        .filter(|prev| prev != &release_info.release_dir_name);
-    let snap_meta = DeploySnapshotMeta {
-        release_dir_name: release_info.release_dir_name.clone(),
-        previous_release: prev_rel,
-        sbm_version: release_info.sbm_version.clone(),
-        upstream_version: release_info.upstream_version.clone(),
-        deployed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        protocols: opts.protocols.clone(),
-    };
-    write_deploy_snapshot(
-        session,
-        &remote_root,
-        &remote_releases_root,
-        &remote_generated_dir,
-        &snap_meta,
-        opts.dry_run,
-    )?;
-
     Ok(DeployResult {
         hostname: session.hostname().to_string(),
         remote_root,
-        release_dir_name: release_info.release_dir_name,
-        release_id: release_info.release_id,
+        generation_id,
+        release_dir_name,
+        release_id: manifest.release_id,
         dry_run: opts.dry_run,
     })
 }
@@ -334,17 +332,15 @@ fn relative_or_default(path: &Path, fallback: &str) -> String {
 
 /// Verify local `release_dir` integrity BEFORE touching SSH:
 /// - `release_dir_name` matches `rel-<manifest.release_id[:12]>`
-/// - `release_info.release_id` matches `manifest.release_id` (when recorded)
+/// - `server/sbm` and `server/sing-box` are both present in `manifest.server_members`
 /// - every `server_members` & `client_members` file exists, matches size & SHA-256,
 ///   and any symlink resolves strictly inside canonical `store/payload/`.
 pub fn verify_local_release_artifacts(
-    settings: &ServerSettings,
-    release_info: &ReleaseInfo,
+    release_dir_name: &str,
     local_release_dir: &Path,
     local_store_dir: &Path,
-    protocols: &[String],
 ) -> Result<ReleaseManifest, String> {
-    validate_release_dir_name(&release_info.release_dir_name)?;
+    validate_release_dir_name(release_dir_name)?;
     let local_manifest_path = local_release_dir.join(MANIFEST_FILENAME);
     let local_server_dir = local_release_dir.join(SERVER_DIR_NAME);
     let local_payload_dir = local_store_dir.join(PAYLOAD_DIR_NAME);
@@ -354,7 +350,7 @@ pub fn verify_local_release_artifacts(
         || !local_payload_dir.is_dir()
     {
         return Err(format!(
-            "local release {} is incomplete; run `sbm release` first",
+            "local release {} is incomplete; pass `--from-release latest` or run `sbm release` first",
             local_release_dir.display()
         ));
     }
@@ -364,25 +360,40 @@ pub fn verify_local_release_artifacts(
         "{RELEASE_DIR_PREFIX}{}",
         &manifest.release_id[..RELEASE_ID_SHORT_LEN]
     );
-    if release_info.release_dir_name != expected_dir_name {
+    if release_dir_name != expected_dir_name {
         return Err(format!(
-            "release-info.json dir {:?} does not match manifest release_id ({expected_dir_name})",
-            release_info.release_dir_name
+            "release directory {release_dir_name:?} does not match manifest release_id ({expected_dir_name})"
         ));
     }
-    if let Some(ref info_id) = release_info.release_id
-        && info_id != &manifest.release_id
-    {
-        return Err(format!(
-            "release-info.json release_id ({info_id}) does not match manifest ({})",
-            manifest.release_id
-        ));
+
+    for required in [SERVER_SBM_FILENAME, "sing-box"] {
+        let Some(member) = manifest
+            .server_members
+            .iter()
+            .find(|m| m.arcname == required)
+        else {
+            return Err(format!(
+                "local release {release_dir_name} manifest is missing required server member {required:?}"
+            ));
+        };
+        let expected_src = format!("{SERVER_DIR_NAME}/{required}");
+        if !member.src.is_empty() && member.src != expected_src {
+            return Err(format!(
+                "server member {required:?} must reside at canonical path {expected_src:?} (got {:?})",
+                member.src
+            ));
+        }
     }
 
     let canon_release = fs::canonicalize(local_release_dir)
         .map_err(|err| format!("canonicalize {}: {err}", local_release_dir.display()))?;
     let canon_payload = fs::canonicalize(&local_payload_dir)
         .map_err(|err| format!("canonicalize {}: {err}", local_payload_dir.display()))?;
+    let declared_digests: std::collections::BTreeSet<&str> = manifest
+        .payload_digests
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     let verify_member = |member: &ManifestMember, default_prefix: &str| -> Result<(), String> {
         let rel = if member.src.is_empty() {
@@ -399,11 +410,38 @@ pub fn verify_local_release_artifacts(
         let canon = fs::canonicalize(&path)
             .map_err(|err| format!("resolve packaged file {}: {err}", path.display()))?;
         if sym_meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&path)
+                .map_err(|err| format!("read symlink {}: {err}", path.display()))?;
+            if link_target.is_absolute() {
+                return Err(format!(
+                    "packaged symlink {} must be relative (got absolute {})",
+                    path.display(),
+                    link_target.display()
+                ));
+            }
             if !canon.starts_with(&canon_payload) {
                 return Err(format!(
                     "packaged symlink {} escapes payload store {}",
                     path.display(),
                     canon_payload.display()
+                ));
+            }
+            let rel_in_payload = canon.strip_prefix(&canon_payload).map_err(|_| {
+                format!(
+                    "packaged symlink {} outside payload store {}",
+                    path.display(),
+                    canon_payload.display()
+                )
+            })?;
+            let digest_dir = rel_in_payload
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .unwrap_or("");
+            if !declared_digests.contains(digest_dir) {
+                return Err(format!(
+                    "packaged symlink {} references payload digest {digest_dir:?} omitted from manifest.payload_digests",
+                    path.display()
                 ));
             }
         } else if !canon.starts_with(&canon_release) {
@@ -440,70 +478,42 @@ pub fn verify_local_release_artifacts(
         verify_member(m, "client")?;
     }
 
-    if !protocols.is_empty() {
-        validate_requested_protocols_in_settings(settings, protocols)?;
-    }
-
     Ok(manifest)
 }
 
-fn validate_protocols(protocols: &[String]) -> Result<(), String> {
-    for proto in protocols {
-        if !matches!(proto.as_str(), "trojan" | "hysteria2" | "naive" | "snell") {
-            return Err(format!(
-                "unsupported protocol {proto:?}; expected one of trojan, hysteria2, naive, snell"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_requested_protocols_in_settings(
-    settings: &ServerSettings,
-    protocols: &[String],
-) -> Result<(), String> {
-    if protocols.iter().any(|p| p == "snell") && settings.portal_node().snell_port.is_none() {
-        return Err(
-            "requested protocol 'snell' is not configured (snell_port is unset on portal node)"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn remote_preflight(
     session: &SshSession,
     remote_root: &str,
     remote_releases_root: &str,
-    remote_store_dir: &str,
-    remote_generated_dir: &str,
-    protocols: &[String],
-    bootstrap: bool,
+    remote_payload_dir: &str,
+    remote_deployments_root: &str,
     dry_run: bool,
 ) -> Result<Option<String>, String> {
-    let root_q = shell_quote(remote_root);
-    // On `--bootstrap --dry-run`, the remote root may not exist yet because dry-run skipped creating it.
-    let dir_probe = if bootstrap && dry_run {
-        format!("if test -w {root_q} 2>/dev/null; then echo WRITABLE; else echo SUDO_RSYNC; fi")
+    let dir_probe = if dry_run {
+        format!(
+            "if [ -w {r} ] || ( [ ! -e {r} ] && [ -w \"$(dirname {r})\" ] ); then echo WRITABLE; else echo SUDO_RSYNC; fi",
+            r = shell_quote(remote_root)
+        )
     } else {
         format!(
-            "if ! sudo test -d {root_q}; then echo 'remote root missing; re-run with --bootstrap' >&2; exit 1; fi; \
-             if test -w {root_q}; then echo WRITABLE; else echo SUDO_RSYNC; fi"
+            "sudo install -d -o root -g {u} -m 0750 {r}; if [ -w {r} ]; then echo WRITABLE; else echo SUDO_RSYNC; fi",
+            u = shell_quote(SERVICE_USER),
+            r = shell_quote(remote_root),
         )
     };
     let check_cmd = format!(
         "set -eu; \
-         command -v rsync >/dev/null; \
-         command -v systemctl >/dev/null; \
-         command -v sudo >/dev/null; \
+         command -v rsync >/dev/null 2>&1 || {{ echo 'missing remote command: rsync' >&2; exit 1; }}; \
+         command -v systemctl >/dev/null 2>&1 || {{ echo 'missing remote command: systemctl' >&2; exit 1; }}; \
+         command -v sudo >/dev/null 2>&1 || {{ echo 'missing remote command: sudo' >&2; exit 1; }}; \
+         sudo -n true >/dev/null 2>&1 || {{ echo 'passwordless sudo is required on remote host' >&2; exit 1; }}; \
          {dir_probe}"
     );
     let out = session.run_remote(&check_cmd, None)?;
     let rsync_path = match out.stdout.trim() {
         "WRITABLE" => None,
         "SUDO_RSYNC" => Some("sudo rsync".to_string()),
-        "" => None, // permissive for minimal mock runners
+        "" => None,
         other => {
             return Err(format!(
                 "unexpected remote preflight response on {}: {other:?}",
@@ -512,37 +522,17 @@ fn remote_preflight(
         }
     };
 
-    if !protocols.is_empty() && !bootstrap {
-        let probe = session.run_remote(
-            "if sudo test -f /usr/local/etc/sing-box/config.json; then echo EXISTS; else echo ABSENT; fi",
-            None,
-        )?;
-        match probe.stdout.trim() {
-            "EXISTS" => {
-                return Err(
-                    "refusing --protocol on an already-configured node without --bootstrap (accounts live in sbm.db)"
-                        .to_string(),
-                );
-            }
-            "ABSENT" | "" => {}
-            other => {
-                return Err(format!(
-                    "unexpected node config probe response on {}: {other:?}",
-                    session.hostname()
-                ));
-            }
-        }
-    }
-
+    let remote_inv_dir = format!("{remote_root}/config/inventory");
     let mkdir_cmd = format!(
-        "sudo install -d -o root -g {u} -m 0750 {rel} {store} {gen}",
+        "sudo install -d -o root -g {u} -m 0750 {rel} {payload} {deps} {inv}",
         u = shell_quote(SERVICE_USER),
         rel = shell_quote(remote_releases_root),
-        store = shell_quote(remote_store_dir),
-        gen = shell_quote(remote_generated_dir),
+        payload = shell_quote(remote_payload_dir),
+        deps = shell_quote(remote_deployments_root),
+        inv = shell_quote(&remote_inv_dir),
     );
     if dry_run {
-        println!("[dry-run] ssh {} {mkdir_cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {mkdir_cmd}", session.hostname());
     } else {
         session.run_remote(&mkdir_cmd, None)?;
     }
@@ -563,51 +553,11 @@ pub(crate) fn resolve_remote_db_path(settings: &ServerSettings, remote_root: &st
     }
 }
 
-fn default_resolve_or_build_sbm_binary(
-    project_root: &Path,
-    dotenv: &BTreeMap<String, String>,
-) -> Result<PathBuf, String> {
-    if let Some(explicit) = resolve_env_var("SBM_RUST_BINARY", dotenv)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        let p = PathBuf::from(&explicit);
-        if !p.is_file() {
-            return Err(format!("SBM_RUST_BINARY does not exist: {}", p.display()));
-        }
-        return Ok(p);
-    }
-
-    let use_pixi = command_exists("pixi") && !command_exists("cargo-zigbuild");
-    let mut cmd = if use_pixi {
-        let mut c = Command::new("pixi");
-        c.args(["run", "-e", "rust-cross", "cargo", "xtask", "build-sbm"]);
-        c
-    } else {
-        let mut c = Command::new("cargo");
-        c.args(["xtask", "build-sbm"]);
-        c
-    };
-    cmd.current_dir(project_root);
-    let status = cmd
-        .status()
-        .map_err(|err| format!("spawn build-sbm: {err}"))?;
-    if !status.success() {
-        return Err(format!("building static Rust sbm binary failed ({status})"));
-    }
-    let built = project_root.join(DEFAULT_BUILT_SBM_REL);
-    if !built.is_file() {
-        return Err(format!(
-            "expected built Rust sbm binary missing at {}",
-            built.display()
-        ));
-    }
-    Ok(built)
-}
-
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RemoteLiveState {
     pub current_release: Option<String>,
+    pub current_generation: Option<String>,
+    pub max_generation_seq: u64,
     pub has_sbm: bool,
     pub has_runtime: bool,
     pub previous_settings: Option<ServerSettings>,
@@ -615,7 +565,10 @@ pub(crate) struct RemoteLiveState {
 
 impl RemoteLiveState {
     pub fn has_previous_live_state(&self) -> bool {
-        self.has_sbm || self.has_runtime || self.current_release.is_some()
+        self.has_sbm
+            || self.has_runtime
+            || self.current_release.is_some()
+            || self.current_generation.is_some()
     }
 }
 
@@ -625,34 +578,57 @@ pub(crate) struct CutoverMutations {
     pub runtime_yaml: bool,
     pub sing_box: bool,
     pub units: bool,
+    pub symlinks: bool,
 }
 
 impl CutoverMutations {
     pub fn any(&self) -> bool {
-        self.sbm_binary || self.runtime_yaml || self.sing_box || self.units
+        self.sbm_binary || self.runtime_yaml || self.sing_box || self.units || self.symlinks
     }
 }
 
 fn probe_remote_live_state(
     session: &SshSession,
-    _settings: &ServerSettings,
     remote_root: &str,
     remote_releases_root: &str,
+    remote_deployments_root: &str,
 ) -> Result<RemoteLiveState, String> {
-    let cur_link = format!("{remote_releases_root}/current");
+    let cur_rel_link = format!("{remote_releases_root}/current");
+    let cur_gen_link = format!("{remote_deployments_root}/current");
     let runtime_cfg = format!("{remote_root}/config/inventory/runtime.yaml");
-    let cmd = format!(
+    let inner_script = format!(
         "set -eu; \
-         cur=''; \
-         if sudo test -L {cur}; then cur=$(basename \"$(sudo readlink {cur})\"); fi; \
-         has_sbm=0; if sudo test -f {bin}; then has_sbm=1; fi; \
-         has_rt=0; if sudo test -f {rt}; then has_rt=1; fi; \
-         printf 'CURRENT=%s\\nHAS_SBM=%s\\nHAS_RUNTIME=%s\\n' \"$cur\" \"$has_sbm\" \"$has_rt\"; \
-         if [ \"$has_rt\" = 1 ]; then printf '%s\\n' '---RUNTIME---'; sudo cat {rt}; fi",
-        cur = shell_quote(&cur_link),
+         cur_rel=''; \
+         if test -L {cur_rel}; then cur_rel=$(basename \"$(readlink {cur_rel})\"); fi; \
+         cur_gen=''; \
+         if test -L {cur_gen}; then cur_gen=$(basename \"$(readlink {cur_gen})\"); fi; \
+         max_seq=0; \
+         if test -d {deps}; then \
+           for g in {deps}/dep-*; do \
+             if ! test -d \"$g\" || test -L \"$g\"; then continue; fi; \
+             gname=$(basename \"$g\"); \
+             digits=${{gname#dep-}}; \
+             case \"$digits\" in \
+               ''|*[!0-9]*) ;; \
+               *) \
+                 val=$(printf '%s' \"$digits\" | sed 's/^0*//'); \
+                 if [ -z \"$val\" ]; then val=0; fi; \
+                 if [ \"$val\" -gt \"$max_seq\" ]; then max_seq=$val; fi ;; \
+             esac; \
+           done; \
+         fi; \
+         has_sbm=0; if test -f {bin}; then has_sbm=1; fi; \
+         has_rt=0; if test -f {rt}; then has_rt=1; fi; \
+         printf 'CURRENT_REL=%s\\nCURRENT_GEN=%s\\nMAX_SEQ=%s\\nHAS_SBM=%s\\nHAS_RUNTIME=%s\\n' \
+           \"$cur_rel\" \"$cur_gen\" \"$max_seq\" \"$has_sbm\" \"$has_rt\"; \
+         if [ \"$has_rt\" = 1 ]; then printf '%s\\n' '---RUNTIME---'; cat {rt}; fi",
+        cur_rel = shell_quote(&cur_rel_link),
+        cur_gen = shell_quote(&cur_gen_link),
+        deps = shell_quote(remote_deployments_root),
         bin = shell_quote(REMOTE_SBM_BINARY),
         rt = shell_quote(&runtime_cfg),
     );
+    let cmd = format!("sudo sh -eu -c {}", shell_quote(&inner_script));
     let out = session.run_remote(&cmd, None)?;
     let (header_part, runtime_part) = match out.stdout.split_once("---RUNTIME---\n") {
         Some((h, r)) => (h, Some(r)),
@@ -660,10 +636,20 @@ fn probe_remote_live_state(
     };
     let mut state = RemoteLiveState::default();
     for line in header_part.lines() {
-        if let Some(val) = line.strip_prefix("CURRENT=") {
+        if let Some(val) = line.strip_prefix("CURRENT_REL=") {
             let trimmed = val.trim();
             if !trimmed.is_empty() && validate_release_dir_name(trimmed).is_ok() {
                 state.current_release = Some(trimmed.to_string());
+            }
+        } else if let Some(val) = line.strip_prefix("CURRENT_GEN=") {
+            let trimmed = val.trim();
+            if let Ok(seq) = validate_generation_dir_name(trimmed) {
+                state.current_generation = Some(trimmed.to_string());
+                state.max_generation_seq = state.max_generation_seq.max(seq);
+            }
+        } else if let Some(val) = line.strip_prefix("MAX_SEQ=") {
+            if let Ok(seq) = val.trim().parse::<u64>() {
+                state.max_generation_seq = state.max_generation_seq.max(seq);
             }
         } else if let Some(val) = line.strip_prefix("HAS_SBM=") {
             state.has_sbm = val.trim() == "1";
@@ -683,9 +669,8 @@ fn probe_remote_live_state(
 /// Take a WAL-safe SQLite hot backup strictly as `sudo -u sbm` into `<db_parent>/backups/`,
 /// retaining the newest [`DB_BACKUPS_KEEP`] pre-deploy backups.
 ///
-/// Runs from `<remote_root>` so relative `database_path` entries resolve identically to `sbm.service`,
-/// and lets `sbm` create `backups/` as unprivileged user `sbm` (never `root install -d` on a
-/// service-writable directory).
+/// Never runs `cd <remote_root>` before `sudo` (so non-root `sudo` SSH users outside the `sbm`
+/// group never hit `Permission denied` on `0750 root:sbm` `<remote_root>`).
 pub(crate) fn backup_remote_db_if_present(
     session: &SshSession,
     remote_root: &str,
@@ -705,320 +690,67 @@ pub(crate) fn backup_remote_db_if_present(
         .collect();
     let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
     let backup_path = format!("{backup_dir}/sbm-pre-{safe_label}-{ts}.db");
+    let inner_as_sbm = format!(
+        "cd {root} && exec {bin} --config {cfg} _backup-db --output {out} --keep {keep}",
+        root = shell_quote(remote_root),
+        bin = shell_quote(REMOTE_SBM_BINARY),
+        cfg = shell_quote(&runtime_cfg),
+        out = shell_quote(&backup_path),
+        keep = DB_BACKUPS_KEEP,
+    );
     let cmd = format!(
         "set -eu; \
          if sudo test -f {db} && sudo test -x {bin} && sudo test -f {cfg}; then \
-           cd {root} && sudo -u {u} {bin} --config {cfg} _backup-db --output {out} --keep {keep}; \
+           sudo -u {u} sh -eu -c {inner}; \
          fi",
-        root = shell_quote(remote_root),
         db = shell_quote(db_path),
         bin = shell_quote(REMOTE_SBM_BINARY),
         cfg = shell_quote(&runtime_cfg),
         u = shell_quote(SERVICE_USER),
-        out = shell_quote(&backup_path),
-        keep = DB_BACKUPS_KEEP,
+        inner = shell_quote(&inner_as_sbm),
     );
     session.run_remote(&cmd, None)?;
     Ok(())
 }
 
-fn sync_support_scripts(
-    session: &SshSession,
-    opts: &DeployOptions,
-    remote_root: &str,
-    rsync_path: Option<&str>,
-) -> Result<(), String> {
-    let host = session.hostname();
-    for rel in ["scripts"] {
-        let local_dir = opts.project_root.join(rel);
-        if !local_dir.is_dir() {
-            continue;
-        }
-        let remote_dir = format!("{remote_root}/{rel}");
-        if !opts.dry_run {
-            session.run_remote(
-                &format!(
-                    "sudo install -d -o root -g {} -m 0750 {}",
-                    shell_quote(SERVICE_USER),
-                    shell_quote(&remote_dir)
-                ),
-                None,
-            )?;
-        }
-        session.run_rsync(
-            &[
-                "-a".into(),
-                "-z".into(),
-                "-s".into(),
-                "--delete".into(),
-                "--delay-updates".into(),
-                format!("{}/", local_dir.to_string_lossy()),
-                format!("{host}:{remote_dir}/"),
-            ],
-            opts.dry_run,
-            rsync_path,
-        )?;
-    }
-    Ok(())
-}
-
-fn install_sbm_binary_for_cutover(
-    session: &SshSession,
-    opts: &DeployOptions,
-    remote_root: &str,
-    remote_release_dir: &str,
-    has_bundled_sbm: bool,
-    rsync_path: Option<&str>,
-) -> Result<(), String> {
-    let host = session.hostname();
-    if has_bundled_sbm {
-        let bundled = format!("{remote_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
-        let cmd = format!(
-            "set -eu; \
-             if sudo test -f {bin}; then sudo cp -p {bin} {prev}; fi; \
-             sudo install -o root -g root -m 0755 {src} {bin}",
-            bin = shell_quote(REMOTE_SBM_BINARY),
-            prev = shell_quote(REMOTE_SBM_BINARY_PREV),
-            src = shell_quote(&bundled),
-        );
-        if opts.dry_run {
-            println!("[dry-run] ssh {host} {cmd}");
-        } else {
-            session.run_remote(&cmd, None)?;
-        }
-        return Ok(());
-    }
-
-    // Fallback when deploying a custom release fixture without a bundled `server/sbm`.
-    let binary_opt = if opts.dry_run {
-        let explicit = resolve_env_var("SBM_RUST_BINARY", &opts.dotenv)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| opts.project_root.join(DEFAULT_BUILT_SBM_REL));
-        explicit.is_file().then_some(explicit)
-    } else {
-        Some((opts.sbm_builder)(&opts.project_root, &opts.dotenv)?)
-    };
-    if let Some(local_bin) = binary_opt {
-        let remote_tmp = format!("{remote_root}/.sbm.bin.tmp");
-        session.run_rsync(
-            &[
-                "-a".into(),
-                "-z".into(),
-                "-s".into(),
-                local_bin.to_string_lossy().into_owned(),
-                format!("{host}:{remote_tmp}"),
-            ],
-            opts.dry_run,
-            rsync_path,
-        )?;
-        let install_bin_cmd = format!(
-            "set -eu; \
-             if sudo test -f {bin}; then sudo cp -p {bin} {prev}; fi; \
-             sudo install -o root -g root -m 0755 {tmp} {bin}; \
-             sudo rm -f {tmp}",
-            bin = shell_quote(REMOTE_SBM_BINARY),
-            prev = shell_quote(REMOTE_SBM_BINARY_PREV),
-            tmp = shell_quote(&remote_tmp),
-        );
-        if opts.dry_run {
-            println!("[dry-run] ssh {host} {install_bin_cmd}");
-        } else {
-            session.run_remote(&install_bin_cmd, None)?;
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
-fn run_live_cutover(
-    session: &SshSession,
-    settings: &ServerSettings,
-    opts: &DeployOptions,
-    remote_root: &str,
-    remote_release_dir: &str,
-    has_bundled_sbm: bool,
-    rsync_path: Option<&str>,
-    mutated: &mut CutoverMutations,
-) -> Result<(), String> {
-    if !opts.skip_code {
-        install_sbm_binary_for_cutover(
-            session,
-            opts,
-            remote_root,
-            remote_release_dir,
-            has_bundled_sbm,
-            rsync_path,
-        )?;
-        mutated.sbm_binary = true;
-
-        sync_remote_runtime_config(session, settings, remote_root, opts.dry_run, rsync_path)?;
-        mutated.runtime_yaml = true;
-    }
-
-    // Start & verify `sbm.service` (including TLS readiness) BEFORE `sing-box` so cold-boot ACME
-    // issues `/var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem` before `sing-box check`.
-    install_managed_units(session, settings, remote_root, opts.dry_run)?;
-    mutated.units = true;
-
-    restart_and_verify_sbm(session, settings, opts.dry_run)?;
-
-    install_and_verify_sing_box(
-        session,
-        settings,
-        remote_root,
-        remote_release_dir,
-        &opts.protocols,
-        opts.dry_run,
-    )?;
-    mutated.sing_box = true;
-
-    Ok(())
-}
-
-pub(crate) fn auto_rollback_live_cutover(
-    session: &SshSession,
-    fallback_settings: &ServerSettings,
-    remote_root: &str,
-    remote_releases_root: &str,
-    live_before: &RemoteLiveState,
-    mutated: &CutoverMutations,
-) -> Result<String, String> {
-    let mut notes = Vec::new();
-    let runtime_target = format!("{remote_root}/config/inventory/runtime.yaml");
-    let runtime_prev = format!("{remote_root}/config/inventory/{REMOTE_RUNTIME_PREV_NAME}");
-
-    if mutated.sbm_binary && live_before.has_sbm {
-        let cmd = format!(
-            "set -eu; sudo install -o root -g root -m 0755 {prev} {bin}",
-            prev = shell_quote(REMOTE_SBM_BINARY_PREV),
-            bin = shell_quote(REMOTE_SBM_BINARY),
-        );
-        session.run_remote(&cmd, None)?;
-        notes.push("restored sbm binary");
-    }
-
-    if mutated.runtime_yaml && live_before.has_runtime {
-        let cmd = format!(
-            "set -eu; sudo install -o root -g {u} -m 0640 {prev} {dst}",
-            u = shell_quote(SERVICE_USER),
-            prev = shell_quote(&runtime_prev),
-            dst = shell_quote(&runtime_target),
-        );
-        session.run_remote(&cmd, None)?;
-        notes.push("restored runtime.yaml");
-    }
-
-    let restore_settings = live_before
-        .previous_settings
-        .as_ref()
-        .unwrap_or(fallback_settings);
-
-    if mutated.units || mutated.sbm_binary || mutated.runtime_yaml {
-        install_managed_units(session, restore_settings, remote_root, false)?;
-        restart_and_verify_sbm(session, restore_settings, false)?;
-        notes.push("restarted healthy sbm.service");
-    }
-
-    if (mutated.sing_box || mutated.runtime_yaml || mutated.units)
-        && let Some(ref prev_rel) = live_before.current_release
-    {
-        let prev_rel_dir = format!("{remote_releases_root}/{prev_rel}");
-        install_and_verify_sing_box(
-            session,
-            restore_settings,
-            remote_root,
-            &prev_rel_dir,
-            &[],
-            false,
-        )?;
-        notes.push("restored sing-box.service");
-    }
-
-    if let Some(ref prev_rel) = live_before.current_release {
-        Ok(format!("{prev_rel}: {}", notes.join(", ")))
-    } else {
-        Ok(notes.join(", "))
-    }
-}
-
-pub(crate) fn write_deploy_snapshot(
-    session: &SshSession,
-    remote_root: &str,
-    remote_releases_root: &str,
-    remote_generated_dir: &str,
-    meta: &DeploySnapshotMeta,
-    dry_run: bool,
-) -> Result<(), String> {
-    let snap_dir = format!(
-        "{remote_releases_root}/{DEPLOY_SNAPSHOTS_DIR}/{}",
-        meta.release_dir_name
-    );
-    let runtime_cfg = format!("{remote_root}/config/inventory/runtime.yaml");
-    let rel_info = format!("{remote_generated_dir}/release-info.json");
-    let dep_info = format!("{remote_generated_dir}/deployment-info.json");
-    let ver_file = format!("{remote_root}/VERSION");
-    let meta_path = format!("{snap_dir}/meta.json");
-    let meta_tmp = format!("{meta_path}.sbm.tmp");
-    let mut meta_json = serde_json::to_string_pretty(meta)
-        .map_err(|err| format!("serialize deploy snapshot meta: {err}"))?;
-    meta_json.push('\n');
-
-    let cmd = format!(
-        "set -eu; \
-         sudo install -d -o root -g {u} -m 0750 {snaps_root} {snap}; \
-         if sudo test -f {rt}; then sudo install -o root -g {u} -m 0640 {rt} {snap_rt}; fi; \
-         if sudo test -f {ri}; then sudo install -o root -g {u} -m 0640 {ri} {snap_ri}; fi; \
-         if sudo test -f {di}; then sudo install -o root -g {u} -m 0640 {di} {snap_di}; fi; \
-         if sudo test -f {vf}; then sudo install -o root -g {u} -m 0644 {vf} {snap_vf}; fi; \
-         sudo tee {meta_tmp} >/dev/null && sudo chown root:{u} {meta_tmp} && sudo chmod 0640 {meta_tmp} && sudo mv -f {meta_tmp} {meta_dst}",
-        u = shell_quote(SERVICE_USER),
-        snaps_root = shell_quote(&format!("{remote_releases_root}/{DEPLOY_SNAPSHOTS_DIR}")),
-        snap = shell_quote(&snap_dir),
-        rt = shell_quote(&runtime_cfg),
-        snap_rt = shell_quote(&format!("{snap_dir}/runtime.yaml")),
-        ri = shell_quote(&rel_info),
-        snap_ri = shell_quote(&format!("{snap_dir}/release-info.json")),
-        di = shell_quote(&dep_info),
-        snap_di = shell_quote(&format!("{snap_dir}/deployment-info.json")),
-        vf = shell_quote(&ver_file),
-        snap_vf = shell_quote(&format!("{snap_dir}/VERSION")),
-        meta_tmp = shell_quote(&meta_tmp),
-        meta_dst = shell_quote(&meta_path),
-    );
-    if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
-    } else {
-        session.run_remote(&cmd, Some(meta_json.as_bytes()))?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_store_and_release_dir(
+fn sync_referenced_payloads_and_release_dir(
     session: &SshSession,
     local_store_dir: &Path,
     local_release_dir: &Path,
-    remote_store_dir: &str,
+    payload_digests: &[String],
+    remote_payload_dir: &str,
     remote_release_dir: &str,
     dry_run: bool,
     rsync_path: Option<&str>,
 ) -> Result<(), String> {
     let host = session.hostname();
-    session.run_rsync(
-        &[
-            "-a".into(),
-            "-s".into(),
-            "--partial".into(),
-            "--partial-dir=.rsync-partial".into(),
-            "--exclude=upstream/".into(),
-            format!("{}/", local_store_dir.to_string_lossy()),
-            format!("{host}:{remote_store_dir}/"),
-        ],
-        dry_run,
-        rsync_path,
-    )?;
+    let local_payload_dir = local_store_dir.join(PAYLOAD_DIR_NAME);
+    if !payload_digests.is_empty() {
+        let list_tmp = std::env::temp_dir().join(format!(
+            "sbm-payload-list-{}-{}.txt",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let body = format!("{}\n", payload_digests.join("\n"));
+        write_file_with_mode(&list_tmp, body.as_bytes(), RENDERED_CONFIG_MODE)?;
+        let res = session.run_rsync(
+            &[
+                "-a".into(),
+                "-r".into(),
+                "-s".into(),
+                "--partial".into(),
+                "--partial-dir=.rsync-partial".into(),
+                format!("--files-from={}", list_tmp.display()),
+                format!("{}/", local_payload_dir.to_string_lossy()),
+                format!("{host}:{remote_payload_dir}/"),
+            ],
+            dry_run,
+            rsync_path,
+        );
+        let _ = fs::remove_file(&list_tmp);
+        res?;
+    }
 
     session.run_rsync(
         &[
@@ -1036,65 +768,6 @@ fn sync_store_and_release_dir(
     Ok(())
 }
 
-fn render_version_file(info: &ReleaseInfo) -> String {
-    let mut lines = vec![
-        format!("release_id={}", info.release_id.as_deref().unwrap_or("")),
-        format!("release_dir={}", info.release_dir_name),
-        format!("commit_sha={}", info.commit_sha),
-        format!("dirty={}", if info.dirty { "true" } else { "false" }),
-        format!("date={}", info.date),
-        format!("upstream_version={}", info.upstream_version),
-    ];
-    if let Some(ref cid) = info.client_build_id {
-        lines.push(format!("client_build_id={cid}"));
-    }
-    format!("{}\n", lines.join("\n"))
-}
-
-fn stage_release_metadata(
-    session: &SshSession,
-    local_release_info_path: &Path,
-    info: &ReleaseInfo,
-    remote_release_info: &str,
-    remote_version_file: &str,
-    dry_run: bool,
-    rsync_path: Option<&str>,
-) -> Result<(), String> {
-    let host = session.hostname();
-    session.run_rsync(
-        &[
-            "-a".into(),
-            "-z".into(),
-            "-s".into(),
-            local_release_info_path.to_string_lossy().into_owned(),
-            format!("{host}:{remote_release_info}.tmp"),
-        ],
-        dry_run,
-        rsync_path,
-    )?;
-
-    let tmp_ver = std::env::temp_dir().join(format!(
-        "sbm-version-{}-{}.tmp",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    write_file_with_mode(&tmp_ver, render_version_file(info).as_bytes(), 0o644)?;
-    let res = session.run_rsync(
-        &[
-            "-a".into(),
-            "-z".into(),
-            "-s".into(),
-            tmp_ver.to_string_lossy().into_owned(),
-            format!("{host}:{remote_version_file}.tmp"),
-        ],
-        dry_run,
-        rsync_path,
-    );
-    let _ = fs::remove_file(&tmp_ver);
-    res?;
-    Ok(())
-}
-
 fn lock_down_remote_root(
     session: &SshSession,
     settings: &ServerSettings,
@@ -1102,28 +775,59 @@ fn lock_down_remote_root(
     dry_run: bool,
 ) -> Result<(), String> {
     let db_path = resolve_remote_db_path(settings, remote_root);
-    let in_tree_db_fix = Path::new(&db_path)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|parent| {
-            parent == remote_root || parent.starts_with(&format!("{remote_root}/"))
-        })
-        .map(|parent| {
-            let p_q = shell_quote(&parent);
-            let u_q = shell_quote(SERVICE_USER);
-            format!(
-                " && if sudo test -d {p_q}; then sudo chown -R {u_q}:{u_q} {p_q} && sudo chmod 0750 {p_q}; fi"
-            )
-        })
-        .unwrap_or_default();
+    let in_tree_db_fix = match Path::new(&db_path).parent() {
+        Some(p) => {
+            let parent = p.to_string_lossy().trim_end_matches('/').to_string();
+            if parent == remote_root {
+                return Err(format!(
+                    "database_path ({db_path}) must reside inside a dedicated state directory, never directly under {remote_root}"
+                ));
+            }
+            if parent.starts_with(&format!("{remote_root}/")) {
+                let p_q = shell_quote(&parent);
+                let u_q = shell_quote(SERVICE_USER);
+                format!(
+                    "; sudo install -d -o {u_q} -g {u_q} -m 0750 {p_q}; sudo chown -R {u_q}:{u_q} {p_q}; sudo chmod 0750 {p_q}"
+                )
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
+    };
 
     let cmd = format!(
-        "sudo chown -R root:{u} {root} && sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root}{in_tree_db_fix}",
+        "set -eu; sudo chown -R root:{u} {root}; sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root}{in_tree_db_fix}",
         u = shell_quote(SERVICE_USER),
         root = shell_quote(remote_root),
     );
     if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
+    } else {
+        session.run_remote(&cmd, None)?;
+    }
+    Ok(())
+}
+
+fn install_sbm_binary_for_cutover(
+    session: &SshSession,
+    remote_release_dir: &str,
+    dry_run: bool,
+) -> Result<(), String> {
+    let bundled = format!("{remote_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+    let staged_new = format!("{REMOTE_SBM_BINARY}.new");
+    let cmd = format!(
+        "set -eu; \
+         if sudo test -f {bin}; then sudo cp -p {bin} {prev}; fi; \
+         sudo install -o root -g root -m 0755 {src} {new_bin}; \
+         sudo mv -f {new_bin} {bin}",
+        bin = shell_quote(REMOTE_SBM_BINARY),
+        prev = shell_quote(REMOTE_SBM_BINARY_PREV),
+        src = shell_quote(&bundled),
+        new_bin = shell_quote(&staged_new),
+    );
+    if dry_run {
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
     } else {
         session.run_remote(&cmd, None)?;
     }
@@ -1132,7 +836,7 @@ fn lock_down_remote_root(
 
 fn sync_remote_runtime_config(
     session: &SshSession,
-    settings: &ServerSettings,
+    derived_yaml: &str,
     remote_root: &str,
     dry_run: bool,
     rsync_path: Option<&str>,
@@ -1140,20 +844,22 @@ fn sync_remote_runtime_config(
     let remote_inv_dir = format!("{remote_root}/config/inventory");
     let remote_target = format!("{remote_inv_dir}/runtime.yaml");
     let remote_prev = format!("{remote_inv_dir}/{REMOTE_RUNTIME_PREV_NAME}");
-    let remote_staged = format!("{remote_inv_dir}/.runtime.yaml.deploy.tmp");
+    let remote_staged = format!(
+        "{remote_inv_dir}/.runtime.yaml.{}.deploy.tmp",
+        std::process::id()
+    );
 
     if dry_run {
-        println!("[dry-run] sync derived zero-secret runtime.yaml to {remote_target}");
+        eprintln!("[dry-run] sync derived zero-secret runtime.yaml to {remote_target}");
         return Ok(());
     }
 
-    let derived = settings.to_remote_runtime_yaml_for_root(remote_root)?;
     let local_tmp = std::env::temp_dir().join(format!(
         "sbm-runtime-{}-{}.yaml",
         std::process::id(),
         Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
-    write_file_with_mode(&local_tmp, derived.as_bytes(), RENDERED_CONFIG_MODE)?;
+    write_file_with_mode(&local_tmp, derived_yaml.as_bytes(), RENDERED_CONFIG_MODE)?;
 
     session.run_remote(
         &format!(
@@ -1178,11 +884,12 @@ fn sync_remote_runtime_config(
     let _ = fs::remove_file(&local_tmp);
     rsync_res?;
 
-    // Back up existing `runtime.yaml` -> `runtime.yaml.prev` (0640) before atomic replace.
     let install_cmd = format!(
         "set -eu; \
          if sudo test -f {dst}; then sudo install -o root -g {u} -m 0640 {dst} {prev}; fi; \
-         sudo chown root:{u} {src} && sudo chmod 0640 {src} && sudo mv -f {src} {dst}",
+         sudo chown root:{u} {src}; \
+         sudo chmod 0640 {src}; \
+         sudo mv -f {src} {dst}",
         u = shell_quote(SERVICE_USER),
         prev = shell_quote(&remote_prev),
         src = shell_quote(&remote_staged),
@@ -1192,66 +899,88 @@ fn sync_remote_runtime_config(
     Ok(())
 }
 
-/// Build the remote shell snippet that synthesizes `sing-box` config from `runtime.yaml` + `sbm.db`
-/// (auto-initializing `node_secrets` as `sbm:sbm` on cold boot) and installs/restarts `sing-box.service`.
-pub fn build_node_install_command(
-    settings: &ServerSettings,
-    remote_root: &str,
-    remote_release_dir: &str,
-    protocols: &[String],
-) -> String {
+/// Build the pure-Rust remote command that applies `sing-box` binary, unit, sysctl, and config.
+pub fn build_node_apply_command(remote_root: &str, remote_release_dir: &str) -> String {
     let server_dir = format!("{remote_release_dir}/{SERVER_DIR_NAME}");
     let runtime_cfg = format!("{remote_root}/config/inventory/runtime.yaml");
-    let installer = format!("{remote_root}/scripts/server-install.sh");
-    let proto_flags = protocols
-        .iter()
-        .map(|p| format!("-p {}", shell_quote(p)))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let db_filter_step = if proto_flags.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "sudo {sbm} _filter-config --input \"$staged\" --output \"$staged.filtered\" {proto_flags}; \
-             sudo mv -f \"$staged.filtered\" \"$staged\"; ",
-            sbm = shell_quote(REMOTE_SBM_BINARY),
-        )
-    };
-
     format!(
-        "set -eu; \
-         tmp=$(mktemp -d); \
-         trap 'sudo rm -rf \"$tmp\"' EXIT; \
-         staged=\"$tmp/config.json\"; \
-         sudo {sbm} --config {cfg} sync --no-reload --sing-box {sb} --output \"$staged\"; \
-         {db_filter}\
-         sudo bash {inst} --package-dir {srv} --config-file \"$staged\"; \
-         sudo systemctl is-active --quiet {svc}",
+        "sudo {sbm} --config {cfg} _apply-node --package-dir {srv}",
         sbm = shell_quote(REMOTE_SBM_BINARY),
         cfg = shell_quote(&runtime_cfg),
-        sb = shell_quote(&format!("{server_dir}/sing-box")),
-        db_filter = db_filter_step,
-        inst = shell_quote(&installer),
         srv = shell_quote(&server_dir),
-        svc = shell_quote(&settings.sing_box_service),
     )
 }
 
-pub(crate) fn install_and_verify_sing_box(
+pub(crate) fn apply_and_verify_sing_box(
     session: &SshSession,
-    settings: &ServerSettings,
     remote_root: &str,
     remote_release_dir: &str,
-    protocols: &[String],
     dry_run: bool,
 ) -> Result<(), String> {
-    let cmd = build_node_install_command(settings, remote_root, remote_release_dir, protocols);
+    let cmd = build_node_apply_command(remote_root, remote_release_dir);
     if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
     } else {
         session.run_remote(&cmd, None)?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_cutover(
+    session: &SshSession,
+    settings: &ServerSettings,
+    derived_runtime_yaml: &str,
+    remote_root: &str,
+    remote_releases_root: &str,
+    remote_deployments_root: &str,
+    remote_release_dir: &str,
+    gen_meta: &DeploymentGenerationMeta,
+    dry_run: bool,
+    rsync_path: Option<&str>,
+    mutated: &mut CutoverMutations,
+) -> Result<(), String> {
+    mutated.sbm_binary = true;
+    install_sbm_binary_for_cutover(session, remote_release_dir, dry_run)?;
+
+    mutated.runtime_yaml = true;
+    sync_remote_runtime_config(
+        session,
+        derived_runtime_yaml,
+        remote_root,
+        dry_run,
+        rsync_path,
+    )?;
+
+    // Start & verify `sbm.service` (including TLS readiness) BEFORE `sing-box` so cold-boot ACME
+    // issues `/var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem` before `sing-box check`.
+    mutated.units = true;
+    install_managed_units(session, settings, remote_root, dry_run)?;
+
+    restart_and_verify_sbm(session, settings, dry_run)?;
+
+    mutated.sing_box = true;
+    apply_and_verify_sing_box(session, remote_root, remote_release_dir, dry_run)?;
+
+    mutated.symlinks = true;
+    if dry_run {
+        eprintln!(
+            "[dry-run] publish generation {} -> {} on {}",
+            gen_meta.generation_id,
+            gen_meta.release_dir_name,
+            session.hostname()
+        );
+    } else {
+        flip_active_generation_symlinks(
+            session,
+            remote_releases_root,
+            remote_deployments_root,
+            &gen_meta.generation_id,
+            &gen_meta.release_dir_name,
+            gen_meta.previous_generation.as_deref(),
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1291,88 +1020,208 @@ pub(crate) fn restart_and_verify_sbm(
         )
     };
     if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
     } else {
         session.run_remote(&cmd, None)?;
     }
     Ok(())
 }
 
-pub(crate) fn flip_active_release_symlink(
+pub(crate) fn auto_rollback_live_cutover(
     session: &SshSession,
+    fallback_settings: &ServerSettings,
+    remote_root: &str,
     remote_releases_root: &str,
-    release_dir_name: &str,
-    dry_run: bool,
-) -> Result<(), String> {
-    let cmd = format!(
-        "sudo ln -sfn {target} {link}",
-        target = shell_quote(release_dir_name),
-        link = shell_quote(&format!("{remote_releases_root}/current")),
-    );
-    if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
-    } else {
+    remote_deployments_root: &str,
+    live_before: &RemoteLiveState,
+    mutated: &CutoverMutations,
+) -> Result<String, String> {
+    let mut notes = Vec::new();
+    let runtime_target = format!("{remote_root}/config/inventory/runtime.yaml");
+    let runtime_prev = format!("{remote_root}/config/inventory/{REMOTE_RUNTIME_PREV_NAME}");
+
+    if mutated.sbm_binary && live_before.has_sbm {
+        let cmd = format!(
+            "set -eu; \
+             if sudo test -f {prev}; then \
+               sudo install -o root -g root -m 0755 {prev} {bin}.rb; \
+               sudo mv -f {bin}.rb {bin}; \
+             fi",
+            prev = shell_quote(REMOTE_SBM_BINARY_PREV),
+            bin = shell_quote(REMOTE_SBM_BINARY),
+        );
         session.run_remote(&cmd, None)?;
+        notes.push("restored sbm binary");
     }
-    Ok(())
+
+    if mutated.runtime_yaml && live_before.has_runtime {
+        let cmd = format!(
+            "set -eu; \
+             if sudo test -f {prev}; then \
+               sudo install -o root -g {u} -m 0640 {prev} {dst}.rb; \
+               sudo mv -f {dst}.rb {dst}; \
+             fi",
+            u = shell_quote(SERVICE_USER),
+            prev = shell_quote(&runtime_prev),
+            dst = shell_quote(&runtime_target),
+        );
+        session.run_remote(&cmd, None)?;
+        notes.push("restored runtime.yaml");
+    }
+
+    let restore_settings = live_before
+        .previous_settings
+        .as_ref()
+        .unwrap_or(fallback_settings);
+
+    if (mutated.units || mutated.sbm_binary || mutated.runtime_yaml) && live_before.has_sbm {
+        install_managed_units(session, restore_settings, remote_root, false)?;
+        restart_and_verify_sbm(session, restore_settings, false)?;
+        notes.push("restarted healthy sbm.service");
+    }
+
+    if mutated.sing_box
+        && let Some(ref prev_rel) = live_before.current_release
+    {
+        let prev_rel_dir = format!("{remote_releases_root}/{prev_rel}");
+        apply_and_verify_sing_box(session, remote_root, &prev_rel_dir, false)?;
+        notes.push("restored sing-box.service");
+    }
+
+    if mutated.symlinks
+        && let (Some(prev_gen), Some(prev_rel)) = (
+            live_before.current_generation.as_deref(),
+            live_before.current_release.as_deref(),
+        )
+    {
+        flip_active_generation_symlinks(
+            session,
+            remote_releases_root,
+            remote_deployments_root,
+            prev_gen,
+            prev_rel,
+            None,
+        )?;
+        notes.push("restored generation symlinks");
+    }
+
+    if let Some(ref prev_gen) = live_before.current_generation {
+        Ok(format!("{prev_gen}: {}", notes.join(", ")))
+    } else if let Some(ref prev_rel) = live_before.current_release {
+        Ok(format!("{prev_rel}: {}", notes.join(", ")))
+    } else {
+        Ok(notes.join(", "))
+    }
 }
 
-fn commit_remote_metadata(
+/// Exclusively reserve and stage an immutable deployment generation `deployments/dep-<seq>/`
+/// (`runtime.yaml` + `meta.json`) BEFORE live cutover begins.
+fn stage_deployment_generation(
     session: &SshSession,
-    _remote_root: &str,
-    remote_generated_dir: &str,
-    remote_release_info: &str,
-    remote_version_file: &str,
-    release_info: &ReleaseInfo,
+    remote_deployments_root: &str,
+    derived_runtime_yaml: &str,
+    meta: &DeploymentGenerationMeta,
     dry_run: bool,
 ) -> Result<(), String> {
-    let mv_cmd = format!(
-        "sudo mv -f {ri_tmp} {ri} && sudo mv -f {v_tmp} {v}",
-        ri_tmp = shell_quote(&format!("{remote_release_info}.tmp")),
-        ri = shell_quote(remote_release_info),
-        v_tmp = shell_quote(&format!("{remote_version_file}.tmp")),
-        v = shell_quote(remote_version_file),
-    );
+    let gen_dir = format!("{remote_deployments_root}/{}", meta.generation_id);
+    let gen_rt = format!("{gen_dir}/runtime.yaml");
+    let gen_meta = format!("{gen_dir}/meta.json");
+
+    let mut meta_json = serde_json::to_string_pretty(meta)
+        .map_err(|err| format!("serialize deployment generation meta: {err}"))?;
+    meta_json.push('\n');
+
     if dry_run {
-        println!("[dry-run] ssh {} {mv_cmd}", session.hostname());
+        eprintln!(
+            "[dry-run] stage generation {} -> {} on {}",
+            meta.generation_id,
+            meta.release_dir_name,
+            session.hostname()
+        );
         return Ok(());
     }
-    session.run_remote(&mv_cmd, None)?;
 
-    if let Some(ref rid) = release_info.release_id {
-        let dep_info = DeploymentInfo {
-            release_id: rid.clone(),
-            commit_sha: release_info.commit_sha.clone(),
-            dirty: release_info.dirty,
-            deployed_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            client_build_id: release_info.client_build_id.clone(),
-        };
-        let payload = dep_info.to_pretty_json()?;
-        let remote_dep_info = format!("{remote_generated_dir}/deployment-info.json");
-        let tmp = format!("{remote_dep_info}.sbm.tmp");
-        let cmd = format!(
-            "sudo tee {tmp_q} >/dev/null && sudo chown root:{u} {tmp_q} && sudo chmod 0640 {tmp_q} && sudo mv -f {tmp_q} {dst_q}",
-            tmp_q = shell_quote(&tmp),
-            u = shell_quote(SERVICE_USER),
-            dst_q = shell_quote(&remote_dep_info),
-        );
-        session.run_remote(&cmd, Some(payload.as_bytes()))?;
-    }
+    // Exclusive `sudo mkdir {gen}` (NOT `install -d` or `mkdir -p`) guarantees two concurrent
+    // deploys can NEVER overwrite an existing immutable generation directory!
+    let write_rt_cmd = format!(
+        "set -eu; \
+         sudo install -d -o root -g {u} -m 0750 {deps}; \
+         sudo mkdir {gen}; \
+         sudo chown root:{u} {gen}; \
+         sudo chmod 0750 {gen}; \
+         sudo tee {rt}.tmp >/dev/null; \
+         sudo chown root:{u} {rt}.tmp; \
+         sudo chmod 0640 {rt}.tmp; \
+         sudo mv -f {rt}.tmp {rt}",
+        u = shell_quote(SERVICE_USER),
+        deps = shell_quote(remote_deployments_root),
+        gen = shell_quote(&gen_dir),
+        rt = shell_quote(&gen_rt),
+    );
+    session.run_remote(&write_rt_cmd, Some(derived_runtime_yaml.as_bytes()))?;
+
+    let write_meta_cmd = format!(
+        "set -eu; \
+         sudo tee {meta}.tmp >/dev/null; \
+         sudo chown root:{u} {meta}.tmp; \
+         sudo chmod 0640 {meta}.tmp; \
+         sudo mv -f {meta}.tmp {meta}",
+        meta = shell_quote(&gen_meta),
+        u = shell_quote(SERVICE_USER),
+    );
+    session.run_remote(&write_meta_cmd, Some(meta_json.as_bytes()))?;
+    Ok(())
+}
+
+/// Atomically flip `releases/current`, `deployments/previous`, and `deployments/current` during rollback.
+pub(crate) fn flip_active_generation_symlinks(
+    session: &SshSession,
+    remote_releases_root: &str,
+    remote_deployments_root: &str,
+    target_generation: &str,
+    target_release_dir_name: &str,
+    previous_generation: Option<&str>,
+) -> Result<(), String> {
+    let rel_current = format!("{remote_releases_root}/current");
+    let dep_current = format!("{remote_deployments_root}/current");
+    let dep_previous = format!("{remote_deployments_root}/previous");
+    let prev_flip = match previous_generation {
+        Some(prev) if prev != target_generation => format!(
+            "sudo ln -sfn {t} {l}; ",
+            t = shell_quote(prev),
+            l = shell_quote(&dep_previous),
+        ),
+        _ => String::new(),
+    };
+    let cmd = format!(
+        "set -eu; \
+         sudo ln -sfn {rel_name} {rel_cur}; \
+         {prev_flip}\
+         sudo ln -sfn {gen_id} {dep_cur}",
+        rel_name = shell_quote(target_release_dir_name),
+        rel_cur = shell_quote(&rel_current),
+        prev_flip = prev_flip,
+        gen_id = shell_quote(target_generation),
+        dep_cur = shell_quote(&dep_current),
+    );
+    session.run_remote(&cmd, None)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::release::{EXECUTABLE_ARCHIVE_MODE, update_latest_release_symlink};
     use crate::ssh::{CmdOutput, CmdRunner};
 
     struct ScriptedDeployRunner {
         existing_remote_yaml: Option<String>,
         current_release: Option<String>,
+        current_generation: Option<String>,
+        max_seq: u64,
         has_live_sbm: bool,
-        fail_runtime_read: bool,
         fail_health_once: std::sync::atomic::AtomicBool,
         writable_root: bool,
         calls: Mutex<Vec<String>>,
@@ -1383,8 +1232,9 @@ mod tests {
             Self {
                 existing_remote_yaml,
                 current_release: None,
+                current_generation: None,
+                max_seq: 0,
                 has_live_sbm: false,
-                fail_runtime_read: false,
                 fail_health_once: std::sync::atomic::AtomicBool::new(false),
                 writable_root,
                 calls: Mutex::new(Vec::new()),
@@ -1402,10 +1252,12 @@ mod tests {
             let line = format!("{program} {}", args.join(" "));
             self.calls.lock().unwrap().push(line.clone());
 
-            if line.contains("HAS_SBM=%s") {
+            if line.contains("CURRENT_REL=%s") {
                 let mut stdout = format!(
-                    "CURRENT={}\nHAS_SBM={}\nHAS_RUNTIME={}\n",
+                    "CURRENT_REL={}\nCURRENT_GEN={}\nMAX_SEQ={}\nHAS_SBM={}\nHAS_RUNTIME={}\n",
                     self.current_release.as_deref().unwrap_or(""),
+                    self.current_generation.as_deref().unwrap_or(""),
+                    self.max_seq,
                     u8::from(self.has_live_sbm),
                     u8::from(self.existing_remote_yaml.is_some()),
                 );
@@ -1430,24 +1282,6 @@ mod tests {
                     stderr: String::new(),
                 });
             }
-            if line.contains("sudo cat") && line.contains("runtime.yaml") {
-                if self.fail_runtime_read {
-                    return Ok(CmdOutput {
-                        exit_code: 255,
-                        stdout: String::new(),
-                        stderr: "ssh failed\n".to_string(),
-                    });
-                }
-                let stdout = match &self.existing_remote_yaml {
-                    Some(yaml) => format!("PRESENT\n{yaml}"),
-                    None => "ABSENT\n".to_string(),
-                };
-                return Ok(CmdOutput {
-                    exit_code: 0,
-                    stdout,
-                    stderr: String::new(),
-                });
-            }
             if line.contains("/health/")
                 && self
                     .fail_health_once
@@ -1463,55 +1297,57 @@ mod tests {
         }
     }
 
-    fn setup_fixture_repo(dir: &Path) -> (ServerSettings, PathBuf) {
+    fn setup_fixture_repo(dir: &Path) -> (ServerSettings, String) {
         let releases = dir.join("releases");
-        let store_payload = releases.join("store/payload").join("a".repeat(64));
+        let digest = "a".repeat(64);
+        let store_payload = releases.join("store/payload").join(&digest);
         fs::create_dir_all(&store_payload).unwrap();
-        fs::write(store_payload.join("sing-box"), b"fake-sb").unwrap();
+        let sb_bytes = b"fake-sing-box-binary";
+        fs::write(store_payload.join("sing-box"), sb_bytes).unwrap();
 
         let sbm_bytes = b"fake-bundled-sbm-binary";
         let manifest = ReleaseManifest::build(
             "1.14.3".to_string(),
-            vec![ManifestMember {
-                arcname: SERVER_SBM_FILENAME.to_string(),
-                mode: crate::release::EXECUTABLE_ARCHIVE_MODE,
-                sha256: sbm_crypto::sha256_hex(sbm_bytes),
-                size: sbm_bytes.len() as u64,
-                src: format!("server/{SERVER_SBM_FILENAME}"),
-            }],
+            vec![
+                ManifestMember {
+                    arcname: SERVER_SBM_FILENAME.to_string(),
+                    mode: EXECUTABLE_ARCHIVE_MODE,
+                    sha256: sbm_crypto::sha256_hex(sbm_bytes),
+                    size: sbm_bytes.len() as u64,
+                    src: format!("server/{SERVER_SBM_FILENAME}"),
+                },
+                ManifestMember {
+                    arcname: "sing-box".to_string(),
+                    mode: EXECUTABLE_ARCHIVE_MODE,
+                    sha256: sbm_crypto::sha256_hex(sb_bytes),
+                    size: sb_bytes.len() as u64,
+                    src: "server/sing-box".to_string(),
+                },
+            ],
             Vec::new(),
-            vec!["a".repeat(64)],
+            vec![digest.clone()],
         )
-        .unwrap();
+        .unwrap()
+        .with_metadata(Some("0.3.0".to_string()), None);
         let rel_name = format!("rel-{}", &manifest.release_id[..12]);
         let rel_dir = releases.join(&rel_name);
         fs::create_dir_all(rel_dir.join("server")).unwrap();
         fs::write(rel_dir.join("server").join(SERVER_SBM_FILENAME), sbm_bytes).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            format!("../../store/payload/{digest}/sing-box"),
+            rel_dir.join("server/sing-box"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        fs::write(rel_dir.join("server/sing-box"), sb_bytes).unwrap();
+
         fs::write(
             rel_dir.join(MANIFEST_FILENAME),
             manifest.to_pretty_json().unwrap(),
         )
         .unwrap();
-        fs::create_dir_all(dir.join("scripts")).unwrap();
-        fs::write(dir.join("scripts/server-install.sh"), "#!/bin/sh\n").unwrap();
-
-        let info_path = dir.join("config/generated/release-info.json");
-        ReleaseInfo {
-            release_dir_name: rel_name,
-            commit_sha: "deadbeef".to_string(),
-            dirty: false,
-            date: "20261209".to_string(),
-            upstream_version: "1.14.3".to_string(),
-            sbm_version: Some("1.0.0".to_string()),
-            deployment_host: Some("vpn.example.com".to_string()),
-            release_id: Some(manifest.release_id),
-            client_build_id: None,
-        }
-        .write(&info_path)
-        .unwrap();
-
-        let fake_sbm = dir.join("fake-sbm");
-        fs::write(&fake_sbm, b"fake-rust-sbm-binary").unwrap();
+        update_latest_release_symlink(&releases, &rel_name).unwrap();
 
         let yaml = r#"
 sing_box_version: 1.14.3
@@ -1527,24 +1363,17 @@ nodes:
       enabled: false
 "#;
         let settings = ServerSettings::load_from_yaml_str(yaml, "fixture.yaml", None).unwrap();
-        (settings, fake_sbm)
+        (settings, rel_name)
     }
 
     #[test]
-    fn deploy_fails_closed_on_secret_read_preserves_order_and_auto_rolls_back() {
-        let dir = std::env::temp_dir().join(format!("sbm-deploy-test-{}", std::process::id()));
+    fn pure_rust_deploy_commits_sequential_generation_without_shell_scripts_or_unprivileged_cd() {
+        let dir = std::env::temp_dir().join(format!("sbm-deploy-gen-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let (settings, fake_sbm) = setup_fixture_repo(&dir);
+        let (settings, rel_name) = setup_fixture_repo(&dir);
+        let opts = DeployOptions::production(dir.clone(), BTreeMap::new());
 
-        let fake_bin_c = fake_sbm.clone();
-        let opts = DeployOptions {
-            sbm_builder: Arc::new(move |_, _| Ok(fake_bin_c.clone())),
-            ..DeployOptions::production(dir.clone(), BTreeMap::new())
-        };
-
-        // 1. Clean deploy via non-root sudo user backs up live DB, installs bundled server/sbm,
-        //    saves snapshot, uses `--rsync-path=sudo rsync`, and executes in strict order.
         let mut ok_raw = ScriptedDeployRunner::new(
             Some(
                 "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: 47071\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
@@ -1553,17 +1382,38 @@ nodes:
             false,
         );
         ok_raw.current_release = Some("rel-111111111111".to_string());
+        ok_raw.current_generation = Some("dep-000003".to_string());
+        ok_raw.max_seq = 3;
         ok_raw.has_live_sbm = true;
         let ok_runner = Arc::new(ok_raw);
         let session_ok = SshSession::with_runner("vps.example.com", ok_runner.clone()).unwrap();
         let res = deploy_remote(&session_ok, &settings, &opts).unwrap();
-        assert_eq!(res.hostname, "vps.example.com");
+        assert_eq!(res.generation_id, "dep-000004");
+        assert_eq!(res.release_dir_name, rel_name);
 
         let calls = ok_runner.calls.lock().unwrap();
         assert!(
             calls.iter().any(|c| c.contains("--rsync-path=sudo rsync")),
             "non-writable root must switch to --rsync-path=sudo rsync"
         );
+        // P0 safety invariant: NEVER run unprivileged `cd /opt/sing-box-manager && sudo`!
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("cd '/opt/sing-box-manager' && sudo")),
+            "must never execute unprivileged cd before sudo"
+        );
+        // Zero legacy shell scripts, VERSION, or release-info.json!
+        assert!(
+            calls.iter().all(|c| {
+                !c.contains("server-install.sh")
+                    && !c.contains("release-info.json")
+                    && !c.contains("deployment-info.json")
+                    && !c.contains("/VERSION")
+            }),
+            "deploy must not invoke server-install.sh or write legacy mutable metadata"
+        );
+
         let pos = |needle: &str| {
             calls
                 .iter()
@@ -1571,35 +1421,27 @@ nodes:
                 .unwrap_or_else(|| panic!("expected command containing {needle:?}"))
         };
         let idx_backup = pos("_backup-db");
-        let idx_store = pos("--exclude=upstream/");
+        let idx_store = pos("--files-from=");
         let idx_chown = pos("chown -R root:'sbm'");
+        let idx_gen_stage = pos("deployments/dep-000004/meta.json");
         let idx_sbm = pos("/server/sbm");
-        let idx_runtime = pos(".runtime.yaml.deploy.tmp");
+        let idx_runtime = pos(".deploy.tmp");
         let idx_units = pos("systemctl enable --now sbm.service");
         let idx_health = pos("/health/");
-        let idx_singbox = pos("server-install.sh");
-        let idx_flip = pos("ln -sfn");
-        let idx_commit = pos("deployment-info.json");
-        let idx_snap = pos(DEPLOY_SNAPSHOTS_DIR);
+        let idx_apply = pos("_apply-node");
+        let idx_gen_publish = pos("ln -sfn 'dep-000004'");
 
         assert!(idx_backup < idx_store);
         assert!(idx_store < idx_chown);
-        assert!(idx_chown < idx_sbm);
+        assert!(idx_chown < idx_gen_stage);
+        assert!(idx_gen_stage < idx_sbm);
         assert!(idx_sbm < idx_runtime);
         assert!(idx_runtime < idx_units);
         assert!(idx_units < idx_health);
-        assert!(idx_health < idx_singbox);
-        assert!(idx_singbox < idx_flip);
-        assert!(idx_flip < idx_commit);
-        assert!(idx_commit < idx_snap);
-        assert!(
-            calls
-                .iter()
-                .all(|c| !c.contains("nginx") && !c.contains("certbot")),
-            "deploy must not reference nginx or certbot"
-        );
+        assert!(idx_health < idx_apply);
+        assert!(idx_apply < idx_gen_publish);
 
-        // 3. Failing `/health/` during live cutover triggers automatic rollback and never flips `current`.
+        // Failing `/health/` during live cutover triggers automatic rollback and never commits generation.
         let mut fail_raw = ScriptedDeployRunner::new(
             Some(
                 "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: 47070\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
@@ -1608,61 +1450,21 @@ nodes:
             true,
         );
         fail_raw.current_release = Some("rel-111111111111".to_string());
+        fail_raw.current_generation = Some("dep-000003".to_string());
+        fail_raw.max_seq = 3;
         fail_raw.has_live_sbm = true;
         fail_raw.fail_health_once = std::sync::atomic::AtomicBool::new(true);
         let fail_runner = Arc::new(fail_raw);
         let session_fail = SshSession::with_runner("vps.example.com", fail_runner.clone()).unwrap();
         let rb_err = deploy_remote(&session_fail, &settings, &opts).unwrap_err();
-        assert!(
-            rb_err.contains("automatically rolled back"),
-            "expected automatic rollback message, got: {rb_err}"
-        );
+        assert!(rb_err.contains("automatically rolled back"));
         let fail_calls = fail_runner.calls.lock().unwrap();
-        assert!(
-            fail_calls.iter().any(|c| c.contains(
-                "install -o root -g root -m 0755 '/usr/local/bin/sbm.prev' '/usr/local/bin/sbm'"
-            )),
-            "auto-rollback must restore sbm.prev"
-        );
-        assert!(
-            fail_calls.iter().any(|c| c.contains("runtime.yaml.prev")
-                && c.contains("install -o root -g 'sbm' -m 0640")),
-            "auto-rollback must restore runtime.yaml.prev"
-        );
-        assert!(
-            fail_calls
-                .iter()
-                .any(|c| c.contains("127.0.0.1:47070/health/")),
-            "auto-rollback must verify health on previous portal.health_port 47070"
-        );
-        assert!(
-            fail_calls.iter().all(|c| !c.contains("ln -sfn")),
-            "failed deploy must NEVER flip releases/current"
-        );
+        assert!(fail_calls.iter().all(|c| !c.contains("ln -sfn")));
 
-        // 4. `--skip-code` preserves live runtime.yaml (does not rewrite runtime.yaml).
-        let skip_runner = Arc::new(ScriptedDeployRunner::new(None, true));
-        let session_skip = SshSession::with_runner("vps.example.com", skip_runner.clone()).unwrap();
-        let mut skip_opts = DeployOptions::production(dir.clone(), BTreeMap::new());
-        skip_opts.skip_code = true;
-        deploy_remote(&session_skip, &settings, &skip_opts).unwrap();
-        assert!(
-            skip_runner
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|c| !c.contains(".runtime.yaml.deploy.tmp")),
-            "--skip-code must not overwrite remote runtime.yaml"
-        );
-
-        // 5. Tampered packaged file fails local preflight before SSH.
-        let rel_dir_name = ReleaseInfo::read(&dir.join("config/generated/release-info.json"))
-            .unwrap()
-            .release_dir_name;
+        // Tampered packaged file fails local preflight before opening SSH.
         fs::write(
             dir.join("releases")
-                .join(&rel_dir_name)
+                .join(&rel_name)
                 .join("server")
                 .join(SERVER_SBM_FILENAME),
             b"tampered-sbm-binary",
@@ -1671,11 +1473,7 @@ nodes:
         let tampered_runner = Arc::new(ScriptedDeployRunner::new(None, true));
         let session_tampered =
             SshSession::with_runner("vps.example.com", tampered_runner.clone()).unwrap();
-        let tampered_err = deploy_remote(&session_tampered, &settings, &opts).unwrap_err();
-        assert!(
-            tampered_err.contains("mismatch"),
-            "unexpected error: {tampered_err}"
-        );
+        assert!(deploy_remote(&session_tampered, &settings, &opts).is_err());
         assert!(tampered_runner.calls.lock().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);

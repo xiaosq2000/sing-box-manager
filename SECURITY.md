@@ -10,4 +10,6 @@ Use GitHub's **Security -> Report a vulnerability** (or contact the maintainer e
 2. Audit affected systems and rewrite Git history if needed.
 3. Re-run `pixi run check-secrets`.
 
-Rotating the Ed25519 client signing key requires updating `internal/trust/trust.go` on clients. Rotating subscription or session secrets invalidates active links or tokens.
+- **Subscription links**: rotate per-account tokens immediately via `sbm account reset-link <username>`.
+- **Proxy credentials**: rotate per-account protocol credentials via `sbm account rotate <username>` or node-shared secrets (`connection_api`, `hysteria2_obfs`, `snell_psk`) via `sbm secret rotate <kind|all>`.
+- **Ed25519 manifest signing key**: generate a new key via `sbm key init --force`, update `TRUSTED_MANIFEST_PUBLIC_KEYS` in `crates/sbm-crypto/src/lib.rs`, and ship a new `sbc` client release.

@@ -20,7 +20,8 @@ use sbm::http_client::ReleaseHttpClient;
 use sbm::operator::LoadedSigningKey;
 use sbm::release::{
     CLIENT_DIR_NAME, CLIENT_MANIFEST_NAME, CLIENT_SIGNATURE_NAME, MANIFEST_FILENAME, PLATFORMS,
-    PlatformSpec, ReleaseBuilderOptions, ReleaseInfo, ReleaseManifest, build_release,
+    PlatformSpec, ReleaseBuilderOptions, ReleaseManifest, build_release,
+    resolve_latest_release_dir_name,
 };
 use sbm::server::{AppState, build_router};
 use sbm::ssh::{CmdOutput, CmdRunner, SshSession};
@@ -265,17 +266,8 @@ fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).unwrap();
 
-    // Copy real `scripts/` and `Cargo.toml` into scratch workspace root so `build_release` runs completely isolated.
+    // Copy `Cargo.toml` into scratch workspace root so `build_release` runs completely isolated.
     fs::copy(workspace_root().join("Cargo.toml"), work.join("Cargo.toml")).unwrap();
-    fs::create_dir_all(work.join("scripts/lib")).unwrap();
-    for rel in [
-        "scripts/server-install.sh",
-        "scripts/server-uninstall.sh",
-        "scripts/sing-box.service",
-        "scripts/lib/ui.sh",
-    ] {
-        fs::copy(workspace_root().join(rel), work.join(rel)).unwrap();
-    }
 
     let version = "1.14.3";
     let srs_bytes = compile_valid_srs(&sing_box, &work);
@@ -436,8 +428,22 @@ nodes:
         !first.server_package_dir.join("config.json").exists(),
         "releases/rel-*/server/ must never contain plaintext config.json"
     );
-    assert!(first.server_package_dir.join("lib/ui.sh").is_file());
-    assert!(first.release_dir.join("rules/files.txt").is_file());
+    assert!(
+        !first.server_package_dir.join("server-install.sh").exists(),
+        "releases/rel-*/server/ must not bundle legacy bash installers"
+    );
+    assert!(
+        !first.release_dir.join("rules/files.txt").exists(),
+        "legacy rules/files.txt must not be emitted"
+    );
+    assert!(
+        !work.join("config/generated/release-info.json").exists(),
+        "legacy config/generated/release-info.json must not be emitted"
+    );
+    assert_eq!(
+        resolve_latest_release_dir_name(&work.join("releases")).unwrap(),
+        Some(first.release_dir_name.clone())
+    );
 
     // Security check: GITHUB_TOKEN sent to API, NEVER to raw.githubusercontent.com!
     {
@@ -462,15 +468,12 @@ nodes:
         );
     }
 
-    // Verify top-level release manifest + ReleaseInfo + Ed25519 ClientManifest.
+    // Verify top-level self-describing release manifest + Ed25519 ClientManifest.
     let rel_manifest =
         ReleaseManifest::load_and_verify(&first.release_dir.join(MANIFEST_FILENAME)).unwrap();
     assert_eq!(rel_manifest.release_id, first.release_id);
-    let rel_info = ReleaseInfo::read(&work.join("config/generated/release-info.json")).unwrap();
-    assert_eq!(
-        rel_info.release_id.as_deref(),
-        Some(first.release_id.as_str())
-    );
+    assert!(rel_manifest.sbm_version.is_some());
+    assert!(rel_manifest.client_build_id.is_some());
 
     let cm_bytes = fs::read(
         first
@@ -520,7 +523,7 @@ nodes:
         // Create `releases/current` symlink matching `sbm deploy`.
         #[cfg(unix)]
         std::os::unix::fs::symlink(
-            &rel_info.release_dir_name,
+            &first.release_dir_name,
             srv_settings.releases_root.join("current"),
         )
         .unwrap();
@@ -575,18 +578,9 @@ nodes:
         handle.abort();
     });
 
-    // 4. Verify `collect_releases` (GC) respects active release & current symlink cleanly.
-    let gc_res = collect_releases(
-        &work.join("releases"),
-        Some(&work.join("config/generated/release-info.json")),
-        1,
-        true,
-    )
-    .unwrap();
-    assert_eq!(
-        gc_res.kept_releases,
-        vec![rel_info.release_dir_name.clone()]
-    );
+    // 4. Verify `collect_releases` (GC) respects `releases/latest` & `releases/current` cleanly.
+    let gc_res = collect_releases(&work.join("releases"), None, 1, true).unwrap();
+    assert_eq!(gc_res.kept_releases, vec![first.release_dir_name.clone()]);
     assert!(gc_res.removed_releases.is_empty());
     assert!(format_gc_summary(&gc_res).contains("Kept releases:"));
 
@@ -692,7 +686,12 @@ fn sbm_cli_units_and_reject_remote_flag_on_local_operator_commands() {
         .output()
         .expect("run sbm units");
     assert!(out.status.success(), "sbm units failed");
-    for unit in ["sbm.service", "sbm-sync.path", "sbm-sync.service"] {
+    for unit in [
+        "sing-box.service",
+        "sbm.service",
+        "sbm-sync.path",
+        "sbm-sync.service",
+    ] {
         assert!(out_dir.join(unit).is_file(), "missing rendered unit {unit}");
     }
     assert!(!out_dir.join("certbot-renew.service").exists());

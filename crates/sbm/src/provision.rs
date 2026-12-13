@@ -110,7 +110,7 @@ pub fn ssh_write_file(
     dry_run: bool,
 ) -> Result<(), String> {
     if dry_run {
-        println!("[dry-run] write remote {remote_path} ({owner} {mode})");
+        eprintln!("[dry-run] write remote {remote_path} ({owner} {mode})");
         return Ok(());
     }
     let tmp = format!("{remote_path}.sbm.tmp");
@@ -161,7 +161,7 @@ fn create_service_user_and_root(
          sudo install -d -o root -g {user_q} -m 0750 {root_q}"
     );
     if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
         return Ok(());
     }
     session.run_remote(&cmd, None)?;
@@ -184,8 +184,8 @@ fn ship_initial_config(
         inv_q = shell_quote(&inv_dir),
     );
     if dry_run {
-        println!("[dry-run] ssh {} {prep_cmd}", session.hostname());
-        println!("[dry-run] write initial runtime.yaml to {runtime_path} if absent");
+        eprintln!("[dry-run] ssh {} {prep_cmd}", session.hostname());
+        eprintln!("[dry-run] write initial runtime.yaml to {runtime_path} if absent");
         return Ok(());
     }
     session.run_remote(&prep_cmd, None)?;
@@ -258,12 +258,13 @@ pub fn render_ufw_command(settings: &ServerSettings) -> String {
         let port = node.hysteria2_port;
         format!(
             "for rfile in /etc/ufw/before.rules /etc/ufw/before6.rules; do \
-               if [ -f \"$rfile\" ]; then \
+               if sudo test -f \"$rfile\"; then \
+                 b_cnt=$(sudo grep -c '^# BEGIN sbm-hy2-nat$' \"$rfile\" || true); \
+                 e_cnt=$(sudo grep -c '^# END sbm-hy2-nat$' \"$rfile\" || true); \
+                 if [ \"$b_cnt\" != \"$e_cnt\" ]; then echo \"unbalanced sbm-hy2-nat markers in $rfile\" >&2; exit 1; fi; \
                  tmp=$(mktemp); \
-                 if sudo grep -q '^# BEGIN sbm-hy2-nat$' \"$rfile\"; then \
+                 if [ \"$b_cnt\" -gt 0 ]; then \
                    sudo awk '/^# BEGIN sbm-hy2-nat$/{{skip=1;next}} /^# END sbm-hy2-nat$/{{skip=0;next}} !skip{{print}}' \"$rfile\" > \"$tmp.rest\"; \
-                 elif sudo grep -q 'PREROUTING.*REDIRECT.*--to-ports' \"$rfile\"; then \
-                   sudo awk '/^\\*nat$/{{nat=1}} nat && /^COMMIT$/{{nat=0;next}} !nat{{print}}' \"$rfile\" > \"$tmp.rest\"; \
                  else \
                    sudo cat \"$rfile\" > \"$tmp.rest\"; \
                  fi; \
@@ -275,7 +276,20 @@ pub fn render_ufw_command(settings: &ServerSettings) -> String {
              done"
         )
     } else {
-        "true".to_string()
+        "for rfile in /etc/ufw/before.rules /etc/ufw/before6.rules; do \
+           if sudo test -f \"$rfile\"; then \
+             b_cnt=$(sudo grep -c '^# BEGIN sbm-hy2-nat$' \"$rfile\" || true); \
+             e_cnt=$(sudo grep -c '^# END sbm-hy2-nat$' \"$rfile\" || true); \
+             if [ \"$b_cnt\" != \"$e_cnt\" ]; then echo \"unbalanced sbm-hy2-nat markers in $rfile\" >&2; exit 1; fi; \
+             if [ \"$b_cnt\" -gt 0 ]; then \
+               tmp=$(mktemp); \
+               sudo awk '/^# BEGIN sbm-hy2-nat$/{skip=1;next} /^# END sbm-hy2-nat$/{skip=0;next} !skip{print}' \"$rfile\" > \"$tmp\"; \
+               sudo install -o root -g root -m 0640 \"$tmp\" \"$rfile\"; \
+               rm -f \"$tmp\"; \
+             fi; \
+           fi; \
+         done"
+            .to_string()
     };
 
     format!(
@@ -299,7 +313,7 @@ fn configure_ufw(
 ) -> Result<(), String> {
     let cmd = render_ufw_command(settings);
     if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
         return Ok(());
     }
     session.run_remote(&cmd, None)?;
@@ -333,7 +347,7 @@ pub fn install_managed_units(
 
     let cmd = "set -eu; sudo systemctl daemon-reload; sudo systemctl enable --now sbm.service sbm-sync.path";
     if dry_run {
-        println!("[dry-run] ssh {} {cmd}", session.hostname());
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
         return Ok(());
     }
     session.run_remote(cmd, None)?;
@@ -405,6 +419,19 @@ nodes:
         assert!(ufw.contains("20000:50000/udp"));
         assert!(ufw.contains("REDIRECT --to-ports 443"));
         assert!(ufw.contains("/etc/ufw/before6.rules"));
+        assert!(
+            !ufw.contains("PREROUTING.*REDIRECT.*--to-ports"),
+            "must never delete unmarked system *nat blocks"
+        );
+
+        let mut no_hop = settings.clone();
+        no_hop.nodes.get_mut("main").unwrap().hysteria2_port_range = None;
+        let ufw_no_hop = render_ufw_command(&no_hop);
+        assert!(
+            ufw_no_hop.contains("# BEGIN sbm-hy2-nat"),
+            "disabling hysteria2_port_range must strip any previously managed sbm-hy2-nat block"
+        );
+        assert!(!ufw_no_hop.contains("REDIRECT --to-ports"));
 
         let runner = Arc::new(RecordingRunner {
             commands: Mutex::new(Vec::new()),
