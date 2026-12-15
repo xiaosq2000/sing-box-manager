@@ -14,6 +14,8 @@ pixi run check
 pixi run sbm --help
 ```
 
+Try the [interactive TUI preview](docs/tui-preview.md) with `pixi run tui-preview`. It uses fixtures only and does not change the installed clients or servers.
+
 ## Operator setup, one-step deploy, and rollback
 
 ```sh

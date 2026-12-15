@@ -1631,6 +1631,9 @@ name = "sbm-ui"
 version = "0.3.0"
 dependencies = [
  "anstyle",
+ "clap",
+ "crossterm",
+ "ratatui",
  "unicode-width 0.2.0",
 ]
 

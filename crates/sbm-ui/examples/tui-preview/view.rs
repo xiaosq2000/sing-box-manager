@@ -1,0 +1,318 @@
+//! Shared presentation primitives only. Both demos render into the same terminal or TestBackend.
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Clear, Paragraph},
+};
+use sbm_ui::{Glyphs, Spinner, display_width, pad_right_display};
+
+pub type Row = Line<'static>;
+pub type Hints = Vec<(&'static str, &'static str)>;
+
+pub struct Ui {
+    pub zh: bool,
+    pub color: bool,
+    pub glyphs: Glyphs,
+}
+
+pub enum Header {
+    Sbc(Row),
+    Sbm,
+}
+
+pub struct Screen {
+    pub status: Row,
+    pub heading: Row,
+    pub rows: Vec<Row>,
+    pub cursor: Option<usize>,
+    pub detail: Vec<Row>,
+    pub compact: [Row; 2],
+    pub keys: Hints,
+}
+
+pub struct Dialog {
+    pub title: &'static str,
+    pub info: Vec<Row>,
+    pub items: Vec<Row>,
+}
+
+impl Ui {
+    pub fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.zh { zh } else { en }
+    }
+
+    pub fn field(&self, label: &str, value: &str) -> Row {
+        Line::from(vec![
+            Span::raw(pad_right_display(label, 14)).dim(),
+            value.to_owned().into(),
+        ])
+    }
+
+    pub fn mark(&self, on: bool) -> &'static str {
+        if on {
+            self.glyphs.active
+        } else {
+            self.glyphs.inactive
+        }
+    }
+}
+
+pub fn spinner(now: u64) -> &'static str {
+    let mut animation = Spinner::new(false);
+    for _ in 0..now % 10 {
+        animation.advance();
+    }
+    animation.current()
+}
+
+fn line(f: &mut Frame, rect: Rect, y: u16, row: Row) {
+    if y < rect.height && rect.width > 0 {
+        f.render_widget(row, Rect::new(rect.x, rect.y + y, rect.width, 1));
+    }
+}
+
+fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize>) {
+    let skip = (cursor.unwrap_or_default() + 1).saturating_sub(rect.height as usize);
+    for (i, mut row) in rows
+        .into_iter()
+        .enumerate()
+        .skip(skip)
+        .take(rect.height as usize)
+    {
+        let focus = cursor == Some(i);
+        let pointer = if focus {
+            if let Some(name) = row.spans.first_mut() {
+                name.style = name.style.bold();
+            }
+            let p = Span::raw(ui.glyphs.pointer).bold();
+            if ui.color { p.fg(Color::Cyan) } else { p }
+        } else {
+            Span::raw(" ")
+        };
+        row.spans.insert(0, "  ".into());
+        row.spans.insert(0, pointer);
+        line(f, rect, (i - skip) as u16, row);
+    }
+}
+
+fn footer(f: &mut Frame, rect: Rect, keys: Hints) {
+    let total: usize = keys
+        .iter()
+        .map(|(k, v)| display_width(k) + 1 + display_width(v))
+        .sum();
+    let gap = (rect.width as usize).saturating_sub(total) / keys.len().saturating_sub(1).max(1);
+    let gap = gap.clamp(1, 4);
+    let mut spans = vec![];
+    let mut used = 0;
+    let last = keys.len().saturating_sub(1);
+    // Keep the exit/back hint visible even when a split becomes unusually small.
+    let reserve = keys
+        .last()
+        .map_or(0, |(k, v)| display_width(k) + 1 + display_width(v) + gap);
+    for (i, (k, v)) in keys.into_iter().enumerate() {
+        let size = display_width(k) + 1 + display_width(v);
+        let space = if used == 0 { 0 } else { gap };
+        if i != last && used + space + size + reserve > rect.width as usize {
+            continue;
+        }
+        spans.push(Span::raw(format!("{}{} ", " ".repeat(space), k)).bold());
+        spans.push(Span::raw(v));
+        used += space + size;
+    }
+    line(
+        f,
+        rect,
+        rect.height.saturating_sub(1),
+        Line::from(spans).dim(),
+    );
+}
+
+pub fn draw(f: &mut Frame, ui: &Ui, header: Header, page: Screen, dialog: Option<(Dialog, usize)>) {
+    let area = f.area();
+    let client = matches!(header, Header::Sbc(_));
+    let tag = if client {
+        "sbc · DEMO"
+    } else if area.width < 44 {
+        "DEMO"
+    } else {
+        "sbm · DEMO"
+    };
+    if area.width < 32 || area.height < 10 {
+        line(f, area, 0, tag.into());
+        line(f, area, 1, ui.t("请扩大终端", "Enlarge terminal").into());
+        return;
+    }
+    let x = ((area.width.saturating_sub(100)) / 2).max(if area.width >= 60 { 3 } else { 1 });
+    let top = u16::from(area.height >= 12);
+    let main = Rect::new(x, top, area.width - 2 * x, area.height - top * 2);
+    let headline = Rect {
+        width: main.width - display_width(tag) as u16 - 1,
+        ..main
+    };
+    let mut header_rows = 1;
+    match header {
+        Header::Sbc(power) => {
+            // Keep the entire switch visible; wrap the path as a unit in splits.
+            let offset = power.width() as u16 + 3;
+            line(f, headline, 0, power);
+            if offset as usize + page.status.width() <= headline.width as usize {
+                line(
+                    f,
+                    Rect {
+                        x: x + offset,
+                        width: headline.width - offset,
+                        ..headline
+                    },
+                    0,
+                    page.status,
+                );
+            } else {
+                line(f, main, 1, page.status);
+                header_rows += 1;
+            }
+        }
+        Header::Sbm => {
+            let mut status = page.status;
+            while status.spans.len() > 1 && status.width() > usize::from(headline.width) {
+                status.spans.pop();
+            }
+            line(f, headline, 0, status);
+        }
+    }
+    line(f, main, 0, Line::from(tag).dim().right_aligned());
+    if let Some((popup, focus)) = dialog {
+        // Don't leave fragments of long labels poking out from behind a transparent overlay.
+        if main.height >= 15 {
+            let mut hints = vec![];
+            if !popup.items.is_empty() {
+                hints.push(("↑↓", ui.t("选择", "Move")));
+                hints.push(("↵", ui.t("确认", "Select")));
+            }
+            hints.push(("Esc", ui.t("返回", "Back")));
+            footer(f, main, hints);
+        }
+        modal(f, ui, popup, focus);
+        return;
+    }
+    let wide = area.width >= 76 && main.height >= 13;
+    // End the divider and place hints just below the taller column.
+    let list_height = 1 + page.rows.len() as u16;
+    // In short splits give up the three gaps before hiding list items.
+    let gap =
+        u16::from(main.height >= 12 && (wide || main.height >= header_rows + list_height + 6));
+    let start = header_rows + gap;
+    let available = main.height - start - gap - 1;
+    let needed = if wide {
+        list_height.max(page.detail.len() as u16)
+    } else {
+        list_height + gap + 2
+    };
+    let height = available.min(needed);
+    let body = Rect::new(x, top + start, main.width, height);
+    let mut left = body;
+    if wide {
+        left.width = body.width * if client { 44 } else { 48 } / 100;
+        let sep = body.x + left.width;
+        let gutter = 3;
+        let right = Rect::new(
+            sep + gutter,
+            body.y,
+            body.width - left.width - gutter,
+            body.height,
+        );
+        left.width -= 2;
+        for dy in 0..body.height {
+            line(
+                f,
+                Rect::new(sep, body.y, 1, body.height),
+                dy,
+                Line::from("│").dim(),
+            );
+        }
+        for (i, row) in page.detail.into_iter().enumerate() {
+            line(f, right, i as u16, row);
+        }
+    } else {
+        left.height = body.height.saturating_sub(2 + gap);
+        for (i, mut row) in page.compact.into_iter().enumerate() {
+            // Keep the name and transport (or exit IP) intact. Omit a trailing
+            // recommendation or shortcut rather than clipping it mid-sentence.
+            if client && row.spans.len() > 2 && row.width() > usize::from(body.width) {
+                row.spans.pop();
+            }
+            line(f, body, body.height - 2 + i as u16, row);
+        }
+    }
+    line(f, left, 0, page.heading.dim());
+    let list_rect = Rect::new(
+        left.x,
+        left.y + 1,
+        left.width,
+        left.height.saturating_sub(1),
+    );
+    list(f, ui, list_rect, page.rows, page.cursor);
+    footer(
+        f,
+        Rect {
+            height: start + height + gap + 1,
+            ..main
+        },
+        page.keys,
+    );
+}
+
+fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) {
+    let area = f.area();
+    f.buffer_mut()
+        .set_style(area, Style::default().dim().remove_modifier(Modifier::BOLD));
+    let width = (popup
+        .items
+        .iter()
+        .chain(&popup.info)
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(display_width(popup.title)) as u16
+        + 12)
+        .clamp(38, 62)
+        .min(area.width);
+    let gap = u16::from(!popup.info.is_empty() && !popup.items.is_empty());
+    let count = (popup.info.len() + popup.items.len()) as u16 + gap;
+    let height = (count + 5).min(area.height);
+    let rect = Rect::new(
+        (area.width - width) / 2,
+        (area.height - height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let content = Rect::new(rect.x + 3, rect.y, rect.width - 6, rect.height);
+    let rule = Line::from("─".repeat(content.width as usize)).dim();
+    line(f, content, 0, rule.clone());
+    line(f, content, height - 1, rule);
+    line(f, content, 1, Line::from(popup.title).bold());
+    let y = if height >= count + 5 { 3 } else { 2 };
+    let item_count = popup.items.len() as u16;
+    let info_len = (height - y - 1)
+        .saturating_sub(item_count + gap)
+        .min(popup.info.len() as u16);
+    f.render_widget(
+        Paragraph::new(popup.info),
+        Rect::new(content.x, content.y + y, content.width, info_len),
+    );
+    let start = y + info_len + gap;
+    list(
+        f,
+        ui,
+        Rect::new(
+            content.x,
+            content.y + start,
+            content.width,
+            height - start - 1,
+        ),
+        popup.items,
+        Some(focus),
+    );
+}
