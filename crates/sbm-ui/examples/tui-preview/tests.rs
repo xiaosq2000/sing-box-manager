@@ -133,7 +133,7 @@ fn one_authorized_exit_has_protocols_as_the_root() {
     app.now += 15;
     assert!(screen(&app).contains("GitHub"));
     press(&mut app, 'm');
-    assert!(screen(&app).contains("Diagnose · trojan"));
+    assert!(screen(&app).contains("Check live path · Singapore / hysteria2"));
     app.input(Key::Esc);
     app.input(Key::Enter);
     assert!(screen(&app).contains("Singapore / trojan"));
@@ -257,34 +257,36 @@ fn browsing_and_probing_are_not_switching() {
     assert!(probed.contains("48 ms"));
     assert_eq!(probed.find("▸"), start.find("▸"));
     press(&mut app, 'd');
-    assert!(!app.busy());
-    press(&mut app, 'd');
     assert!(app.busy());
+    assert!(screen(&app).contains("Singapore / hysteria2"));
+    app.input(Key::Right);
     app.input(Key::Down);
     app.now += 20;
     let other = screen(&app);
     assert!(other.contains("Tokyo / trojan") && !other.contains("GitHub"));
-    app.input(Key::Up);
+    press(&mut app, 'v');
     let done = screen(&app);
     assert!(done.contains("Singapore / hysteria2"));
     assert!(done.contains("YouTube") && done.contains("Timeout") && done.contains("20 MB"));
     assert!(!done.contains("Mbps"));
+    app.input(Key::Esc);
     press(&mut app, 's');
     assert!(app.busy());
-    app.input(Key::Down);
-    app.input(Key::Down);
-    assert!(screen(&app).contains("▸  Los Angeles"));
     app.now += 30;
-    assert!(!screen(&app).contains("Mbps"));
-    app.input(Key::Up);
-    app.input(Key::Enter);
     assert!(screen(&app).contains("86.4 Mbps"));
     app.input(Key::Enter);
-    assert!(
-        screen(&app)
-            .lines()
-            .any(|row| row.contains("● On  [o Turn off]   Tokyo / hysteria2"))
-    );
+    let switched = screen(&app);
+    assert!(switched.contains("● On  [o Turn off]   Tokyo / trojan"));
+    assert!(!switched.contains("86.4 Mbps"));
+}
+
+#[test]
+fn standalone_download_does_not_invent_site_or_ip_results() {
+    let mut app = App::new(Scene::Single);
+    press(&mut app, 's');
+    app.now += 30;
+    let view = screen(&app);
+    assert!(view.contains("86.4 Mbps") && !view.contains("GitHub") && !view.contains("203.0.113"));
 }
 
 #[test]
@@ -292,7 +294,7 @@ fn narrow_summary_and_details_do_not_lose_the_selected_path() {
     let mut app = App::new(Scene::Diagnosis);
     let small = |app: &App| snapshot(app, &ui(), 60, 20).unwrap();
     let before = small(&app);
-    assert!(before.contains("48 ms   Sites 2/3") && before.contains("v Details"));
+    assert!(before.contains("34 ms   Sites 2/3") && before.contains("v Details"));
     assert!(before.contains("q Quit"));
     press(&mut app, 'v');
     assert!(small(&app).contains("YouTube"));

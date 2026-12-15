@@ -300,6 +300,9 @@ where
                 .flatten()
         });
         self.clear_proxy_scopes(&config, local_auth.as_ref())?;
+        if config.capture_mode != CaptureMode::Off {
+            config.last_capture_tun = config.capture_mode == CaptureMode::Tun;
+        }
         config.capture_mode = CaptureMode::Off;
         self.storage.save_config(&config)?;
         self.service.stop()?;
@@ -877,6 +880,14 @@ mod tests {
         fs::write(storage.layout().rules_dir().join("cn.srs"), b"v2").unwrap();
         let h2 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir()).unwrap();
         assert_ne!(h1, h2);
+
+        ctl.disable().unwrap();
+        ctl.disable().unwrap();
+        assert!(storage.load_config().unwrap().last_capture_tun);
+        ctl.enable_proxy().unwrap();
+        ctl.disable().unwrap();
+        assert!(!storage.load_config().unwrap().last_capture_tun);
+        ctl.enable_tun().unwrap();
 
         // 5. Tun -> Proxy failure after teardown persists honest Off (not dead Tun!).
         *service.fail_start.lock().unwrap() = true;

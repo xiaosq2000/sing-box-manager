@@ -2,6 +2,8 @@
 //! `safe_text`, CJK display-width helpers, Rosé Pine & terminal-default themes,
 //! adaptive Nerd Font / Unicode glyphs, `NO_COLOR` policy, `clap` styles, and `Ui` formatter.
 
+pub mod tui;
+
 use std::env;
 use std::fmt;
 use std::str::FromStr;

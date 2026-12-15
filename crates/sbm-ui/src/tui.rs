@@ -1,4 +1,5 @@
-//! Shared presentation primitives only. Both demos render into the same terminal or TestBackend.
+//! Shared frameless list, preview, shortcuts and modal layout. No application state or I/O.
+use crate::{Glyphs, Spinner, display_width, pad_right_display};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -6,7 +7,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
-use sbm_ui::{Glyphs, Spinner, display_width, pad_right_display};
 
 pub type Row = Line<'static>;
 pub type Hints = Vec<(&'static str, &'static str)>;
@@ -73,8 +73,23 @@ fn line(f: &mut Frame, rect: Rect, y: u16, row: Row) {
     }
 }
 
-fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize>) {
+#[derive(Default, Debug, Clone, Copy)]
+pub struct ListArea {
+    pub rect: Rect,
+    pub first: usize,
+}
+
+impl ListArea {
+    pub fn index(&self, x: u16, y: u16) -> Option<usize> {
+        self.rect
+            .contains((x, y).into())
+            .then(|| self.first + usize::from(y - self.rect.y))
+    }
+}
+
+fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize>) -> ListArea {
     let skip = (cursor.unwrap_or_default() + 1).saturating_sub(rect.height as usize);
+    let height = rows.len().saturating_sub(skip).min(rect.height as usize) as u16;
     for (i, mut row) in rows
         .into_iter()
         .enumerate()
@@ -94,6 +109,10 @@ fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize
         row.spans.insert(0, "  ".into());
         row.spans.insert(0, pointer);
         line(f, rect, (i - skip) as u16, row);
+    }
+    ListArea {
+        rect: Rect { height, ..rect },
+        first: skip,
     }
 }
 
@@ -129,26 +148,26 @@ fn footer(f: &mut Frame, rect: Rect, keys: Hints) {
     );
 }
 
-pub fn draw(f: &mut Frame, ui: &Ui, header: Header, page: Screen, dialog: Option<(Dialog, usize)>) {
+pub fn draw(
+    f: &mut Frame,
+    ui: &Ui,
+    header: Header,
+    page: Screen,
+    dialog: Option<(Dialog, usize)>,
+    tag: &'static str,
+) -> ListArea {
     let area = f.area();
     let client = matches!(header, Header::Sbc(_));
-    let tag = if client {
-        "sbc · DEMO"
-    } else if area.width < 44 {
-        "DEMO"
-    } else {
-        "sbm · DEMO"
-    };
     if area.width < 32 || area.height < 10 {
         line(f, area, 0, tag.into());
         line(f, area, 1, ui.t("请扩大终端", "Enlarge terminal").into());
-        return;
+        return ListArea::default();
     }
     let x = ((area.width.saturating_sub(100)) / 2).max(if area.width >= 60 { 3 } else { 1 });
     let top = u16::from(area.height >= 12);
     let main = Rect::new(x, top, area.width - 2 * x, area.height - top * 2);
     let headline = Rect {
-        width: main.width - display_width(tag) as u16 - 1,
+        width: main.width.saturating_sub(display_width(tag) as u16 + 1),
         ..main
     };
     let mut header_rows = 1;
@@ -193,12 +212,11 @@ pub fn draw(f: &mut Frame, ui: &Ui, header: Header, page: Screen, dialog: Option
             hints.push(("Esc", ui.t("返回", "Back")));
             footer(f, main, hints);
         }
-        modal(f, ui, popup, focus);
-        return;
+        return modal(f, ui, popup, focus);
     }
     let wide = area.width >= 76 && main.height >= 13;
     // End the divider and place hints just below the taller column.
-    let list_height = 1 + page.rows.len() as u16;
+    let list_height = (page.rows.len() + 1).min(usize::from(main.height)) as u16;
     // In short splits give up the three gaps before hiding list items.
     let gap =
         u16::from(main.height >= 12 && (wide || main.height >= header_rows + list_height + 6));
@@ -207,7 +225,7 @@ pub fn draw(f: &mut Frame, ui: &Ui, header: Header, page: Screen, dialog: Option
     let needed = if wide {
         list_height.max(page.detail.len() as u16)
     } else {
-        list_height + gap + 2
+        list_height.saturating_add(gap + 2)
     };
     let height = available.min(needed);
     let body = Rect::new(x, top + start, main.width, height);
@@ -252,7 +270,7 @@ pub fn draw(f: &mut Frame, ui: &Ui, header: Header, page: Screen, dialog: Option
         left.width,
         left.height.saturating_sub(1),
     );
-    list(f, ui, list_rect, page.rows, page.cursor);
+    let positions = list(f, ui, list_rect, page.rows, page.cursor);
     footer(
         f,
         Rect {
@@ -261,9 +279,10 @@ pub fn draw(f: &mut Frame, ui: &Ui, header: Header, page: Screen, dialog: Option
         },
         page.keys,
     );
+    positions
 }
 
-fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) {
+fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) -> ListArea {
     let area = f.area();
     f.buffer_mut()
         .set_style(area, Style::default().dim().remove_modifier(Modifier::BOLD));
@@ -274,7 +293,8 @@ fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) {
         .map(Line::width)
         .max()
         .unwrap_or(0)
-        .max(display_width(popup.title)) as u16
+        .max(display_width(popup.title))
+        .min(62) as u16
         + 12)
         .clamp(38, 62)
         .min(area.width);
@@ -314,5 +334,5 @@ fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) {
         ),
         popup.items,
         Some(focus),
-    );
+    )
 }

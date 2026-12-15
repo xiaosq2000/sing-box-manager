@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use ratatui::{
     style::Stylize,
     text::{Line, Span},
@@ -107,17 +105,20 @@ type Path = (usize, usize);
 
 #[derive(Clone, Copy)]
 struct Check {
-    start: u64,
+    start: Option<u64>,
     download: Option<u64>,
 }
 
 impl Check {
     fn busy(self, now: u64) -> bool {
-        now < self.start + 15 || self.download.is_some_and(|t| now < t + 25)
+        self.start.is_some_and(|t| now < t + 15) || self.download.is_some_and(|t| now < t + 25)
     }
 
     fn ip(self, node: usize, now: u64) -> String {
-        if now < self.start + 8 {
+        let Some(start) = self.start else {
+            return "—".into();
+        };
+        if now < start + 8 {
             "…".into()
         } else {
             format!("203.0.113.{}", node + 7)
@@ -143,7 +144,8 @@ pub struct Client {
     enabled: bool,
     tun: bool,
     probe: Option<u64>,
-    checks: BTreeMap<Path, Check>,
+    check: Option<Check>,
+    show_results: bool,
 }
 
 impl Default for Client {
@@ -168,7 +170,8 @@ impl Client {
             enabled: true,
             tun: false,
             probe: None,
-            checks: BTreeMap::new(),
+            check: None,
+            show_results: false,
         }
     }
 
@@ -221,9 +224,13 @@ impl App {
             }
             self.modal = None;
             match m {
-                Modal::Route => c.route = self.choice,
+                Modal::Route => {
+                    c.route = self.choice;
+                    c.check = None;
+                }
                 Modal::Mode => {
                     c.tun = self.choice == 1;
+                    c.check = None;
                     c.enabled = true;
                 }
                 Modal::Menu => match self.choice {
@@ -236,6 +243,17 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        if matches!(
+            key,
+            Key::Up
+                | Key::Down
+                | Key::Left
+                | Key::Right
+                | Key::Esc
+                | Key::Char('h' | 'j' | 'k' | 'l' | 'p')
+        ) {
+            c.show_results = false;
         }
         match key {
             Key::Up | Key::Char('k') => match c.protocol {
@@ -254,72 +272,71 @@ impl App {
             Key::Right | Key::Char('l') if c.protocol.is_none() => c.protocol = Some(0),
             Key::Left | Key::Char('h') | Key::Esc if !c.protocols_only() => c.protocol = None,
             Key::Enter => match c.protocol {
-                Some(p) => c.live = (c.node, p),
+                Some(p) => {
+                    c.live = (c.node, p);
+                    c.check = None;
+                }
                 None => c.protocol = Some(0),
             },
             Key::Char('o') if !c.enabled && c.tun => self.open(Modal::Mode, 1),
-            Key::Char('o') => c.enabled = !c.enabled,
+            Key::Char('o') => {
+                c.enabled = !c.enabled;
+                c.check = None;
+            }
             Key::Char('r') => self.open(Modal::Route, self.client.route),
             Key::Char('m') => self.open(Modal::Menu, 0),
-            Key::Char('p') => c.probe = Some(self.now),
+            Key::Char('p') if c.enabled => c.probe = Some(self.now),
             Key::Char('d') => c.diagnose(self.now),
             Key::Char('s') => {
                 c.download(self.now);
             }
-            Key::Char('v') if c.check().is_some() => self.open(Modal::Results, 0),
+            Key::Char('v') if c.check.is_some() => self.open(Modal::Results, 0),
             _ => {}
         }
     }
 }
 
 impl Client {
-    fn selected(&self) -> Option<Path> {
-        self.protocol.map(|p| (self.node, p))
-    }
-
-    fn check(&self) -> Option<Check> {
-        self.selected().and_then(|k| self.checks.get(&k).copied())
-    }
-
     fn diagnose(&mut self, now: u64) {
-        if let Some(key) = self.selected() {
-            if !self.check().is_some_and(|c| c.busy(now)) {
-                self.checks.insert(
-                    key,
-                    Check {
-                        start: now,
-                        download: None,
-                    },
-                );
-            }
-        } else {
-            self.protocol = Some(0);
+        if self.enabled && !self.busy(now) {
+            self.check = Some(Check {
+                start: Some(now),
+                download: None,
+            });
+            self.show_results = true;
         }
     }
 
     pub fn busy(&self, now: u64) -> bool {
         self.probe
             .is_some_and(|t| now < t + 5 * self.probe_count() as u64)
-            || self.checks.values().any(|c| c.busy(now))
+            || self.check.is_some_and(|c| c.busy(now))
     }
 
     pub fn download(&mut self, now: u64) {
-        if let Some(check) = self.selected().and_then(|k| self.checks.get_mut(&k))
-            && !check.busy(now)
-        {
-            check.download = Some(now);
+        if self.enabled && !self.busy(now) {
+            self.check
+                .get_or_insert(Check {
+                    start: None,
+                    download: None,
+                })
+                .download = Some(now);
+            self.show_results = true;
         }
     }
 
     fn latency(&self) -> u16 {
-        self.nodes[self.node].latency(self.protocol.unwrap_or_default())
+        self.nodes[self.live.0].latency(self.live.1)
     }
 
     fn results(&self, ui: &Ui, now: u64) -> Vec<Row> {
-        let Some(check) = self.check() else {
+        let Some(check) = self.check else {
             return vec![];
         };
-        let elapsed = now.saturating_sub(check.start);
+        let Some(start) = check.start else {
+            return vec![ui.field(ui.t("下载", "Download"), check.speed(ui, now))];
+        };
+        let elapsed = now.saturating_sub(start);
         let ms = self.latency();
         let value = |at, result: String| {
             if elapsed < at {
@@ -330,7 +347,7 @@ impl Client {
         };
         vec![
             ui.field(ui.t("延迟", "Latency"), &value(4, format!("{ms} ms"))),
-            ui.field(ui.t("出口 IP", "Exit IP"), &check.ip(self.node, now)),
+            ui.field(ui.t("出口 IP", "Exit IP"), &check.ip(self.live.0, now)),
             Row::default(),
             ui.field("GitHub", &value(10, format!("{} ms", ms + 71))),
             ui.field("Google", &value(12, format!("{} ms", ms + 42))),
@@ -344,12 +361,12 @@ impl Client {
         let t = |zh, en| ui.t(zh, en);
         match modal {
             Modal::Menu => {
-                let target = self.target();
+                let target = self.path(self.live);
                 Dialog {
                     title: t("菜单", "Menu"),
                     info: vec![],
                     items: vec![
-                        format!("{} · {target}", t("诊断", "Diagnose")).into(),
+                        format!("{} · {target}", t("诊断当前连接", "Check live path")).into(),
                         t("实时连接与日志", "Connections & logs").into(),
                         t("订阅与更新", "Subscription & updates").into(),
                         t("代理模式", "Capture mode").into(),
@@ -381,7 +398,7 @@ impl Client {
             Modal::Results => {
                 let mut info = self.results(ui, now);
                 info.retain(|l| l.width() > 0);
-                info.insert(0, self.target().into());
+                info.insert(0, self.path(self.live).into());
                 Dialog {
                     title: t("诊断", "Diagnostics"),
                     info,
@@ -461,11 +478,9 @@ impl Client {
         };
         for (n, node) in self.nodes.iter().enumerate() {
             if !single {
-                let busy = (self.node != n || self.protocol.is_none())
-                    && self
-                        .checks
-                        .iter()
-                        .any(|(&(id, _), c)| id == n && c.busy(now));
+                let busy = self.live.0 == n
+                    && self.check.is_some_and(|c| c.busy(now))
+                    && !self.show_results;
                 rows.push(row(
                     node.name,
                     (n < complete).then_some(node.ms),
@@ -478,8 +493,9 @@ impl Client {
             {
                 cursor = rows.len() + selected;
                 for (p, proto) in PROTOCOLS.iter().enumerate() {
-                    let busy =
-                        p != selected && self.checks.get(&(n, p)).is_some_and(|c| c.busy(now));
+                    let busy = (n, p) == self.live
+                        && self.check.is_some_and(|c| c.busy(now))
+                        && !self.show_results;
                     let name = if single {
                         proto.name.to_owned()
                     } else {
@@ -501,7 +517,10 @@ impl Client {
     fn preview(&self, ui: &Ui, now: u64, probing: bool) -> (Vec<Row>, [Row; 2]) {
         let t = |zh, en| ui.t(zh, en);
         let target = self.target();
-        if let Some(check) = self.check() {
+        if self.show_results
+            && let Some(check) = self.check
+        {
+            let target = self.path(self.live);
             let indicator = if check.busy(now) && !probing {
                 spinner(now)
             } else {
@@ -509,17 +528,23 @@ impl Client {
             };
             let mut full = vec![Line::from(format!("{target}  {indicator}")).dim()];
             let results = self.results(ui, now);
-            let delay = if now < check.start + 4 {
+            let Some(start) = check.start else {
+                let summary = full[0].clone();
+                let speed = results[0].clone();
+                full.extend(results);
+                return (full, [summary, speed]);
+            };
+            let delay = if now < start + 4 {
                 "…".to_owned()
             } else {
                 format!("{} ms", self.latency())
             };
-            let sites = if now < check.start + 15 { "…" } else { "2/3" };
+            let sites = if now < start + 15 { "…" } else { "2/3" };
             let summary = Line::from(format!(
                 "{target}  {indicator}  {delay}   {} {sites}",
                 t("站点", "Sites")
             ));
-            let mut short = ui.field(t("出口 IP", "Exit IP"), &check.ip(self.node, now));
+            let mut short = ui.field(t("出口 IP", "Exit IP"), &check.ip(self.live.0, now));
             if check.download.is_some() {
                 short
                     .spans
@@ -558,11 +583,11 @@ impl Client {
                 guide.summary.into(),
             ];
             full.extend(guide.detail.map(Line::from));
-            full.push(Line::from(ui.t("d 诊断此协议", "d Diagnose protocol")).dim());
+            full.push(Line::from(ui.t("d 诊断当前连接", "d Check live connection")).dim());
             let mut compact = protocol.heading();
             compact
                 .spans
-                .push(Span::raw(ui.t("  d 诊断", "  d Check")).dim());
+                .push(Span::raw(ui.t("  d 当前连接", "  d Live")).dim());
             (full, [compact, guide.summary.into()])
         } else {
             let mut full = vec![title];
@@ -615,7 +640,9 @@ impl Client {
             keys: vec![
                 (t("↵/空格", "↵/Space"), action),
                 ("r", t("路由", "Route")),
-                ("p", t("测速", "Probe")),
+                ("p", t("延迟", "Probe")),
+                ("d", t("诊断", "Check")),
+                ("s", t("下载", "Speed")),
                 ("m", t("菜单", "Menu")),
                 ("q", t("退出", "Quit")),
             ],

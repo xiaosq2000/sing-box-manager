@@ -1,7 +1,7 @@
 //! Standalone, fixture-only interaction study. No client storage, networking or subprocesses.
 mod client;
 mod operator;
-mod view;
+use sbm_ui::tui as view;
 
 use std::io::{self, IsTerminal};
 use std::time::{Duration, Instant};
@@ -103,7 +103,7 @@ impl App {
                 app.client = client::Client::single_node_demo();
                 &[]
             }
-            Scene::Diagnosis => &[Key::Char('d'), Key::Char('d')],
+            Scene::Diagnosis => &[Key::Char('d')],
             Scene::Menu => &[Key::Char('m')],
             Scene::Accounts => &[Key::Right],
             Scene::Account => &[
@@ -160,7 +160,11 @@ impl App {
                         info.push(ui.field("→ / l", ui.t("进入协议列表", "Enter protocols")));
                         info.push(ui.field("← / h", ui.t("返回当前节点", "Back to node")));
                     }
-                    info.push(ui.field("d", ui.t("诊断", "Diagnose")));
+                    info.push(ui.field("p", ui.t("比较延迟", "Compare latency")));
+                    info.push(ui.field(
+                        "d / s",
+                        ui.t("当前连接诊断 / 下载", "Live path: check / download"),
+                    ));
                     info.push(ui.field("v", ui.t("详情", "Details")));
                 }
                 info.extend([
@@ -193,6 +197,13 @@ impl App {
             header,
             screen,
             self.modal.map(|m| (self.dialog(ui, m), self.choice)),
+            if !self.manager {
+                "sbc · DEMO"
+            } else if frame.area().width < 44 {
+                "DEMO"
+            } else {
+                "sbm · DEMO"
+            },
         );
     }
 

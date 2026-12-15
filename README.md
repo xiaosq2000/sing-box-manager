@@ -3,7 +3,7 @@
 `sing-box-manager` is a pure-Rust toolchain shipping two static binaries:
 
 - **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, zero-secret `inventory.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `check`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `sync`).
-- **`sbc`**: cross-platform client CLI and 4-tab Ratatui TUI (Linux including systemd TUN, macOS, Windows) with Ed25519-verified upgrade checks and zero-restart route/protocol/node switching.
+- **`sbc`**: cross-platform client CLI and interactive Ratatui line selector (Linux including systemd TUN, macOS, Windows) with Ed25519-verified upgrade checks and zero-restart route/protocol/node switching.
 
 ## Quick start
 
@@ -13,6 +13,8 @@ pixi run fetch-sing-box
 pixi run check
 pixi run sbm --help
 ```
+
+Run `sbc` in a terminal to browse lines. A single authorized node opens directly on its protocols. Move with the arrows or `h/j/k/l`; only Enter or Space selects a line. `p` compares outbound latency without changing the selector. `d` checks the **current connection** (exit IP, sites and latency); `s` downloads up to 20 MB through the **current route**, not the highlighted candidate. Switch first to compare throughput. `v` opens details, `o` toggles capture, `r` selects a route, `m` opens the menu, `L` switches languages and `?` shows controls.
 
 Try the [interactive TUI preview](docs/tui-preview.md) with `pixi run tui-preview`. It uses fixtures only and does not change the installed clients or servers.
 
