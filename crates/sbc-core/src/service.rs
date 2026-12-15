@@ -3,9 +3,9 @@
 //! thin supervisor unit (`sbc run`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::paths::{remove_if_present, write_file_atomic};
+use crate::paths::{FileLock, Layout, remove_if_present, write_file_atomic};
 use crate::scopes::CommandRunner;
 
 /// Unified user-space service manager controlling the single `sbc run` supervisor unit.
@@ -215,28 +215,22 @@ pub const WINDOWS_TASK_NAME: &str = "sbc";
 
 /// Windows Task Scheduler manager for the single `sbc` supervisor task.
 pub struct WindowsTaskService<R: CommandRunner> {
-    pub tasks_dir: PathBuf,
-    pub sbc_bin: PathBuf,
+    pub layout: Layout,
     pub user_id: String,
     pub runner: R,
 }
 
 impl<R: CommandRunner> WindowsTaskService<R> {
     pub fn xml_path(&self) -> PathBuf {
-        self.tasks_dir.join(format!("{WINDOWS_TASK_NAME}.xml"))
+        self.layout
+            .tasks_dir()
+            .join(format!("{WINDOWS_TASK_NAME}.xml"))
     }
 
     pub fn render_xml(&self, logon_type: &str) -> String {
         let user = escape_xml(&self.user_id);
-        let cmd = escape_xml(&self.sbc_bin.to_string_lossy());
-        let work_dir = self
-            .sbc_bin
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or_else(|| Path::new("."))
-            .to_string_lossy()
-            .to_string();
-        let work_dir_xml = escape_xml(&work_dir);
+        let cmd = escape_xml(&self.layout.sbc_binary().to_string_lossy());
+        let work_dir_xml = escape_xml(&self.layout.data.to_string_lossy());
 
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
@@ -287,8 +281,6 @@ impl<R: CommandRunner> WindowsTaskService<R> {
     }
 
     fn register_with_logon(&self, logon_type: &str) -> Result<(), String> {
-        fs::create_dir_all(&self.tasks_dir)
-            .map_err(|err| format!("create {}: {err}", self.tasks_dir.display()))?;
         let xml_path = self.xml_path();
         let utf16 = encode_utf16le_bom(&self.render_xml(logon_type));
         write_file_atomic(&xml_path, &utf16, 0o644)?;
@@ -327,12 +319,18 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
         {
             return Err(err);
         }
-        // Wait for Task Scheduler to terminate the task before returning so a subsequent
-        // `/Run` is not dropped by `MultipleInstancesPolicy=IgnoreNew`.
+        // Task Scheduler can report Ready before the terminated process has
+        // released its handles. Wait for both before /Run (IgnoreNew policy).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while self.is_active() {
+        let lock = self.layout.proxy_lock();
+        while self.is_active()
+            || (lock
+                .try_exists()
+                .map_err(|e| format!("stat {}: {e}", lock.display()))?
+                && FileLock::try_acquire(&lock)?.is_none())
+        {
             if std::time::Instant::now() >= deadline {
-                return Err("Windows scheduled task `sbc` did not stop within 15s".to_string());
+                return Err("Windows task or proxy runtime still active after 15s".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
@@ -469,6 +467,51 @@ mod tests {
     }
 
     #[test]
+    fn windows_restart_waits_for_the_old_proxy_owner_after_task_ready() {
+        // Model two Ready observations. Only the second releases the old owner.
+        struct StoppingTask(Mutex<(bool, Option<FileLock>)>);
+        impl CommandRunner for StoppingTask {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _: Option<&[u8]>,
+            ) -> Result<String, String> {
+                let mut state = self.0.lock().unwrap();
+                match (program, args.first().copied()) {
+                    ("schtasks.exe", Some("/End")) => {}
+                    ("powershell.exe", _) => {
+                        if state.0 {
+                            state.1 = None;
+                        }
+                        state.0 = true;
+                        return Ok("Ready".into());
+                    }
+                    ("schtasks.exe", Some("/Run")) => assert!(state.1.is_none(), "early /Run"),
+                    _ => panic!("unexpected task command"),
+                }
+                Ok(String::new())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("sbc-task-restart-{}", std::process::id()));
+        let layout = Layout::in_dir(&root);
+        let path = layout.proxy_lock();
+        let owner = FileLock::acquire(&path).unwrap();
+        let svc = WindowsTaskService {
+            layout,
+            user_id: "test".into(),
+            runner: StoppingTask(Mutex::new((false, Some(owner)))),
+        };
+        svc.restart().unwrap();
+        assert!(
+            FileLock::try_acquire(&path).unwrap().is_some(),
+            "restarted while proxy.lock was still held"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn windows_task_falls_back_from_s4u_to_interactive_token() {
         let dir = std::env::temp_dir().join(format!("sbc-svc-win-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -494,8 +537,7 @@ mod tests {
         }
 
         let svc = WindowsTaskService {
-            tasks_dir: dir.clone(),
-            sbc_bin: PathBuf::from(r"C:\Users\Alice\sbc\cli\sbc.exe"),
+            layout: Layout::in_dir(&dir),
             user_id: "S-1-5-21-1000".to_string(),
             runner: FailFirstCreate(Arc::clone(&attempts)),
         };

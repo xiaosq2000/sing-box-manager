@@ -226,6 +226,10 @@ impl Layout {
         self.data.join("runtime")
     }
 
+    pub fn proxy_lock(&self) -> PathBuf {
+        self.runtime_dir().join("proxy.lock")
+    }
+
     pub fn runtime_config(&self) -> PathBuf {
         self.runtime_dir().join("sing-box.json")
     }
@@ -451,6 +455,15 @@ impl FileLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+// Win32 may defer range-lock release after CloseHandle. In particular, a
+// successful stop/readiness probe must not keep the next supervisor out.
+#[cfg(windows)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
     }
 }
 

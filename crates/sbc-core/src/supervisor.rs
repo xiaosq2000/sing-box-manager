@@ -293,7 +293,7 @@ pub fn proxy_snapshot(layout: &Layout, state: &ClientState) -> ProxySnapshot {
         return ProxySnapshot::Unknown;
     };
     // A killed supervisor may leave both files behind, but cannot retain its lock.
-    if !matches!(FileLock::try_acquire(&dir.join("proxy.lock")), Ok(None)) {
+    if !matches!(FileLock::try_acquire(&layout.proxy_lock()), Ok(None)) {
         return ProxySnapshot::Unknown;
     }
     let Some((pid, revision)) = receipt.split_once(' ') else {
@@ -417,7 +417,7 @@ pub async fn run_supervisor(
     log.write_event("starting supervisor in Proxy mode");
     let layout = storage.layout();
     let receipt = layout.runtime_dir().join("proxy.snapshot");
-    let _owner = FileLock::try_acquire(&layout.runtime_dir().join("proxy.lock"))
+    let _owner = FileLock::try_acquire(&layout.proxy_lock())
         .and_then(|owner| owner.ok_or_else(|| "a proxy supervisor is already running".to_string()))
         .and_then(|owner| remove_if_present(&receipt).map(|_| owner))
         .inspect_err(|e| log.write_event(&format!("cannot claim proxy runtime: {e}")))?;
@@ -767,7 +767,7 @@ mod tests {
         fs::write(layout.pid_file(), "7\n").unwrap();
         launch.record(&layout, "7", &log);
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Unknown);
-        let lock = FileLock::acquire(&layout.runtime_dir().join("proxy.lock")).unwrap();
+        let lock = FileLock::acquire(&layout.proxy_lock()).unwrap();
         state.etag = Some("new-etag".into());
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Applied);
         state.rule_digests.insert("rule.srs".into(), "a".repeat(64));
