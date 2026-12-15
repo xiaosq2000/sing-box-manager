@@ -226,6 +226,66 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
 }
 
 #[test]
+fn auto_port_is_a_one_time_selection_and_docker_notice_is_one_time_only() {
+    let env = IsolatedEnv::new("ports");
+    env.seed_installed();
+    let path = env.storage.layout().config_file();
+    let old = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        old.replace("[proxy_scopes]", "[proxy_scopes]\ndocker = true"),
+    )
+    .unwrap();
+
+    // A background refresh may reserialize config before the first interactive command.
+    let mut refreshed = env.storage.load_config().unwrap();
+    assert!(refreshed.proxy_scopes.legacy_docker);
+    refreshed.active_protocol = None;
+    env.storage.save_config(&refreshed).unwrap();
+    assert!(
+        env.storage
+            .load_config()
+            .unwrap()
+            .proxy_scopes
+            .legacy_docker
+    );
+
+    // The pending warning must not be skipped when refresh holds the config lock.
+    let guard = sbc_core::paths::FileLock::acquire(&env.storage.layout().lock_file()).unwrap();
+    let set = std::thread::scope(|scope| {
+        let cmd = scope.spawn(|| env.run(&["config", "port", "auto", "--json"]));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(guard);
+        cmd.join().unwrap()
+    });
+    assert!(set.status.success());
+    assert!(String::from_utf8_lossy(&set.stderr).contains("http-proxy.conf"));
+    let result = parse_json(&set);
+    let port = result["listen_port"].as_u64().unwrap();
+    assert!(port >= 1024);
+    assert_ne!(port, 1080);
+    assert_eq!(result["reloaded"], false);
+    assert!(result.get("docker_reapply_needed").is_none());
+    assert!(!fs::read_to_string(&path).unwrap().contains("docker"));
+    let query = env.run(&["config", "port"]);
+    assert!(query.status.success());
+    assert!(query.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&query.stdout).trim(),
+        port.to_string()
+    );
+    assert_eq!(
+        parse_json(&env.run(&["config", "port", "--json"]))["listen_port"],
+        port
+    );
+    for arg in ["0", "1023", "65536", "automatic"] {
+        assert!(!env.run(&["config", "port", arg]).status.success());
+    }
+    assert!(!env.run(&["scope", "docker"]).status.success());
+    assert!(!String::from_utf8_lossy(&env.run(&["scope", "--help"]).stdout).contains("docker"));
+}
+
+#[test]
 fn cli_json_mutations_and_logs_preserve_redaction() {
     let env = IsolatedEnv::new("json-cli");
     env.seed_installed();
@@ -238,6 +298,8 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
     assert_eq!(sj["installed"], true);
     assert_eq!(sj["account"], "alice");
     assert_eq!(sj["capture_mode"], "off");
+    assert!(sj.get("docker_scope_saved").is_none());
+    assert!(sj.get("docker_scope_state").is_none());
 
     let mode = env.run(&["mode", "--json"]);
     assert!(mode.status.success());
@@ -445,10 +507,10 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
     assert!(!app.show_help);
 
     app.tab = Tab::Overview;
-    app.overview_index = 5; // OverviewItem::ScopeDocker
+    app.overview_index = 2; // OverviewItem::CaptureTun
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        Some(AppEffect::SuspendFor(PendingAction::ToggleDocker(true)))
+        Some(AppEffect::SuspendFor(PendingAction::EnableTun))
     );
 
     // Render across extreme dimensions including (10, 2) and (1, 1) with zero panics,

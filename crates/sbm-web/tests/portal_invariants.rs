@@ -137,6 +137,8 @@ fn quickstart_commands_match_sbc_cli_syntax() {
     model.enabled_protocols.push(Protocol::Hysteria2);
     let html = render_portal_html(&model).expect("render portal");
     assert!(html.contains("sbc scope desktop on"));
+    assert!(html.contains("sbc config port"));
+    assert!(!html.contains("sbc scope docker"));
     assert!(html.contains("sbc mode tun"));
     assert!(html.contains("sbc config brutal"));
 }

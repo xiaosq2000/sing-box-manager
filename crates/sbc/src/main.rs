@@ -18,7 +18,7 @@ use sbc::fast_path::{
 };
 use sbc::install_ops::{cmd_install, cmd_uninstall};
 use sbc::tui::run_tui;
-use sbc_core::paths::Layout;
+use sbc_core::paths::{FileLock, Layout};
 use sbc_core::storage::ClientStorage;
 use sbm_model::redact_subscription_tokens;
 use sbm_ui::{ColorPolicy, Glyphs, ThemeChoice, Ui};
@@ -132,6 +132,11 @@ fn main() -> ExitCode {
         Err(err) => return report_error(&err, json_out),
     };
 
+    // Do not consume a user-facing migration notice in the background supervisor.
+    if !matches!(cli.command, Some(Command::Run)) {
+        warn_legacy_docker(&storage);
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -183,6 +188,23 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::SilentFailure) => ExitCode::FAILURE,
         Err(CliError::Message(err)) => report_error(&err, json_out),
+    }
+}
+
+fn warn_legacy_docker(storage: &ClientStorage) {
+    if storage
+        .load_config()
+        .is_ok_and(|c| c.proxy_scopes.legacy_docker)
+        // An uninstall must not race a refresh and delete a pending notice.
+        && let Ok(_guard) = FileLock::acquire(&storage.layout().lock_file())
+        && let Ok(mut cfg) = storage.load_config()
+        && cfg.proxy_scopes.legacy_docker
+    {
+        eprintln!(
+            "Warning: sbc no longer manages Docker. Review /etc/systemd/system/docker.service.d/http-proxy.conf before using Docker: it may still point to an old proxy port. Remove or update only the old sbc settings, then reload systemd and restart Docker when safe."
+        );
+        cfg.proxy_scopes.legacy_docker = false;
+        let _ = storage.save_config(&cfg);
     }
 }
 

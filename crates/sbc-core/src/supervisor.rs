@@ -342,6 +342,10 @@ pub async fn run_supervisor(
     opts: SupervisorOptions,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    // A foreground supervisor has no service-manager identity. Keep ownership
+    // through child backoff too; a free TCP port alone is not evidence of exit.
+    let _supervisor = FileLock::try_acquire(&storage.layout().supervisor_lock())?
+        .ok_or_else(|| "an sbc supervisor is already running or being reconfigured".to_string())?;
     let config = storage.load_config()?;
     let log = opts
         .log
@@ -783,8 +787,9 @@ mod tests {
             async move { run_supervisor(&st, SupervisorOptions::default(), rx).await }
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
-        tx.send(true).unwrap();
+        let notified = tx.send(true);
         handle.await.unwrap().unwrap();
+        notified.unwrap();
         assert!(!storage.layout().pid_file().exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -826,8 +831,18 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(
+            FileLock::try_acquire(&storage.layout().supervisor_lock())
+                .unwrap()
+                .is_none()
+        );
         tx.send(true).unwrap();
         handle.await.unwrap().unwrap();
+        assert!(
+            FileLock::try_acquire(&storage.layout().supervisor_lock())
+                .unwrap()
+                .is_some()
+        );
         assert!(saw_line, "expected child stdout line in sing-box.log");
         assert!(!storage.layout().pid_file().exists());
 

@@ -11,7 +11,7 @@ use sbm_model::{ClientOs, percent_encode_component};
 
 use crate::paths::{Layout, ensure_private_dir, remove_if_present, write_file_atomic};
 
-/// Destinations that bypass the local proxy across shells, desktops, and Docker.
+/// Destinations that bypass the local proxy across shells and desktops.
 pub const NO_PROXY: &str = "localhost,127.0.0.0/8,::1,host.docker.internal";
 
 const PROXY_BASE_VARS: [&str; 6] = [
@@ -322,6 +322,16 @@ pub fn init_line(sbc_bin: &Path, shell_name: &str) -> String {
 /// Preserves symlink targets (e.g. dotfile-managed `.zshrc`) and existing file modes,
 /// and refuses malformed/unbalanced marker blocks without modifying the file.
 pub fn add_rc_block(rc_path: &Path, sbc_bin: &Path, shell_name: &str) -> Result<(), String> {
+    let (target_path, text, mode) = stage_rc_block(rc_path, sbc_bin, shell_name)?;
+    write_file_atomic(&target_path, text.as_bytes(), mode)
+}
+
+/// Validate the target, permissions and marker balance without changing the user's rc file.
+pub fn stage_rc_block(
+    rc_path: &Path,
+    sbc_bin: &Path,
+    shell_name: &str,
+) -> Result<(PathBuf, String, u32), String> {
     let (target_path, mode) = resolve_rc_target_and_mode(rc_path)?;
     let current = match fs::read_to_string(&target_path) {
         Ok(text) => text,
@@ -338,7 +348,7 @@ pub fn add_rc_block(rc_path: &Path, sbc_bin: &Path, shell_name: &str) -> Result<
     text.push('\n');
     text.push_str(RC_BLOCK_END);
     text.push('\n');
-    write_file_atomic(&target_path, text.as_bytes(), mode)
+    Ok((target_path, text, mode))
 }
 
 /// Remove the `# >>> sbc >>>` block from `rc_path` while preserving symlinks, file mode,
@@ -489,6 +499,7 @@ mod tests {
         let bad_rc = dir.join(".bad_rc");
         let original = "export KEEP=1\n# >>> sbc >>>\nexport IMPORTANT=2\n";
         fs::write(&bad_rc, original).unwrap();
+        assert!(stage_rc_block(&bad_rc, Path::new("/opt/sbc/cli/sbc"), "bash").is_err());
         assert!(add_rc_block(&bad_rc, Path::new("/opt/sbc/cli/sbc"), "bash").is_err());
         assert!(remove_rc_block(&bad_rc).is_err());
         assert_eq!(fs::read_to_string(&bad_rc).unwrap(), original);

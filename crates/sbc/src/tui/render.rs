@@ -438,19 +438,6 @@ fn render_overview_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     }),
                 state.config.proxy_scopes.desktop,
             ),
-            OverviewItem::ScopeDocker => (
-                "Scope: Docker daemon".to_string(),
-                snap.map(|s| s.docker_scope_state.clone())
-                    .unwrap_or_else(|| {
-                        if state.config.proxy_scopes.docker {
-                            "on"
-                        } else {
-                            "off"
-                        }
-                        .to_string()
-                    }),
-                state.config.proxy_scopes.docker,
-            ),
             OverviewItem::RefreshSubscription => (
                 "Refresh subscription".to_string(),
                 "portal".to_string(),
@@ -1438,8 +1425,6 @@ mod tests {
             shell_scope_active: true,
             desktop_scope_saved: false,
             desktop_scope_state: "off".to_string(),
-            docker_scope_saved: false,
-            docker_scope_state: "off".to_string(),
             sbc_version: "2.0.0".to_string(),
             sing_box_version: Some("1.14.3".to_string()),
             pending_upgrade: state.pending_upgrade.clone(),

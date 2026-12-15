@@ -262,8 +262,59 @@ impl Layout {
         self.data.join("sbc.lock")
     }
 
+    /// Held for the lifetime of `sbc run`, independently of the short configuration lock.
+    pub fn supervisor_lock(&self) -> PathBuf {
+        self.data.join("supervisor.lock")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.data.join("sing-box.pid")
+    }
+
+    /// A forced service stop can leave the child's PID file behind.
+    #[allow(unsafe_code)]
+    pub fn child_may_be_running(&self) -> bool {
+        let text = match fs::read_to_string(self.pid_file()) {
+            Ok(text) => text,
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return false;
+        };
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Ok(pid) = i32::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: signal zero tests existence without delivering a signal.
+            unsafe {
+                libc::kill(pid, 0) == 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
+            };
+            use windows_sys::Win32::System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            // SAFETY: this read-only handle is checked, used once and closed here.
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() {
+                    return GetLastError() != ERROR_INVALID_PARAMETER;
+                }
+                let mut code = 0;
+                let live = GetExitCodeProcess(h, &mut code) == 0 || code == STILL_ACTIVE as u32;
+                CloseHandle(h);
+                live
+            }
+        }
     }
 
     pub fn tasks_dir(&self) -> PathBuf {
@@ -445,6 +496,14 @@ impl FileLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Unlock explicitly so the next supervisor can take over immediately.
+        let _ = self._file.unlock();
     }
 }
 

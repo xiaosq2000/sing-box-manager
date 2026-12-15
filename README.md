@@ -14,6 +14,23 @@ pixi run check
 pixi run sbm --help
 ```
 
+## Client proxy port
+
+A new `sbc install` asks the OS for a free HTTP/SOCKS5 port on `127.0.0.1`. Reinstalling reuses the saved port unless it is occupied. Ordinary starts, restarts, and upgrades keep the saved number.
+
+| Command                | Effect                                              |
+| ---------------------- | --------------------------------------------------- |
+| `sbc config port`      | Print the saved number, even when the proxy is off. |
+| `sbc config port 7890` | Set a specific port (1024–65535).                   |
+| `sbc config port auto` | Pick and save a free port **once**.                 |
+| `sbc status`           | Check whether the proxy is running.                 |
+
+If startup reports a busy port, run `sbc config port auto` and then `sbc on`. Stop a foreground `sbc run` before changing its port or reinstalling. For an older installation whose supervisor cannot be verified, stop the foreground process and run `sbc off` first. If the user service manager is unreachable, reconnect to it before changing a managed port. Update applications that use a manually configured proxy address.
+
+On macOS with Desktop proxy enabled, if you stopped only the service (`sbc service stop`), run `sbc off`, change the port, then run `sbc on` in a terminal. A login agent cannot prompt for permission to update the system proxy.
+
+**Docker migration:** `sbc` no longer manages the Docker daemon. If you enabled the old Docker scope, review `/etc/systemd/system/docker.service.d/http-proxy.conf`. Remove or update only the settings added by `sbc`, then reload systemd and restart Docker when safe. Neither upgrading nor uninstalling `sbc` performs these system changes.
+
 ## Operator setup, one-step deploy, and rollback
 
 ```sh

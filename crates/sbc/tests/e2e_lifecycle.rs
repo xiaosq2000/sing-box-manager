@@ -895,6 +895,19 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(ref2["updated"], false);
     wait_for_proxy_page(proxy_port, "reached-snell");
 
+    // A one-shot live port change must survive a new Proxy session.
+    let change = run_sbc_json(&sbc_bin, &["config", "port", "auto", "--json"]);
+    assert_eq!(change["reloaded"], true);
+    let selected = change["listen_port"].as_u64().unwrap() as u16;
+    assert_ne!(selected, proxy_port);
+    wait_for_proxy_page(selected, "reached-snell");
+    run_sbc_json(&sbc_bin, &["off", "--json"]);
+    let saved = run_sbc_json(&sbc_bin, &["config", "port", "--json"]);
+    assert_eq!(saved["listen_port"], selected);
+    let enabled = run_sbc_json(&sbc_bin, &["on", "--json"]);
+    assert_eq!(enabled["listen_port"], selected);
+    wait_for_proxy_page(selected, "reached-snell");
+
     // 7. Full uninstall removes service, sing-box, and config/data directories.
     let uninst = run_sbc_json(&sbc_bin, &["uninstall", "--yes", "--json"]);
     assert_eq!(uninst["uninstalled"], true);

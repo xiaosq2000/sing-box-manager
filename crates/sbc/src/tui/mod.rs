@@ -25,9 +25,9 @@ use tokio::sync::mpsc;
 
 use crate::cli::theme_choice_from_setting;
 use crate::commands::{
-    CheckTargetResult, IpObservation, StatusSnapshot, apply_docker_scope, apply_protocol_change,
-    apply_route_change, collect_status, perform_refresh, perform_upgrade, probe_protocol_delays,
-    run_check_matrix, run_ip_observation, run_speed_test,
+    CheckTargetResult, IpObservation, StatusSnapshot, apply_protocol_change, apply_route_change,
+    collect_status, perform_refresh, perform_upgrade, probe_protocol_delays, run_check_matrix,
+    run_ip_observation, run_speed_test,
 };
 use crate::platform::{build_controller, clash_client_for_state};
 use crate::tui::app::{AppEffect, AppState, PendingAction, ToastKind};
@@ -408,15 +408,6 @@ async fn handle_effect(
                     });
                     app.connections = ConnectionsSnapshot::default();
                     res
-                }
-                PendingAction::ToggleDocker(enable) => {
-                    run_suspended_action(storage, app, terminal, guard, move |st| {
-                        apply_docker_scope(st, enable)?;
-                        Ok(format!(
-                            "Docker proxy scope {}",
-                            if enable { "enabled" } else { "disabled" }
-                        ))
-                    })
                 }
             };
             outcome?;
