@@ -120,6 +120,10 @@ where
     D: DesktopProxy,
     T: TunBackend,
 {
+    fn proxy_params(&self) -> SynthesisParams {
+        SynthesisParams::desktop_mixed(self.os, self.shared_host, &self.local_sbc_version)
+    }
+
     /// Before the supervisor lock existed, a managed handoff requires observing
     /// a live child and endpoint, followed by their disappearance after stop.
     fn check_managed_handoff(&self, cfg: &ClientConfig) -> Result<(), String> {
@@ -251,8 +255,10 @@ where
         self.storage.save_state(state)?;
         if let Some(err) = service_error {
             config.capture_mode = CaptureMode::Proxy;
-            self.storage
-                .materialize_runtime_config(self.os, config, creds, state)?;
+            let candidate =
+                self.storage
+                    .synthesize_config_with(config, creds, state, &self.proxy_params())?;
+            self.storage.write_runtime_config(&candidate)?;
             self.storage.save_config(config)?;
             return Ok(Some(err));
         }
@@ -313,11 +319,7 @@ where
         let state = self.storage.load_state()?;
         let auth = resolve_local_auth(&config, &creds, self.shared_host)?;
         self.check_desktop(&config, auth.is_some())?;
-        let params = SynthesisParams::desktop_mixed(
-            self.os,
-            self.shared_host,
-            self.local_sbc_version.clone(),
-        );
+        let params = self.proxy_params();
         self.storage
             .synthesize_config_with(&next, &creds, &state, &params)?;
         if config.proxy_scopes.shell {
@@ -391,11 +393,7 @@ where
         creds: &CredentialsStore,
         state: &ClientState,
     ) -> Result<(), String> {
-        let params = SynthesisParams::desktop_mixed(
-            self.os,
-            self.shared_host,
-            self.local_sbc_version.clone(),
-        );
+        let params = self.proxy_params();
         let render = |cfg| {
             let candidate = self
                 .storage
@@ -414,28 +412,44 @@ where
     /// Returns false only for lock contention; the caller retries without
     /// blocking the supervisor's ability to process shutdown signals.
     pub fn reconcile_service_scopes(&self, expected_port: u16) -> Result<bool, String> {
-        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
+        let Some(lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
             return Ok(false);
         };
+        self.reconcile_service_scopes_locked(&lock, expected_port)?;
+        Ok(true)
+    }
+
+    /// Reconcile a manual start without reacquiring the caller's config lock.
+    pub fn reconcile_service_scopes_locked(
+        &self,
+        lock: &FileLock,
+        expected_port: u16,
+    ) -> Result<(), String> {
+        debug_assert_eq!(lock.path(), self.storage.layout().lock_file());
         let cfg = self.storage.load_config()?;
         if cfg.capture_mode != CaptureMode::Proxy
             || cfg.listen_port != expected_port
             || !self.service.active_checked()?
         {
-            return Ok(true);
+            return Ok(());
         }
         let creds = self
             .storage
             .load_credentials()?
             .ok_or("missing credentials")?;
         let auth = resolve_local_auth(&cfg, &creds, self.shared_host)?;
-        self.apply_proxy_scopes(&cfg, auth.as_ref())?;
-        Ok(true)
+        self.apply_proxy_scopes(&cfg, auth.as_ref())
     }
 
     /// Transition `Off -> Proxy`, `Tun -> Proxy`, or ensure `Proxy` is running cleanly.
     pub fn enable_proxy(&self) -> Result<(), String> {
-        let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
+        let lock = FileLock::acquire(&self.storage.layout().lock_file())?;
+        self.enable_proxy_locked(&lock)
+    }
+
+    /// Start Proxy under the same lock as a manual service mode check.
+    pub fn enable_proxy_locked(&self, lock: &FileLock) -> Result<(), String> {
+        debug_assert_eq!(lock.path(), self.storage.layout().lock_file());
         let mut config = self.storage.load_config()?;
         let creds = self
             .storage
@@ -475,11 +489,7 @@ where
         mut idle: Option<FileLock>,
     ) -> Result<(), String> {
         let auth = resolve_local_auth(config, creds, self.shared_host)?;
-        let params = SynthesisParams::desktop_mixed(
-            self.os,
-            self.shared_host,
-            self.local_sbc_version.clone(),
-        );
+        let params = self.proxy_params();
         loop {
             let port = config.listen_port;
             let candidate = self
@@ -788,11 +798,7 @@ where
         let _ = self.storage.save_config(config);
         let note = match prev_mode {
             CaptureMode::Proxy => {
-                let params = SynthesisParams::desktop_mixed(
-                    self.os,
-                    self.shared_host,
-                    self.local_sbc_version.clone(),
-                );
+                let params = self.proxy_params();
                 let restored = self
                     .storage
                     .synthesize_config_with(config, creds, state, &params)
@@ -1786,12 +1792,29 @@ mod tests {
     }
 
     #[test]
+    fn foreground_install_still_requires_auth_on_a_shared_host() {
+        let (dir, mut ctl) = fixture("shared-foreground");
+        ctl.shared_host = true;
+        ctl.service.unavailable = true;
+        let err = reinstall(&ctl).unwrap_err();
+        assert!(
+            err.contains("local proxy authentication is required"),
+            "{err}"
+        );
+        assert!(!ctl.storage.layout().runtime_config().exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn fresh_foreground_install_materializes_assigned_port_without_a_service() {
         let (dir, mut ctl) = fixture("foreground");
         ctl.service.unavailable = true;
         let storage = &ctl.storage;
         let creds = storage.load_credentials().unwrap().unwrap();
-        let state = storage.load_state().unwrap();
+        // Force stale metadata even on a single-user host. The same injected
+        // policy and running version must be used as for managed activation.
+        let mut state = storage.load_state().unwrap();
+        state.installed_sbc_version = Some("1.0.0".into());
         let mut cfg = ClientConfig::default();
         fs::remove_file(storage.layout().credentials_file()).unwrap();
         fs::remove_file(storage.layout().config_file()).unwrap();

@@ -146,18 +146,21 @@ impl IsolatedEnv {
             .unwrap();
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(sbc_bin())
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(sbc_bin());
+        cmd.args(args)
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
             .env("LOCALAPPDATA", self.root.join("localappdata"))
             .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn sbc binary")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("spawn sbc binary")
     }
 }
 
@@ -175,6 +178,66 @@ fn parse_json(out: &Output) -> Value {
             String::from_utf8_lossy(&out.stderr)
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn schedule_commit_rechecks_a_login_start_and_preflights_proxy_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = IsolatedEnv::new("schedule-login");
+    env.seed_installed();
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Tun;
+    env.storage.save_config(&cfg).unwrap();
+
+    let units = env.root.join("xdg-config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(units.join("sbc.service"), "").unwrap();
+    let stub = env.root.join("systemctl");
+    // Simulate a login starting the timer after preflight. The second
+    // query must occur after publication, not just twice before commit.
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+case "$2" in
+    show)
+        while read -r key eq value; do
+            if [ "$key" = refresh_enabled ] && [ "$value" = false ]; then
+                echo active
+                exit 0
+            fi
+        done < "$XDG_CONFIG_HOME/sbc/config.toml"
+        echo inactive ;;
+    restart) : > "$HOME/restarted" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let change = |value| {
+        env.command(&["config", "schedule", "refresh", value, "--json"])
+            .env("PATH", &env.root)
+            .output()
+            .unwrap()
+    };
+    let out = change("off");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(env.root.join("home/restarted").exists());
+
+    // The fixture has no API port. An active proxy cannot be verified, so
+    // reject the update before publishing a schedule it cannot apply.
+    cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Proxy;
+    env.storage.save_config(&cfg).unwrap();
+    let rejected = change("on");
+    assert!(!rejected.status.success());
+    assert_eq!(env.storage.load_config().unwrap(), cfg);
 }
 
 #[test]
