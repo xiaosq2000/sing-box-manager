@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use sbm_config::{
-    BrutalBandwidth, ClashApiConfig, LocalClientOptions, LocalProxyAuth, SingBoxConfig,
-    synthesize_desktop_mixed, synthesize_desktop_tun,
+    BrutalBandwidth, ClashApiConfig, ClientNodes, LocalClientOptions, LocalProxyAuth,
+    SingBoxConfig, synthesize_desktop_mixed, synthesize_desktop_tun,
 };
 use sbm_model::{
     ClientOs, ENVELOPE_VERSION, Envelope, MAX_BRUTAL_MBPS, Protocol, RouteStrategy, Secret, Usage,
@@ -180,6 +180,15 @@ const fn default_route() -> RouteStrategy {
     RouteStrategy::DEFAULT
 }
 
+/// Sticky until the user explicitly chooses another line. No subscription secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionFallback {
+    NodeRemoved,
+    PolicyChanged,
+    ProtocolRemoved,
+}
+
 /// Typed user preferences stored in `<config>/config.toml` (`0600`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -200,6 +209,8 @@ pub struct ClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_protocol: Option<Protocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_fallback: Option<SelectionFallback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brutal_override: Option<BrutalOverride>,
     #[serde(default)]
     pub theme: ThemeSetting,
@@ -218,6 +229,7 @@ impl Default for ClientConfig {
             active_route: RouteStrategy::DEFAULT,
             active_node: None,
             active_protocol: None,
+            selection_fallback: None,
             brutal_override: None,
             theme: ThemeSetting::Auto,
             schedules: MaintenanceSchedules::default(),
@@ -226,6 +238,31 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Reconcile a copy of the preferences before committing a new envelope.
+    /// A policy or grant change invalidates the whole pair, not just one half.
+    pub fn reconcile_selection(&mut self, envelope: &Envelope) -> Result<(), String> {
+        let nodes = ClientNodes::desktop(envelope).map_err(|err| err.to_string())?;
+        let reason = if self.active_node.is_some()
+            && envelope.routing.node_selection_mode != sbm_model::NodeSelectionMode::Manual
+        {
+            SelectionFallback::PolicyChanged
+        } else if let Some(node) = nodes.get(self.active_node.as_deref()) {
+            let protocol = self
+                .active_protocol
+                .unwrap_or(envelope.routing.default_protocol);
+            if node.protocols.enabled_protocols().contains(&protocol) {
+                return Ok(());
+            }
+            SelectionFallback::ProtocolRemoved
+        } else {
+            SelectionFallback::NodeRemoved
+        };
+        self.active_node = None;
+        self.active_protocol = Some(envelope.routing.default_protocol);
+        self.selection_fallback = Some(reason);
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CONFIG_VERSION {
             return Err(format!(
@@ -541,6 +578,7 @@ impl ClientStorage {
             local_auth,
             clash_api,
             active_route: Some(config.active_route),
+            active_node: config.active_node.clone(),
             active_protocol: config.active_protocol,
             brutal_override: config
                 .brutal_override
@@ -580,6 +618,23 @@ impl ClientStorage {
             tun_cache_path: None,
         };
         self.synthesize_config_with(config, creds, state, &params)
+    }
+
+    /// Persist a selection and its next-start config while holding the client lock.
+    /// If the runtime rename fails, restore the preferences as well.
+    pub fn save_selection(
+        &self,
+        previous: &ClientConfig,
+        next: &ClientConfig,
+        rendered: &SingBoxConfig,
+    ) -> Result<(), String> {
+        self.save_config(next)?;
+        if let Err(err) = self.write_runtime_config(rendered) {
+            self.save_config(previous)
+                .map_err(|undo| format!("{err}; restoring preferences failed: {undo}"))?;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Synthesize and atomically materialize `<data>/runtime/sing-box.json` (`0600`).
@@ -660,6 +715,54 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn refresh_reconciles_pairs_by_id_and_retains_the_fallback_reason() {
+        let mut env = sample_envelope();
+        let mut other = env.nodes[0].clone();
+        other.id = "edge".into();
+        other.ip = "192.0.2.8".into();
+        env.nodes.insert(0, other);
+        let selected = ClientConfig {
+            active_node: Some("edge".into()),
+            active_protocol: Some(Protocol::Trojan),
+            ..Default::default()
+        };
+        let mut cfg = selected.clone();
+        cfg.reconcile_selection(&env).unwrap();
+        assert_eq!(cfg, selected);
+        env.nodes.reverse();
+        cfg.reconcile_selection(&env).unwrap();
+        assert_eq!(cfg, selected);
+        env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Auto;
+        cfg.reconcile_selection(&env).unwrap();
+        assert_eq!(cfg.active_node, None);
+        assert_eq!(
+            cfg.selection_fallback,
+            Some(SelectionFallback::PolicyChanged)
+        );
+
+        env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Manual;
+        cfg = selected.clone();
+        cfg.active_protocol = Some(Protocol::Snell);
+        cfg.reconcile_selection(&env).unwrap();
+        assert_eq!(
+            cfg.selection_fallback,
+            Some(SelectionFallback::ProtocolRemoved)
+        );
+        assert_eq!(cfg.active_node, None);
+        assert_eq!(cfg.active_protocol, Some(Protocol::Trojan));
+
+        env.nodes.pop();
+        cfg = selected;
+        cfg.reconcile_selection(&env).unwrap();
+        cfg.reconcile_selection(&env).unwrap();
+        assert_eq!(cfg.selection_fallback, Some(SelectionFallback::NodeRemoved));
+        let before = cfg.clone();
+        env.nodes.clear();
+        assert!(cfg.reconcile_selection(&env).is_err());
+        assert_eq!(cfg, before);
     }
 
     #[test]

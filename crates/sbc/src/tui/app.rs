@@ -225,6 +225,7 @@ pub struct AppState {
     pub route_inspector_scroll: u16,
     pub protocol_delays: BTreeMap<String, Result<u64, String>>,
     pub probing_delays: bool,
+    pub(super) delay_generation: u64,
 
     // Tab 3: Diagnostics
     pub diag_preset: CheckPreset,
@@ -275,6 +276,7 @@ impl AppState {
             route_inspector_scroll: 0,
             protocol_delays: BTreeMap::new(),
             probing_delays: false,
+            delay_generation: 0,
             diag_preset: CheckPreset::Default,
             diag_dual_stack: false,
             diag_ip: None,
@@ -326,6 +328,15 @@ impl AppState {
         client_state: ClientState,
     ) {
         self.hydrating = false;
+        if self.selected_node_id() != status.lines.current().map(|l| l.node.as_str())
+            || self.client_state.envelope != client_state.envelope
+            || self.config.capture_mode != config.capture_mode
+            || self.client_state.active_tun != client_state.active_tun
+        {
+            self.delay_generation += 1;
+            self.probing_delays = false;
+            self.protocol_delays.clear();
+        }
         self.status = Some(status);
         self.config = config;
         self.client_state = client_state;
@@ -338,7 +349,10 @@ impl AppState {
             .copied()
             .map(RouteProtoItem::Route)
             .collect();
-        let protos = crate::commands::available_protocols_from_state(&self.client_state);
+        let protos = crate::commands::available_protocols_from_state(
+            &self.client_state,
+            self.selected_node_id(),
+        );
         for p in protos {
             items.push(RouteProtoItem::Protocol(p));
         }
@@ -398,11 +412,16 @@ impl AppState {
             .unwrap_or_else(|| self.config.active_route.as_str())
     }
 
-    pub fn active_protocol_str(&self) -> Option<&str> {
+    pub fn selected_node_id(&self) -> Option<&str> {
         self.status
             .as_ref()
-            .and_then(|s| s.protocol.as_deref())
-            .or_else(|| self.config.active_protocol.map(|p| p.as_str()))
+            .and_then(|s| s.lines.current())
+            .map(|line| line.node.as_str())
+            .or(self.config.active_node.as_deref())
+    }
+
+    pub fn active_protocol_str(&self) -> Option<&str> {
+        self.status.as_ref().and_then(|s| s.protocol.as_deref())
     }
 
     pub fn brutal_override(&self) -> Option<BrutalOverride> {
@@ -617,7 +636,19 @@ impl AppState {
 
     fn handle_routes_key(&mut self, code: KeyCode) -> Option<AppEffect> {
         match code {
-            KeyCode::Char('p') => {
+            KeyCode::Char('p') if !self.probing_delays => {
+                if self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.lines.tun_reapply_needed)
+                {
+                    self.set_toast(
+                        ToastKind::Warn,
+                        "Reapply the TUN snapshot before testing these lines",
+                    );
+                    return None;
+                }
+                self.delay_generation += 1;
                 self.probing_delays = true;
                 self.set_toast(ToastKind::Info, "Probing protocol delays...");
                 Some(AppEffect::ProbeProtocolDelays)

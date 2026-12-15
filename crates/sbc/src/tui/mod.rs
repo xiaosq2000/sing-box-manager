@@ -43,7 +43,10 @@ enum BackgroundMsg {
     Connections(ConnectionsSnapshot),
     LogsTail(Vec<String>),
     LiveLogLine(String),
-    ProtocolDelays(Vec<(String, Result<u64, String>)>),
+    ProtocolDelays {
+        generation: u64,
+        results: Vec<(String, Result<u64, String>)>,
+    },
     IpResult(Box<Result<IpObservation, String>>),
     CheckResult(Result<Vec<CheckTargetResult>, String>),
     SpeedResult(Box<Result<DiagnosticSample, String>>),
@@ -256,8 +259,18 @@ fn apply_background_msg(app: &mut AppState, msg: BackgroundMsg) {
             app.push_log_line(line);
             app.clamp_selections();
         }
-        BackgroundMsg::ProtocolDelays(results) => {
+        BackgroundMsg::ProtocolDelays {
+            generation,
+            results,
+        } => {
+            if app.delay_generation != generation {
+                return;
+            }
             app.probing_delays = false;
+            if results.is_empty() {
+                app.set_toast(ToastKind::Warn, "No live protocols to probe");
+                return;
+            }
             for (name, res) in results {
                 app.protocol_delays.insert(name, res);
             }
@@ -567,29 +580,36 @@ async fn handle_effect(
             });
         }
         AppEffect::ProbeProtocolDelays => {
+            let generation = app.delay_generation;
             let st = storage.clone();
             let tx_c = tx.clone();
-            let protos: Vec<String> = app
-                .route_proto_items
-                .iter()
-                .filter_map(|i| match i {
-                    crate::tui::app::RouteProtoItem::Protocol(p) => Some(p.as_str().to_string()),
-                    _ => None,
+            let protos: Vec<_> = app
+                .client_state
+                .envelope
+                .as_ref()
+                .and_then(|env| sbm_config::ClientNodes::desktop(env).ok())
+                .and_then(|nodes| {
+                    let node = nodes.get(app.selected_node_id())?;
+                    Some(
+                        node.protocols
+                            .enabled_protocols()
+                            .into_iter()
+                            .map(|p| (p.as_str().to_string(), nodes.tag(node, p)))
+                            .collect(),
+                    )
                 })
-                .collect();
+                .unwrap_or_default();
             tokio::spawn(async move {
-                let Some(clash) = resolve_live_clash(&st) else {
-                    let _ = tx_c
-                        .send(BackgroundMsg::Toast(
-                            ToastKind::Warn,
-                            "sing-box Clash API is offline".to_string(),
-                        ))
-                        .await;
-                    let _ = tx_c.send(BackgroundMsg::ProtocolDelays(Vec::new())).await;
-                    return;
+                let results = match resolve_live_clash(&st) {
+                    Some(clash) => probe_protocol_delays(&clash, &protos).await,
+                    None => Vec::new(),
                 };
-                let results = probe_protocol_delays(&clash, &protos).await;
-                let _ = tx_c.send(BackgroundMsg::ProtocolDelays(results)).await;
+                let _ = tx_c
+                    .send(BackgroundMsg::ProtocolDelays {
+                        generation,
+                        results,
+                    })
+                    .await;
             });
         }
         AppEffect::RunIpCheck { dual_stack } => {
@@ -698,4 +718,29 @@ fn resolve_live_clash(storage: &ClientStorage) -> Option<ClashClient> {
     let creds = storage.load_credentials().ok()??;
     let state = storage.load_state().ok()?;
     clash_client_for_state(&cfg, &creds, &state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_probe_cannot_replace_the_next_nodes_delays() {
+        let mut app = AppState::new(
+            sbm_ui::ThemeChoice::RosePineMain,
+            Glyphs::UNICODE,
+            ColorPolicy::Enabled,
+        );
+        app.delay_generation = 2;
+        app.probing_delays = true;
+        let reply = |generation, ms| BackgroundMsg::ProtocolDelays {
+            generation,
+            results: vec![("trojan".into(), Ok(ms))],
+        };
+        apply_background_msg(&mut app, reply(1, 190));
+        assert!(app.probing_delays && app.protocol_delays.is_empty());
+        apply_background_msg(&mut app, reply(2, 32));
+        assert!(!app.probing_delays);
+        assert_eq!(app.protocol_delays["trojan"], Ok(32));
+    }
 }

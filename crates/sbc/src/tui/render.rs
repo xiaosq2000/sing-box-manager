@@ -561,11 +561,21 @@ fn render_overview_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                 if snap.core_ready { "ready" } else { "offline" },
             ));
             lines.push(kv_line(state, "Route", &snap.route));
+            let live = snap.lines.live_line.as_ref().map(|line| line.label());
+            let saved = snap.lines.saved_line.as_ref().map(|line| line.label());
             lines.push(kv_line(
                 state,
-                "Protocol",
-                snap.protocol.as_deref().unwrap_or("none"),
+                "Live",
+                live.as_deref().unwrap_or(if snap.capture_mode == "off" {
+                    "off"
+                } else {
+                    "unknown"
+                }),
             ));
+            lines.push(kv_line(state, "Saved", saved.as_deref().unwrap_or("none")));
+            if let Some(reason) = snap.lines.notice() {
+                lines.push(kv_line(state, "Selection", reason));
+            }
             lines.push(kv_line(
                 state,
                 "Versions",
@@ -768,7 +778,8 @@ fn render_routes_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 .client_state
                 .envelope
                 .as_ref()
-                .and_then(|e| e.primary_node())
+                .and_then(|e| sbm_config::ClientNodes::desktop(e).ok())
+                .and_then(|nodes| nodes.get(state.selected_node_id()))
             {
                 lines.push(Line::from(""));
                 lines.push(kv_line(state, "Server", &node.host));
@@ -1433,6 +1444,7 @@ mod tests {
             tun_active: false,
             route: "china-direct".to_string(),
             protocol: Some("hysteria2".to_string()),
+            lines: Default::default(),
             available_protocols: vec!["trojan".to_string(), "hysteria2".to_string()],
             shell_scope_saved: true,
             shell_scope_active: true,

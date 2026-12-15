@@ -16,6 +16,23 @@ pixi run sbm --help
 
 Try the [interactive TUI preview](docs/tui-preview.md) with `pixi run tui-preview`. It uses fixtures only and does not change the installed clients or servers.
 
+## Client node selection
+
+```sh
+sbc node                           # selectable nodes, protocols, saved and live lines
+sbc node sg-edge                   # keep the current protocol if available
+sbc node sg-edge --protocol trojan # require this exact pair
+sbc protocol hysteria2             # change only the current node's protocol
+sbc node --json
+```
+
+With `manual` selection, the desktop client can switch among authorized nodes.
+Without `--protocol`, it tries the current protocol, the subscription default,
+then the first supported protocol on the target. An invalid explicit pair fails
+without changing the selection. `auto` follows the subscription default node;
+`pinned` only offers the assigned node. An offline switch is saved, not reported
+as live. Reapply a pending Linux TUN snapshot with `sbc mode tun`.
+
 ## Operator setup, one-step deploy, and rollback
 
 ```sh

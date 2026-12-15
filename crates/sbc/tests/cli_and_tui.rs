@@ -146,6 +146,30 @@ impl IsolatedEnv {
             .unwrap();
     }
 
+    fn seed_nodes(&self) {
+        self.seed_installed();
+        let mut state = self.storage.load_state().unwrap();
+        let nodes = &mut state.envelope.as_mut().unwrap().nodes;
+        for (id, ip) in [
+            ("edge", "192.0.2.2"),
+            ("udp", "192.0.2.3"),
+            ("tcp", "192.0.2.4"),
+        ] {
+            // Deliberately share display names: never identify a node by its name.
+            let mut node = nodes[0].clone();
+            node.id = id.into();
+            node.ip = ip.into();
+            if id == "udp" {
+                node.protocols.trojan = None;
+            }
+            if id == "tcp" {
+                node.protocols.hysteria2 = None;
+            }
+            nodes.push(node);
+        }
+        self.storage.save_state(&state).unwrap();
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(sbc_bin())
             .args(args)
@@ -223,6 +247,256 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
         .map(str::to_string)
         .collect();
     assert_eq!(lines, vec!["trojan", "hysteria2"]);
+}
+
+#[test]
+fn node_cli_persists_pairs_while_off_and_never_exports_endpoint_secrets() {
+    let env = IsolatedEnv::new("nodes");
+    env.seed_nodes();
+    let list = env.run(&["node", "--json"]);
+    let result = parse_json(&list);
+    assert_eq!(result["mode"], "manual");
+    assert_eq!(result["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(result["saved_line"]["node"], "main");
+    assert!(result["live_line"].is_null());
+    let output = String::from_utf8(list.stdout).unwrap();
+    for private in [SUB_TOKEN, "trojan-pw", "hy2-pw", "obfs-pw", "192.0.2.2"] {
+        assert!(!output.contains(private));
+    }
+    assert_eq!(
+        String::from_utf8(env.run(&["__complete", "nodes"]).stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["main", "edge", "udp", "tcp"]
+    );
+
+    let first = parse_json(&env.run(&["node", "udp", "--json"]));
+    assert_eq!(first["protocol"], "hysteria2");
+    assert_eq!(first["hot_switched"], false);
+    let carried = parse_json(&env.run(&["node", "edge", "--json"]));
+    assert_eq!(carried["protocol"], "hysteria2");
+    let fallback = parse_json(&env.run(&["node", "tcp", "--json"]));
+    assert_eq!(fallback["protocol"], "trojan");
+    let only = parse_json(&env.run(&["protocol", "--json"]));
+    assert_eq!(only["available"], serde_json::json!(["trojan"]));
+    let before = env.storage.load_config().unwrap();
+    for args in [
+        &["node", "missing"][..],
+        &["node", "tcp", "--protocol", "hysteria2"],
+        &["protocol", "hysteria2"],
+        &["node", "--protocol", "trojan"],
+    ] {
+        assert!(!env.run(args).status.success(), "{args:?}");
+        assert_eq!(env.storage.load_config().unwrap(), before);
+    }
+    let explicit = parse_json(&env.run(&["node", "edge", "--protocol", "hysteria2", "--json"]));
+    assert_eq!(explicit["node"], "edge");
+    assert_eq!(explicit["protocol"], "hysteria2");
+    let protocol = parse_json(&env.run(&["protocol", "trojan", "--json"]));
+    assert_eq!(protocol["node"], "edge");
+    let rendered: Value =
+        serde_json::from_slice(&fs::read(env.storage.layout().runtime_config()).unwrap()).unwrap();
+    assert_eq!(rendered["outbounds"][0]["default"], "edge:trojan");
+}
+
+#[test]
+fn node_cli_respects_auto_and_pinned_even_with_more_nodes_in_the_envelope() {
+    let env = IsolatedEnv::new("node-policy");
+    env.seed_nodes();
+    for mode in [
+        sbm_model::NodeSelectionMode::Auto,
+        sbm_model::NodeSelectionMode::Pinned,
+    ] {
+        let mut state = env.storage.load_state().unwrap();
+        state.envelope.as_mut().unwrap().routing.node_selection_mode = mode;
+        env.storage.save_state(&state).unwrap();
+        let result = parse_json(&env.run(&["node", "--json"]));
+        assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(result["nodes"][0]["id"], "main");
+        assert!(!env.run(&["node", "edge"]).status.success());
+        assert!(env.run(&["protocol", "hysteria2"]).status.success());
+        assert!(env.storage.load_config().unwrap().active_node.is_none());
+    }
+}
+
+/// Exercise a real Clash selector with loopback control only: no service, inbounds,
+/// NTP, remote rules, or external traffic. Endpoint synthesis is tested separately.
+#[tokio::test]
+async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure() {
+    use sbc_core::clash::{ClashClient, PROXY_SELECTOR};
+    use std::time::Duration;
+
+    let binary = std::env::var_os("SBM_TEST_SING_BOX")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/sing-box-manager/bin/sing-box")
+        });
+    if !binary.is_file() {
+        assert!(
+            std::env::var("SBM_REQUIRE_SING_BOX").as_deref() != Ok("1"),
+            "missing sing-box test binary"
+        );
+        return;
+    }
+    let env = IsolatedEnv::new("node-controller");
+    env.seed_nodes();
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Proxy;
+    env.storage.save_config(&cfg).unwrap();
+    let mut creds = env.storage.load_credentials().unwrap().unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    creds.clash_api_port = socket.local_addr().unwrap().port();
+    env.storage.save_credentials(&creds).unwrap();
+    let client = ClashClient::new(creds.clash_api_port, creds.clash_api_secret.clone());
+    let state = env.storage.load_state().unwrap();
+    let config = env
+        .storage
+        .synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)
+        .unwrap();
+    let config = serde_json::to_value(config).unwrap();
+    let path = env.root.join("controller.json");
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = |config: &Value| {
+        let selector = &config["outbounds"][0];
+        let mut outbounds = vec![selector.clone()];
+        for tag in selector["outbounds"].as_array().unwrap() {
+            outbounds.push(serde_json::json!({"type":"direct", "tag":tag}));
+        }
+        // Preserve the synthesized cache settings, selector and default mode.
+        let fixture = serde_json::json!({
+            "outbounds": outbounds,
+            "route": {"rules": [
+                {"clash_mode": "china-direct", "action": "reject"},
+                {"clash_mode": "gfw-proxy", "action": "reject"},
+                {"clash_mode": "ai-only", "action": "reject"}
+            ]},
+            "experimental": config["experimental"],
+        });
+        fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        Child(
+            Command::new(binary.canonicalize().unwrap())
+                .current_dir(&env.root)
+                .arg("run")
+                .arg("-c")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    drop(socket);
+    let mut child = start(&config);
+    client.wait_ready(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "main:trojan"
+    );
+
+    // Force the final atomic rename to fail *after* switching the live selector.
+    let runtime_path = env.storage.layout().runtime_config();
+    fs::create_dir_all(&runtime_path).unwrap();
+    let failed = env.run(&["node", "edge", "--json"]);
+    assert!(!failed.status.success());
+    assert_eq!(env.storage.load_config().unwrap(), cfg);
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "main:trojan"
+    );
+    // A failed route commit must restore the actual mode, not the saved one.
+    client.set_mode(RouteStrategy::GfwProxy).await.unwrap();
+    assert!(!env.run(&["route", "ai", "--json"]).status.success());
+    assert_eq!(env.storage.load_config().unwrap(), cfg);
+    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
+    client.set_mode(RouteStrategy::ChinaDirect).await.unwrap();
+    fs::remove_dir(runtime_path).unwrap();
+
+    client
+        .select(PROXY_SELECTOR, "main:hysteria2")
+        .await
+        .unwrap();
+    let before = parse_json(&env.run(&["node", "--json"]));
+    assert_eq!(before["live_line"]["protocol"], "hysteria2");
+    assert_eq!(before["saved_line"]["protocol"], "trojan");
+    let changed = parse_json(&env.run(&["node", "edge", "--json"]));
+    assert_eq!(changed["hot_switched"], true, "{changed}");
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "edge:hysteria2"
+    );
+    assert_eq!(
+        env.storage.load_config().unwrap().active_node.as_deref(),
+        Some("edge")
+    );
+    let changed = parse_json(&env.run(&["protocol", "trojan", "--json"]));
+    assert_eq!(changed["hot_switched"], true);
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "edge:trojan"
+    );
+    assert_eq!(
+        parse_json(&env.run(&["route", "gfw", "--json"]))["hot_switched"],
+        true
+    );
+    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
+    assert!(child.0.try_wait().unwrap().is_none());
+    // A refreshed subscription can precede the new running selector.
+    let mut state = env.storage.load_state().unwrap();
+    let nodes = &mut state.envelope.as_mut().unwrap().nodes;
+    let mut fresh = nodes[0].clone();
+    fresh.id = "fresh".into();
+    nodes.push(fresh);
+    env.storage.save_state(&state).unwrap();
+    let missing = env.run(&["node", "fresh", "--json"]);
+    assert!(!missing.status.success());
+    assert_eq!(
+        env.storage.load_config().unwrap().active_node.as_deref(),
+        Some("edge")
+    );
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "edge:trojan"
+    );
+
+    // TUN may still point at a previous generation. Do not redirect it or
+    // mistake its live selector for an observation of the new subscription.
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Tun;
+    env.storage.save_config(&cfg).unwrap();
+    creds.tun_api_secret = creds.clash_api_secret.clone();
+    env.storage.save_credentials(&creds).unwrap();
+    state.active_tun = Some(sbc_core::storage::ActiveTunState {
+        interface: "fixture".into(),
+        api_port: creds.clash_api_port,
+        source_hash: "previous".into(),
+        ipv6_policy: "fixture".into(),
+        since: "2026-01-01T00:00:00Z".into(),
+        tun_update_available: true,
+    });
+    env.storage.save_state(&state).unwrap();
+    let saved = parse_json(&env.run(&["node", "main", "--json"]));
+    assert_eq!(saved["hot_switched"], false);
+    let list = parse_json(&env.run(&["node", "--json"]));
+    assert!(list["live_line"].is_null());
+    assert_eq!(list["saved_line"]["node"], "main");
+    assert_eq!(list["tun_reapply_needed"], true);
+    assert_eq!(
+        parse_json(&env.run(&["route", "gfw", "--json"]))["hot_switched"],
+        false
+    );
+    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "edge:trojan"
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
 }
 
 #[test]

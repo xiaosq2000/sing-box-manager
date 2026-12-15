@@ -11,8 +11,9 @@ use std::fmt;
 use std::net::IpAddr;
 
 use sbm_model::{
-    ClientOs, DirectExceptions, Envelope, Hysteria2Endpoint, MAX_BRUTAL_MBPS, NodeSpec, Protocol,
-    RouteStrategy, RuleSetRef, Secret, SnellEndpoint, serialize_wire_secret,
+    ClientOs, DirectExceptions, Envelope, Hysteria2Endpoint, MAX_BRUTAL_MBPS, NodeSelectionMode,
+    NodeSpec, Protocol, RouteStrategy, RuleSetRef, Secret, SnellEndpoint, serialize_wire_secret,
+    validate_node_id,
 };
 use serde::Serialize;
 
@@ -192,6 +193,8 @@ pub struct LocalClientOptions {
     pub local_auth: Option<LocalProxyAuth>,
     pub clash_api: Option<ClashApiConfig>,
     pub active_route: Option<RouteStrategy>,
+    /// Explicit desktop node ID. None follows the subscription default.
+    pub active_node: Option<String>,
     pub active_protocol: Option<Protocol>,
     pub brutal_override: Option<BrutalBandwidth>,
     /// When set for `DesktopTun`, emits offline `type: "local"` rule sets pointing to
@@ -210,6 +213,7 @@ impl LocalClientOptions {
             local_auth: None,
             clash_api: None,
             active_route: None,
+            active_node: None,
             active_protocol: None,
             brutal_override: None,
             tun_rules_dir: None,
@@ -484,13 +488,13 @@ pub enum Outbound {
     #[serde(rename = "selector")]
     Selector {
         tag: &'static str,
-        outbounds: Vec<&'static str>,
-        default: &'static str,
+        outbounds: Vec<String>,
+        default: String,
         interrupt_exist_connections: bool,
     },
     #[serde(rename = "trojan")]
     Trojan {
-        tag: &'static str,
+        tag: String,
         server: String,
         server_port: u16,
         #[serde(serialize_with = "serialize_wire_secret")]
@@ -501,7 +505,7 @@ pub enum Outbound {
     },
     #[serde(rename = "hysteria2")]
     Hysteria2 {
-        tag: &'static str,
+        tag: String,
         server: String,
         server_port: u16,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -520,7 +524,7 @@ pub enum Outbound {
     },
     #[serde(rename = "naive")]
     Naive {
-        tag: &'static str,
+        tag: String,
         server: String,
         server_port: u16,
         username: String,
@@ -531,7 +535,7 @@ pub enum Outbound {
     },
     #[serde(rename = "snell")]
     Snell {
-        tag: &'static str,
+        tag: String,
         server: String,
         server_port: u16,
         version: u8,
@@ -720,10 +724,93 @@ pub fn synthesize_mobile_tun(envelope: &Envelope) -> Result<SingBoxConfig, Confi
     synthesize_client(envelope, ClientProfile::MobileTun, None)
 }
 
-fn primary_node(envelope: &Envelope) -> Result<&NodeSpec, ConfigError> {
-    envelope
-        .primary_node()
-        .ok_or_else(|| ConfigError("envelope contains no proxy nodes".to_string()))
+/// The exact set from which a desktop selector may be built. Consumers must
+/// resolve controller tags against this set, never interpret tags as credentials.
+pub struct ClientNodes<'a> {
+    pub nodes: Vec<&'a NodeSpec>,
+    default: &'a NodeSpec,
+}
+
+impl<'a> ClientNodes<'a> {
+    pub fn desktop(envelope: &'a Envelope) -> Result<Self, ConfigError> {
+        Self::new(
+            envelope,
+            envelope.routing.node_selection_mode == NodeSelectionMode::Manual,
+        )
+    }
+
+    fn new(envelope: &'a Envelope, manual: bool) -> Result<Self, ConfigError> {
+        let default = envelope
+            .primary_node()
+            .ok_or_else(|| ConfigError("envelope contains no proxy nodes".into()))?;
+        if envelope.routing.node_selection_mode == NodeSelectionMode::Pinned
+            && (envelope
+                .routing
+                .default_node
+                .as_ref()
+                .is_some_and(|id| id != &default.id)
+                || (envelope.routing.default_node.is_none() && envelope.nodes.len() > 1))
+        {
+            return Err(ConfigError("subscription has no valid pinned node".into()));
+        }
+        let mut nodes = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for node in &envelope.nodes {
+            // Legacy single-node envelopes omitted the ID.
+            if envelope.nodes.len() > 1 || !node.id.is_empty() {
+                validate_node_id(&node.id).map_err(ConfigError)?;
+                if !ids.insert(&node.id) {
+                    return Err(ConfigError("duplicate subscription node ID".into()));
+                }
+            }
+            if (manual || node.id == default.id) && !node.protocols.enabled_protocols().is_empty() {
+                nodes.push(node);
+            }
+        }
+        if !default
+            .protocols
+            .enabled_protocols()
+            .contains(&envelope.routing.default_protocol)
+        {
+            return Err(ConfigError(
+                "subscription default protocol is unavailable on the default node".into(),
+            ));
+        }
+        Ok(Self { nodes, default })
+    }
+
+    pub fn get(&self, id: Option<&str>) -> Option<&'a NodeSpec> {
+        match id {
+            None => Some(self.default),
+            Some(id) => self.nodes.iter().copied().find(|n| n.id == id),
+        }
+    }
+
+    /// Old single-node configurations and mobile subscriptions use bare protocol names.
+    pub fn tag(&self, node: &NodeSpec, protocol: Protocol) -> String {
+        if self.nodes.len() == 1 {
+            protocol.as_str().to_owned()
+        } else {
+            format!("{}:{}", node.id, protocol.as_str())
+        }
+    }
+
+    pub fn resolve(&self, tag: &str) -> Option<(&'a NodeSpec, Protocol)> {
+        let (id, name) = match self.nodes.len() {
+            1 => (None, tag),
+            _ => {
+                let (id, name) = tag.split_once(':')?;
+                (Some(id), name)
+            }
+        };
+        let node = self.get(id)?;
+        let protocol = node
+            .protocols
+            .enabled_protocols()
+            .into_iter()
+            .find(|p| p.as_str() == name)?;
+        Some((node, protocol))
+    }
 }
 
 fn mode_names(strategy: RouteStrategy, include_aliases: bool) -> Vec<&'static str> {
@@ -744,6 +831,7 @@ fn client_tls(node: &NodeSpec) -> TlsConfig {
 }
 
 fn build_hysteria2_outbound(
+    tag: String,
     node: &NodeSpec,
     ep: &Hysteria2Endpoint,
     brutal_override: Option<BrutalBandwidth>,
@@ -760,7 +848,7 @@ fn build_hysteria2_outbound(
         _ => (Vec::new(), None),
     };
     Outbound::Hysteria2 {
-        tag: Protocol::Hysteria2.as_str(),
+        tag,
         server: node.ip.clone(),
         server_port: ep.port,
         server_ports,
@@ -777,9 +865,9 @@ fn build_hysteria2_outbound(
     }
 }
 
-fn build_snell_outbound(node: &NodeSpec, ep: &SnellEndpoint) -> Outbound {
+fn build_snell_outbound(tag: String, node: &NodeSpec, ep: &SnellEndpoint) -> Outbound {
     Outbound::Snell {
-        tag: Protocol::Snell.as_str(),
+        tag,
         server: node.ip.clone(),
         server_port: ep.port,
         version: ep.version,
@@ -796,56 +884,65 @@ fn synthesize_client(
     profile: ClientProfile,
     opts: Option<&LocalClientOptions>,
 ) -> Result<SingBoxConfig, ConfigError> {
-    let node = primary_node(envelope)?;
-    let brutal_override = opts.and_then(|o| o.brutal_override);
-    let mut protocol_outbounds = Vec::new();
-    let mut protocol_tags: Vec<&'static str> = Vec::new();
-
-    if let Some(ep) = &node.protocols.trojan {
-        protocol_tags.push(Protocol::Trojan.as_str());
-        protocol_outbounds.push(Outbound::Trojan {
-            tag: Protocol::Trojan.as_str(),
-            server: node.ip.clone(),
-            server_port: ep.port,
-            password: ep.password.clone(),
-            // Omit `tls` when disabled to avoid an upstream sing-box 1.14 nil-pointer panic in Trojan dialer.
-            tls: node.tls.enabled.then(|| client_tls(node)),
-            domain_resolver: DomainResolver { server: "google" },
-        });
-    }
-    if let Some(ep) = &node.protocols.hysteria2 {
-        protocol_tags.push(Protocol::Hysteria2.as_str());
-        protocol_outbounds.push(build_hysteria2_outbound(node, ep, brutal_override));
-    }
-    if let Some(ep) = &node.protocols.naive {
-        protocol_tags.push(Protocol::Naive.as_str());
-        protocol_outbounds.push(Outbound::Naive {
-            tag: Protocol::Naive.as_str(),
-            server: node.ip.clone(),
-            server_port: ep.port,
-            username: ep.username.clone(),
-            password: ep.password.clone(),
-            tls: client_tls(node),
-            domain_resolver: DomainResolver { server: "google" },
-        });
-    }
-    if let Some(ep) = &node.protocols.snell {
-        protocol_tags.push(Protocol::Snell.as_str());
-        protocol_outbounds.push(build_snell_outbound(node, ep));
-    }
-
-    if protocol_tags.is_empty() {
-        return Err(ConfigError(
-            "the user holds no enabled protocol".to_string(),
-        ));
-    }
-
+    let nodes = if profile == ClientProfile::MobileTun {
+        ClientNodes::new(envelope, false)?
+    } else {
+        ClientNodes::desktop(envelope)?
+    };
+    let selected = nodes
+        .get(opts.and_then(|o| o.active_node.as_deref()))
+        .ok_or_else(|| {
+            ConfigError("selected node is unavailable under the current subscription policy".into())
+        })?;
     let chosen_protocol = opts
         .and_then(|o| o.active_protocol)
         .unwrap_or(envelope.routing.default_protocol);
-    if !protocol_tags.contains(&chosen_protocol.as_str()) {
+    let chosen_tag = nodes.tag(selected, chosen_protocol);
+    let brutal_override = opts.and_then(|o| o.brutal_override);
+    let mut protocol_outbounds = Vec::new();
+    let mut protocol_tags = Vec::new();
+    for node in &nodes.nodes {
+        if let Some(ep) = &node.protocols.trojan {
+            let tag = nodes.tag(node, Protocol::Trojan);
+            protocol_tags.push(tag.clone());
+            protocol_outbounds.push(Outbound::Trojan {
+                tag,
+                server: node.ip.clone(),
+                server_port: ep.port,
+                password: ep.password.clone(),
+                // Omit `tls` when disabled to avoid an upstream sing-box 1.14 nil-pointer panic in Trojan dialer.
+                tls: node.tls.enabled.then(|| client_tls(node)),
+                domain_resolver: DomainResolver { server: "google" },
+            });
+        }
+        if let Some(ep) = &node.protocols.hysteria2 {
+            let tag = nodes.tag(node, Protocol::Hysteria2);
+            protocol_tags.push(tag.clone());
+            protocol_outbounds.push(build_hysteria2_outbound(tag, node, ep, brutal_override));
+        }
+        if let Some(ep) = &node.protocols.naive {
+            let tag = nodes.tag(node, Protocol::Naive);
+            protocol_tags.push(tag.clone());
+            protocol_outbounds.push(Outbound::Naive {
+                tag,
+                server: node.ip.clone(),
+                server_port: ep.port,
+                username: ep.username.clone(),
+                password: ep.password.clone(),
+                tls: client_tls(node),
+                domain_resolver: DomainResolver { server: "google" },
+            });
+        }
+        if let Some(ep) = &node.protocols.snell {
+            let tag = nodes.tag(node, Protocol::Snell);
+            protocol_tags.push(tag.clone());
+            protocol_outbounds.push(build_snell_outbound(tag, node, ep));
+        }
+    }
+
+    if !protocol_tags.contains(&chosen_tag) {
         return Err(ConfigError(format!(
-            "the user does not hold protocol {}",
+            "the user does not hold protocol {} on the selected node",
             chosen_protocol.as_str()
         )));
     }
@@ -914,7 +1011,7 @@ fn synthesize_client(
     outbounds.push(Outbound::Selector {
         tag: PROXY_TAG,
         outbounds: protocol_tags,
-        default: chosen_protocol.as_str(),
+        default: chosen_tag,
         interrupt_exist_connections: true,
     });
     outbounds.extend(protocol_outbounds);

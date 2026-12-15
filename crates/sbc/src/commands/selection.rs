@@ -1,0 +1,431 @@
+//! A selector option identifies a complete (node, protocol) pair. Never expose
+//! credentials or raw, potentially stale controller tags through the CLI.
+use std::str::FromStr;
+use std::time::Duration;
+
+use sbc_core::clash::{ClashClient, PROXY_SELECTOR};
+use sbc_core::paths::{FileLock, Layout};
+use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, ClientStorage, SelectionFallback};
+use sbm_config::ClientNodes;
+use sbm_model::{NodeSelectionMode, NodeSpec, Protocol, SUPPORTED_PROTOCOLS, validate_node_id};
+use serde::Serialize;
+use serde_json::json;
+
+use super::{print_json, ui_for};
+use crate::cli::{CliError, JSON_SCHEMA_VERSION};
+use crate::platform::clash_client_for_state;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Line {
+    pub node: String,
+    pub protocol: Protocol,
+}
+
+impl Line {
+    pub fn label(&self) -> String {
+        if self.node.is_empty() {
+            self.protocol.as_str().to_owned()
+        } else {
+            format!("{} / {}", self.node, self.protocol.as_str())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LineStatus {
+    pub saved_line: Option<Line>,
+    pub live_line: Option<Line>,
+    pub selection_fallback: Option<SelectionFallback>,
+    pub tun_reapply_needed: bool,
+}
+
+impl LineStatus {
+    pub fn current(&self) -> Option<&Line> {
+        self.live_line.as_ref().or(self.saved_line.as_ref())
+    }
+
+    pub fn notice(&self) -> Option<&'static str> {
+        self.selection_fallback.map(|reason| match reason {
+            SelectionFallback::NodeRemoved => {
+                "Selected node unavailable; saved the subscription default"
+            }
+            SelectionFallback::PolicyChanged => {
+                "Node policy changed; following subscription default"
+            }
+            SelectionFallback::ProtocolRemoved => {
+                "Selected protocol unavailable; saved the subscription default"
+            }
+        })
+    }
+}
+
+pub(super) fn pending_tun(cfg: &ClientConfig, state: &ClientState) -> bool {
+    cfg.capture_mode == CaptureMode::Tun
+        && state
+            .active_tun
+            .as_ref()
+            .is_some_and(|tun| tun.tun_update_available)
+}
+
+pub(super) fn line_status(
+    cfg: &ClientConfig,
+    state: &ClientState,
+    tag: Option<&str>,
+) -> LineStatus {
+    let mut status = LineStatus {
+        selection_fallback: cfg.selection_fallback,
+        tun_reapply_needed: pending_tun(cfg, state),
+        ..Default::default()
+    };
+    let Some(env) = &state.envelope else {
+        return status;
+    };
+    let Ok(nodes) = ClientNodes::desktop(env) else {
+        return status;
+    };
+    if let Some(node) = nodes.get(cfg.active_node.as_deref()) {
+        let protocol = cfg.active_protocol.unwrap_or(env.routing.default_protocol);
+        if node.protocols.enabled_protocols().contains(&protocol) {
+            status.saved_line = Some(Line {
+                node: node.id.clone(),
+                protocol,
+            });
+        }
+    }
+    // A bare tag from a previous TUN snapshot may now denote another node.
+    if !status.tun_reapply_needed
+        && let Some((node, protocol)) = tag.and_then(|tag| nodes.resolve(tag))
+    {
+        status.live_line = Some(Line {
+            node: node.id.clone(),
+            protocol,
+        });
+    }
+    status
+}
+
+pub fn available_protocols_from_state(state: &ClientState, node_id: Option<&str>) -> Vec<Protocol> {
+    let Some(env) = &state.envelope else {
+        return SUPPORTED_PROTOCOLS.to_vec();
+    };
+    ClientNodes::desktop(env)
+        .ok()
+        .and_then(|nodes| nodes.get(node_id))
+        .map(|node| node.protocols.enabled_protocols())
+        .unwrap_or_default()
+}
+
+async fn query(
+    storage: &ClientStorage,
+    cfg: &ClientConfig,
+    state: &ClientState,
+) -> Result<LineStatus, String> {
+    let clash = storage
+        .load_credentials()?
+        .and_then(|c| clash_client_for_state(cfg, &c, state));
+    let tag = match clash.filter(|_| !pending_tun(cfg, state)) {
+        Some(client) => client
+            .selected(PROXY_SELECTOR)
+            .await
+            .ok()
+            .map(|(tag, _)| tag),
+        None => None,
+    };
+    Ok(line_status(cfg, state, tag.as_deref()))
+}
+
+pub async fn cmd_node(
+    storage: &ClientStorage,
+    id: Option<&str>,
+    protocol: Option<&str>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    if let Some(id) = id {
+        validate_node_id(id)?;
+        let protocol = protocol.map(Protocol::from_str).transpose()?;
+        return change(storage, Some(id), protocol, json_out).await;
+    }
+    let cfg = storage.load_config()?;
+    let state = storage.load_state()?;
+    let env = state
+        .envelope
+        .as_ref()
+        .ok_or("no cached subscription; run sbc install first")?;
+    let nodes = ClientNodes::desktop(env).map_err(|e| e.to_string())?;
+    let status = query(storage, &cfg, &state).await?;
+    if json_out {
+        let choices: Vec<_> = nodes
+            .nodes
+            .iter()
+            .map(|n| {
+                json!({
+                    "id": n.id, "protocols": n.protocols.enabled_protocols(),
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "schema_version": JSON_SCHEMA_VERSION, "mode": env.routing.node_selection_mode,
+            "nodes": choices, "saved_line": status.saved_line, "live_line": status.live_line,
+            "selection_fallback": status.selection_fallback,
+            "tun_reapply_needed": status.tun_reapply_needed,
+        }))?;
+        return Ok(());
+    }
+    let ui = ui_for(storage);
+    println!(
+        "{}",
+        ui.header(&format!(
+            "Nodes ({})",
+            env.routing.node_selection_mode.as_str()
+        ))
+    );
+    let rows = nodes
+        .nodes
+        .iter()
+        .map(|node| {
+            let names: Vec<_> = node
+                .protocols
+                .enabled_protocols()
+                .iter()
+                .map(|p| p.as_str())
+                .collect();
+            vec![
+                if node.id.is_empty() {
+                    "(default)".into()
+                } else {
+                    node.id.clone()
+                },
+                names.join(", "),
+            ]
+        })
+        .collect::<Vec<_>>();
+    println!("{}", ui.table(&["Node", "Protocols"], &rows));
+    print_lines(&ui, &status, cfg.capture_mode == CaptureMode::Off);
+    Ok(())
+}
+
+pub(super) fn print_lines(ui: &sbm_ui::Ui, lines: &LineStatus, off: bool) {
+    let live = lines.live_line.as_ref().map(Line::label);
+    let saved = lines.saved_line.as_ref().map(Line::label);
+    println!(
+        "{}",
+        ui.kv(
+            "Live",
+            live.as_deref()
+                .unwrap_or(if off { "off" } else { "unknown" }),
+            12
+        )
+    );
+    println!("{}", ui.kv("Saved", saved.as_deref().unwrap_or("none"), 12));
+    if lines.tun_reapply_needed {
+        println!(
+            "{}",
+            ui.warn("TUN snapshot is stale; run `sbc mode tun` to apply the saved configuration")
+        );
+    }
+    if let Some(note) = lines.notice() {
+        println!("{}", ui.warn(note));
+    }
+}
+
+pub async fn cmd_protocol(
+    storage: &ClientStorage,
+    name: Option<&str>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    if let Some(raw) = name {
+        return change(storage, None, Some(Protocol::from_str(raw)?), json_out).await;
+    }
+    let cfg = storage.load_config()?;
+    let state = storage.load_state()?;
+    let lines = query(storage, &cfg, &state).await?;
+    let node = lines.current().map(|l| l.node.as_str());
+    let available = available_protocols_from_state(&state, node);
+    let active = lines.live_line.as_ref().map(|l| l.protocol);
+    if json_out {
+        print_json(&json!({
+            "schema_version": JSON_SCHEMA_VERSION, "active": active, "available": available,
+            "saved_line": lines.saved_line, "live_line": lines.live_line,
+            "tun_reapply_needed": lines.tun_reapply_needed,
+        }))?;
+        return Ok(());
+    }
+    let ui = ui_for(storage);
+    print_lines(&ui, &lines, cfg.capture_mode == CaptureMode::Off);
+    let rows = available
+        .iter()
+        .map(|p| {
+            let mark = if active == Some(*p) {
+                ui.glyphs.active
+            } else {
+                " "
+            };
+            vec![
+                format!("{mark} {}", p.as_str()),
+                p.display_name().to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    println!("{}", ui.table(&["Protocol", "Name"], &rows));
+    Ok(())
+}
+
+async fn change(
+    storage: &ClientStorage,
+    id: Option<&str>,
+    protocol: Option<Protocol>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    let (line, hot_switched) = apply_line_change(storage, id, protocol).await?;
+    if json_out {
+        print_json(&json!({
+            "schema_version": JSON_SCHEMA_VERSION, "node": line.node, "protocol": line.protocol,
+            "display_name": line.protocol.display_name(), "hot_switched": hot_switched,
+        }))?;
+    } else {
+        let note = if hot_switched {
+            "hot-switched"
+        } else {
+            "saved"
+        };
+        println!(
+            "{}",
+            ui_for(storage).ok(&format!("{} ({note})", line.label()))
+        );
+    }
+    Ok(())
+}
+
+pub async fn apply_protocol_change(
+    storage: &ClientStorage,
+    proto: Protocol,
+) -> Result<bool, String> {
+    apply_line_change(storage, None, Some(proto))
+        .await
+        .map(|(_, hot)| hot)
+}
+
+fn choose_protocol(
+    node: &NodeSpec,
+    requested: Option<Protocol>,
+    current: Option<Protocol>,
+    default: Protocol,
+) -> Result<Protocol, String> {
+    let offered = node.protocols.enabled_protocols();
+    if let Some(p) = requested {
+        return offered.contains(&p).then_some(p).ok_or_else(|| {
+            format!(
+                "protocol `{}` is not enabled on the selected node",
+                p.as_str()
+            )
+        });
+    }
+    current
+        .filter(|p| offered.contains(p))
+        .or_else(|| offered.contains(&default).then_some(default))
+        .or_else(|| offered.first().copied())
+        .ok_or_else(|| "selected node has no enabled protocol".to_owned())
+}
+
+/// Validate, render, hot-switch with readback, then persist under one lock.
+/// A failed disk commit restores both preferences and the prior selector.
+pub async fn apply_line_change(
+    storage: &ClientStorage,
+    id: Option<&str>,
+    requested: Option<Protocol>,
+) -> Result<(Line, bool), String> {
+    let _lock = FileLock::acquire(&storage.layout().lock_file())?;
+    let cfg = storage.load_config()?;
+    let state = storage.load_state()?;
+    let creds = storage.load_credentials()?.ok_or("sbc is not installed")?;
+    let env = state.envelope.as_ref().ok_or("no cached subscription")?;
+    let nodes = ClientNodes::desktop(env).map_err(|err| err.to_string())?;
+    if let Some(id) = id
+        && nodes.get(Some(id)).is_none()
+    {
+        return Err("node is not available under the current subscription policy".into());
+    }
+    let mut live = None;
+    if !pending_tun(&cfg, &state)
+        && let Some(clash) = clash_client_for_state(&cfg, &creds, &state)
+        && clash.ready(Duration::from_secs(2)).await.is_ok()
+    {
+        let (tag, choices) = clash
+            .selected(PROXY_SELECTOR)
+            .await
+            .map_err(|err| err.to_string())?;
+        if nodes.resolve(&tag).is_none() {
+            return Err(
+                "running selector does not match the subscription; reapply the configuration"
+                    .into(),
+            );
+        }
+        live = Some((clash, tag, choices));
+    }
+    let lines = line_status(&cfg, &state, live.as_ref().map(|(_, tag, _)| tag.as_str()));
+    let current = lines.current();
+    let node = nodes
+        .get(id.or_else(|| current.map(|l| l.node.as_str())))
+        .ok_or("selected node is unavailable")?;
+    let protocol = choose_protocol(
+        node,
+        requested,
+        current.map(|l| l.protocol),
+        env.routing.default_protocol,
+    )?;
+    let line = Line {
+        node: node.id.clone(),
+        protocol,
+    };
+    let mut next = cfg.clone();
+    next.active_node = (env.routing.node_selection_mode == NodeSelectionMode::Manual
+        && !node.id.is_empty()
+        && (id.is_some()
+            || cfg.active_node.is_some()
+            || env.primary_node().is_some_and(|n| n.id != node.id)))
+    .then(|| node.id.clone());
+    next.active_protocol = Some(protocol);
+    next.selection_fallback = None;
+    let rendered =
+        storage.synthesize_config(Layout::current_os(), &next, &creds, &state, false, None)?;
+    let target = nodes.tag(node, protocol);
+    if let Some((clash, prior, choices)) = &live
+        && prior != &target
+    {
+        if !choices.contains(&target) {
+            return Err(
+                "target line is absent from the running selector; reapply the configuration".into(),
+            );
+        }
+        if let Err(err) = clash.select(PROXY_SELECTOR, &target).await {
+            // A dropped response does not say whether the controller applied the PUT.
+            return match clash.selected(PROXY_SELECTOR).await {
+                Ok((now, _)) if now == target => Err(restore(clash, prior, err.to_string()).await),
+                Ok((now, _)) if now == *prior => Err(err.to_string()),
+                _ => Err("selector update failed; live selection is unknown".into()),
+            };
+        }
+        if !matches!(clash.selected(PROXY_SELECTOR).await, Ok((now, _)) if now == target) {
+            return Err(restore(clash, prior, "selector readback failed".to_owned()).await);
+        }
+    }
+    if let Err(err) = storage.save_selection(&cfg, &next, &rendered) {
+        if let Some((clash, prior, _)) = &live
+            && prior != &target
+        {
+            return Err(restore(clash, prior, err).await);
+        }
+        return Err(err);
+    }
+    Ok((line, live.is_some()))
+}
+
+async fn restore(clash: &ClashClient, prior: &str, err: String) -> String {
+    match clash.select(PROXY_SELECTOR, prior).await {
+        Ok(()) if matches!(clash.selected(PROXY_SELECTOR).await, Ok((now, _)) if now == prior) => {
+            err
+        }
+        Ok(()) => format!("{err}; could not confirm restoration of the live selector"),
+        Err(undo) => format!("{err}; restoring live selector failed: {undo}"),
+    }
+}

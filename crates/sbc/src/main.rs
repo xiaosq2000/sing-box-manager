@@ -10,7 +10,7 @@ use clap::Parser;
 use sbc::cli::{Cli, CliError, Command, JSON_SCHEMA_VERSION};
 use sbc::commands::{
     cmd_check, cmd_config, cmd_internal_tun_apply, cmd_internal_tun_off, cmd_ip, cmd_logs,
-    cmd_mode, cmd_off, cmd_on, cmd_protocol, cmd_refresh, cmd_route, cmd_run, cmd_scope,
+    cmd_mode, cmd_node, cmd_off, cmd_on, cmd_protocol, cmd_refresh, cmd_route, cmd_run, cmd_scope,
     cmd_service, cmd_speed, cmd_status, cmd_upgrade,
 };
 use sbc::fast_path::{
@@ -149,6 +149,9 @@ fn main() -> ExitCode {
             Some(Command::Status) => cmd_status(&storage, json_out).await,
             Some(Command::Logs(args)) => cmd_logs(&storage, &args, json_out).await,
             Some(Command::Route(args)) => cmd_route(&storage, &args, json_out).await,
+            Some(Command::Node { id, protocol }) => {
+                cmd_node(&storage, id.as_deref(), protocol.as_deref(), json_out).await
+            }
             Some(Command::Protocol { name }) => {
                 cmd_protocol(&storage, name.as_deref(), json_out).await
             }
