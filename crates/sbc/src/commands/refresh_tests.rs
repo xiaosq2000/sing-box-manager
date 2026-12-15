@@ -158,8 +158,8 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     let (link, portal) = serve(good.clone(), "first", true).await;
     let key = encode_key_b64(&public_key_from_seed(&SEED));
     let keys = [key.as_str()];
-    let refresh = || perform_refresh_locked(&storage, false, &keys);
-    let mut creds = CredentialsStore {
+    let refresh = || perform_refresh_locked(&storage, None, &keys);
+    let creds = CredentialsStore {
         subscription_link: Secret::from(link),
         local_proxy_auth: None,
         clash_api_port: 19091,
@@ -174,12 +174,26 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     };
     storage.save_config(&cfg).unwrap();
     storage.save_state(&ClientState::default()).unwrap();
+    let original_creds = fs::read(layout.credentials_file()).unwrap();
+    let legacy = layout.data.join(&default_rule_sets()[0].path);
+    fs::create_dir_all(layout.rules_dir()).unwrap();
+    fs::write(&legacy, &good).unwrap();
     let summary = refresh().await.unwrap();
-    assert_eq!(summary.updated_rules, default_rule_sets().len());
+    assert_eq!(fs::read(&legacy).unwrap(), good);
+    assert_eq!(fs::read(layout.credentials_file()).unwrap(), original_creds);
+    fs::remove_file(legacy).unwrap();
+    // Seven logical rules share one content object in this fixture.
+    assert_eq!(summary.updated_rules, 1);
+    assert_eq!(
+        storage.load_state().unwrap().rule_digests.len(),
+        default_rule_sets().len()
+    );
     assert!(!refresh().await.unwrap().updated);
 
     // Never accept a 304 for missing or corrupted local bytes.
-    let snapshot = layout.data.join(&default_rule_sets()[0].path);
+    let snapshot = layout
+        .rules_dir()
+        .join(format!("{}.srs", sha256_hex(&good)));
     fs::remove_file(&snapshot).unwrap();
     assert_eq!(refresh().await.unwrap().updated_rules, 1);
     fs::write(&snapshot, b"corrupt").unwrap();
@@ -201,34 +215,71 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
         tun_update_available: false,
     });
     storage.save_state(&before).unwrap();
-    let runtime = fs::read(layout.runtime_config()).unwrap();
+    let config_bytes = fs::read(layout.config_file()).unwrap();
 
     // Valid signature and matching SHA-256, but invalid .srs. sing-box check
     // must reject this before the ETag, preferences or live files are touched.
     let (link, portal) = serve(b"not an srs".to_vec(), "broken", false).await;
-    creds.subscription_link = Secret::from(link);
-    storage.save_credentials(&creds).unwrap();
-    let err = refresh().await.unwrap_err();
+    let bad = sbc_core::trust::SubscriptionLink::parse(&link).unwrap();
+    let err = perform_refresh_locked(&storage, Some(&bad), &keys)
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read(layout.credentials_file()).unwrap(), original_creds);
     assert!(err.contains("sing-box check failed"), "{err}");
     assert_eq!(storage.load_state().unwrap(), before);
     assert_eq!(storage.load_config().unwrap(), cfg);
     assert_eq!(fs::read(&snapshot).unwrap(), good);
-    assert_eq!(fs::read(layout.runtime_config()).unwrap(), runtime);
+    assert!(!layout.runtime_config().exists());
     portal.abort();
 
-    let (link, portal) = serve(good, "second", false).await;
-    creds.subscription_link = Secret::from(link);
-    storage.save_credentials(&creds).unwrap();
-    let summary = refresh().await.unwrap();
+    let (link, portal) = serve(good.clone(), "second", false).await;
+    let next = sbc_core::trust::SubscriptionLink::parse(&link).unwrap();
+    let summary = perform_refresh_locked(&storage, Some(&next), &keys)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .subscription_link
+            .expose_secret(),
+        &link
+    );
     assert!(summary.tun_reapply_needed && summary.updated);
     let state = storage.load_state().unwrap();
     assert_eq!(state.etag.as_deref(), Some("\"second\""));
-    assert!(state.active_tun.unwrap().tun_update_available);
-    let cfg = storage.load_config().unwrap();
-    assert_eq!(cfg.active_node, None);
-    assert_eq!(cfg.selection_fallback, Some(SelectionFallback::NodeRemoved));
+    assert!(state.active_tun.as_ref().unwrap().tun_update_available);
+    assert_eq!(fs::read(layout.config_file()).unwrap(), config_bytes);
+    assert_eq!(state.fallback(&cfg), Some(SelectionFallback::NodeRemoved));
+    let lines = super::selection::line_status(&cfg, &state, None);
+    assert_eq!(lines.saved_line.unwrap().node, "main");
+    assert!(!layout.runtime_config().exists());
     let summary = refresh().await.unwrap();
     assert!(summary.tun_reapply_needed && !summary.updated);
+    portal.abort();
+
+    // A repeated 200 response (even with a different ETag) does not by itself
+    // mean the core needs a restart. Restoring authorization never reselects edge.
+    let (link, portal) = serve(good, "third", true).await;
+    let next = sbc_core::trust::SubscriptionLink::parse(&link).unwrap();
+    perform_refresh_locked(&storage, Some(&next), &keys)
+        .await
+        .unwrap();
+    let state = storage.load_state().unwrap();
+    assert_eq!(state.selection(&cfg), (None, None));
+    let repeated = perform_refresh_locked(&storage, Some(&next), &keys)
+        .await
+        .unwrap();
+    assert!(!repeated.updated);
+    assert_eq!(repeated.updated_rules, 0);
+    let (_, hot) = super::apply_line_change(&storage, Some("edge"), None)
+        .await
+        .unwrap();
+    assert!(!hot);
+    let cfg = storage.load_config().unwrap();
+    assert_eq!(state.fallback(&cfg), None);
+    assert_eq!(state.selection(&cfg).0, Some("edge"));
     portal.abort();
     fs::remove_dir_all(&dir).unwrap();
 }

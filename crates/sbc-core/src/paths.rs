@@ -341,9 +341,15 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Stri
     }
 
     if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        // Never move state/configuration out of the way. Only an in-use
+        // Windows executable is allowed the non-atomic retirement fallback.
         #[cfg(windows)]
         {
-            if retire_and_replace_windows(&tmp_path, path, file_name).is_ok() {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && retire_and_replace_windows(&tmp_path, path, file_name).is_ok()
+            {
                 return Ok(());
             }
         }

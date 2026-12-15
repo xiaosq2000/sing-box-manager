@@ -216,7 +216,7 @@ pub async fn cmd_install(
         cfg.capture_mode = CaptureMode::Proxy;
         cfg.active_route = route_override.unwrap_or(envelope.routing.default_route);
         cfg.active_node = None;
-        cfg.selection_fallback = None;
+        cfg.selection_revision = 0;
         cfg.active_protocol = protocol_override.or(Some(envelope.routing.default_protocol));
 
         let state = ClientState {
@@ -230,6 +230,7 @@ pub async fn cmd_install(
             active_tun: None,
             last_refresh_at: Some(now_utc_rfc3339()),
             last_upgrade_check_at: Some(now_utc_rfc3339()),
+            ..ClientState::default()
         };
 
         // Synthesize candidate runtime config BEFORE committing any files to disk.
@@ -239,9 +240,8 @@ pub async fn cmd_install(
         let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
         staged_rules.validate(layout, Some(&staged_sb), &json)?;
         commit_sing_box_archive(&staged_sb.0, staged_sb.1, &layout.bin_dir())?;
-        staged_rules.commit(&layout.rules_dir())?;
+        staged_rules.publish(&layout.rules_dir())?;
         install_self_binary(&layout.sbc_binary())?;
-        storage.write_runtime_config(&rendered)?;
         storage.save_config(&cfg)?;
         storage.save_credentials(&creds)?;
         storage.save_state(&state)?;

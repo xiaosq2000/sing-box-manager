@@ -19,7 +19,10 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::paths::{FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present};
+use crate::clash::ClashClient;
+use crate::paths::{
+    FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present, write_file_atomic,
+};
 use crate::portal::PortalClient;
 use crate::storage::{
     CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, PendingUpgrade, UpgradeMode,
@@ -240,7 +243,7 @@ impl MaintenanceRunner for NoopMaintenance {
 pub struct SupervisorOptions {
     /// Override binary to supervise (defaults to `layout.sing_box_binary()`).
     pub binary_override: Option<PathBuf>,
-    /// Override arguments passed to the supervised process (defaults to `["run", "-D", <data>, "-c", <runtime_cfg>]`).
+    /// Replace normal synthesis and supervision inputs for child-process tests.
     pub args_override: Option<Vec<String>>,
     /// Override rotating log writer.
     pub log: Option<RotatingLog>,
@@ -248,8 +251,6 @@ pub struct SupervisorOptions {
     pub maintenance: Arc<dyn MaintenanceRunner>,
     /// Jitter percentage for timers (default 10%).
     pub jitter_pct: u8,
-    /// Optional reload trigger restarting the supervised `sing-box` child immediately (zero backoff).
-    pub reload: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Default for SupervisorOptions {
@@ -260,7 +261,125 @@ impl Default for SupervisorOptions {
             log: None,
             maintenance: Arc::new(NoopMaintenance),
             jitter_pct: 10,
-            reload: None,
+        }
+    }
+}
+
+/// A receipt is about the supervised child, never about an HTTP download.
+/// Callers additionally check the live controller before reporting success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxySnapshot {
+    Applied,
+    Pending,
+    Failed,
+    Unknown,
+}
+
+impl ProxySnapshot {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Pending => "saved, pending restart",
+            Self::Failed => "saved, apply failed",
+            Self::Unknown => "saved, unconfirmed",
+        }
+    }
+}
+
+pub fn proxy_snapshot(layout: &Layout, state: &ClientState) -> ProxySnapshot {
+    let dir = layout.runtime_dir();
+    let Ok(receipt) = fs::read_to_string(dir.join("proxy.snapshot")) else {
+        return ProxySnapshot::Unknown;
+    };
+    // A killed supervisor may leave both files behind, but cannot retain its lock.
+    if !matches!(FileLock::try_acquire(&dir.join("proxy.lock")), Ok(None)) {
+        return ProxySnapshot::Unknown;
+    }
+    let Some((pid, revision)) = receipt.split_once(' ') else {
+        return ProxySnapshot::Unknown;
+    };
+    if state.proxy_revision().as_deref() != Ok(revision) {
+        return ProxySnapshot::Pending;
+    }
+    if pid == "failed" {
+        return ProxySnapshot::Failed;
+    }
+    if fs::read_to_string(layout.pid_file()).is_ok_and(|s| s.trim() == pid) {
+        ProxySnapshot::Applied
+    } else {
+        ProxySnapshot::Unknown
+    }
+}
+
+struct Launch {
+    revision: String,
+    controller: ClashClient,
+}
+
+impl Launch {
+    fn prepare(storage: &ClientStorage, state: &ClientState) -> Result<Self, String> {
+        storage.check_local_rules(state)?;
+        let cfg = storage.load_config()?;
+        let creds = storage
+            .load_credentials()?
+            .ok_or("missing client credentials")?;
+        storage.materialize_runtime_config(Layout::current_os(), &cfg, &creds, state)?;
+        Ok(Self {
+            revision: state.proxy_revision()?,
+            controller: ClashClient::new(creds.clash_api_port, creds.clash_api_secret),
+        })
+    }
+
+    fn record(&self, layout: &Layout, status: &str, log: &RotatingLog) {
+        let receipt = format!("{status} {}", self.revision);
+        if let Err(e) = write_file_atomic(
+            &layout.runtime_dir().join("proxy.snapshot"),
+            receipt.as_bytes(),
+            0o600,
+        ) {
+            log.write_event(&format!("cannot record proxy snapshot: {e}"));
+        }
+    }
+
+    /// One source for foreground, service, manual and scheduled changes.
+    /// Watch only the commit point, never the individual rule files.
+    async fn replacement(&self, storage: &ClientStorage, pid: u32, log: &RotatingLog) -> Self {
+        let layout = storage.layout();
+        let pid = pid.to_string();
+        let mut ready = false;
+        let mut last = None;
+        let mut checked = Instant::now();
+        loop {
+            if !ready {
+                ready = self
+                    .controller
+                    .wait_ready(Duration::from_secs(3))
+                    .await
+                    .is_ok();
+                self.record(layout, if ready { &pid } else { "failed" }, log);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let modified = fs::metadata(layout.state_file())
+                .and_then(|m| m.modified())
+                .ok();
+            // Occasionally recheck even on filesystems with coarse timestamps.
+            if last.is_some() && modified == last && checked.elapsed() < Duration::from_secs(30) {
+                continue;
+            }
+            last = modified;
+            checked = Instant::now();
+            let next = storage.load_state().and_then(|state| {
+                if state.proxy_revision()? == self.revision {
+                    return Ok(None);
+                }
+                Self::prepare(storage, &state).map(Some)
+            });
+            match next {
+                Ok(Some(next)) => return next,
+                Ok(None) => {}
+                Err(e) => log.write_event(&format!("cannot prepare new proxy snapshot: {e}")),
+            }
         }
     }
 }
@@ -296,6 +415,13 @@ pub async fn run_supervisor(
         return Ok(());
     }
     log.write_event("starting supervisor in Proxy mode");
+    let layout = storage.layout();
+    let _owner = FileLock::try_acquire(&layout.runtime_dir().join("proxy.lock"))?
+        .ok_or("a proxy supervisor is already running")?;
+    let receipt = layout.runtime_dir().join("proxy.snapshot");
+    remove_if_present(&receipt)?;
+    let managed = opts.args_override.is_none();
+    let mut prepared = None;
     let maintenance = tokio::spawn(timer);
 
     let binary = opts
@@ -320,6 +446,21 @@ pub async fn run_supervisor(
         if *shutdown.borrow() {
             break;
         }
+        let launch = if managed {
+            match prepared
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| Launch::prepare(storage, &storage.load_state()?))
+            {
+                Ok(input) => Some(input),
+                Err(err) => {
+                    maintenance.abort();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         let started_at = Instant::now();
         let mut cmd = Command::new(&binary);
         cmd.args(&args)
@@ -355,6 +496,9 @@ pub async fn run_supervisor(
             Ok(c) => c,
             Err(err) => {
                 log.write_event(&format!("failed to spawn {}: {err}", binary.display()));
+                if let Some(input) = &launch {
+                    input.record(layout, "failed", &log);
+                }
                 let delay = crash_backoff(attempt);
                 attempt = attempt.saturating_add(1);
                 tokio::select! {
@@ -396,26 +540,28 @@ pub async fn run_supervisor(
             tokio::spawn(async move { drain_pipe_bounded(err_io, log_c).await })
         });
 
-        let reload_notify = opts.reload.clone();
-        let mut reloaded = false;
+        let pid = child.id();
+        let reload = async {
+            match (&launch, pid) {
+                (Some(input), Some(pid)) => input.replacement(storage, pid, &log).await,
+                _ => std::future::pending().await,
+            }
+        };
         let exited_normally = tokio::select! {
             status = child.wait() => {
+                if let Some(input) = &launch { input.record(layout, "failed", &log); }
                 match status {
                     Ok(s) => log.write_event(&format!("child exited with {s}")),
                     Err(e) => log.write_event(&format!("child wait error: {e}")),
                 }
                 true
             }
-            _ = async {
-                match &reload_notify {
-                    Some(n) => n.notified().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                log.write_event("reload requested; restarting child with updated runtime");
+            next = reload => {
+                prepared = Some(next);
+                log.write_event("subscription committed; restarting child");
+                let _ = remove_if_present(&receipt);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                reloaded = true;
                 true
             }
             _ = shutdown.changed() => {
@@ -441,7 +587,7 @@ pub async fn run_supervisor(
         if !exited_normally || *shutdown.borrow() {
             break;
         }
-        if reloaded {
+        if prepared.is_some() {
             attempt = 0;
             continue;
         }
@@ -461,6 +607,7 @@ pub async fn run_supervisor(
     }
 
     maintenance.abort();
+    let _ = remove_if_present(&receipt);
     log.write_event("supervisor exited cleanly");
     Ok(())
 }
@@ -603,6 +750,34 @@ fn attach_windows_job(
 mod tests {
     use super::*;
     use crate::storage::ClientConfig;
+
+    #[test]
+    fn readiness_receipt_is_bound_to_the_child_and_subscription_not_the_etag() {
+        let dir = std::env::temp_dir().join(format!("sbc-receipt-{}", std::process::id()));
+        let layout = Layout::in_dir(&dir);
+        ensure_private_dir(&layout.runtime_dir()).unwrap();
+        let mut state = ClientState::default();
+        let launch = Launch {
+            revision: state.proxy_revision().unwrap(),
+            controller: ClashClient::new(0, sbm_model::Secret::from("test")),
+        };
+        let log = RotatingLog::for_layout(&layout);
+        fs::write(layout.pid_file(), "7\n").unwrap();
+        launch.record(&layout, "7", &log);
+        assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Unknown);
+        let lock = FileLock::acquire(&layout.runtime_dir().join("proxy.lock")).unwrap();
+        state.etag = Some("new-etag".into());
+        assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Applied);
+        state.rule_digests.insert("rule.srs".into(), "a".repeat(64));
+        assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Pending);
+        state.rule_digests.clear();
+        fs::write(layout.pid_file(), "8\n").unwrap();
+        assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Unknown);
+        launch.record(&layout, "failed", &log);
+        assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Failed);
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rotating_log_rotates_and_preserves_tail_across_files() {

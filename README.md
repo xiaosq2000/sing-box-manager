@@ -50,9 +50,20 @@ when capture resumes. The daily upgrade check is informational: only an explicit
 Desktop profiles use local rules, not independent downloads by the core. Before
 saving an update, `sbc` checks the signed manifest, snapshot digests and candidate
 configuration with `sing-box check`. If a local snapshot is missing or corrupt,
-run `sbc refresh` to fetch it again. A running proxy reloads by restarting its
-child process. Linux TUN keeps the last applied system snapshot until you run
-`sbc mode tun`.
+run `sbc refresh` to fetch it again.
+
+Rule files are named by their content SHA-256. A refresh adds missing files and
+atomically replaces `state.json` to select the complete subscription. It leaves
+preferences, credentials and the old rule files alone. An interrupted refresh
+can leave unused files, but cannot select a partial set. Only an explicit link
+change also stages new credentials.
+
+The proxy supervisor generates the launch configuration and restarts its child
+when the committed subscription or rule references change. A new ETag alone
+does not cause a restart. Check `proxy_snapshot` in `sbc status --json`:
+`applied` means the supervised child started with the saved snapshot and its
+controller is ready. `pending`, `failed` and `unknown` do not confirm activation.
+Linux TUN keeps the last applied system snapshot until you run `sbc mode tun`.
 
 Desktop `sing-box` does not persist its selector, route or DNS cache. A newly
 generated profile starts with the choices saved by `sbc`, even after offline

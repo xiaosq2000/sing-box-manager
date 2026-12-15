@@ -120,8 +120,7 @@ where
             self.shared_host,
             self.local_sbc_version.clone(),
         );
-        let candidate = self
-            .storage
+        self.storage
             .synthesize_config_with(&config, &creds, &state, &params)?;
 
         self.storage.check_local_rules(&state)?;
@@ -140,14 +139,13 @@ where
             self.storage.save_state(&state)?;
         }
 
-        // Write synthesized runtime config and persist Proxy mode before starting supervisor.
+        // The supervisor renders its own launch config from the committed state.
         let fallback_mode = if was_tun {
             CaptureMode::Off
         } else {
             config.capture_mode
         };
         config.capture_mode = CaptureMode::Proxy;
-        self.storage.write_runtime_config(&candidate)?;
         self.storage.save_config(&config)?;
 
         if let Err(err) = self
@@ -208,9 +206,10 @@ where
         let tun_bytes = serde_json::to_vec_pretty(&tun_cfg)
             .map_err(|err| format!("serialize TUN config: {err}"))?;
         let ipv6_policy = derive_ipv6_policy(&tun_cfg);
-        let source_hash = compute_tun_source_hash(&tun_bytes, &self.storage.layout().rules_dir())?;
-
+        // Never hand historical or uncommitted objects to the privileged copier.
         ensure_private_dir(&self.storage.layout().runtime_dir())?;
+        let staged = TunRules::stage(&self.storage, &state)?;
+        let source_hash = compute_tun_source_hash(&tun_bytes, &staged.path)?;
         let staged_cfg = self.storage.layout().runtime_dir().join("tun-staged.json");
         write_file_atomic(&staged_cfg, &tun_bytes, 0o600)?;
 
@@ -242,7 +241,7 @@ where
         let apply_req = TunApplyRequest {
             staged_config: staged_cfg.clone(),
             bin_dir: self.storage.layout().bin_dir(),
-            rules_dir: self.storage.layout().rules_dir(),
+            rules_dir: staged.path.clone(),
             api_port: tun_api_port,
             source_hash,
             ipv6_policy,
@@ -413,7 +412,6 @@ where
                 let restored = self
                     .storage
                     .synthesize_config_with(config, creds, state, &params)
-                    .and_then(|cfg| self.storage.write_runtime_config(&cfg))
                     .and_then(|_| self.start_or_restart_service())
                     .and_then(|()| self.verify_proxy_readiness(creds))
                     .and_then(|()| self.apply_proxy_scopes(config, local_auth));
@@ -512,6 +510,54 @@ pub fn derive_ipv6_policy(cfg: &sbm_config::SingBoxConfig) -> String {
         "ipv4-only".to_string()
     } else {
         "dual-stack".to_string()
+    }
+}
+
+struct TunRules {
+    path: std::path::PathBuf,
+    temporary: bool,
+}
+
+impl TunRules {
+    fn stage(storage: &ClientStorage, state: &crate::storage::ClientState) -> Result<Self, String> {
+        let source = storage.layout().rules_dir();
+        if state.rule_digests.is_empty() {
+            return Ok(Self {
+                path: source,
+                temporary: false,
+            });
+        }
+        let nonce = crate::storage::random_hex_secret(12)?;
+        let path = storage
+            .layout()
+            .runtime_dir()
+            .join(format!("tun-rules-{}", nonce.expose_secret()));
+        fs::create_dir(&path).map_err(|e| format!("stage TUN rules: {e}"))?;
+        let staged = Self {
+            path,
+            temporary: true,
+        };
+        for digest in state
+            .rule_digests
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let leaf = crate::storage::rule_blob(digest)?;
+            let bytes = fs::read(source.join(&leaf)).map_err(|e| format!("read TUN rule: {e}"))?;
+            if !sbm_crypto::verify_sha256_hex(&bytes, digest) {
+                return Err("damaged TUN rule; run `sbc refresh`".into());
+            }
+            write_file_atomic(&staged.path.join(leaf), &bytes, 0o600)?;
+        }
+        Ok(staged)
+    }
+}
+
+impl Drop for TunRules {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -728,6 +774,31 @@ mod tests {
             })
             .unwrap();
         storage
+    }
+
+    #[test]
+    fn tun_stages_only_referenced_blobs_and_checks_the_bytes() {
+        let dir = std::env::temp_dir().join(format!("sbc-tun-objects-{}", std::process::id()));
+        let storage = seeded_storage(&dir);
+        let rules = storage.layout().rules_dir();
+        ensure_private_dir(&rules).unwrap();
+        ensure_private_dir(&storage.layout().runtime_dir()).unwrap();
+        let mut state = storage.load_state().unwrap();
+        let digest = sha256_hex(b"current");
+        let leaf = crate::storage::rule_blob(&digest).unwrap();
+        fs::write(rules.join(&leaf), b"current").unwrap();
+        fs::write(rules.join("orphan.srs"), b"unused").unwrap();
+        state.rule_digests.insert("a.srs".into(), digest.clone());
+        state.rule_digests.insert("b.srs".into(), digest);
+        let staged = TunRules::stage(&storage, &state).unwrap();
+        let path = staged.path.clone();
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(fs::read(path.join(&leaf)).unwrap(), b"current");
+        drop(staged);
+        assert!(!path.exists());
+        fs::write(rules.join(leaf), b"changed").unwrap();
+        assert!(TunRules::stage(&storage, &state).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

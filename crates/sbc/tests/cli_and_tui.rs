@@ -171,9 +171,11 @@ impl IsolatedEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(sbc_bin())
-            .args(args)
-            .env("HOME", self.root.join("home"))
+        self.invoke(Command::new(sbc_bin()).args(args))
+    }
+
+    fn invoke(&self, cmd: &mut Command) -> Output {
+        cmd.env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
@@ -295,8 +297,20 @@ fn node_cli_persists_pairs_while_off_and_never_exports_endpoint_secrets() {
     assert_eq!(explicit["protocol"], "hysteria2");
     let protocol = parse_json(&env.run(&["protocol", "trojan", "--json"]));
     assert_eq!(protocol["node"], "edge");
-    let rendered: Value =
-        serde_json::from_slice(&fs::read(env.storage.layout().runtime_config()).unwrap()).unwrap();
+    assert!(!env.storage.layout().runtime_config().exists());
+    let rendered = env
+        .storage
+        .synthesize_config(
+            Layout::current_os(),
+            &env.storage.load_config().unwrap(),
+            &env.storage.load_credentials().unwrap().unwrap(),
+            &env.storage.load_state().unwrap(),
+            false,
+            None,
+        )
+        .unwrap()
+        .to_value()
+        .unwrap();
     assert_eq!(rendered["outbounds"][0]["default"], "edge:trojan");
 }
 
@@ -400,23 +414,34 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
         "main:trojan"
     );
 
-    // Force the final atomic rename to fail *after* switching the live selector.
-    let runtime_path = env.storage.layout().runtime_config();
-    fs::create_dir_all(&runtime_path).unwrap();
-    let failed = env.run(&["node", "edge", "--json"]);
-    assert!(!failed.status.success());
-    assert_eq!(env.storage.load_config().unwrap(), cfg);
-    assert_eq!(
-        client.selected(PROXY_SELECTOR).await.unwrap().0,
-        "main:trojan"
-    );
-    // A failed route commit must restore the actual mode, not the saved one.
-    client.set_mode(RouteStrategy::GfwProxy).await.unwrap();
-    assert!(!env.run(&["route", "ai", "--json"]).status.success());
-    assert_eq!(env.storage.load_config().unwrap(), cfg);
-    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
-    client.set_mode(RouteStrategy::ChinaDirect).await.unwrap();
-    fs::remove_dir(runtime_path).unwrap();
+    // Force the preference write to fail after the real controller has switched.
+    // stdout is a pipe; the size limit applies only to regular files.
+    #[cfg(unix)]
+    {
+        let no_writes = |args: &[&str]| {
+            env.invoke(
+                Command::new("sh")
+                    .args([
+                        "-c",
+                        "trap '' XFSZ; ulimit -f 0; exec \"$@\"",
+                        "sh",
+                        sbc_bin(),
+                    ])
+                    .args(args),
+            )
+        };
+        assert!(!no_writes(&["node", "edge", "--json"]).status.success());
+        assert_eq!(env.storage.load_config().unwrap(), cfg);
+        assert_eq!(
+            client.selected(PROXY_SELECTOR).await.unwrap().0,
+            "main:trojan"
+        );
+        client.set_mode(RouteStrategy::GfwProxy).await.unwrap();
+        assert!(!no_writes(&["route", "ai", "--json"]).status.success());
+        assert_eq!(env.storage.load_config().unwrap(), cfg);
+        assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
+        client.set_mode(RouteStrategy::ChinaDirect).await.unwrap();
+    }
 
     client
         .select(PROXY_SELECTOR, "main:hysteria2")
@@ -462,9 +487,13 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
         parse_json(&env.run(&["route", "ai", "--json"]))["hot_switched"],
         false
     );
-    let saved: Value =
-        serde_json::from_slice(&fs::read(env.storage.layout().runtime_config()).unwrap()).unwrap();
     let mut cfg = env.storage.load_config().unwrap();
+    let saved = env
+        .storage
+        .synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)
+        .unwrap()
+        .to_value()
+        .unwrap();
     cfg.capture_mode = CaptureMode::Proxy;
     env.storage.save_config(&cfg).unwrap();
     let mut child = start(&saved);

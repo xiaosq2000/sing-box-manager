@@ -417,7 +417,7 @@ impl AppState {
             .as_ref()
             .and_then(|s| s.lines.current())
             .map(|line| line.node.as_str())
-            .or(self.config.active_node.as_deref())
+            .or_else(|| self.client_state.selection(&self.config).0)
     }
 
     pub fn active_protocol_str(&self) -> Option<&str> {

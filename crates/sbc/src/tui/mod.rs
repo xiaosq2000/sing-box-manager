@@ -25,9 +25,9 @@ use tokio::sync::mpsc;
 
 use crate::cli::theme_choice_from_setting;
 use crate::commands::{
-    CheckTargetResult, IpObservation, StatusSnapshot, apply_docker_scope, apply_protocol_change,
-    apply_route_change, collect_status, perform_refresh, perform_upgrade, probe_protocol_delays,
-    run_check_matrix, run_ip_observation, run_speed_test,
+    CheckTargetResult, IpObservation, RefreshSummary, StatusSnapshot, apply_docker_scope,
+    apply_protocol_change, apply_route_change, collect_status, perform_refresh, perform_upgrade,
+    probe_protocol_delays, run_check_matrix, run_ip_observation, run_speed_test,
 };
 use crate::platform::{build_controller, clash_client_for_state};
 use crate::tui::app::{AppEffect, AppState, PendingAction, ToastKind};
@@ -501,7 +501,15 @@ async fn handle_effect(
             let st = storage.clone();
             let tx_c = tx.clone();
             tokio::spawn(async move {
-                let toast = match perform_refresh(&st, true).await {
+                let toast = match perform_refresh(&st).await {
+                    Ok(summary) if summary.tun_reapply_needed => (
+                        ToastKind::Warn,
+                        "Subscription saved; reapply TUN with sbc mode tun".into(),
+                    ),
+                    Ok(RefreshSummary {
+                        proxy_snapshot: Some(status),
+                        ..
+                    }) => (ToastKind::Info, format!("Subscription: {}", status.label())),
                     Ok(summary) => {
                         let msg = if summary.updated {
                             format!(
@@ -600,7 +608,7 @@ async fn handle_effect(
                 })
                 .unwrap_or_default();
             tokio::spawn(async move {
-                let results = match resolve_live_clash(&st) {
+                let results = match resolve_clash(&st, true) {
                     Some(clash) => probe_protocol_delays(&clash, &protos).await,
                     None => Vec::new(),
                 };
@@ -714,9 +722,16 @@ fn spawn_refresh_all(storage: ClientStorage, tx: mpsc::Sender<BackgroundMsg>, fe
 }
 
 fn resolve_live_clash(storage: &ClientStorage) -> Option<ClashClient> {
+    resolve_clash(storage, false)
+}
+
+fn resolve_clash(storage: &ClientStorage, require_current: bool) -> Option<ClashClient> {
     let cfg = storage.load_config().ok()?;
     let creds = storage.load_credentials().ok()??;
     let state = storage.load_state().ok()?;
+    if require_current && !crate::commands::selection::current_snapshot(storage, &cfg, &state) {
+        return None;
+    }
     clash_client_for_state(&cfg, &creds, &state)
 }
 

@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use sbc_core::paths::{Layout, ensure_private_dir, remove_if_present, write_file_atomic};
+use sbc_core::paths::{Layout, ensure_private_dir, write_file_atomic};
 use sbc_core::portal::{PortalClient, extract_sing_box_archive};
+use sbc_core::storage::rule_blob;
 use sbc_core::trust::{SubscriptionLink, verify_artifact_bytes};
 use sbm_config::{client_rule_sets, rule_snapshot_leaf};
 use sbm_model::{ArtifactKind, ClientManifest, Envelope};
@@ -43,18 +44,33 @@ impl StagedRules {
             if staged.digests.keys().any(|s| s.eq_ignore_ascii_case(leaf)) {
                 return Err(format!("duplicate rule snapshot filename: {leaf}"));
             }
-            staged.digests.insert(leaf.into(), artifact.sha256.clone());
-            let dest = rules_dir.join(leaf);
-            if dest.is_file()
-                && let Ok(existing) = fs::read(&dest)
-                && verify_artifact_bytes(artifact, &existing).is_ok()
-            {
+            let digest = artifact.sha256.to_ascii_lowercase();
+            let blob = rule_blob(&digest)?;
+            staged.digests.insert(leaf.into(), digest.clone());
+            if let Some(bytes) = staged.updates.get(&digest) {
+                verify_artifact_bytes(artifact, bytes)?;
                 continue;
             }
-            let bytes = portal
-                .download_verified_artifact(link, manifest, &artifact.path)
-                .await?;
-            staged.updates.insert(leaf.into(), bytes);
+            let verified = |name: &str| {
+                let path = rules_dir.join(name);
+                fs::symlink_metadata(&path).ok()?.is_file().then_some(())?;
+                let bytes = fs::read(path).ok()?;
+                verify_artifact_bytes(artifact, &bytes).ok()?;
+                Some(bytes)
+            };
+            if verified(&blob).is_some() {
+                continue;
+            }
+            // Reuse signed v0.3 bytes without moving a file that an old core may be watching.
+            let bytes = match verified(leaf) {
+                Some(bytes) => bytes,
+                None => {
+                    portal
+                        .download_verified_artifact(link, manifest, &artifact.path)
+                        .await?
+                }
+            };
+            staged.updates.insert(digest, bytes);
         }
         Ok(staged)
     }
@@ -94,12 +110,17 @@ impl StagedRules {
         ensure_private_dir(&tmp_rules)?;
         // Stage exactly the signed set. Copying the whole live directory would let
         // a retired file satisfy a reference that will break after the commit.
-        for (leaf, digest) in &self.digests {
+        for digest in self
+            .digests
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let leaf = rule_blob(digest)?;
             let retained;
-            let bytes = if let Some(bytes) = self.updates.get(leaf) {
+            let bytes = if let Some(bytes) = self.updates.get(digest) {
                 bytes
             } else {
-                retained = fs::read(layout.rules_dir().join(leaf))
+                retained = fs::read(layout.rules_dir().join(&leaf))
                     .map_err(|e| format!("read retained snapshot {leaf}: {e}"))?;
                 &retained
             };
@@ -146,24 +167,19 @@ impl StagedRules {
         Ok(())
     }
 
-    /// Called only after the candidate has passed sing-box check.
-    pub fn commit(&self, rules_dir: &Path) -> Result<usize, String> {
+    /// Publish only new objects. The atomic state.json replacement is the
+    /// commit point. Old cores can keep watching their original paths.
+    pub fn publish(&self, rules_dir: &Path) -> Result<usize, String> {
         ensure_private_dir(rules_dir)?;
-        for (leaf, bytes) in &self.updates {
-            write_file_atomic(&rules_dir.join(leaf), bytes, 0o600)?;
-        }
-        if let Ok(entries) = fs::read_dir(rules_dir) {
-            for entry in entries.flatten() {
-                if let Some(leaf) = entry.file_name().to_str()
-                    && leaf.ends_with(".srs")
-                    && !self
-                        .digests
-                        .keys()
-                        .any(|name| name.eq_ignore_ascii_case(leaf))
-                {
-                    let _ = remove_if_present(&entry.path());
-                }
+        for (digest, bytes) in &self.updates {
+            let path = rules_dir.join(rule_blob(digest)?);
+            if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+                return Err("unexpected non-file in the rule store".into());
             }
+            if fs::read(&path).is_ok_and(|b| sbm_crypto::verify_sha256_hex(&b, digest)) {
+                continue;
+            }
+            write_file_atomic(&path, bytes, 0o600)?;
         }
         Ok(self.updates.len())
     }
@@ -172,6 +188,40 @@ impl StagedRules {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_publication_and_retry_never_replace_existing_rule_objects() {
+        let dir = std::env::temp_dir().join(format!("sbc-objects-{}", std::process::id()));
+        let layout = Layout::in_dir(&dir);
+        let rules = layout.rules_dir();
+        ensure_private_dir(&rules).unwrap();
+        let old = rules.join(rule_blob(&sbm_crypto::sha256_hex(b"live")).unwrap());
+        fs::write(&old, b"live").unwrap();
+        let mut stage = StagedRules::default();
+        for bytes in [b"one", b"two"] {
+            stage
+                .updates
+                .insert(sbm_crypto::sha256_hex(bytes), bytes.to_vec());
+        }
+        let objects: Vec<_> = stage
+            .updates
+            .keys()
+            .map(|d| rules.join(rule_blob(d).unwrap()))
+            .collect();
+        // Fail after writing exactly one orphan. No restore step is needed.
+        fs::create_dir(&objects[1]).unwrap();
+        assert!(stage.publish(&rules).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"live");
+        assert!(objects[0].is_file());
+        fs::remove_dir(&objects[1]).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let original = fs::metadata(&objects[0]).unwrap();
+        stage.publish(&rules).unwrap();
+        assert_eq!(original.ino(), fs::metadata(&objects[0]).unwrap().ino());
+        assert!(objects[1].is_file());
+        assert_eq!(fs::read(old).unwrap(), b"live");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn snapshot_validation_aborts_on_failing_check_without_touching_live_files() {
         use std::os::unix::fs::PermissionsExt;
@@ -197,7 +247,7 @@ mod tests {
         staged
             .digests
             .insert("existing.srs".into(), sbm_crypto::sha256_hex(&bytes));
-        staged.updates.insert("existing.srs".into(), bytes);
+        staged.updates.insert(sbm_crypto::sha256_hex(&bytes), bytes);
         let err = staged.validate(&layout, None, cfg_json).unwrap_err();
         assert!(err.contains("keeping current installation unchanged"));
         assert_eq!(

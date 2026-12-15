@@ -67,13 +67,30 @@ pub(super) fn pending_tun(cfg: &ClientConfig, state: &ClientState) -> bool {
             .is_some_and(|tun| tun.tun_update_available)
 }
 
+/// Never interpret a tag or send a hot switch against another subscription.
+/// v0.3 installations have no verified snapshots until the first full refresh.
+pub(crate) fn current_snapshot(
+    storage: &ClientStorage,
+    cfg: &ClientConfig,
+    state: &ClientState,
+) -> bool {
+    match cfg.capture_mode {
+        CaptureMode::Proxy if !state.rule_digests.is_empty() => {
+            sbc_core::supervisor::proxy_snapshot(storage.layout(), state)
+                == sbc_core::supervisor::ProxySnapshot::Applied
+        }
+        CaptureMode::Tun => !pending_tun(cfg, state),
+        _ => true,
+    }
+}
+
 pub(super) fn line_status(
     cfg: &ClientConfig,
     state: &ClientState,
     tag: Option<&str>,
 ) -> LineStatus {
     let mut status = LineStatus {
-        selection_fallback: cfg.selection_fallback,
+        selection_fallback: state.fallback(cfg),
         tun_reapply_needed: pending_tun(cfg, state),
         ..Default::default()
     };
@@ -83,8 +100,9 @@ pub(super) fn line_status(
     let Ok(nodes) = ClientNodes::desktop(env) else {
         return status;
     };
-    if let Some(node) = nodes.get(cfg.active_node.as_deref()) {
-        let protocol = cfg.active_protocol.unwrap_or(env.routing.default_protocol);
+    let (node, protocol) = state.selection(cfg);
+    if let Some(node) = nodes.get(node) {
+        let protocol = protocol.unwrap_or(env.routing.default_protocol);
         if node.protocols.enabled_protocols().contains(&protocol) {
             status.saved_line = Some(Line {
                 node: node.id.clone(),
@@ -123,7 +141,7 @@ async fn query(
     let clash = storage
         .load_credentials()?
         .and_then(|c| clash_client_for_state(cfg, &c, state));
-    let tag = match clash.filter(|_| !pending_tun(cfg, state)) {
+    let tag = match clash.filter(|_| current_snapshot(storage, cfg, state)) {
         Some(client) => client
             .selected(PROXY_SELECTOR)
             .await
@@ -346,7 +364,7 @@ pub async fn apply_line_change(
         return Err("node is not available under the current subscription policy".into());
     }
     let mut live = None;
-    if !pending_tun(&cfg, &state)
+    if current_snapshot(storage, &cfg, &state)
         && let Some(clash) = clash_client_for_state(&cfg, &creds, &state)
         && clash.ready(Duration::from_secs(2)).await.is_ok()
     {
@@ -385,9 +403,11 @@ pub async fn apply_line_change(
             || env.primary_node().is_some_and(|n| n.id != node.id)))
     .then(|| node.id.clone());
     next.active_protocol = Some(protocol);
-    next.selection_fallback = None;
-    let rendered =
-        storage.synthesize_config(Layout::current_os(), &next, &creds, &state, false, None)?;
+    next.selection_revision = cfg
+        .selection_revision
+        .checked_add(1)
+        .ok_or("invalid selection revision")?;
+    storage.synthesize_config(Layout::current_os(), &next, &creds, &state, false, None)?;
     let target = nodes.tag(node, protocol);
     if let Some((clash, prior, choices)) = &live
         && prior != &target
@@ -409,7 +429,7 @@ pub async fn apply_line_change(
             return Err(restore(clash, prior, "selector readback failed".to_owned()).await);
         }
     }
-    if let Err(err) = storage.save_selection(&cfg, &next, &rendered) {
+    if let Err(err) = storage.save_config(&next) {
         if let Some((clash, prior, _)) = &live
             && prior != &target
         {

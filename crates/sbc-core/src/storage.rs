@@ -208,8 +208,9 @@ pub struct ClientConfig {
     pub active_node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_protocol: Option<Protocol>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection_fallback: Option<SelectionFallback>,
+    /// A new explicit choice supersedes any revocation recorded by a refresh.
+    #[serde(default)]
+    pub selection_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brutal_override: Option<BrutalOverride>,
     #[serde(default)]
@@ -229,7 +230,7 @@ impl Default for ClientConfig {
             active_route: RouteStrategy::DEFAULT,
             active_node: None,
             active_protocol: None,
-            selection_fallback: None,
+            selection_revision: 0,
             brutal_override: None,
             theme: ThemeSetting::Auto,
             schedules: MaintenanceSchedules::default(),
@@ -238,31 +239,6 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    /// Reconcile a copy of the preferences before committing a new envelope.
-    /// A policy or grant change invalidates the whole pair, not just one half.
-    pub fn reconcile_selection(&mut self, envelope: &Envelope) -> Result<(), String> {
-        let nodes = ClientNodes::desktop(envelope).map_err(|err| err.to_string())?;
-        let reason = if self.active_node.is_some()
-            && envelope.routing.node_selection_mode != sbm_model::NodeSelectionMode::Manual
-        {
-            SelectionFallback::PolicyChanged
-        } else if let Some(node) = nodes.get(self.active_node.as_deref()) {
-            let protocol = self
-                .active_protocol
-                .unwrap_or(envelope.routing.default_protocol);
-            if node.protocols.enabled_protocols().contains(&protocol) {
-                return Ok(());
-            }
-            SelectionFallback::ProtocolRemoved
-        } else {
-            SelectionFallback::NodeRemoved
-        };
-        self.active_node = None;
-        self.active_protocol = Some(envelope.routing.default_protocol);
-        self.selection_fallback = Some(reason);
-        Ok(())
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CONFIG_VERSION {
             return Err(format!(
@@ -352,7 +328,13 @@ pub struct ClientState {
     pub envelope: Option<Envelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
-    /// Snapshot digests from the last verified manifest, keyed by local filename.
+    /// A removed line stays retired even if access is later restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_selection: Option<(u64, SelectionFallback)>,
+    /// Identifies the active link during an explicit credentials change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_id: Option<String>,
+    /// Signed logical filename -> SHA-256. Blobs live at rules/<digest>.srs.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub rule_digests: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,6 +351,85 @@ pub struct ClientState {
     pub last_refresh_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_upgrade_check_at: Option<String>,
+}
+
+/// Only a validated content digest can become a local path component.
+pub fn rule_blob(digest: &str) -> Result<String, String> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid rule SHA-256".into());
+    }
+    Ok(format!("{}.srs", digest.to_ascii_lowercase()))
+}
+
+impl ClientState {
+    pub fn fallback(&self, cfg: &ClientConfig) -> Option<SelectionFallback> {
+        self.invalidated_selection
+            .filter(|(revision, _)| *revision == cfg.selection_revision)
+            .map(|(_, reason)| reason)
+    }
+
+    /// One resolution for config generation, CLI and TUI. None means the subscription default.
+    pub fn selection<'a>(&self, cfg: &'a ClientConfig) -> (Option<&'a str>, Option<Protocol>) {
+        if self.fallback(cfg).is_some() {
+            (None, None)
+        } else {
+            (cfg.active_node.as_deref(), cfg.active_protocol)
+        }
+    }
+
+    /// Refresh never writes preferences. Invalidation travels with the subscription.
+    pub fn reconcile_selection(
+        &mut self,
+        cfg: &ClientConfig,
+        env: &Envelope,
+    ) -> Result<(), String> {
+        let nodes = ClientNodes::desktop(env).map_err(|e| e.to_string())?;
+        if self.fallback(cfg).is_some() {
+            return Ok(());
+        }
+        let reason = if cfg.active_node.is_some()
+            && env.routing.node_selection_mode != sbm_model::NodeSelectionMode::Manual
+        {
+            Some(SelectionFallback::PolicyChanged)
+        } else if let Some(node) = nodes.get(cfg.active_node.as_deref()) {
+            let protocol = cfg.active_protocol.unwrap_or(env.routing.default_protocol);
+            (!node.protocols.enabled_protocols().contains(&protocol))
+                .then_some(SelectionFallback::ProtocolRemoved)
+        } else {
+            Some(SelectionFallback::NodeRemoved)
+        };
+        self.invalidated_selection = reason.map(|r| (cfg.selection_revision, r));
+        Ok(())
+    }
+
+    /// Exclude usage, ETag, schedules and live selector changes from the restart decision.
+    pub fn proxy_revision(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&(&self.envelope, &self.rule_digests))
+            .map_err(|e| format!("fingerprint subscription: {e}"))?;
+        Ok(sbm_crypto::sha256_hex(&bytes))
+    }
+
+    /// Retain signed logical paths in the envelope; translate only the local view.
+    fn local_envelope(&self) -> Result<std::borrow::Cow<'_, Envelope>, String> {
+        let env = self
+            .envelope
+            .as_ref()
+            .ok_or("no cached subscription envelope in state.json")?;
+        if self.rule_digests.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(env)); // pre-v0.4, until first refresh
+        }
+        let mut local = env.clone();
+        local.routing.rule_sets = sbm_config::client_rule_sets(env).into_owned();
+        for rule in &mut local.routing.rule_sets {
+            let leaf = sbm_config::rule_snapshot_leaf(&rule.path).map_err(|e| e.to_string())?;
+            let digest = self
+                .rule_digests
+                .get(leaf)
+                .ok_or("missing rule digest; run `sbc refresh`")?;
+            rule.path = format!("rules/{}", rule_blob(digest)?);
+        }
+        Ok(std::borrow::Cow::Owned(local))
+    }
 }
 
 /// Generate a cryptographically random lowercase hex secret of `num_bytes` random bytes.
@@ -484,8 +545,23 @@ impl ClientStorage {
             return Ok(None);
         }
         let data = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
-        let creds: CredentialsStore = serde_json::from_slice(&data)
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(flatten)]
+            creds: CredentialsStore,
+            pending_link: Option<Secret<String>>,
+        }
+        let File {
+            mut creds,
+            pending_link,
+        } = serde_json::from_slice(&data)
             .map_err(|err| format!("parse {}: {err}", path.display()))?;
+        if let Some(link) = pending_link
+            && self.load_state()?.link_id
+                == Some(sbm_crypto::sha256_hex(link.expose_secret().as_bytes()))
+        {
+            creds.subscription_link = link;
+        }
         Ok(Some(creds))
     }
 
@@ -496,6 +572,36 @@ impl ClientStorage {
             .map_err(|err| format!("serialize credentials.json: {err}"))?;
         data.push(b'\n');
         write_file_atomic(&self.layout.credentials_file(), &data, 0o600)
+    }
+
+    /// Only an explicit link replacement touches credentials. Keep both links
+    /// usable across interruption; the state rename selects the new one.
+    pub fn change_link(
+        &self,
+        mut creds: CredentialsStore,
+        link: String,
+        state: &mut ClientState,
+    ) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct Pending<'a> {
+            #[serde(flatten)]
+            creds: &'a CredentialsStore,
+            pending_link: &'a str,
+        }
+        let data = serde_json::to_vec(&Pending {
+            creds: &creds,
+            pending_link: &link,
+        })
+        .map_err(|e| format!("serialize subscription credentials: {e}"))?;
+        write_file_atomic(&self.layout.credentials_file(), &data, 0o600)?;
+        state.link_id = Some(sbm_crypto::sha256_hex(link.as_bytes()));
+        let result = self.save_state(state);
+        if result.is_ok() {
+            creds.subscription_link = Secret::from(link);
+        }
+        // Compaction is optional: even if interrupted, lookup uses state.link_id.
+        let _ = self.save_credentials(&creds);
+        result
     }
 
     /// Load `state.json`, returning [`ClientState::default`] if absent.
@@ -546,10 +652,8 @@ impl ClientStorage {
         state: &ClientState,
         params: &SynthesisParams,
     ) -> Result<SingBoxConfig, String> {
-        let envelope = state
-            .envelope
-            .as_ref()
-            .ok_or_else(|| "no cached subscription envelope in state.json".to_string())?;
+        let envelope = state.local_envelope()?;
+        let (active_node, active_protocol) = state.selection(config);
         check_minimum_sbc_version(
             &params.local_sbc_version,
             &envelope.release.minimum_sbc_version,
@@ -581,8 +685,8 @@ impl ClientStorage {
             local_auth,
             clash_api,
             active_route: Some(config.active_route),
-            active_node: config.active_node.clone(),
-            active_protocol: config.active_protocol,
+            active_node: active_node.map(str::to_owned),
+            active_protocol,
             brutal_override: config
                 .brutal_override
                 .map(BrutalOverride::to_config_bandwidth),
@@ -590,9 +694,9 @@ impl ClientStorage {
         };
 
         if params.for_tun {
-            synthesize_desktop_tun(envelope, &opts).map_err(|err| err.to_string())
+            synthesize_desktop_tun(&envelope, &opts).map_err(|err| err.to_string())
         } else {
-            synthesize_desktop_mixed(envelope, &opts).map_err(|err| err.to_string())
+            synthesize_desktop_mixed(&envelope, &opts).map_err(|err| err.to_string())
         }
     }
 
@@ -609,8 +713,13 @@ impl ClientStorage {
                     return false;
                 };
                 state.rule_digests.get(leaf).is_some_and(|digest| {
-                    fs::read(self.layout.rules_dir().join(leaf))
-                        .is_ok_and(|bytes| sbm_crypto::verify_sha256_hex(&bytes, digest))
+                    let Ok(blob) = rule_blob(digest) else {
+                        return false;
+                    };
+                    let path = self.layout.rules_dir().join(blob);
+                    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                        && fs::read(path)
+                            .is_ok_and(|bytes| sbm_crypto::verify_sha256_hex(&bytes, digest))
                 })
             })
     }
@@ -646,23 +755,6 @@ impl ClientStorage {
             tun_rules_dir: None,
         };
         self.synthesize_config_with(config, creds, state, &params)
-    }
-
-    /// Persist a selection and its next-start config while holding the client lock.
-    /// If the runtime rename fails, restore the preferences as well.
-    pub fn save_selection(
-        &self,
-        previous: &ClientConfig,
-        next: &ClientConfig,
-        rendered: &SingBoxConfig,
-    ) -> Result<(), String> {
-        self.save_config(next)?;
-        if let Err(err) = self.write_runtime_config(rendered) {
-            self.save_config(previous)
-                .map_err(|undo| format!("{err}; restoring preferences failed: {undo}"))?;
-            return Err(err);
-        }
-        Ok(())
     }
 
     /// Synthesize and atomically materialize `<data>/runtime/sing-box.json` (`0600`).
@@ -757,40 +849,46 @@ mod tests {
             active_protocol: Some(Protocol::Trojan),
             ..Default::default()
         };
-        let mut cfg = selected.clone();
-        cfg.reconcile_selection(&env).unwrap();
-        assert_eq!(cfg, selected);
+        let mut state = ClientState::default();
+        state.reconcile_selection(&selected, &env).unwrap();
         env.nodes.reverse();
-        cfg.reconcile_selection(&env).unwrap();
-        assert_eq!(cfg, selected);
+        state.reconcile_selection(&selected, &env).unwrap();
+        assert_eq!(state.fallback(&selected), None);
         env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Auto;
-        cfg.reconcile_selection(&env).unwrap();
-        assert_eq!(cfg.active_node, None);
+        state.reconcile_selection(&selected, &env).unwrap();
         assert_eq!(
-            cfg.selection_fallback,
+            state.fallback(&selected),
             Some(SelectionFallback::PolicyChanged)
         );
 
         env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Manual;
-        cfg = selected.clone();
+        let mut cfg = selected;
+        cfg.selection_revision += 1;
         cfg.active_protocol = Some(Protocol::Snell);
-        cfg.reconcile_selection(&env).unwrap();
+        state.reconcile_selection(&cfg, &env).unwrap();
         assert_eq!(
-            cfg.selection_fallback,
+            state.fallback(&cfg),
             Some(SelectionFallback::ProtocolRemoved)
         );
-        assert_eq!(cfg.active_node, None);
-        assert_eq!(cfg.active_protocol, Some(Protocol::Trojan));
 
-        env.nodes.pop();
-        cfg = selected;
-        cfg.reconcile_selection(&env).unwrap();
-        cfg.reconcile_selection(&env).unwrap();
-        assert_eq!(cfg.selection_fallback, Some(SelectionFallback::NodeRemoved));
-        let before = cfg.clone();
+        cfg.active_protocol = Some(Protocol::Trojan);
+        cfg.selection_revision += 1;
+        let removed = env.nodes.pop().unwrap();
+        state.reconcile_selection(&cfg, &env).unwrap();
+        env.nodes.push(removed);
+        state.reconcile_selection(&cfg, &env).unwrap();
+        assert_eq!(state.fallback(&cfg), Some(SelectionFallback::NodeRemoved));
+        assert_eq!(state.selection(&cfg), (None, None));
+        cfg.selection_revision += 1;
+        assert_eq!(state.fallback(&cfg), None);
+        assert_eq!(
+            state.selection(&cfg),
+            (Some("edge"), Some(Protocol::Trojan))
+        );
+        let before = state.clone();
         env.nodes.clear();
-        assert!(cfg.reconcile_selection(&env).is_err());
-        assert_eq!(cfg, before);
+        assert!(state.reconcile_selection(&cfg, &env).is_err());
+        assert_eq!(state, before);
     }
 
     #[test]
@@ -853,6 +951,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_credentials_follow_only_the_committed_link() {
+        let root = env::temp_dir().join(format!("sbc-links-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let mut state = ClientState::default();
+        storage.save_state(&state).unwrap();
+        let pending = serde_json::json!({
+            "subscription_link":"old", "pending_link":"new",
+            "clash_api_secret":"fixture", "tun_api_secret":"fixture"
+        });
+        fs::write(storage.layout().credentials_file(), pending.to_string()).unwrap();
+        let current = || {
+            storage
+                .load_credentials()
+                .unwrap()
+                .unwrap()
+                .subscription_link
+        };
+        assert_eq!(current().expose_secret(), "old");
+        state.link_id = Some(sbm_crypto::sha256_hex(b"new"));
+        storage.save_state(&state).unwrap();
+        assert_eq!(current().expose_secret(), "new");
+        let creds = storage.load_credentials().unwrap().unwrap();
+        storage
+            .change_link(creds, "third".into(), &mut state)
+            .unwrap();
+        assert_eq!(current().expose_secret(), "third");
+        assert!(
+            !fs::read_to_string(storage.layout().credentials_file())
+                .unwrap()
+                .contains("pending_link")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

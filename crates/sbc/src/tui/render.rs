@@ -560,6 +560,9 @@ fn render_overview_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                 "Core API",
                 if snap.core_ready { "ready" } else { "offline" },
             ));
+            if let Some(snapshot) = snap.proxy_snapshot {
+                lines.push(kv_line(state, "Snapshot", snapshot.label()));
+            }
             lines.push(kv_line(state, "Route", &snap.route));
             let live = snap.lines.live_line.as_ref().map(|line| line.label());
             let saved = snap.lines.saved_line.as_ref().map(|line| line.label());
@@ -1441,6 +1444,7 @@ mod tests {
             listen_port: 1080,
             service_active: true,
             core_ready: true,
+            proxy_snapshot: None,
             tun_active: false,
             route: "china-direct".to_string(),
             protocol: Some("hysteria2".to_string()),
