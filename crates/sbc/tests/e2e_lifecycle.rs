@@ -869,6 +869,9 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     assert_eq!(sch_r["schedules"]["refresh_enabled"], false);
     assert_eq!(sch_r["schedules"]["refresh_interval_secs"], 1800);
+    let restarted = wait_for_applied_snapshot(&sbc_bin);
+    assert_eq!(restarted["protocol"], "snell");
+    assert_eq!(restarted["route"], "gfw-proxy");
 
     {
         let mut g = portal_state.lock().unwrap();

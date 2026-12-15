@@ -416,10 +416,11 @@ pub async fn run_supervisor(
     }
     log.write_event("starting supervisor in Proxy mode");
     let layout = storage.layout();
-    let _owner = FileLock::try_acquire(&layout.runtime_dir().join("proxy.lock"))?
-        .ok_or("a proxy supervisor is already running")?;
     let receipt = layout.runtime_dir().join("proxy.snapshot");
-    remove_if_present(&receipt)?;
+    let _owner = FileLock::try_acquire(&layout.runtime_dir().join("proxy.lock"))
+        .and_then(|owner| owner.ok_or_else(|| "a proxy supervisor is already running".to_string()))
+        .and_then(|owner| remove_if_present(&receipt).map(|_| owner))
+        .inspect_err(|e| log.write_event(&format!("cannot claim proxy runtime: {e}")))?;
     let managed = opts.args_override.is_none();
     let mut prepared = None;
     let maintenance = tokio::spawn(timer);
@@ -454,6 +455,7 @@ pub async fn run_supervisor(
             {
                 Ok(input) => Some(input),
                 Err(err) => {
+                    log.write_event(&format!("cannot prepare proxy startup: {err}"));
                     maintenance.abort();
                     return Err(err);
                 }
