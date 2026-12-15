@@ -33,6 +33,31 @@ without changing the selection. `auto` follows the subscription default node;
 `pinned` only offers the assigned node. An offline switch is saved, not reported
 as live. Reapply a pending Linux TUN snapshot with `sbc mode tun`.
 
+## Client subscriptions and rules
+
+```sh
+sbc config schedule                         # show both schedules
+sbc config schedule refresh on --interval 6h
+sbc config schedule upgrade check --interval 24h
+sbc refresh --json                          # manual, even with scheduling off
+```
+
+While capture is enabled, `sbc` refreshes the subscription and its rule snapshots
+every six hours by default. `sbc off` stops background checks. Overdue checks run
+when capture resumes. The daily upgrade check is informational: only an explicit
+`sbc upgrade` updates binaries.
+
+Desktop profiles use local rules, not independent downloads by the core. Before
+saving an update, `sbc` checks the signed manifest, snapshot digests and candidate
+configuration with `sing-box check`. If a local snapshot is missing or corrupt,
+run `sbc refresh` to fetch it again. A running proxy reloads by restarting its
+child process. Linux TUN keeps the last applied system snapshot until you run
+`sbc mode tun`.
+
+Desktop `sing-box` does not persist its selector, route or DNS cache. A newly
+generated profile starts with the choices saved by `sbc`, even after offline
+changes. Mobile profiles keep their existing rule downloads and cache.
+
 ## Operator setup, one-step deploy, and rollback
 
 ```sh

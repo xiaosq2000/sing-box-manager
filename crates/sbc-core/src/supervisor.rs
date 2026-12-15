@@ -20,8 +20,10 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::paths::{FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present};
-use crate::portal::{EnvelopeFetch, PortalClient};
-use crate::storage::{CaptureMode, ClientStorage, PendingUpgrade, UpgradeMode};
+use crate::portal::PortalClient;
+use crate::storage::{
+    CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, PendingUpgrade, UpgradeMode,
+};
 use crate::trust::{SubscriptionLink, trusted_public_keys};
 
 /// Default per-file log size cap (2 MiB × 2 files = 4 MiB total).
@@ -160,138 +162,65 @@ pub fn jittered_duration(base: Duration, pct: u8) -> Duration {
     apply_jitter(base, pct, u16::from_le_bytes(bytes))
 }
 
-/// Maintenance callbacks invoked by `sbc run`'s jittered scheduler loops.
+/// A busy client lock defers a check briefly, not for a whole maintenance interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Done,
+    Busy,
+}
+
 pub trait MaintenanceRunner: Send + Sync {
-    fn run_refresh(&self) -> Result<(), String>;
-    fn run_upgrade_check(&self) -> Result<(), String>;
+    fn run_refresh(&self) -> Result<Tick, String>;
+    fn run_upgrade_check(&self) -> Result<Tick, String>;
 }
 
-/// Production maintenance runner backed by [`PortalClient`] and [`ClientStorage`].
-///
-/// Acquires a non-blocking exclusive lock (`FileLock::try_acquire`) so background ticks
-/// never collide with interactive `sbc refresh`/`sbc upgrade`, persists `pending_upgrade`,
-/// and sets `active_tun.tun_update_available = true` when updates are available while in TUN mode.
-pub struct PortalMaintenanceRunner {
-    pub storage: ClientStorage,
-    pub portal: PortalClient,
-    pub local_sbc_version: String,
-    pub trusted_keys: Vec<String>,
-}
-
-impl PortalMaintenanceRunner {
-    pub fn new(storage: ClientStorage, local_sbc_version: impl Into<String>) -> Self {
-        Self {
-            storage,
-            portal: PortalClient::default(),
-            local_sbc_version: local_sbc_version.into(),
-            trusted_keys: trusted_public_keys()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        }
+/// Check for new binaries only. Subscription updates use the CLI's signed snapshot
+/// pipeline, never a bare envelope fetch that can advance an unverified ETag.
+pub fn check_for_upgrades(storage: &ClientStorage) -> Result<Tick, String> {
+    let Some(_lock) = FileLock::try_acquire(&storage.layout().lock_file())? else {
+        return Ok(Tick::Busy);
+    };
+    let cfg = storage.load_config()?;
+    if cfg.capture_mode == CaptureMode::Off || cfg.schedules.upgrade_mode == UpgradeMode::Off {
+        return Ok(Tick::Done);
     }
-}
+    let Some(creds) = storage.load_credentials()? else {
+        return Ok(Tick::Done);
+    };
+    let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
+    let mut state = storage.load_state()?;
+    let key_refs = trusted_public_keys();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("build maintenance runtime: {err}"))?;
+    let manifest =
+        rt.block_on(PortalClient::default().fetch_verified_manifest(&link, &key_refs))?;
 
-impl MaintenanceRunner for PortalMaintenanceRunner {
-    fn run_refresh(&self) -> Result<(), String> {
-        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
-            return Ok(());
-        };
-        let Some(creds) = self.storage.load_credentials()? else {
-            return Ok(());
-        };
-        let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
-        let mut state = self.storage.load_state()?;
+    let new_sbc = state
+        .installed_sbc_version
+        .as_deref()
+        .is_some_and(|v| v != manifest.sbc_version)
+        .then(|| manifest.sbc_version.clone());
+    let new_sb = state
+        .installed_sing_box_version
+        .as_deref()
+        .is_some_and(|v| v != manifest.sing_box_version)
+        .then(|| manifest.sing_box_version.clone());
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("build maintenance runtime: {err}"))?;
-        let (fetch_res, usage_res) = rt.block_on(async {
-            let env_r = self
-                .portal
-                .fetch_envelope(&link, state.etag.as_deref(), &self.local_sbc_version)
-                .await;
-            let usage_r = self.portal.fetch_usage(&link).await;
-            (env_r, usage_r)
+    let checked_at = now_utc_rfc3339();
+    state.last_upgrade_check_at = Some(checked_at.clone());
+    if new_sbc.is_some() || new_sb.is_some() {
+        state.pending_upgrade = Some(PendingUpgrade {
+            sbc_version: new_sbc,
+            sing_box_version: new_sb,
+            checked_at,
         });
-
-        let config = self.storage.load_config()?;
-        if let Ok(Some(usage)) = usage_res {
-            state.usage = Some(usage);
-        }
-        match fetch_res? {
-            EnvelopeFetch::NotModified => {
-                state.last_refresh_at = Some(now_utc_rfc3339());
-                self.storage.save_state(&state)?;
-            }
-            EnvelopeFetch::Updated { envelope, etag } => {
-                let mut candidate_state = state.clone();
-                candidate_state.envelope = Some(*envelope);
-                candidate_state.etag = etag;
-                candidate_state.last_refresh_at = Some(now_utc_rfc3339());
-                if let Some(tun) = candidate_state.active_tun.as_mut() {
-                    tun.tun_update_available = true;
-                }
-                if config.capture_mode == CaptureMode::Proxy {
-                    let rendered = self.storage.synthesize_config(
-                        Layout::current_os(),
-                        &config,
-                        &creds,
-                        &candidate_state,
-                        false,
-                        None,
-                    )?;
-                    self.storage.write_runtime_config(&rendered)?;
-                }
-                self.storage.save_state(&candidate_state)?;
-            }
-        }
-        Ok(())
+    } else {
+        state.pending_upgrade = None;
     }
-
-    fn run_upgrade_check(&self) -> Result<(), String> {
-        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
-            return Ok(());
-        };
-        let Some(creds) = self.storage.load_credentials()? else {
-            return Ok(());
-        };
-        let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
-        let mut state = self.storage.load_state()?;
-        let key_refs: Vec<&str> = self.trusted_keys.iter().map(String::as_str).collect();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("build maintenance runtime: {err}"))?;
-        let manifest = rt.block_on(self.portal.fetch_verified_manifest(&link, &key_refs))?;
-
-        let new_sbc = state
-            .installed_sbc_version
-            .as_deref()
-            .is_some_and(|v| v != manifest.sbc_version)
-            .then(|| manifest.sbc_version.clone());
-        let new_sb = state
-            .installed_sing_box_version
-            .as_deref()
-            .is_some_and(|v| v != manifest.sing_box_version)
-            .then(|| manifest.sing_box_version.clone());
-
-        if new_sbc.is_some() || new_sb.is_some() {
-            state.pending_upgrade = Some(PendingUpgrade {
-                sbc_version: new_sbc,
-                sing_box_version: new_sb,
-                checked_at: now_utc_rfc3339(),
-            });
-            if let Some(tun) = state.active_tun.as_mut() {
-                tun.tun_update_available = true;
-            }
-        } else {
-            state.pending_upgrade = None;
-        }
-        self.storage.save_state(&state)
-    }
+    storage.save_state(&state)?;
+    Ok(Tick::Done)
 }
 
 /// Default no-op maintenance callbacks for lightweight tests.
@@ -299,11 +228,11 @@ impl MaintenanceRunner for PortalMaintenanceRunner {
 pub struct NoopMaintenance;
 
 impl MaintenanceRunner for NoopMaintenance {
-    fn run_refresh(&self) -> Result<(), String> {
-        Ok(())
+    fn run_refresh(&self) -> Result<Tick, String> {
+        Ok(Tick::Done)
     }
-    fn run_upgrade_check(&self) -> Result<(), String> {
-        Ok(())
+    fn run_upgrade_check(&self) -> Result<Tick, String> {
+        Ok(Tick::Done)
     }
 }
 
@@ -347,83 +276,27 @@ pub async fn run_supervisor(
         .log
         .unwrap_or_else(|| RotatingLog::for_layout(storage.layout()));
 
-    match config.capture_mode {
-        CaptureMode::Off => {
-            log.write_event("capture mode is off; supervisor exiting cleanly");
-            return Ok(());
-        }
-        CaptureMode::Tun => {
-            log.write_event("starting supervisor in lightweight timer-only TUN mode");
-            run_timer_only_loop(
-                &config,
-                opts.maintenance,
-                &log,
-                opts.jitter_pct,
-                &mut shutdown,
-            )
-            .await;
-            log.write_event("supervisor stopped (TUN timer mode)");
-            return Ok(());
-        }
-        CaptureMode::Proxy => {
-            log.write_event("starting supervisor in Proxy mode");
-        }
+    if config.capture_mode == CaptureMode::Off {
+        log.write_event("capture mode is off; supervisor exiting cleanly");
+        return Ok(());
     }
-
-    // Spawn background jittered maintenance tasks tied to `shutdown`.
-    let refresh_task = if config.schedules.refresh_enabled {
-        let base = Duration::from_secs(config.schedules.refresh_interval_secs);
-        let maint = Arc::clone(&opts.maintenance);
-        let log_c = log.clone();
-        let mut rx = shutdown.clone();
-        let jitter = opts.jitter_pct;
-        Some(tokio::spawn(async move {
-            loop {
-                let wait = jittered_duration(base, jitter);
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {
-                        let m = Arc::clone(&maint);
-                        let res = tokio::task::spawn_blocking(move || m.run_refresh()).await;
-                        if let Ok(Err(err)) = res {
-                            log_c.write_event(&format!("scheduled refresh failed: {err}"));
-                        }
-                    }
-                    _ = rx.changed() => {
-                        if *rx.borrow() { break; }
-                    }
-                }
-            }
-        }))
-    } else {
-        None
-    };
-
-    let upgrade_task = if config.schedules.upgrade_mode != UpgradeMode::Off {
-        let base = Duration::from_secs(config.schedules.upgrade_interval_secs);
-        let maint = Arc::clone(&opts.maintenance);
-        let log_c = log.clone();
-        let mut rx = shutdown.clone();
-        let jitter = opts.jitter_pct;
-        Some(tokio::spawn(async move {
-            loop {
-                let wait = jittered_duration(base, jitter);
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {
-                        let m = Arc::clone(&maint);
-                        let res = tokio::task::spawn_blocking(move || m.run_upgrade_check()).await;
-                        if let Ok(Err(err)) = res {
-                            log_c.write_event(&format!("scheduled upgrade check failed: {err}"));
-                        }
-                    }
-                    _ = rx.changed() => {
-                        if *rx.borrow() { break; }
-                    }
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    // A single queue keeps simultaneous catch-up checks from contending for the client lock.
+    let timer = run_maintenance(
+        config.schedules,
+        storage.load_state()?,
+        opts.maintenance,
+        log.clone(),
+        opts.jitter_pct,
+        shutdown.clone(),
+    );
+    if config.capture_mode == CaptureMode::Tun {
+        log.write_event("starting supervisor in lightweight timer-only TUN mode");
+        timer.await;
+        log.write_event("supervisor stopped (TUN timer mode)");
+        return Ok(());
+    }
+    log.write_event("starting supervisor in Proxy mode");
+    let maintenance = tokio::spawn(timer);
 
     let binary = opts
         .binary_override
@@ -587,80 +460,88 @@ pub async fn run_supervisor(
         }
     }
 
-    if let Some(t) = refresh_task {
-        t.abort();
-    }
-    if let Some(t) = upgrade_task {
-        t.abort();
-    }
+    maintenance.abort();
     log.write_event("supervisor exited cleanly");
     Ok(())
 }
 
-async fn run_timer_only_loop(
-    config: &crate::storage::ClientConfig,
+/// Only the first tick uses wall time. Subsequent deadlines use the monotonic clock.
+fn initial_delay(last: Option<&str>, interval: Duration, now: i64) -> Duration {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let Some(last) = last.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok()) else {
+        return Duration::ZERO;
+    };
+    let elapsed = now.saturating_sub(last.unix_timestamp()).max(0) as u64;
+    interval.saturating_sub(Duration::from_secs(elapsed))
+}
+
+async fn run_maintenance(
+    schedules: MaintenanceSchedules,
+    state: ClientState,
     maintenance: Arc<dyn MaintenanceRunner>,
-    log: &RotatingLog,
+    log: RotatingLog,
     jitter_pct: u8,
-    shutdown: &mut watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
-    let refresh_base = if config.schedules.refresh_enabled {
-        Some(Duration::from_secs(config.schedules.refresh_interval_secs))
-    } else {
-        None
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let first = |enabled: bool, last: Option<&str>, interval: u64| {
+        let delay = initial_delay(last, Duration::from_secs(interval), now);
+        enabled.then(|| Instant::now().checked_add(delay)).flatten()
     };
-    let upgrade_base = if config.schedules.upgrade_mode != UpgradeMode::Off {
-        Some(Duration::from_secs(config.schedules.upgrade_interval_secs))
-    } else {
-        None
-    };
+    let mut refresh = first(
+        schedules.refresh_enabled,
+        state.last_refresh_at.as_deref(),
+        schedules.refresh_interval_secs,
+    );
+    let mut upgrade = first(
+        schedules.upgrade_mode != UpgradeMode::Off,
+        state.last_upgrade_check_at.as_deref(),
+        schedules.upgrade_interval_secs,
+    );
 
-    let mut next_refresh =
-        refresh_base.map(|b| tokio::time::Instant::now() + jittered_duration(b, jitter_pct));
-    let mut next_upgrade =
-        upgrade_base.map(|b| tokio::time::Instant::now() + jittered_duration(b, jitter_pct));
-
-    loop {
+    drop(state);
+    while !*shutdown.borrow() {
+        let Some(next) = refresh.into_iter().chain(upgrade).min() else {
+            let _ = shutdown.changed().await;
+            break;
+        };
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep_until(next.into()) => {}
+        }
         if *shutdown.borrow() {
             break;
         }
-        let next_wakeup = match (next_refresh, next_upgrade) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let is_refresh = refresh == Some(next);
+        let (deadline, interval, name) = if is_refresh {
+            (&mut refresh, schedules.refresh_interval_secs, "refresh")
+        } else {
+            (
+                &mut upgrade,
+                schedules.upgrade_interval_secs,
+                "upgrade check",
+            )
         };
-        match next_wakeup {
-            None => {
-                let _ = shutdown.changed().await;
+        let runner = Arc::clone(&maintenance);
+        let result = tokio::task::spawn_blocking(move || {
+            if is_refresh {
+                runner.run_refresh()
+            } else {
+                runner.run_upgrade_check()
             }
-            Some(deadline) => {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => {
-                        let now = tokio::time::Instant::now();
-                        if let (Some(t), Some(base)) = (next_refresh, refresh_base)
-                            && now >= t
-                        {
-                            let m = Arc::clone(&maintenance);
-                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || m.run_refresh()).await {
-                                log.write_event(&format!("TUN timer refresh failed: {err}"));
-                            }
-                            next_refresh = Some(tokio::time::Instant::now() + jittered_duration(base, jitter_pct));
-                        }
-                        if let (Some(t), Some(base)) = (next_upgrade, upgrade_base)
-                            && now >= t
-                        {
-                            let m = Arc::clone(&maintenance);
-                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || m.run_upgrade_check()).await {
-                                log.write_event(&format!("TUN timer upgrade check failed: {err}"));
-                            }
-                            next_upgrade = Some(tokio::time::Instant::now() + jittered_duration(base, jitter_pct));
-                        }
-                    }
-                    _ = shutdown.changed() => {}
+        })
+        .await
+        .unwrap_or_else(|_| Err("maintenance worker stopped".into()));
+        let delay = match result {
+            Ok(Tick::Busy) => Duration::from_secs(15),
+            other => {
+                if let Err(err) = other {
+                    log.write_event(&format!("scheduled {name} failed: {err}"));
                 }
+                jittered_duration(Duration::from_secs(interval), jitter_pct)
             }
-        }
+        };
+        *deadline = Instant::now().checked_add(delay);
     }
 }
 
@@ -755,6 +636,58 @@ mod tests {
         let base = Duration::from_secs(100);
         assert_eq!(apply_jitter(base, 10, 0), Duration::from_secs(90));
         assert_eq!(apply_jitter(base, 10, u16::MAX), Duration::from_secs(110));
+    }
+
+    #[test]
+    fn initial_tick_accounts_for_offline_time_and_clock_changes() {
+        let interval = Duration::from_secs(3600);
+        let last = Some("2026-01-01T00:00:00Z");
+        let then = 1_767_225_600;
+        assert_eq!(initial_delay(None, interval, then), Duration::ZERO);
+        assert_eq!(initial_delay(last, interval, then + 7200), Duration::ZERO);
+        assert_eq!(
+            initial_delay(last, interval, then + 900),
+            Duration::from_secs(2700)
+        );
+        assert_eq!(initial_delay(last, interval, then - 30), interval);
+    }
+
+    #[tokio::test]
+    async fn overdue_tasks_run_once_in_order_without_collision() {
+        struct Recorder(tokio::sync::mpsc::UnboundedSender<&'static str>);
+        impl MaintenanceRunner for Recorder {
+            fn run_refresh(&self) -> Result<Tick, String> {
+                self.0.send("refresh").unwrap();
+                Ok(Tick::Done)
+            }
+            fn run_upgrade_check(&self) -> Result<Tick, String> {
+                self.0.send("check").unwrap();
+                Ok(Tick::Done)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("sbc-catchup-{}", std::process::id()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false);
+        let handle = tokio::spawn(run_maintenance(
+            MaintenanceSchedules::default(),
+            ClientState {
+                last_refresh_at: Some("2000-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+            Arc::new(Recorder(tx)),
+            RotatingLog::for_layout(&Layout::in_dir(&dir)),
+            0,
+            shutdown,
+        ));
+        for name in ["refresh", "check"] {
+            let item = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(item, Some(name));
+        }
+        stop.send(true).unwrap();
+        handle.await.unwrap();
+        assert_eq!(rx.recv().await, None);
     }
 
     #[tokio::test]

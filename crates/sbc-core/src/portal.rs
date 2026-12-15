@@ -142,7 +142,7 @@ pub enum EnvelopeAndManifestFetch {
     Updated {
         envelope: Box<Envelope>,
         etag: Option<String>,
-        manifest: Option<ClientManifest>,
+        manifest: ClientManifest,
     },
 }
 
@@ -348,9 +348,7 @@ impl PortalClient {
             .map(|(manifest, _)| manifest)
     }
 
-    /// Fetch `Envelope` (with optional `If-None-Match`) and, when updated and
-    /// `require_manifest` is true or `envelope.routing.rule_sets` is non-empty,
-    /// fetch and verify `ClientManifest` ensuring its raw SHA-256 matches
+    /// On every changed envelope, verify the manifest and match its digest to
     /// `envelope.release.manifest_sha256`. Retries once if a release publication
     /// raced between the two requests.
     pub async fn fetch_envelope_and_manifest(
@@ -359,7 +357,6 @@ impl PortalClient {
         if_none_match: Option<&str>,
         local_sbc_version: &str,
         trusted_keys: &[&str],
-        require_manifest: bool,
     ) -> Result<EnvelopeAndManifestFetch, String> {
         let mut current_etag = if_none_match;
         for attempt in 0..2 {
@@ -369,14 +366,6 @@ impl PortalClient {
             {
                 EnvelopeFetch::NotModified => return Ok(EnvelopeAndManifestFetch::NotModified),
                 EnvelopeFetch::Updated { envelope, etag } => {
-                    let need_manifest = require_manifest || !envelope.routing.rule_sets.is_empty();
-                    if !need_manifest {
-                        return Ok(EnvelopeAndManifestFetch::Updated {
-                            envelope,
-                            etag,
-                            manifest: None,
-                        });
-                    }
                     let (manifest, digest) = self
                         .fetch_verified_manifest_with_digest(link, trusted_keys)
                         .await?;
@@ -384,7 +373,7 @@ impl PortalClient {
                         return Ok(EnvelopeAndManifestFetch::Updated {
                             envelope,
                             etag,
-                            manifest: Some(manifest),
+                            manifest,
                         });
                     }
                     if attempt == 0 {
@@ -967,13 +956,13 @@ mod tests {
 
         // Attempt 1 sees stale envelope -> retries once -> succeeds with matching release.
         let fetched = client
-            .fetch_envelope_and_manifest(&link, None, "2.0.0", &[pub_b64.as_str()], true)
+            .fetch_envelope_and_manifest(&link, None, "2.0.0", &[pub_b64.as_str()])
             .await
             .unwrap();
         match fetched {
             EnvelopeAndManifestFetch::Updated {
                 envelope,
-                manifest: Some(m),
+                manifest: m,
                 ..
             } => {
                 assert_eq!(envelope.release.build_id, "b-new");
@@ -984,7 +973,7 @@ mod tests {
 
         // Persistent mismatch fails closed after retry.
         let err = client
-            .fetch_envelope_and_manifest(&link, None, "2.0.0", &[pub_b64.as_str()], true)
+            .fetch_envelope_and_manifest(&link, None, "2.0.0", &[pub_b64.as_str()])
             .await
             .unwrap_err();
         assert!(err.contains("signed manifest digest does not match"));

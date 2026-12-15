@@ -1,0 +1,234 @@
+//! Loopback-only subscriptions. No service manager, real client state or external requests.
+use sbc_core::paths::Layout;
+use sbc_core::storage::{
+    ActiveTunState, AuthMode, CaptureMode, ClientConfig, ClientState, ClientStorage,
+    CredentialsStore, SelectionFallback,
+};
+use sbm_config::default_rule_sets;
+use sbm_crypto::{encode_key_b64, public_key_from_seed, sha256_hex, sign_manifest_b64};
+use sbm_model::{
+    ArtifactKind, ClientManifest, ENVELOPE_VERSION, MANIFEST_VERSION, ManifestArtifact, Protocol,
+    Secret,
+};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use super::perform_refresh_locked;
+
+const SEED: [u8; 32] = [0x43; 32];
+
+async fn serve(
+    rules: Vec<u8>,
+    etag: &'static str,
+    include_edge: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let link = format!(
+        "http://{}/sub/Gs7Ne0JyRFlItsrdAAky8w",
+        listener.local_addr().unwrap()
+    );
+    let manifest = serde_json::to_vec(&ClientManifest {
+        version: MANIFEST_VERSION,
+        build_id: etag.into(),
+        sbc_version: "0.3.0".into(),
+        sing_box_version: "1.14.3".into(),
+        minimum_sing_box_version: "1.14.0".into(),
+        artifacts: default_rule_sets()
+            .into_iter()
+            .map(|rs| ManifestArtifact {
+                kind: ArtifactKind::RuleSet,
+                platform: None,
+                tag: Some(rs.tag),
+                path: rs.path,
+                size: rules.len() as u64,
+                sha256: sha256_hex(&rules),
+            })
+            .collect(),
+    })
+    .unwrap();
+    let signature = sign_manifest_b64(&encode_key_b64(&SEED), &manifest).unwrap();
+    let node = |id| {
+        json!({
+            "id": id, "name": id, "host": "example.invalid", "ip": "192.0.2.12",
+            "tls": {"enabled": false}, "protocols": {"trojan": {"port": 8443, "password": "fixture"}}
+        })
+    };
+    let mut nodes = vec![node("main")];
+    if include_edge {
+        nodes.push(node("edge"));
+    }
+    let envelope = serde_json::to_vec(&json!({
+        "version": ENVELOPE_VERSION,
+        "account": {"username":"fixture"},
+        "release": {"build_id":etag, "manifest_sha256":sha256_hex(&manifest),
+            "sbc_version":"0.3.0","minimum_sbc_version":"0.3.0",
+            "sing_box_version":"1.14.3","minimum_sing_box_version":"1.14.0"},
+        "routing": {"default_route":"china-direct","default_protocol":"trojan",
+            "default_node":"main", "rule_sets":[]},
+        "nodes":nodes,
+    }))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut n = 0;
+            while n < buf.len() && !buf[..n].ends_with(b"\r\n\r\n") {
+                let len = stream.read(&mut buf[n..]).await.unwrap();
+                if len == 0 {
+                    break;
+                }
+                n += len;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap();
+            let (status, body): (&str, &[u8]) = if path.ends_with("?format=sbc") {
+                if req
+                    .to_ascii_lowercase()
+                    .contains(&format!("if-none-match: \"{etag}\""))
+                {
+                    ("304 Not Modified", &[])
+                } else {
+                    ("200 OK", &envelope)
+                }
+            } else if path.ends_with("/manifest.json") {
+                ("200 OK", &manifest)
+            } else if path.ends_with("/manifest.json.sig") {
+                ("200 OK", signature.as_bytes())
+            } else if path.ends_with(".srs") {
+                ("200 OK", &rules)
+            } else {
+                ("404 Not Found", &[])
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+    });
+    (link, server)
+}
+
+#[tokio::test]
+async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles_revocation() {
+    let binary = std::env::var_os("SBM_TEST_SING_BOX")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/sing-box-manager/bin/sing-box")
+        });
+    if !binary.is_file() {
+        assert!(std::env::var("SBM_REQUIRE_SING_BOX").as_deref() != Ok("1"));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "sbc-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let storage = ClientStorage::new(Layout::in_dir(&dir));
+    let layout = storage.layout();
+    fs::create_dir_all(layout.bin_dir()).unwrap();
+    fs::copy(&binary, layout.sing_box_binary()).unwrap();
+    let src = dir.join("fixture.json");
+    let srs = dir.join("fixture.srs");
+    fs::write(
+        &src,
+        r#"{"version":3,"rules":[{"domain":["fixture.invalid"]}]}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new(binary)
+            .args(["rule-set", "compile", "--output"])
+            .arg(&srs)
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let good = fs::read(srs).unwrap();
+    let (link, portal) = serve(good.clone(), "first", true).await;
+    let key = encode_key_b64(&public_key_from_seed(&SEED));
+    let keys = [key.as_str()];
+    let refresh = || perform_refresh_locked(&storage, false, &keys);
+    let mut creds = CredentialsStore {
+        subscription_link: Secret::from(link),
+        local_proxy_auth: None,
+        clash_api_port: 19091,
+        clash_api_secret: Secret::from("fixture"),
+        tun_api_secret: Secret::from("tun"),
+    };
+    storage.save_credentials(&creds).unwrap();
+    let mut cfg = ClientConfig {
+        auth_mode: AuthMode::Off,
+        capture_mode: CaptureMode::Off,
+        ..Default::default()
+    };
+    storage.save_config(&cfg).unwrap();
+    storage.save_state(&ClientState::default()).unwrap();
+    let summary = refresh().await.unwrap();
+    assert_eq!(summary.updated_rules, default_rule_sets().len());
+    assert!(!refresh().await.unwrap().updated);
+
+    // Never accept a 304 for missing or corrupted local bytes.
+    let snapshot = layout.data.join(&default_rule_sets()[0].path);
+    fs::remove_file(&snapshot).unwrap();
+    assert_eq!(refresh().await.unwrap().updated_rules, 1);
+    fs::write(&snapshot, b"corrupt").unwrap();
+    assert_eq!(refresh().await.unwrap().updated_rules, 1);
+    assert_eq!(fs::read(&snapshot).unwrap(), good);
+    portal.abort();
+
+    cfg.active_node = Some("edge".into());
+    cfg.active_protocol = Some(Protocol::Trojan);
+    cfg.capture_mode = CaptureMode::Tun;
+    storage.save_config(&cfg).unwrap();
+    let mut before = storage.load_state().unwrap();
+    before.active_tun = Some(ActiveTunState {
+        interface: "fixture".into(),
+        api_port: 19091,
+        source_hash: "original".into(),
+        ipv6_policy: "fixture".into(),
+        since: "fixture".into(),
+        tun_update_available: false,
+    });
+    storage.save_state(&before).unwrap();
+    let runtime = fs::read(layout.runtime_config()).unwrap();
+
+    // Valid signature and matching SHA-256, but invalid .srs. sing-box check
+    // must reject this before the ETag, preferences or live files are touched.
+    let (link, portal) = serve(b"not an srs".to_vec(), "broken", false).await;
+    creds.subscription_link = Secret::from(link);
+    storage.save_credentials(&creds).unwrap();
+    let err = refresh().await.unwrap_err();
+    assert!(err.contains("sing-box check failed"), "{err}");
+    assert_eq!(storage.load_state().unwrap(), before);
+    assert_eq!(storage.load_config().unwrap(), cfg);
+    assert_eq!(fs::read(&snapshot).unwrap(), good);
+    assert_eq!(fs::read(layout.runtime_config()).unwrap(), runtime);
+    portal.abort();
+
+    let (link, portal) = serve(good, "second", false).await;
+    creds.subscription_link = Secret::from(link);
+    storage.save_credentials(&creds).unwrap();
+    let summary = refresh().await.unwrap();
+    assert!(summary.tun_reapply_needed && summary.updated);
+    let state = storage.load_state().unwrap();
+    assert_eq!(state.etag.as_deref(), Some("\"second\""));
+    assert!(state.active_tun.unwrap().tun_update_available);
+    let cfg = storage.load_config().unwrap();
+    assert_eq!(cfg.active_node, None);
+    assert_eq!(cfg.selection_fallback, Some(SelectionFallback::NodeRemoved));
+    let summary = refresh().await.unwrap();
+    assert!(summary.tun_reapply_needed && !summary.updated);
+    portal.abort();
+    fs::remove_dir_all(&dir).unwrap();
+}

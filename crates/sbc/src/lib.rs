@@ -5,6 +5,7 @@ pub mod commands;
 pub mod fast_path;
 pub mod install_ops;
 pub mod platform;
+mod snapshots;
 pub mod tui;
 
 /// Compile-time `sbc` release version (overridable via `SBC_VERSION` during release builds).

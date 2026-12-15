@@ -124,6 +124,8 @@ where
             .storage
             .synthesize_config_with(&config, &creds, &state, &params)?;
 
+        self.storage.check_local_rules(&state)?;
+
         // Check desktop scope compatibility before mutating live capture.
         if config.proxy_scopes.desktop
             && let Some(desktop) = &self.desktop
@@ -180,6 +182,7 @@ where
             .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
         let mut state = self.storage.load_state()?;
 
+        self.storage.check_local_rules(&state)?;
         let prev_mode = config.capture_mode;
         let local_auth = resolve_local_auth(&config, &creds, self.shared_host)
             .ok()
@@ -198,7 +201,6 @@ where
             shared_host: self.shared_host,
             local_sbc_version: self.local_sbc_version.clone(),
             tun_rules_dir: Some(tun_paths.rules_dir.to_string_lossy().to_string()),
-            tun_cache_path: Some(tun_paths.cache.to_string_lossy().to_string()),
         };
         let tun_cfg = self
             .storage

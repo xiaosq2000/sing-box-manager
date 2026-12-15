@@ -447,6 +447,35 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
     );
     assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
     assert!(child.0.try_wait().unwrap().is_none());
+    drop(child);
+
+    // Offline edits must override any old selector and mode on the first read
+    // after restart, without a corrective Clash request.
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Off;
+    env.storage.save_config(&cfg).unwrap();
+    assert_eq!(
+        parse_json(&env.run(&["protocol", "hysteria2", "--json"]))["hot_switched"],
+        false
+    );
+    assert_eq!(
+        parse_json(&env.run(&["route", "ai", "--json"]))["hot_switched"],
+        false
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(env.storage.layout().runtime_config()).unwrap()).unwrap();
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Proxy;
+    env.storage.save_config(&cfg).unwrap();
+    let mut child = start(&saved);
+    client.wait_ready(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        client.selected(PROXY_SELECTOR).await.unwrap().0,
+        "edge:hysteria2"
+    );
+    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::AiOnly);
+    assert!(!env.root.join("cache.db").exists());
+    assert!(env.run(&["protocol", "trojan"]).status.success());
     // A refreshed subscription can precede the new running selector.
     let mut state = env.storage.load_state().unwrap();
     let nodes = &mut state.envelope.as_mut().unwrap().nodes;
@@ -491,7 +520,7 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
         parse_json(&env.run(&["route", "gfw", "--json"]))["hot_switched"],
         false
     );
-    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::GfwProxy);
+    assert_eq!(client.modes().await.unwrap().0, RouteStrategy::AiOnly);
     assert_eq!(
         client.selected(PROXY_SELECTOR).await.unwrap().0,
         "edge:trojan"

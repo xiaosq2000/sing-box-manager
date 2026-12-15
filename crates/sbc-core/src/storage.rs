@@ -352,6 +352,9 @@ pub struct ClientState {
     pub envelope: Option<Envelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// Snapshot digests from the last verified manifest, keyed by local filename.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rule_digests: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,6 +367,8 @@ pub struct ClientState {
     pub active_tun: Option<ActiveTunState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_upgrade_check_at: Option<String>,
 }
 
 /// Generate a cryptographically random lowercase hex secret of `num_bytes` random bytes.
@@ -415,7 +420,6 @@ pub struct SynthesisParams {
     pub shared_host: bool,
     pub local_sbc_version: String,
     pub tun_rules_dir: Option<String>,
-    pub tun_cache_path: Option<String>,
 }
 
 impl SynthesisParams {
@@ -431,7 +435,6 @@ impl SynthesisParams {
             shared_host,
             local_sbc_version: local_sbc_version.into(),
             tun_rules_dir: None,
-            tun_cache_path: None,
         }
     }
 }
@@ -584,7 +587,6 @@ impl ClientStorage {
                 .brutal_override
                 .map(BrutalOverride::to_config_bandwidth),
             tun_rules_dir: params.tun_rules_dir.clone(),
-            tun_cache_path: params.tun_cache_path.clone(),
         };
 
         if params.for_tun {
@@ -592,6 +594,33 @@ impl ClientStorage {
         } else {
             synthesize_desktop_mixed(envelope, &opts).map_err(|err| err.to_string())
         }
+    }
+
+    /// Only send a conditional request when all signed local snapshots are intact.
+    /// Old state files have no digests and get a full validation on the next refresh.
+    pub fn snapshots_intact(&self, state: &ClientState) -> bool {
+        let Some(envelope) = state.envelope.as_ref() else {
+            return false;
+        };
+        let rules = sbm_config::client_rule_sets(envelope);
+        rules.len() == state.rule_digests.len()
+            && rules.iter().all(|rs| {
+                let Ok(leaf) = sbm_config::rule_snapshot_leaf(&rs.path) else {
+                    return false;
+                };
+                state.rule_digests.get(leaf).is_some_and(|digest| {
+                    fs::read(self.layout.rules_dir().join(leaf))
+                        .is_ok_and(|bytes| sbm_crypto::verify_sha256_hex(&bytes, digest))
+                })
+            })
+    }
+
+    /// Legacy state is migrated at the next verified refresh.
+    pub fn check_local_rules(&self, state: &ClientState) -> Result<(), String> {
+        if !state.rule_digests.is_empty() && !self.snapshots_intact(state) {
+            return Err("local rule snapshots are missing or damaged; run `sbc refresh`".into());
+        }
+        Ok(())
     }
 
     /// Convenience wrapper using host shared-host detection and installed/crate `sbc` version.
@@ -615,7 +644,6 @@ impl ClientStorage {
             shared_host: is_shared_host(),
             local_sbc_version: local_ver,
             tun_rules_dir: None,
-            tun_cache_path: None,
         };
         self.synthesize_config_with(config, creds, state, &params)
     }
