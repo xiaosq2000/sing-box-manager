@@ -102,7 +102,16 @@ pub enum Command {
     /// Show, list, or hot-switch route strategy via Clash API without restart
     Route(RouteArgs),
 
-    /// Show or hot-switch outbound protocol via Clash API without restart
+    /// List selectable nodes or switch to a node (keep the current protocol if offered)
+    Node {
+        /// Target node ID
+        id: Option<String>,
+        /// Require a specific protocol on the target node
+        #[arg(long, requires = "id")]
+        protocol: Option<String>,
+    },
+
+    /// Show or hot-switch the protocol on the current node without restart
     Protocol {
         /// Target protocol (`trojan`, `hysteria2`, `naive`, `snell`)
         name: Option<String>,
@@ -176,7 +185,7 @@ pub enum Command {
     /// Hidden dynamic completion helper
     #[command(name = "__complete", hide = true)]
     InternalComplete {
-        /// Completion category (`routes`, `protocols`, `themes`, `presets`, `modes`, `auth`, `shells`)
+        /// Completion category (`routes`, `nodes`, `protocols`, `themes`, `presets`, `modes`, `auth`, `shells`)
         kind: String,
     },
 }

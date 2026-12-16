@@ -18,7 +18,7 @@
 - `config.toml` 仅保存用户偏好。撤权后按订阅默认线路合成配置，重新授权不自动切回。显式选线才解除回退。更换订阅链接时临时保留新旧凭据，随状态文件切换，不将链接存入状态文件。
 - 普通代理由监督进程从已提交状态生成启动配置。仅订阅或规则引用变化时重启子进程，ETag 或用量变化不重启。用监督进程持锁、子进程 PID、订阅指纹和 Clash 就绪检查确认生效；`sbc status --json` 的 `proxy_snapshot` 区分 `applied`、`pending`、`failed` 和 `unknown`。未确认时不用新订阅解释旧出站标签。TUN 手动应用时只复制当前引用的规则。
 
-依据：[维护设置](../crates/sbc-core/src/storage.rs) · [调度](../crates/sbc-core/src/supervisor.rs) · [刷新与升级](../crates/sbc/src/commands.rs) · [TUN 快照](../crates/sbc-core/src/tun.rs)
+依据：[维护设置](../crates/sbc-core/src/storage.rs) · [调度](../crates/sbc-core/src/supervisor.rs) · [刷新与升级](../crates/sbc/src/commands.rs) · [候选快照校验](../crates/sbc/src/snapshots.rs) · [TUN 快照](../crates/sbc-core/src/tun.rs)
 
 ## 2. 共同交互
 

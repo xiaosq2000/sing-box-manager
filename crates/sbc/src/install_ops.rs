@@ -224,6 +224,8 @@ pub async fn cmd_install(
         cfg.auth_mode = auth_mode;
         cfg.capture_mode = CaptureMode::Proxy;
         cfg.active_route = route_override.unwrap_or(envelope.routing.default_route);
+        cfg.active_node = None;
+        cfg.selection_revision = 0;
         cfg.active_protocol = protocol_override.or(Some(envelope.routing.default_protocol));
 
         let state = ClientState {

@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,8 +16,8 @@ use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
 use sbc_core::storage::{
-    AuthMode, BrutalOverride, CaptureMode, ClientConfig, ClientState, ClientStorage,
-    DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
+    AuthMode, BrutalOverride, CaptureMode, ClientStorage, DEFAULT_LOCAL_PROXY_USERNAME,
+    StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
 use sbc_core::supervisor::{
     MaintenanceRunner, ProxySnapshot, SupervisorOptions, Tick, check_for_upgrades, proxy_snapshot,
@@ -28,10 +27,7 @@ use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
 };
 use sbc_core::tun::TunBackend;
-use sbm_model::{
-    ClientOs, Protocol, ROUTE_STRATEGIES, RouteStrategy, SUPPORTED_PROTOCOLS, Usage,
-    redact_subscription_tokens,
-};
+use sbm_model::{ClientOs, ROUTE_STRATEGIES, RouteStrategy, Usage, redact_subscription_tokens};
 use sbm_ui::{Ui, format_bytes, safe_text};
 use serde::Serialize;
 use serde_json::json;
@@ -57,30 +53,11 @@ use crate::snapshots::StagedRules;
 
 #[cfg(test)]
 mod refresh_tests;
-
-pub(crate) fn pending_tun(cfg: &ClientConfig, state: &ClientState) -> bool {
-    cfg.capture_mode == CaptureMode::Tun
-        && state
-            .active_tun
-            .as_ref()
-            .is_some_and(|tun| tun.tun_update_available)
-}
-
-/// Never interpret a tag or send a hot switch against another subscription.
-/// v0.3 installations have no verified snapshots until the first full refresh.
-pub(crate) fn current_snapshot(
-    storage: &ClientStorage,
-    cfg: &ClientConfig,
-    state: &ClientState,
-) -> bool {
-    match cfg.capture_mode {
-        CaptureMode::Proxy if !state.rule_digests.is_empty() => {
-            proxy_snapshot(storage.layout(), state) == ProxySnapshot::Applied
-        }
-        CaptureMode::Tun => !pending_tun(cfg, state),
-        _ => true,
-    }
-}
+pub(crate) mod selection;
+pub use selection::{
+    LineStatus, apply_line_change, apply_protocol_change, available_protocols_from_state, cmd_node,
+    cmd_protocol,
+};
 
 fn ui_for(storage: &ClientStorage) -> Ui {
     let theme = storage
@@ -246,6 +223,8 @@ pub struct StatusSnapshot {
     pub tun_active: bool,
     pub route: String,
     pub protocol: Option<String>,
+    #[serde(flatten)]
+    pub lines: LineStatus,
     pub available_protocols: Vec<String>,
     pub shell_scope_saved: bool,
     pub shell_scope_active: bool,
@@ -277,12 +256,7 @@ pub async fn collect_status(
 
     let mut core_ready = false;
     let mut active_route = cfg.active_route;
-    let mut active_protocol = cfg.active_protocol.map(|p| p.as_str().to_string());
-    let mut available_protocols: Vec<String> = available_protocols_from_state(&state)
-        .into_iter()
-        .map(|p| p.as_str().to_string())
-        .collect();
-
+    let mut live_tag = None;
     if let Some(ref c) = creds
         && let Some(clash) = clash_client_for_state(&cfg, c, &state)
         && clash.ready(Duration::from_secs(2)).await.is_ok()
@@ -291,15 +265,12 @@ pub async fn collect_status(
         if let Ok((mode, _)) = clash.modes().await {
             active_route = mode;
         }
-        if current_snapshot(storage, &cfg, &state)
-            && let Ok((now, all)) = clash.selected(PROXY_SELECTOR).await
-        {
-            if !now.is_empty() {
-                active_protocol = Some(now);
-            }
-            if !all.is_empty() {
-                available_protocols = all;
-            }
+        if selection::current_snapshot(storage, &cfg, &state) {
+            live_tag = clash
+                .selected(PROXY_SELECTOR)
+                .await
+                .ok()
+                .map(|(now, _)| now);
         }
     }
     let proxy_snapshot =
@@ -307,13 +278,16 @@ pub async fn collect_status(
             ProxySnapshot::Applied if !core_ready => ProxySnapshot::Unknown,
             status => status,
         });
-
-    if active_protocol.is_none() {
-        active_protocol = state
-            .envelope
-            .as_ref()
-            .map(|e| e.routing.default_protocol.as_str().to_string());
-    }
+    let lines = selection::line_status(&cfg, &state, live_tag.as_deref());
+    let active_protocol = lines
+        .live_line
+        .as_ref()
+        .map(|l| l.protocol.as_str().to_owned());
+    let available_protocols =
+        available_protocols_from_state(&state, lines.current().map(|l| l.node.as_str()))
+            .into_iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
 
     let mut usage = state.usage.clone();
     if fetch_live_usage
@@ -363,6 +337,7 @@ pub async fn collect_status(
         tun_active,
         route: active_route.as_str().to_string(),
         protocol: active_protocol,
+        lines,
         available_protocols,
         shell_scope_saved: cfg.proxy_scopes.shell,
         shell_scope_active,
@@ -420,10 +395,7 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
         println!("{}", ui.kv("Snapshot", status.label(), 12));
     }
     println!("{}", ui.kv("Route", &snap.route, 12));
-    println!(
-        "{}",
-        ui.kv("Protocol", snap.protocol.as_deref().unwrap_or("none"), 12)
-    );
+    selection::print_lines(&ui, &snap.lines, snap.capture_mode == "off");
     let scopes = format!(
         "shell={} desktop={}",
         if snap.shell_scope_active { "on" } else { "off" },
@@ -672,223 +644,66 @@ pub async fn cmd_route(
     Ok(())
 }
 
-/// Persist `strategy` in `config.toml`, synthesize runtime config, and hot-switch via Clash API
-/// under a single exclusive lock, rolling back persisted config if live switching fails.
+/// Validate before hot-switching, then save only the user preference.
 pub async fn apply_route_change(
     storage: &ClientStorage,
     strategy: RouteStrategy,
 ) -> Result<bool, String> {
     let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-    let prev_cfg = storage.load_config()?;
-    let creds = storage.load_credentials()?;
-    let state = storage.load_state().unwrap_or_default();
-
-    let mut next_cfg = prev_cfg.clone();
-    next_cfg.active_route = strategy;
-
-    if let Some(ref c) = creds
-        && state.envelope.is_some()
-    {
-        storage.synthesize_config(Layout::current_os(), &next_cfg, c, &state, false, None)?;
-    }
-
-    let mut hot_switched = false;
-    let mut prev_live = prev_cfg.active_route;
-    if current_snapshot(storage, &prev_cfg, &state)
-        && let Some(ref c) = creds
-        && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
-        && clash.ready(Duration::from_secs(2)).await.is_ok()
-    {
-        if let Ok((mode, _)) = clash.modes().await {
-            prev_live = mode;
-        }
-        if prev_live != strategy {
-            clash.set_mode(strategy).await.map_err(|e| e.to_string())?;
-        }
-        hot_switched = true;
-    }
-
-    if let Err(err) = storage.save_config(&next_cfg) {
-        if hot_switched
-            && prev_live != strategy
-            && let Some(ref c) = creds
-            && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
-        {
-            let _ = clash.set_mode(prev_live).await;
-        }
-        return Err(err);
-    }
-    Ok(hot_switched)
-}
-
-/// Execute `sbc protocol [name] [--json]`.
-pub async fn cmd_protocol(
-    storage: &ClientStorage,
-    name: Option<&str>,
-    json_out: bool,
-) -> Result<(), CliError> {
     let cfg = storage.load_config()?;
-    let creds = storage.load_credentials()?;
-    let state = storage.load_state().unwrap_or_default();
-
-    if let Some(raw_name) = name {
-        let proto = Protocol::from_str(raw_name)?;
-        let hot_switched = apply_protocol_change(storage, proto).await?;
-        if json_out {
-            print_json(&json!({
-                "schema_version": JSON_SCHEMA_VERSION,
-                "protocol": proto.as_str(),
-                "display_name": proto.display_name(),
-                "hot_switched": hot_switched,
-            }))?;
-            return Ok(());
-        }
-        let note = if hot_switched {
-            "hot-switched"
-        } else {
-            "saved"
-        };
-        println!(
-            "{}",
-            ui_for(storage).ok(&format!(
-                "Protocol set to {} ({note})",
-                proto.display_name()
-            ))
-        );
-        return Ok(());
-    }
-
-    let mut active = cfg
-        .active_protocol
-        .or_else(|| state.envelope.as_ref().map(|e| e.routing.default_protocol))
-        .map(|p| p.as_str().to_string());
-    let mut available: Vec<String> = available_protocols_from_state(&state)
-        .into_iter()
-        .map(|p| p.as_str().to_string())
-        .collect();
-
-    if current_snapshot(storage, &cfg, &state)
-        && let Some(ref c) = creds
-        && let Some(clash) = clash_client_for_state(&cfg, c, &state)
-        && let Ok((now, all)) = clash.selected(PROXY_SELECTOR).await
-    {
-        if !now.is_empty() {
-            active = Some(now);
-        }
-        if !all.is_empty() {
-            available = all;
-        }
-    }
-
-    if json_out {
-        print_json(&json!({
-            "schema_version": JSON_SCHEMA_VERSION,
-            "active": active,
-            "available": available,
-        }))?;
-        return Ok(());
-    }
-
-    let ui = ui_for(storage);
-    println!(
-        "{}",
-        ui.header(&format!(
-            "Active protocol: {}",
-            active.as_deref().unwrap_or("none")
-        ))
-    );
-    if !available.is_empty() {
-        let rows: Vec<Vec<String>> = available
-            .iter()
-            .map(|p| {
-                let mark = if active.as_deref() == Some(p.as_str()) {
-                    ui.glyphs.active
-                } else {
-                    " "
-                };
-                let label = Protocol::from_str(p)
-                    .map(|pr| pr.display_name())
-                    .unwrap_or(p.as_str());
-                vec![format!("{mark} {p}"), label.to_string()]
-            })
-            .collect();
-        println!("{}", ui.table(&["Protocol", "Name"], &rows));
-    }
-    Ok(())
-}
-
-/// Validate `proto` against the active primary node, synthesize runtime config, and hot-switch
-/// via Clash API under a single exclusive lock with rollback on failure.
-pub async fn apply_protocol_change(
-    storage: &ClientStorage,
-    proto: Protocol,
-) -> Result<bool, String> {
-    let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-    let prev_cfg = storage.load_config()?;
-    let creds = storage.load_credentials()?;
-    let state = storage.load_state().unwrap_or_default();
-
-    if let Some(ref env) = state.envelope {
-        let offered = env
-            .primary_node()
-            .is_some_and(|n| n.protocols.enabled_protocols().contains(&proto));
-        if !offered {
-            return Err(format!(
-                "protocol `{}` is not enabled on this subscription",
-                proto.as_str()
-            ));
-        }
-    }
-
-    let mut next_cfg = prev_cfg.clone();
-    next_cfg.active_protocol = Some(proto);
-
-    if let Some(ref c) = creds
-        && state.envelope.is_some()
-    {
-        storage.synthesize_config(Layout::current_os(), &next_cfg, c, &state, false, None)?;
-    }
-
-    let mut prev_live: Option<String> = None;
-    let mut hot_switched = false;
-    if current_snapshot(storage, &prev_cfg, &state)
-        && let Some(ref c) = creds
-        && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
+    let state = storage.load_state()?;
+    let mut next = cfg.clone();
+    next.active_route = strategy;
+    let Some(creds) = storage
+        .load_credentials()?
+        .filter(|_| state.envelope.is_some())
+    else {
+        storage.save_config(&next)?;
+        return Ok(false);
+    };
+    storage.synthesize_config(Layout::current_os(), &next, &creds, &state, false, None)?;
+    let mut live = None;
+    if selection::current_snapshot(storage, &cfg, &state)
+        && let Some(clash) = clash_client_for_state(&cfg, &creds, &state)
         && clash.ready(Duration::from_secs(2)).await.is_ok()
     {
-        if let Ok((now, _)) = clash.selected(PROXY_SELECTOR).await {
-            prev_live = Some(now);
+        let (prior, _) = clash.modes().await.map_err(|e| e.to_string())?;
+        if prior != strategy {
+            let result = clash.set_mode(strategy).await;
+            let actual = clash.modes().await.ok().map(|(mode, _)| mode);
+            if result.is_err() || actual != Some(strategy) {
+                let err = result
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "route readback failed".into());
+                return Err(if actual == Some(prior) {
+                    err
+                } else {
+                    restore_route(&clash, prior, err).await
+                });
+            }
         }
-        clash
-            .select(PROXY_SELECTOR, proto.as_str())
-            .await
-            .map_err(|e| e.to_string())?;
-        hot_switched = true;
+        live = Some((clash, prior));
     }
-
-    if let Err(err) = storage.save_config(&next_cfg) {
-        if hot_switched
-            && let Some(ref prev_name) = prev_live
-            && let Some(ref c) = creds
-            && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
+    if let Err(err) = storage.save_config(&next) {
+        if let Some((clash, prior)) = live
+            && prior != strategy
         {
-            let _ = clash.select(PROXY_SELECTOR, prev_name).await;
+            return Err(restore_route(&clash, prior, err).await);
         }
         return Err(err);
     }
-    Ok(hot_switched)
+    Ok(live.is_some())
 }
 
-pub fn available_protocols_from_state(state: &ClientState) -> Vec<Protocol> {
-    if let Some(ref env) = state.envelope
-        && let Some(node) = env.primary_node()
+async fn restore_route(clash: &ClashClient, prior: RouteStrategy, err: String) -> String {
+    if clash.set_mode(prior).await.is_ok()
+        && matches!(clash.modes().await, Ok((now, _)) if now == prior)
     {
-        let out = node.protocols.enabled_protocols();
-        if !out.is_empty() {
-            return out;
-        }
+        err
+    } else {
+        format!("{err}; could not confirm restoration of the live route")
     }
-    SUPPORTED_PROTOCOLS.to_vec()
 }
 
 /// Result returned by `run_ip_observation` (shared by CLI and TUI).
@@ -1341,7 +1156,7 @@ async fn perform_refresh_locked(
     keys: &[&str],
 ) -> Result<RefreshSummary, String> {
     let layout = storage.layout();
-    let mut cfg = storage.load_config()?;
+    let cfg = storage.load_config()?;
     let creds = storage
         .load_credentials()?
         .ok_or("sbc is not installed; run `sbc install` first")?;
@@ -1359,7 +1174,6 @@ async fn perform_refresh_locked(
         .fetch_envelope_and_manifest(&link, etag, build_version(), keys)
         .await?;
     let mut updated_rules = 0;
-    let mut cfg_changed = false;
     let updated = match fetch {
         EnvelopeAndManifestFetch::NotModified => {
             if etag.is_none() {
@@ -1376,14 +1190,7 @@ async fn perform_refresh_locked(
                 StagedRules::fetch(&portal, &link, &manifest, &envelope, &layout.rules_dir())
                     .await?;
             let previous = state.proxy_revision()?;
-            let mut candidate_cfg = cfg.clone();
-            if let Some(saved_proto) = candidate_cfg.active_protocol
-                && let Some(node) = envelope.primary_node()
-                && !node.protocols.enabled_protocols().contains(&saved_proto)
-            {
-                candidate_cfg.active_protocol = Some(envelope.routing.default_protocol);
-                cfg_changed = true;
-            }
+            state.reconcile_selection(&cfg, &envelope)?;
             state.envelope = Some(*envelope);
             state.etag = etag;
             state.rule_digests.clone_from(&rules.digests);
@@ -1393,7 +1200,7 @@ async fn perform_refresh_locked(
             }
             let rendered = storage.synthesize_config(
                 Layout::current_os(),
-                &candidate_cfg,
+                &cfg,
                 &creds,
                 &state,
                 false,
@@ -1402,9 +1209,6 @@ async fn perform_refresh_locked(
             let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
             rules.validate(layout, None, &json)?;
             updated_rules = rules.publish(&layout.rules_dir())?;
-            if cfg_changed {
-                cfg = candidate_cfg;
-            }
             changed || updated_rules > 0
         }
     };
@@ -1413,9 +1217,6 @@ async fn perform_refresh_locked(
         state.usage = usage;
     }
     state.last_refresh_at = Some(now_utc_rfc3339());
-    if cfg_changed {
-        storage.save_config(&cfg)?;
-    }
     if replacement.is_some() {
         storage.change_link(creds, link.base_url(), &mut state)?;
     } else {
@@ -1440,7 +1241,7 @@ async fn perform_refresh_locked(
         updated,
         updated_rules,
         proxy_snapshot: snapshot,
-        tun_reapply_needed: pending_tun(&cfg, &state),
+        tun_reapply_needed: selection::pending_tun(&cfg, &state),
         last_refresh_at: state.last_refresh_at,
     })
 }
@@ -2433,15 +2234,16 @@ pub fn cmd_internal_tun_off() -> Result<(), String> {
 /// Probe latencies concurrently for all protocols offered via Clash API (used by TUI Tab 2).
 pub async fn probe_protocol_delays(
     client: &ClashClient,
-    protocols: &[String],
+    protocols: &[(String, String)],
 ) -> Vec<(String, Result<u64, String>)> {
     let mut handles = Vec::with_capacity(protocols.len());
-    for proto in protocols {
+    for (proto, tag) in protocols {
         let c = client.clone();
         let name = proto.clone();
+        let tag = tag.clone();
         handles.push(tokio::spawn(async move {
             let res = c
-                .delay(&name, Duration::from_secs(5))
+                .delay(&tag, Duration::from_secs(5))
                 .await
                 .map(|d| d.as_millis() as u64)
                 .map_err(|e| e.to_string());

@@ -2,7 +2,7 @@
 use sbc_core::paths::Layout;
 use sbc_core::storage::{
     ActiveTunState, AuthMode, CaptureMode, ClientConfig, ClientState, ClientStorage,
-    CredentialsStore,
+    CredentialsStore, SelectionFallback,
 };
 use sbm_config::default_rule_sets;
 use sbm_crypto::{encode_key_b64, public_key_from_seed, sha256_hex, sign_manifest_b64};
@@ -116,7 +116,7 @@ async fn serve(
 }
 
 #[tokio::test]
-async fn signed_refresh_validates_before_commit_and_repairs_snapshots() {
+async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles_revocation() {
     let binary = std::env::var_os("SBM_TEST_SING_BOX")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -201,6 +201,7 @@ async fn signed_refresh_validates_before_commit_and_repairs_snapshots() {
     assert_eq!(fs::read(&snapshot).unwrap(), good);
     portal.abort();
 
+    cfg.active_node = Some("edge".into());
     cfg.active_protocol = Some(Protocol::Trojan);
     cfg.capture_mode = CaptureMode::Tun;
     storage.save_config(&cfg).unwrap();
@@ -250,23 +251,35 @@ async fn signed_refresh_validates_before_commit_and_repairs_snapshots() {
     assert_eq!(state.etag.as_deref(), Some("\"second\""));
     assert!(state.active_tun.as_ref().unwrap().tun_update_available);
     assert_eq!(fs::read(layout.config_file()).unwrap(), config_bytes);
+    assert_eq!(state.fallback(&cfg), Some(SelectionFallback::NodeRemoved));
+    let lines = super::selection::line_status(&cfg, &state, None);
+    assert_eq!(lines.saved_line.unwrap().node, "main");
     assert!(!layout.runtime_config().exists());
     let summary = refresh().await.unwrap();
     assert!(summary.tun_reapply_needed && !summary.updated);
     portal.abort();
 
     // A repeated 200 response (even with a different ETag) does not by itself
-    // mean the core needs a restart.
+    // mean the core needs a restart. Restoring authorization never reselects edge.
     let (link, portal) = serve(good, "third", true).await;
     let next = sbc_core::trust::SubscriptionLink::parse(&link).unwrap();
     perform_refresh_locked(&storage, Some(&next), &keys)
         .await
         .unwrap();
+    let state = storage.load_state().unwrap();
+    assert_eq!(state.selection(&cfg), (None, None));
     let repeated = perform_refresh_locked(&storage, Some(&next), &keys)
         .await
         .unwrap();
     assert!(!repeated.updated);
     assert_eq!(repeated.updated_rules, 0);
+    let (_, hot) = super::apply_line_change(&storage, Some("edge"), None)
+        .await
+        .unwrap();
+    assert!(!hot);
+    let cfg = storage.load_config().unwrap();
+    assert_eq!(state.fallback(&cfg), None);
+    assert_eq!(state.selection(&cfg).0, Some("edge"));
     portal.abort();
     fs::remove_dir_all(&dir).unwrap();
 }

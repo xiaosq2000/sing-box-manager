@@ -263,6 +263,7 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
             secret: Secret::from("clash-secret"),
         }),
         active_route: Some(RouteStrategy::AiOnly),
+        active_node: None,
         active_protocol: Some(Protocol::Hysteria2),
         brutal_override: Some(BrutalBandwidth {
             up_mbps: 100,
@@ -331,6 +332,90 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
             .expect("outbounds")
             .iter()
             .all(|o| o["tag"] != "direct-system")
+    );
+}
+
+#[test]
+fn desktop_nodes_are_distinct_and_stable_without_changing_mobile() {
+    let mut env = sample_envelope(true);
+    let mut edge = env.nodes[0].clone();
+    edge.id = "edge".into();
+    edge.ip = "192.0.2.24".into();
+    edge.protocols.naive = None;
+    env.nodes.push(edge);
+    let mut opts = LocalClientOptions::defaults_for(ClientOs::Linux);
+    opts.active_node = Some("edge".into());
+    opts.active_protocol = Some(Protocol::Trojan);
+    let nodes = sbm_config::ClientNodes::desktop(&env).unwrap();
+    let (node, protocol) = nodes.resolve("edge:trojan").unwrap();
+    assert_eq!((node.id.as_str(), protocol), ("edge", Protocol::Trojan));
+    assert!(nodes.resolve("trojan").is_none());
+    assert!(nodes.resolve("edge:naive").is_none());
+    for cfg in [
+        synthesize_desktop_mixed(&env, &opts),
+        synthesize_desktop_tun(&env, &opts),
+    ] {
+        let cfg = serde_json::to_value(cfg.unwrap()).unwrap();
+        let out = cfg["outbounds"].as_array().unwrap();
+        assert_eq!(out[0]["default"], "edge:trojan");
+        assert_eq!(
+            out[0]["outbounds"],
+            serde_json::json!([
+                "main:trojan",
+                "main:hysteria2",
+                "main:naive",
+                "main:snell",
+                "edge:trojan",
+                "edge:hysteria2",
+                "edge:snell",
+            ])
+        );
+        assert_eq!(out[5]["server"], "192.0.2.24");
+        for (i, tag) in out[0]["outbounds"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(&out[i + 1]["tag"], tag);
+        }
+    }
+    env.nodes.reverse();
+    let cfg = serde_json::to_value(synthesize_desktop_mixed(&env, &opts).unwrap()).unwrap();
+    assert_eq!(cfg["outbounds"][0]["default"], "edge:trojan");
+    let mobile = serde_json::to_value(synthesize_mobile_tun(&env).unwrap()).unwrap();
+    assert_eq!(mobile["outbounds"][0]["default"], "snell");
+    opts.active_protocol = Some(Protocol::Naive);
+    assert!(synthesize_desktop_mixed(&env, &opts).is_err());
+}
+
+#[test]
+fn restricted_policies_never_expose_other_outbounds_or_accept_overrides() {
+    let mut env = sample_envelope(false);
+    let mut other = env.nodes[0].clone();
+    other.id = "other".into();
+    env.nodes.insert(0, other);
+    for mode in [
+        sbm_model::NodeSelectionMode::Auto,
+        sbm_model::NodeSelectionMode::Pinned,
+    ] {
+        env.routing.node_selection_mode = mode;
+        let mut opts = LocalClientOptions::defaults_for(ClientOs::Linux);
+        let nodes = sbm_config::ClientNodes::desktop(&env).unwrap();
+        assert_eq!(nodes.nodes.len(), 1);
+        assert_eq!(nodes.resolve("trojan").unwrap().0.id, "main");
+        opts.active_node = Some("other".into());
+        assert!(synthesize_desktop_mixed(&env, &opts).is_err());
+    }
+    env.routing.default_node = Some("missing".into());
+    assert!(sbm_config::ClientNodes::desktop(&env).is_err());
+    env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Manual;
+    for id in ["main", "", "bad:id"] {
+        env.nodes[0].id = id.to_owned();
+        assert!(sbm_config::ClientNodes::desktop(&env).is_err());
+    }
+    env.nodes.remove(0);
+    env.nodes[0].id.clear();
+    assert!(
+        sbm_config::ClientNodes::desktop(&env)
+            .unwrap()
+            .resolve("trojan")
+            .is_some()
     );
 }
 
@@ -474,6 +559,11 @@ fn all_synthesized_profiles_pass_real_sing_box_check() {
         hy2.port_range = Some("20000:50000".to_string());
     }
 
+    let mut other = env.nodes[0].clone();
+    other.id = "second".into();
+    other.ip = "192.0.2.91".into();
+    other.protocols.naive = None;
+    env.nodes.push(other);
     for os in [ClientOs::Linux, ClientOs::Darwin, ClientOs::Windows] {
         let mut opts = LocalClientOptions::defaults_for(os);
         opts.listen_port = 1088;
