@@ -209,7 +209,7 @@ pub async fn cmd_mode(
     }
 }
 
-/// Snapshot consumed by both `sbc status` and the TUI `Overview` tab.
+/// Snapshot consumed by both `sbc status` and the interactive line selector.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
     pub schema_version: u32,
@@ -222,6 +222,7 @@ pub struct StatusSnapshot {
     pub proxy_snapshot: Option<ProxySnapshot>,
     pub tun_active: bool,
     pub route: String,
+    pub live_route: Option<RouteStrategy>,
     pub protocol: Option<String>,
     #[serde(flatten)]
     pub lines: LineStatus,
@@ -243,10 +244,20 @@ pub async fn collect_status(
     storage: &ClientStorage,
     fetch_live_usage: bool,
 ) -> Result<StatusSnapshot, String> {
-    let layout = storage.layout();
     let cfg = storage.load_config().unwrap_or_default();
-    let creds = storage.load_credentials().ok().flatten();
     let state = storage.load_state().unwrap_or_default();
+    status_for(storage, fetch_live_usage, &cfg, &state).await
+}
+
+// Keep the displayed choices and selector readback on the same subscription.
+pub(crate) async fn status_for(
+    storage: &ClientStorage,
+    fetch_live_usage: bool,
+    cfg: &sbc_core::storage::ClientConfig,
+    state: &sbc_core::storage::ClientState,
+) -> Result<StatusSnapshot, String> {
+    let layout = storage.layout();
+    let creds = storage.load_credentials().ok().flatten();
     let installed = creds.is_some();
 
     let service_active = PlatformService::detect(layout)
@@ -255,17 +266,17 @@ pub async fn collect_status(
     let tun_active = PlatformTun::detect(layout).is_active();
 
     let mut core_ready = false;
-    let mut active_route = cfg.active_route;
+    let mut live_route = None;
     let mut live_tag = None;
     if let Some(ref c) = creds
-        && let Some(clash) = clash_client_for_state(&cfg, c, &state)
+        && let Some(clash) = clash_client_for_state(cfg, c, state)
         && clash.ready(Duration::from_secs(2)).await.is_ok()
     {
         core_ready = true;
         if let Ok((mode, _)) = clash.modes().await {
-            active_route = mode;
+            live_route = Some(mode);
         }
-        if selection::current_snapshot(storage, &cfg, &state) {
+        if selection::current_snapshot(storage, cfg, state) {
             live_tag = clash
                 .selected(PROXY_SELECTOR)
                 .await
@@ -274,17 +285,23 @@ pub async fn collect_status(
         }
     }
     let proxy_snapshot =
-        (cfg.capture_mode == CaptureMode::Proxy).then(|| match proxy_snapshot(layout, &state) {
+        (cfg.capture_mode == CaptureMode::Proxy).then(|| match proxy_snapshot(layout, state) {
             ProxySnapshot::Applied if !core_ready => ProxySnapshot::Unknown,
             status => status,
         });
-    let lines = selection::line_status(&cfg, &state, live_tag.as_deref());
+    if cfg.capture_mode == CaptureMode::Proxy
+        && !state.rule_digests.is_empty()
+        && proxy_snapshot != Some(ProxySnapshot::Applied)
+    {
+        live_tag = None;
+    }
+    let lines = selection::line_status(cfg, state, live_tag.as_deref());
     let active_protocol = lines
         .live_line
         .as_ref()
         .map(|l| l.protocol.as_str().to_owned());
     let available_protocols =
-        available_protocols_from_state(&state, lines.current().map(|l| l.node.as_str()))
+        available_protocols_from_state(state, lines.current().map(|l| l.node.as_str()))
             .into_iter()
             .map(|p| p.as_str().to_string())
             .collect();
@@ -335,7 +352,8 @@ pub async fn collect_status(
         core_ready,
         proxy_snapshot,
         tun_active,
-        route: active_route.as_str().to_string(),
+        route: live_route.unwrap_or(cfg.active_route).as_str().to_string(),
+        live_route,
         protocol: active_protocol,
         lines,
         available_protocols,
@@ -344,11 +362,11 @@ pub async fn collect_status(
         desktop_scope_saved: cfg.proxy_scopes.desktop,
         desktop_scope_state,
         sbc_version: build_version().to_string(),
-        sing_box_version: state.installed_sing_box_version,
-        pending_upgrade: state.pending_upgrade,
-        active_tun: state.active_tun,
+        sing_box_version: state.installed_sing_box_version.clone(),
+        pending_upgrade: state.pending_upgrade.clone(),
+        active_tun: state.active_tun.clone(),
         usage,
-        last_refresh_at: state.last_refresh_at,
+        last_refresh_at: state.last_refresh_at.clone(),
     })
 }
 
@@ -1406,13 +1424,19 @@ async fn perform_upgrade_locked(
     }
 
     let any_changed = sbc_changed || sb_changed || rules_changed;
+    if rules_changed {
+        candidate_state.etag = None;
+    }
     if any_changed && let Some(tun) = candidate_state.active_tun.as_mut() {
         tun.tun_update_available = true;
     }
     state = candidate_state;
     storage.save_state(&state)?;
 
-    if restart_service && any_changed && cfg.capture_mode == CaptureMode::Proxy {
+    if restart_service
+        && ((any_changed && cfg.capture_mode == CaptureMode::Proxy)
+            || (sbc_changed && cfg.capture_mode == CaptureMode::Tun))
+    {
         let svc = PlatformService::detect(layout)?;
         if svc.is_active() {
             svc.restart()?;
@@ -2229,34 +2253,6 @@ pub fn cmd_internal_tun_off() -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 pub fn cmd_internal_tun_off() -> Result<(), String> {
     Err("Linux TUN helper is supported only on Linux".to_string())
-}
-
-/// Probe latencies concurrently for all protocols offered via Clash API (used by TUI Tab 2).
-pub async fn probe_protocol_delays(
-    client: &ClashClient,
-    protocols: &[(String, String)],
-) -> Vec<(String, Result<u64, String>)> {
-    let mut handles = Vec::with_capacity(protocols.len());
-    for (proto, tag) in protocols {
-        let c = client.clone();
-        let name = proto.clone();
-        let tag = tag.clone();
-        handles.push(tokio::spawn(async move {
-            let res = c
-                .delay(&tag, Duration::from_secs(5))
-                .await
-                .map(|d| d.as_millis() as u64)
-                .map_err(|e| e.to_string());
-            (name, res)
-        }));
-    }
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(pair) = h.await {
-            out.push(pair);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -150,6 +150,9 @@ where
         {
             let _ = self.service.stop();
             config.capture_mode = fallback_mode;
+            if was_tun {
+                config.last_capture_tun = true;
+            }
             let _ = self.storage.save_config(&config);
             return Err(err);
         }
@@ -158,6 +161,9 @@ where
             let _ = self.clear_proxy_scopes(&config, local_auth.as_ref());
             let _ = self.service.stop();
             config.capture_mode = CaptureMode::Off;
+            if was_tun {
+                config.last_capture_tun = true;
+            }
             let _ = self.storage.save_config(&config);
             return Err(err);
         }
@@ -296,6 +302,9 @@ where
                 .flatten()
         });
         self.clear_proxy_scopes(&config, local_auth.as_ref())?;
+        if config.capture_mode != CaptureMode::Off {
+            config.last_capture_tun = config.capture_mode == CaptureMode::Tun;
+        }
         config.capture_mode = CaptureMode::Off;
         self.storage.save_config(&config)?;
         self.service.stop()?;
@@ -874,6 +883,14 @@ mod tests {
         let h2 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir()).unwrap();
         assert_ne!(h1, h2);
 
+        ctl.disable().unwrap();
+        ctl.disable().unwrap();
+        assert!(storage.load_config().unwrap().last_capture_tun);
+        ctl.enable_proxy().unwrap();
+        ctl.disable().unwrap();
+        assert!(!storage.load_config().unwrap().last_capture_tun);
+        ctl.enable_tun().unwrap();
+
         // 5. Tun -> Proxy failure after teardown persists honest Off (not dead Tun!).
         *service.fail_start.lock().unwrap() = true;
         assert!(ctl.enable_proxy().is_err());
@@ -882,6 +899,7 @@ mod tests {
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Off
         );
+        assert!(storage.load_config().unwrap().last_capture_tun);
         *service.fail_start.lock().unwrap() = false;
 
         // 6. Auth-enabled local proxy refuses desktop scope cleanly.

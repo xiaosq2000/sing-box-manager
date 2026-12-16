@@ -9,7 +9,7 @@ use crossterm::event::{
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use sbc::tui::app::{AppEffect, AppState, LiveSubView, PendingAction, Tab};
+use sbc::tui::app::{AppEffect, AppState, Page, Popup};
 use sbc::tui::render::draw;
 use sbc_core::clash::{ClashConnection, ClashConnectionMetadata, ConnectionsSnapshot};
 use sbc_core::diagnostic::CheckPreset;
@@ -22,7 +22,7 @@ use sbm_model::{
     AccountSummary, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NodeProtocols, NodeSpec,
     NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
 };
-use sbm_ui::{ColorPolicy, Glyphs, ThemeChoice};
+use sbm_ui::{ColorPolicy, Glyphs};
 use serde_json::Value;
 
 const SUB_TOKEN: &str = "Gs7Ne0JyRFlItsrdAAky8w";
@@ -620,6 +620,11 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
     assert_eq!(sj["installed"], true);
     assert_eq!(sj["account"], "alice");
     assert_eq!(sj["capture_mode"], "off");
+    assert_eq!(sj.get("live_route"), Some(&Value::Null));
+    assert_eq!(
+        sj["route"],
+        env.storage.load_config().unwrap().active_route.as_str()
+    );
 
     let mode = env.run(&["mode", "--json"]);
     assert!(mode.status.success());
@@ -738,12 +743,9 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
 
 #[test]
 fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
-    let mut app = AppState::new(
-        ThemeChoice::RosePineMain,
-        Glyphs::NERD_FONT,
-        ColorPolicy::Enabled,
-    );
-    app.hydrating = false;
+    let mut app = AppState::new(Glyphs::NERD_FONT, ColorPolicy::Enabled);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let press = |app: &mut AppState, c| app.handle_key(key(KeyCode::Char(c)));
     app.connections = ConnectionsSnapshot {
         upload_total: 4096,
         download_total: 8192,
@@ -777,32 +779,46 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
         ],
     };
 
-    // Exercise tab cycling and help modal.
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(app.tab, Tab::Routes);
-    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
-    assert!(app.probing_delays);
+    // No live connection: refuse instead of testing the host's default route.
+    assert_eq!(press(&mut app, 'p'), None);
+    assert_eq!(press(&mut app, 'd'), None);
+    assert_eq!(press(&mut app, 's'), None);
+    assert!(app.busy.is_none());
+    press(&mut app, 'v');
+    assert_eq!(app.page, Page::Diagnostics);
+    assert_eq!(app.preset, CheckPreset::Default);
+    press(&mut app, 'm');
+    assert_eq!(app.preset, CheckPreset::China);
+    press(&mut app, 'v');
+    assert!(app.dual_stack);
+    app.handle_key(key(KeyCode::Esc));
 
-    // Tab 3 diagnostics preset cycling & dual-stack toggle.
-    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-    assert_eq!(app.tab, Tab::Diagnostics);
-    assert_eq!(app.diag_preset, CheckPreset::Default);
-    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
-    assert_eq!(app.diag_preset, CheckPreset::China);
-    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
-    assert!(app.diag_dual_stack);
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
-        Some(AppEffect::RunIpCheck { dual_stack: true })
-    );
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
-        Some(AppEffect::RunSpeedTest { size_mb: 20 })
-    );
+    // Recompute mouse targets after opening a submenu in a short terminal.
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    let mut click = |app: &mut AppState, row| {
+        terminal.draw(|f| draw(f, app)).unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.list.rect.x + 1,
+            row: app.list.rect.y + row,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    press(&mut app, 'm');
+    click(&mut app, 4);
+    assert_eq!(app.choice, 4);
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.popup, Some(Popup::Scopes));
+    assert_eq!(app.choice, 0);
+    click(&mut app, 1);
+    assert_eq!(app.choice, 1);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.busy.is_none());
 
-    // Tab 4 live filter, close connection, and logs follow toggle.
-    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
-    assert_eq!(app.tab, Tab::Live);
+    press(&mut app, 'm');
+    press(&mut app, 'j');
+    press(&mut app, ' ');
+    assert_eq!(app.page, Page::Connections);
     app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
     assert!(app.conn_filtering);
     for ch in "baidu".chars() {
@@ -813,28 +829,21 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
     assert_eq!(app.filtered_connections().len(), 1);
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
-        Some(AppEffect::CloseConnection("c2".to_string()))
+        Some(AppEffect::Close("c2".to_string()))
     );
     app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
-    assert_eq!(app.live_view, LiveSubView::Logs);
+    assert_eq!(app.page, Page::Logs);
     app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     assert!(!app.logs_follow);
 
-    // Help modal & PendingAction suspension check.
-    app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-    assert!(app.show_help);
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!app.show_help);
-
-    app.tab = Tab::Overview;
-    app.overview_index = 2; // OverviewItem::CaptureTun
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        Some(AppEffect::SuspendFor(PendingAction::EnableTun))
-    );
-
-    // Render across extreme dimensions including (10, 2) and (1, 1) with zero panics,
-    // and verify mouse wheel scrolling clamps cleanly on both master & inspector panes.
+    press(&mut app, '?');
+    assert_eq!(app.popup, Some(Popup::Help));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.popup.is_none());
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.page, Page::Home);
+    app.logs = vec!["长".repeat(100)];
+    // Render both the log text and the selector at extreme dimensions.
     for (w, h) in [
         (120, 34),
         (80, 24),
@@ -846,49 +855,61 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
     ] {
         let backend = TestBackend::new(w, h);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        for page in [Page::Logs, Page::Home] {
+            app.page = page;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+        }
     }
 
-    // Windows KeyEventKind::Release events must be ignored (no duplicate tab jumps or actions).
-    app.tab = Tab::Overview;
     app.handle_key(KeyEvent::new_with_kind(
-        KeyCode::Tab,
+        KeyCode::Char('m'),
         KeyModifiers::NONE,
         KeyEventKind::Release,
     ));
-    assert_eq!(app.tab, Tab::Overview);
+    assert!(app.popup.is_none());
+}
 
-    // Mouse click on master row selects it cleanly; wheel over inspector clamps to wrapped height.
-    let backend = TestBackend::new(80, 12);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal.draw(|f| draw(f, &mut app)).unwrap();
-    let (_, row2) = app.hit_map.master_rows[2];
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: row2.x + 1,
-        row: row2.y,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(app.overview_index, 2);
-
-    let max_scroll = app.hit_map.inspector_max_scroll;
-    let insp = app.hit_map.inspector_area;
-    for _ in 0..50 {
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: insp.x + 1,
-            row: insp.y + 1,
+#[test]
+fn tui_popup_mouse_targets_match_visible_rows_and_clamp_at_both_ends() {
+    let mut app = AppState::new(Glyphs::NERD_FONT, ColorPolicy::Enabled);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for (popup, count) in [
+        (Popup::Menu, 6),
+        (Popup::Route, 5),
+        (Popup::Mode, if cfg!(target_os = "linux") { 2 } else { 1 }),
+        (Popup::Subscription, 2),
+        (Popup::ConfirmUpgrade, 2),
+        (Popup::Scopes, 2),
+        (Popup::Help, 0),
+    ] {
+        app.popup = Some(popup);
+        app.choice = 0;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rect = app.list.rect;
+        assert_eq!(popup.count(), count);
+        assert_eq!(usize::from(rect.height), count);
+        let mouse = |kind, offset| MouseEvent {
+            kind,
+            column: rect.x + 1,
+            row: rect.y + offset,
             modifiers: KeyModifiers::NONE,
-        });
+        };
+        let click = |offset| mouse(MouseEventKind::Down(MouseButton::Left), offset);
+        for _ in 0..10 {
+            app.handle_mouse(mouse(MouseEventKind::ScrollDown, 0));
+        }
+        assert_eq!(app.choice, count.saturating_sub(1));
+        for _ in 0..10 {
+            app.handle_mouse(mouse(MouseEventKind::ScrollUp, 0));
+        }
+        assert_eq!(app.choice, 0);
+        app.handle_mouse(click(rect.height));
+        assert_eq!(app.choice, 0);
+        for i in (0..rect.height).rev() {
+            app.handle_mouse(click(i));
+            assert_eq!(app.choice, usize::from(i));
+        }
+        assert_eq!(app.popup, Some(popup));
+        assert!(app.busy.is_none());
     }
-    assert_eq!(app.overview_inspector_scroll, max_scroll);
-    for _ in 0..50 {
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            column: insp.x + 1,
-            row: insp.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
-    }
-    assert_eq!(app.overview_inspector_scroll, 0);
 }

@@ -197,6 +197,9 @@ pub struct ClientConfig {
     pub auth_mode: AuthMode,
     #[serde(default)]
     pub capture_mode: CaptureMode,
+    /// Reopening a previously disabled TUN should ask, not silently invoke sudo.
+    #[serde(default)]
+    pub last_capture_tun: bool,
     #[serde(default)]
     pub proxy_scopes: ProxyScopes,
     #[serde(default = "default_route")]
@@ -223,6 +226,7 @@ impl Default for ClientConfig {
             listen_port: DEFAULT_LISTEN_PORT,
             auth_mode: AuthMode::Auto,
             capture_mode: CaptureMode::Off,
+            last_capture_tun: false,
             proxy_scopes: ProxyScopes::default(),
             active_route: RouteStrategy::DEFAULT,
             active_node: None,
