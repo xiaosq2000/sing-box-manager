@@ -53,7 +53,8 @@ use crate::install_ops::{
 };
 use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
-    clash_client_for_state, confirm_interactive, detect_docker, read_subscription_link_from_stdin,
+    clash_client_for_state, confirm_interactive, detect_docker, pick_loopback_port,
+    read_subscription_link_from_stdin,
 };
 
 fn ui_for(storage: &ClientStorage) -> Ui {
@@ -1906,7 +1907,7 @@ pub async fn cmd_config(
     json_out: bool,
 ) -> Result<(), CliError> {
     match action {
-        ConfigCommand::Port { number: None } => {
+        ConfigCommand::Port { port: None } => {
             let cfg = storage.load_config()?;
             if json_out {
                 print_json(&json!({
@@ -1918,17 +1919,27 @@ pub async fn cmd_config(
             println!("{}", cfg.listen_port);
             Ok(())
         }
-        ConfigCommand::Port { number: Some(port) } => {
-            if *port < 1024 {
-                return Err(
-                    format!("listen_port must be between 1024 and 65535 (got {port})").into(),
-                );
-            }
-            let (prev_port, was_proxy, docker_saved, desktop_moved) = {
+        ConfigCommand::Port { port: Some(value) } => {
+            let (port, prev_port, was_proxy, docker_saved, desktop_moved) = {
                 let _lock = FileLock::acquire(&storage.layout().lock_file())?;
                 let mut cfg = storage.load_config()?;
                 let prev = cfg.listen_port;
+                let api = storage.load_credentials()?.map_or(0, |c| c.clash_api_port);
+                let port = match value.as_str() {
+                    "auto" => pick_loopback_port(&[prev, api])?,
+                    number => number
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p >= 1024)
+                        .ok_or("expected a port from 1024 to 65535 or 'auto'")?,
+                };
+                if port == api {
+                    return Err(format!("Port {port} is reserved for the Clash API").into());
+                }
                 let was_proxy = cfg.capture_mode == CaptureMode::Proxy;
+                if was_proxy && !PlatformService::detect(storage.layout())?.is_active() {
+                    return Err("Cannot confirm an active proxy service. If you used `sbc service stop`, run `sbc off` before changing the port.".into());
+                }
                 let docker_saved = cfg.proxy_scopes.docker;
 
                 // Release an sbc-owned desktop proxy bound to `prev` before switching port so
@@ -1936,7 +1947,7 @@ pub async fn cmd_config(
                 let mut desktop_moved = false;
                 if was_proxy
                     && cfg.proxy_scopes.desktop
-                    && prev != *port
+                    && prev != port
                     && let Some(desktop) = PlatformDesktop::detect()
                 {
                     match desktop.state(prev)? {
@@ -1955,9 +1966,9 @@ pub async fn cmd_config(
                     }
                 }
 
-                cfg.listen_port = *port;
+                cfg.listen_port = port;
                 storage.save_config(&cfg)?;
-                (prev, was_proxy, docker_saved, desktop_moved)
+                (port, prev, was_proxy, docker_saved, desktop_moved)
             };
 
             if was_proxy {
@@ -1983,13 +1994,13 @@ pub async fn cmd_config(
                     "schema_version": JSON_SCHEMA_VERSION,
                     "listen_port": port,
                     "reloaded": was_proxy,
-                    "docker_reapply_needed": docker_saved && prev_port != *port,
+                    "docker_reapply_needed": docker_saved && prev_port != port,
                 }))?;
                 return Ok(());
             }
             let ui = ui_for(storage);
             println!("{}", ui.ok(&format!("Local listen port set to {port}")));
-            if docker_saved && prev_port != *port {
+            if docker_saved && prev_port != port {
                 println!(
                     "{}",
                     ui.warn("Docker drop-in still targets the old port; run `sbc scope docker on --yes` to update")

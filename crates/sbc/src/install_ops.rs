@@ -191,6 +191,19 @@ pub fn commit_sbc_binary(bytes: &[u8], sbc_dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A running installation may itself own the saved port. Never probe or replace it.
+fn install_ports(saved: Option<u16>, api: Option<u16>) -> Result<(u16, u16), String> {
+    let proxy = match saved {
+        Some(port) => port,
+        None => pick_loopback_port(&[])?,
+    };
+    let api = match api {
+        Some(port) if port >= 1024 && port != proxy => port,
+        _ => pick_loopback_port(&[proxy])?,
+    };
+    Ok((proxy, api))
+}
+
 /// Execute `sbc install` from a subscription link read on stdin (or hidden TTY prompt).
 pub async fn cmd_install(
     storage: &ClientStorage,
@@ -266,14 +279,11 @@ pub async fn cmd_install(
         ensure_private_dir(&layout.config)?;
         ensure_private_dir(&layout.data)?;
 
-        let existing_cfg = storage.load_config().unwrap_or_default();
-        let existing_creds = storage.load_credentials().ok().flatten();
+        let mut cfg = storage.load_config()?;
+        let existing_creds = storage.load_credentials()?;
         let shared = is_shared_host();
 
-        let auth_mode = args
-            .auth
-            .map(AuthMode::from)
-            .unwrap_or(existing_cfg.auth_mode);
+        let auth_mode = args.auth.map(AuthMode::from).unwrap_or(cfg.auth_mode);
         let need_auth = should_enable_local_auth(auth_mode, shared);
 
         let local_proxy_auth = match existing_creds
@@ -288,11 +298,10 @@ pub async fn cmd_install(
             None => None,
         };
 
-        let clash_api_port = existing_creds
-            .as_ref()
-            .map(|c| c.clash_api_port)
-            .filter(|&p| p >= 1024)
-            .unwrap_or(pick_loopback_port()?);
+        let saved =
+            (existing_creds.is_some() && layout.config_file().is_file()).then_some(cfg.listen_port);
+        let (listen_port, clash_api_port) =
+            install_ports(saved, existing_creds.as_ref().map(|c| c.clash_api_port))?;
         let clash_api_secret = existing_creds
             .as_ref()
             .map(|c| c.clash_api_secret.clone())
@@ -312,7 +321,7 @@ pub async fn cmd_install(
             tun_api_secret,
         };
 
-        let mut cfg = existing_cfg;
+        cfg.listen_port = listen_port;
         cfg.auth_mode = auth_mode;
         cfg.capture_mode = CaptureMode::Proxy;
         cfg.active_route = route_override.unwrap_or(envelope.routing.default_route);
@@ -353,7 +362,9 @@ pub async fn cmd_install(
         Ok(()) => {
             service_installed = true;
             let ctl = build_controller(storage)?;
-            ctl.enable_proxy()?;
+            ctl.enable_proxy().map_err(|err| {
+                format!("{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`", config_final.listen_port)
+            })?;
         }
         Err(err) => {
             service_note = Some(format!(
@@ -596,3 +607,22 @@ fn spawn_windows_detached_cleanup(layout: &Layout, sentinel: &Path) {
 
 #[cfg(not(windows))]
 fn spawn_windows_detached_cleanup(_layout: &Layout, _sentinel: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_selects_once_and_reinstall_keeps_a_bound_port() {
+        let (proxy, api) = install_ports(None, None).unwrap();
+        assert!(proxy >= 1024 && api >= 1024);
+        assert_ne!(proxy, api);
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let saved = listener.local_addr().unwrap().port();
+        let (kept, api) = install_ports(Some(saved), Some(saved)).unwrap();
+        assert_eq!(kept, saved);
+        assert_ne!(api, saved);
+        assert_eq!(install_ports(Some(saved), Some(api)).unwrap(), (saved, api));
+    }
+}

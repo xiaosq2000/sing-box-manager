@@ -410,10 +410,11 @@ pub enum ScopeCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// Show or change local mixed proxy port (1024..65535)
+    /// Show or change the local HTTP/SOCKS5 proxy port
     Port {
-        /// New local mixed listen port
-        number: Option<u16>,
+        /// Set a port (1024..65535) or choose a free one once with `auto`
+        #[arg(value_name = "PORT|auto")]
+        port: Option<String>,
     },
     /// Show, set (1..10000 Mbps), or clear local Hysteria2 Brutal override
     Brutal(BrutalArgs),

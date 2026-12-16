@@ -14,6 +14,16 @@ pixi run check
 pixi run sbm --help
 ```
 
+## Client proxy port
+
+On first install, `sbc` asks the OS for a free HTTP/SOCKS5 port on `127.0.0.1` and saves it. Reinstalls, restarts, and upgrades keep that number.
+
+- `sbc config port` prints the saved port.
+- `sbc config port auto` picks and saves a different free port once.
+- `sbc config port 7890` sets a specific port (1024–65535).
+
+If you paused the service with `sbc service stop`, run `sbc off` before changing the port and `sbc on` to resume. Update any applications configured manually.
+
 ## Operator setup, one-step deploy, and rollback
 
 ```sh

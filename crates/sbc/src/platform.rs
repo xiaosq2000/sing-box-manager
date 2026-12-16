@@ -588,16 +588,17 @@ pub fn confirm_interactive(question: &str) -> Result<bool, String> {
     ))
 }
 
-/// Choose a free ephemeral loopback TCP port (`127.0.0.1:0`) for the Clash API controller.
-pub fn pick_loopback_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|err| format!("allocate loopback Clash API port: {err}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| format!("read allocated loopback port: {err}"))?
-        .port();
-    drop(listener);
-    Ok(port)
+/// Ask the OS for a free port. This selects a number, not a reservation for sing-box.
+pub fn pick_loopback_port(exclude: &[u16]) -> Result<u16, String> {
+    for _ in 0..8 {
+        let addr = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|err| format!("allocate loopback port: {err}"))?;
+        if addr.port() >= 1024 && !exclude.contains(&addr.port()) {
+            return Ok(addr.port());
+        }
+    }
+    Err("could not allocate a distinct loopback port".into())
 }
 
 /// Ensure the currently running binary is copied into `dest` atomically with executable permissions.
@@ -632,8 +633,12 @@ mod tests {
     }
 
     #[test]
-    fn allocates_non_zero_loopback_port() {
-        let port = pick_loopback_port().unwrap();
+    fn allocates_distinct_loopback_ports() {
+        let api = pick_loopback_port(&[]).unwrap();
+        let previous = pick_loopback_port(&[api]).unwrap();
+        let port = pick_loopback_port(&[previous, api]).unwrap();
         assert!(port >= 1024);
+        assert_ne!(port, previous);
+        assert_ne!(port, api);
     }
 }

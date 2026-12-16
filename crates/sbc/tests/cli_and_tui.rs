@@ -226,6 +226,56 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
 }
 
 #[test]
+fn port_auto_saves_a_number_and_rejects_the_controller_port() {
+    let env = IsolatedEnv::new("port");
+    env.seed_installed();
+    let mut creds = env.storage.load_credentials().unwrap().unwrap();
+    creds.clash_api_port = 19091;
+    env.storage.save_credentials(&creds).unwrap();
+
+    let change = env.run(&["config", "port", "auto", "--json"]);
+    assert!(change.status.success());
+    let result = parse_json(&change);
+    let port = result["listen_port"].as_u64().unwrap();
+    assert!((1024..=65535).contains(&port));
+    assert_ne!(port, 1080);
+    assert_ne!(port, 19091);
+    assert_eq!(result["reloaded"], false);
+    for invalid in ["0", "1023", "19091", "65536", "random"] {
+        assert!(!env.run(&["config", "port", invalid]).status.success());
+    }
+    let query = env.run(&["config", "port"]);
+    assert_eq!(
+        String::from_utf8_lossy(&query.stdout).trim(),
+        port.to_string()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn port_change_does_not_start_a_stopped_service() {
+    let env = IsolatedEnv::new("port-stopped");
+    env.seed_installed();
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Proxy;
+    env.storage.save_config(&cfg).unwrap();
+
+    let out = Command::new(sbc_bin())
+        .args(["config", "port", "auto"])
+        .env("PATH", env.root.join("empty"))
+        .env("XDG_CONFIG_HOME", env.root.join("xdg-config"))
+        .env("XDG_DATA_HOME", env.root.join("xdg-data"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sbc off"));
+    assert_eq!(
+        env.storage.load_config().unwrap().listen_port,
+        cfg.listen_port
+    );
+}
+
+#[test]
 fn cli_json_mutations_and_logs_preserve_redaction() {
     let env = IsolatedEnv::new("json-cli");
     env.seed_installed();
