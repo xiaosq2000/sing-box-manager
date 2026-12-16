@@ -213,67 +213,46 @@
   "route": {
     "rule_set": [
       {
-        "type": "remote",
+        "type": "local",
         "tag": "AdGuard-DNS-Filter",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/filter.txt.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/be923102d393b70598cc08a57abdde878aae666c9c5116a56da8167a9728b777.srs"
+        "path": "rules/be923102d393b70598cc08a57abdde878aae666c9c5116a56da8167a9728b777.srs"
       },
       {
-        "type": "remote",
+        "type": "local",
         "tag": "AI-Anthropic",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/anthropic.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/8f8c33ffe1d8831043298dc039861d8f505b4c74a265de95e94ceaeb106ea1ae.srs"
+        "path": "rules/8f8c33ffe1d8831043298dc039861d8f505b4c74a265de95e94ceaeb106ea1ae.srs"
       },
       {
-        "type": "remote",
+        "type": "local",
         "tag": "AI-Geosite",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ai-!cn.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/26532516f1b4f6ca8f95a66fa62cb27808eecbabebd8aee1b7c533335a734b60.srs"
+        "path": "rules/26532516f1b4f6ca8f95a66fa62cb27808eecbabebd8aee1b7c533335a734b60.srs"
       },
       {
-        "type": "remote",
+        "type": "local",
         "tag": "GFWList",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/gfwlist.txt.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/6f37c053125cea788f3d9bd82b9ac3610653cce3db66bbd32324ff51d7098737.srs"
+        "path": "rules/6f37c053125cea788f3d9bd82b9ac3610653cce3db66bbd32324ff51d7098737.srs"
       },
       {
-        "type": "remote",
+        "type": "local",
         "tag": "GeoSite-CN",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/accelerated-domains.china.conf.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/56a3c0517911ad27c0c3665c7215f87a907d71e33b450344534a24d1312f42f5.srs"
+        "path": "rules/56a3c0517911ad27c0c3665c7215f87a907d71e33b450344534a24d1312f42f5.srs"
       },
       {
-        "type": "remote",
+        "type": "local",
         "tag": "GeoSite-Apple-CN",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/Dreista/sing-box-rule-set-cn/rule-set/apple.china.conf.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/e14b39f826a08b567fd0856766a01641f76975953d634f310aa21ac7f041e527.srs"
+        "path": "rules/e14b39f826a08b567fd0856766a01641f76975953d634f310aa21ac7f041e527.srs"
       },
       {
-        "type": "remote",
+        "type": "local",
         "tag": "GeoIP-CN",
         "format": "binary",
-        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
-        "update_interval": "1d",
-        "http_client": "rule-downloads",
-        "initial_path": "rules/b46fbd1a365ed9c81e82ee4ef119ebe2e1464a33876f8e2c8300dc45a9e350fd.srs"
+        "path": "rules/b46fbd1a365ed9c81e82ee4ef119ebe2e1464a33876f8e2c8300dc45a9e350fd.srs"
       }
     ],
     "rules": [
@@ -428,21 +407,9 @@
         "outbound": "proxy"
       }
     ],
-    "final": "proxy",
-    "default_http_client": "rule-downloads"
+    "final": "proxy"
   },
-  "http_clients": [
-    {
-      "tag": "rule-downloads",
-      "detour": "proxy"
-    }
-  ],
   "experimental": {
-    "cache_file": {
-      "enabled": true,
-      "store_dns": true,
-      "path": "cache.db"
-    },
     "clash_api": {
       "default_mode": "china-direct"
     }

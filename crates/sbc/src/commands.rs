@@ -11,32 +11,31 @@ use sbc_core::diagnostic::{
     CheckPreset, CheckTarget, DiagnosticSample, DiagnosticSites, MAX_CHECK_TARGETS,
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
-use sbc_core::paths::{
-    FileLock, Layout, current_platform_tag, ensure_private_dir, now_utc_rfc3339, write_file_atomic,
-};
-use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient, extract_sing_box_archive};
+use sbc_core::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
+use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient};
 use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
 use sbc_core::storage::{
-    AuthMode, BrutalOverride, CaptureMode, ClientState, ClientStorage,
+    AuthMode, BrutalOverride, CaptureMode, ClientConfig, ClientState, ClientStorage,
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
 use sbc_core::supervisor::{
-    MaintenanceRunner, PortalMaintenanceRunner, SupervisorOptions, read_log_tail, run_supervisor,
+    MaintenanceRunner, ProxySnapshot, SupervisorOptions, Tick, check_for_upgrades, proxy_snapshot,
+    read_log_tail, run_supervisor,
 };
 use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
 };
 use sbc_core::tun::TunBackend;
 use sbm_model::{
-    ClientOs, Protocol, ROUTE_STRATEGIES, RouteStrategy, SUPPORTED_PROTOCOLS, Secret, Usage,
+    ClientOs, Protocol, ROUTE_STRATEGIES, RouteStrategy, SUPPORTED_PROTOCOLS, Usage,
     redact_subscription_tokens,
 };
 use sbm_ui::{Ui, format_bytes, safe_text};
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 
 use crate::build_version;
 use crate::cli::{
@@ -47,13 +46,41 @@ use crate::cli::{
     validate_brutal_pair,
 };
 use crate::install_ops::{
-    commit_sbc_binary, commit_sing_box_archive, commit_staged_rule_sets,
-    download_sbc_from_manifest, download_sing_box_from_manifest, stage_rule_sets_from_manifest,
+    commit_sbc_binary, commit_sing_box_archive, download_sbc_from_manifest,
+    download_sing_box_from_manifest,
 };
 use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
     clash_client_for_state, pick_loopback_port, read_subscription_link_from_stdin,
 };
+use crate::snapshots::StagedRules;
+
+#[cfg(test)]
+mod refresh_tests;
+
+pub(crate) fn pending_tun(cfg: &ClientConfig, state: &ClientState) -> bool {
+    cfg.capture_mode == CaptureMode::Tun
+        && state
+            .active_tun
+            .as_ref()
+            .is_some_and(|tun| tun.tun_update_available)
+}
+
+/// Never interpret a tag or send a hot switch against another subscription.
+/// v0.3 installations have no verified snapshots until the first full refresh.
+pub(crate) fn current_snapshot(
+    storage: &ClientStorage,
+    cfg: &ClientConfig,
+    state: &ClientState,
+) -> bool {
+    match cfg.capture_mode {
+        CaptureMode::Proxy if !state.rule_digests.is_empty() => {
+            proxy_snapshot(storage.layout(), state) == ProxySnapshot::Applied
+        }
+        CaptureMode::Tun => !pending_tun(cfg, state),
+        _ => true,
+    }
+}
 
 fn ui_for(storage: &ClientStorage) -> Ui {
     let theme = storage
@@ -215,6 +242,7 @@ pub struct StatusSnapshot {
     pub listen_port: u16,
     pub service_active: bool,
     pub core_ready: bool,
+    pub proxy_snapshot: Option<ProxySnapshot>,
     pub tun_active: bool,
     pub route: String,
     pub protocol: Option<String>,
@@ -263,7 +291,9 @@ pub async fn collect_status(
         if let Ok((mode, _)) = clash.modes().await {
             active_route = mode;
         }
-        if let Ok((now, all)) = clash.selected(PROXY_SELECTOR).await {
+        if current_snapshot(storage, &cfg, &state)
+            && let Ok((now, all)) = clash.selected(PROXY_SELECTOR).await
+        {
             if !now.is_empty() {
                 active_protocol = Some(now);
             }
@@ -272,6 +302,11 @@ pub async fn collect_status(
             }
         }
     }
+    let proxy_snapshot =
+        (cfg.capture_mode == CaptureMode::Proxy).then(|| match proxy_snapshot(layout, &state) {
+            ProxySnapshot::Applied if !core_ready => ProxySnapshot::Unknown,
+            status => status,
+        });
 
     if active_protocol.is_none() {
         active_protocol = state
@@ -324,6 +359,7 @@ pub async fn collect_status(
         listen_port: cfg.listen_port,
         service_active,
         core_ready,
+        proxy_snapshot,
         tun_active,
         route: active_route.as_str().to_string(),
         protocol: active_protocol,
@@ -380,6 +416,9 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
         if snap.core_ready { "ready" } else { "offline" }
     );
     println!("{}", ui.kv("Health", &health, 12));
+    if let Some(status) = snap.proxy_snapshot {
+        println!("{}", ui.kv("Snapshot", status.label(), 12));
+    }
     println!("{}", ui.kv("Route", &snap.route, 12));
     println!(
         "{}",
@@ -647,33 +686,35 @@ pub async fn apply_route_change(
     let mut next_cfg = prev_cfg.clone();
     next_cfg.active_route = strategy;
 
-    let mut hot_switched = false;
     if let Some(ref c) = creds
+        && state.envelope.is_some()
+    {
+        storage.synthesize_config(Layout::current_os(), &next_cfg, c, &state, false, None)?;
+    }
+
+    let mut hot_switched = false;
+    let mut prev_live = prev_cfg.active_route;
+    if current_snapshot(storage, &prev_cfg, &state)
+        && let Some(ref c) = creds
         && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
         && clash.ready(Duration::from_secs(2)).await.is_ok()
     {
-        clash.set_mode(strategy).await.map_err(|e| e.to_string())?;
-        hot_switched = true;
-    }
-
-    if let Some(ref c) = creds
-        && state.envelope.is_some()
-        && let Err(err) = storage
-            .synthesize_config(Layout::current_os(), &next_cfg, c, &state, false, None)
-            .and_then(|rendered| storage.write_runtime_config(&rendered))
-    {
-        if hot_switched && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state) {
-            let _ = clash.set_mode(prev_cfg.active_route).await;
+        if let Ok((mode, _)) = clash.modes().await {
+            prev_live = mode;
         }
-        return Err(err);
+        if prev_live != strategy {
+            clash.set_mode(strategy).await.map_err(|e| e.to_string())?;
+        }
+        hot_switched = true;
     }
 
     if let Err(err) = storage.save_config(&next_cfg) {
         if hot_switched
+            && prev_live != strategy
             && let Some(ref c) = creds
             && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
         {
-            let _ = clash.set_mode(prev_cfg.active_route).await;
+            let _ = clash.set_mode(prev_live).await;
         }
         return Err(err);
     }
@@ -726,7 +767,8 @@ pub async fn cmd_protocol(
         .map(|p| p.as_str().to_string())
         .collect();
 
-    if let Some(ref c) = creds
+    if current_snapshot(storage, &cfg, &state)
+        && let Some(ref c) = creds
         && let Some(clash) = clash_client_for_state(&cfg, c, &state)
         && let Ok((now, all)) = clash.selected(PROXY_SELECTOR).await
     {
@@ -801,9 +843,16 @@ pub async fn apply_protocol_change(
     let mut next_cfg = prev_cfg.clone();
     next_cfg.active_protocol = Some(proto);
 
+    if let Some(ref c) = creds
+        && state.envelope.is_some()
+    {
+        storage.synthesize_config(Layout::current_os(), &next_cfg, c, &state, false, None)?;
+    }
+
     let mut prev_live: Option<String> = None;
     let mut hot_switched = false;
-    if let Some(ref c) = creds
+    if current_snapshot(storage, &prev_cfg, &state)
+        && let Some(ref c) = creds
         && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
         && clash.ready(Duration::from_secs(2)).await.is_ok()
     {
@@ -815,21 +864,6 @@ pub async fn apply_protocol_change(
             .await
             .map_err(|e| e.to_string())?;
         hot_switched = true;
-    }
-
-    if let Some(ref c) = creds
-        && state.envelope.is_some()
-        && let Err(err) = storage
-            .synthesize_config(Layout::current_os(), &next_cfg, c, &state, false, None)
-            .and_then(|rendered| storage.write_runtime_config(&rendered))
-    {
-        if hot_switched
-            && let Some(ref prev_name) = prev_live
-            && let Some(clash) = clash_client_for_state(&prev_cfg, c, &state)
-        {
-            let _ = clash.select(PROXY_SELECTOR, prev_name).await;
-        }
-        return Err(err);
     }
 
     if let Err(err) = storage.save_config(&next_cfg) {
@@ -1290,76 +1324,59 @@ pub async fn cmd_speed(
 pub struct RefreshSummary {
     pub updated: bool,
     pub updated_rules: usize,
+    pub proxy_snapshot: Option<ProxySnapshot>,
     pub tun_reapply_needed: bool,
     pub last_refresh_at: Option<String>,
 }
 
-/// Core subscription refresh routine shared by CLI, TUI, and supervisor.
-///
-/// Stages & verifies all required rule sets and synthesizes the candidate runtime config
-/// BEFORE committing files or advancing `state.etag`.
-pub async fn perform_refresh(
-    storage: &ClientStorage,
-    restart_service: bool,
-) -> Result<RefreshSummary, String> {
-    let layout = storage.layout();
-    let _lock = FileLock::acquire(&layout.lock_file())?;
-    perform_refresh_locked(storage, restart_service).await
+/// The supervisor, not the caller, applies the committed subscription.
+pub async fn perform_refresh(storage: &ClientStorage) -> Result<RefreshSummary, String> {
+    let _lock = FileLock::acquire(&storage.layout().lock_file())?;
+    perform_refresh_locked(storage, None, &trusted_public_keys()).await
 }
 
 async fn perform_refresh_locked(
     storage: &ClientStorage,
-    restart_service: bool,
+    replacement: Option<&SubscriptionLink>,
+    keys: &[&str],
 ) -> Result<RefreshSummary, String> {
     let layout = storage.layout();
     let mut cfg = storage.load_config()?;
     let creds = storage
         .load_credentials()?
-        .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
+        .ok_or("sbc is not installed; run `sbc install` first")?;
     let mut state = storage.load_state()?;
-    let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
-
+    let link = match replacement {
+        Some(link) => link.clone(),
+        None => SubscriptionLink::parse(creds.subscription_link.expose_secret())?,
+    };
     let portal = PortalClient::default();
-    let local_version = build_version().to_string();
-    let keys = trusted_public_keys();
+    let etag = state
+        .etag
+        .as_deref()
+        .filter(|_| replacement.is_none() && storage.snapshots_intact(&state));
     let fetch = portal
-        .fetch_envelope_and_manifest(&link, state.etag.as_deref(), &local_version, &keys, false)
+        .fetch_envelope_and_manifest(&link, etag, build_version(), keys)
         .await?;
-    let usage_opt = portal.fetch_usage(&link).await.ok().flatten();
-    if let Some(usage) = usage_opt {
-        state.usage = Some(usage);
-    }
-
-    let mut updated_envelope = false;
-    let mut updated_rules = 0usize;
-
-    match fetch {
+    let mut updated_rules = 0;
+    let mut cfg_changed = false;
+    let updated = match fetch {
         EnvelopeAndManifestFetch::NotModified => {
-            state.last_refresh_at = Some(now_utc_rfc3339());
-            storage.save_state(&state)?;
+            if etag.is_none() {
+                return Err("unexpected 304 without a verified local snapshot".into());
+            }
+            false
         }
         EnvelopeAndManifestFetch::Updated {
             envelope,
             etag,
             manifest,
         } => {
-            updated_envelope = true;
-            // Verify manifest & stage every required rule set BEFORE modifying local files or ETag.
-            let staged_rules = if let Some(manifest) = manifest {
-                stage_rule_sets_from_manifest(
-                    &portal,
-                    &link,
-                    &manifest,
-                    &envelope,
-                    &layout.rules_dir(),
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-
+            let rules =
+                StagedRules::fetch(&portal, &link, &manifest, &envelope, &layout.rules_dir())
+                    .await?;
+            let previous = state.proxy_revision()?;
             let mut candidate_cfg = cfg.clone();
-            let mut cfg_changed = false;
             if let Some(saved_proto) = candidate_cfg.active_protocol
                 && let Some(node) = envelope.primary_node()
                 && !node.protocols.enabled_protocols().contains(&saved_proto)
@@ -1367,60 +1384,77 @@ async fn perform_refresh_locked(
                 candidate_cfg.active_protocol = Some(envelope.routing.default_protocol);
                 cfg_changed = true;
             }
-
-            let mut candidate_state = state.clone();
-            candidate_state.envelope = Some(*envelope);
-            candidate_state.etag = etag;
-            candidate_state.last_refresh_at = Some(now_utc_rfc3339());
-            if let Some(tun) = candidate_state.active_tun.as_mut() {
+            state.envelope = Some(*envelope);
+            state.etag = etag;
+            state.rule_digests.clone_from(&rules.digests);
+            let changed = state.proxy_revision()? != previous;
+            if changed && let Some(tun) = state.active_tun.as_mut() {
                 tun.tun_update_available = true;
             }
-
-            // Synthesize & validate candidate config BEFORE committing rules or ETag.
             let rendered = storage.synthesize_config(
                 Layout::current_os(),
                 &candidate_cfg,
                 &creds,
-                &candidate_state,
+                &state,
                 false,
                 None,
             )?;
-
-            updated_rules = commit_staged_rule_sets(&layout.rules_dir(), &staged_rules)?;
-            storage.write_runtime_config(&rendered)?;
+            let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
+            rules.validate(layout, None, &json)?;
+            updated_rules = rules.publish(&layout.rules_dir())?;
             if cfg_changed {
-                storage.save_config(&candidate_cfg)?;
                 cfg = candidate_cfg;
             }
-            storage.save_state(&candidate_state)?;
-            state = candidate_state;
-
-            if restart_service && cfg.capture_mode == CaptureMode::Proxy {
-                let svc = PlatformService::detect(layout)?;
-                if svc.is_active() {
-                    svc.restart()?;
-                }
-            }
+            changed || updated_rules > 0
+        }
+    };
+    let usage = portal.fetch_usage(&link).await.ok().flatten();
+    if replacement.is_some() || usage.is_some() {
+        state.usage = usage;
+    }
+    state.last_refresh_at = Some(now_utc_rfc3339());
+    if cfg_changed {
+        storage.save_config(&cfg)?;
+    }
+    if replacement.is_some() {
+        storage.change_link(creds, link.base_url(), &mut state)?;
+    } else {
+        storage.save_state(&state)?;
+    }
+    // Give a running supervisor a bounded opportunity to confirm its new child.
+    // A timeout does not undo a completed disk commit.
+    let mut snapshot =
+        (cfg.capture_mode == CaptureMode::Proxy).then(|| proxy_snapshot(layout, &state));
+    if updated && snapshot == Some(ProxySnapshot::Pending) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while matches!(
+            snapshot,
+            Some(ProxySnapshot::Pending | ProxySnapshot::Unknown)
+        ) && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            snapshot = Some(proxy_snapshot(layout, &state));
         }
     }
-
     Ok(RefreshSummary {
-        updated: updated_envelope,
+        updated,
         updated_rules,
-        tun_reapply_needed: cfg.capture_mode == CaptureMode::Tun && updated_envelope,
+        proxy_snapshot: snapshot,
+        tun_reapply_needed: pending_tun(&cfg, &state),
         last_refresh_at: state.last_refresh_at,
     })
 }
 
 /// Execute `sbc refresh [--json]`.
 pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
-    let summary = perform_refresh(storage, true).await?;
+    let summary = perform_refresh(storage).await?;
 
     if json_out {
         print_json(&json!({
             "schema_version": JSON_SCHEMA_VERSION,
             "updated": summary.updated,
             "updated_rules": summary.updated_rules,
+            "proxy_snapshot": summary.proxy_snapshot,
             "tun_reapply_needed": summary.tun_reapply_needed,
             "last_refresh_at": summary.last_refresh_at,
         }))?;
@@ -1432,18 +1466,21 @@ pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), 
         println!(
             "{}",
             ui.ok(&format!(
-                "Subscription refreshed ({} rule snapshots updated)",
+                "Subscription saved ({} new rule files)",
                 summary.updated_rules
             ))
         );
-        if summary.tun_reapply_needed {
-            println!(
-                "{}",
-                ui.warn("Run `sbc mode tun` to apply updated rules/config to Linux TUN")
-            );
-        }
     } else {
         println!("{}", ui.ok("Subscription is already up to date"));
+    }
+    if summary.tun_reapply_needed {
+        println!(
+            "{}",
+            ui.warn("Run `sbc mode tun` to apply updated rules/config to Linux TUN")
+        );
+    }
+    if let Some(status) = summary.proxy_snapshot {
+        println!("{}", ui.kv("Snapshot", status.label(), 12));
     }
     Ok(())
 }
@@ -1512,13 +1549,17 @@ async fn perform_upgrade_locked(
         None
     };
     let staged_rules = if let Some(ref env) = state.envelope {
-        stage_rule_sets_from_manifest(&portal, &link, &manifest, env, &layout.rules_dir()).await?
+        StagedRules::fetch(&portal, &link, &manifest, env, &layout.rules_dir()).await?
     } else {
-        Vec::new()
+        StagedRules::default()
     };
 
     // 2. Prepare candidate state & synthesize config before committing any file.
     let mut candidate_state = state.clone();
+    let rules_changed = staged_rules.has_updates() || staged_rules.digests != state.rule_digests;
+    candidate_state
+        .rule_digests
+        .clone_from(&staged_rules.digests);
     if sb_changed {
         candidate_state.installed_sing_box_version = Some(manifest.sing_box_version.clone());
     }
@@ -1526,6 +1567,7 @@ async fn perform_upgrade_locked(
         candidate_state.installed_sbc_version = Some(manifest.sbc_version.clone());
     }
     candidate_state.pending_upgrade = None;
+    candidate_state.last_upgrade_check_at = Some(now_utc_rfc3339());
 
     let rendered = if candidate_state.envelope.is_some() {
         Some(storage.synthesize_config(
@@ -1542,12 +1584,11 @@ async fn perform_upgrade_locked(
 
     // 2b. Validate candidate `sing-box` binary + staged rule-sets + config via `sing-box check`
     //     BEFORE committing ANY live file to disk.
-    let has_rule_updates = staged_rules.iter().any(|r| r.bytes.is_some());
     if let Some(ref cfg_out) = rendered
-        && (staged_sb.is_some() || has_rule_updates)
+        && (staged_sb.is_some() || rules_changed)
     {
         let cfg_json = cfg_out.to_json_pretty().map_err(|e| e.to_string())?;
-        validate_staged_upgrade(layout, staged_sb.as_ref(), &staged_rules, &cfg_json)?;
+        staged_rules.validate(layout, staged_sb.as_ref(), &cfg_json)?;
     }
 
     // 3. Commit verified files atomically.
@@ -1555,7 +1596,7 @@ async fn perform_upgrade_locked(
         commit_sing_box_archive(&sb_bytes, is_zip, &layout.bin_dir())?;
     }
     let rules_updated = if state.envelope.is_some() {
-        commit_staged_rule_sets(&layout.rules_dir(), &staged_rules)?
+        staged_rules.publish(&layout.rules_dir())?
     } else {
         0
     };
@@ -1563,12 +1604,9 @@ async fn perform_upgrade_locked(
         commit_sbc_binary(&sbc_bytes, &layout.sbc_binary())?;
     }
 
-    let any_changed = sbc_changed || sb_changed || rules_updated > 0;
+    let any_changed = sbc_changed || sb_changed || rules_changed;
     if any_changed && let Some(tun) = candidate_state.active_tun.as_mut() {
         tun.tun_update_available = true;
-    }
-    if any_changed && let Some(ref cfg_out) = rendered {
-        storage.write_runtime_config(cfg_out)?;
     }
     state = candidate_state;
     storage.save_state(&state)?;
@@ -1589,82 +1627,6 @@ async fn perform_upgrade_locked(
         sing_box_version: manifest.sing_box_version,
         tun_reapply_needed: cfg.capture_mode == CaptureMode::Tun && any_changed,
     })
-}
-
-/// Validate a staged `sing-box` binary + staged rule-sets + synthesized config inside an
-/// isolated temporary directory via `sing-box check -D <tmp> -c <tmp/config.json>` BEFORE
-/// committing any file to the live installation.
-fn validate_staged_upgrade(
-    layout: &Layout,
-    staged_sb: Option<&(Vec<u8>, bool)>,
-    staged_rules: &[crate::install_ops::StagedRuleSet],
-    cfg_json: &str,
-) -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // Stage inside `layout.data` (same executable filesystem as `bin/sing-box`) so hardened
-    // hosts mounting `/tmp` with `noexec` can still execute the candidate binary.
-    let tmp_root = layout
-        .data
-        .join(format!(".upgrade-check-{}-{nonce}", std::process::id()));
-    ensure_private_dir(&tmp_root)?;
-    struct DirGuard(std::path::PathBuf);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = DirGuard(tmp_root.clone());
-
-    let tmp_rules = tmp_root.join("rules");
-    ensure_private_dir(&tmp_rules)?;
-    if let Ok(entries) = std::fs::read_dir(layout.rules_dir()) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if src.is_file()
-                && src.extension().and_then(|e| e.to_str()) == Some("srs")
-                && let Some(name) = src.file_name()
-            {
-                std::fs::copy(&src, tmp_rules.join(name))
-                    .map_err(|err| format!("stage existing rule {}: {err}", src.display()))?;
-            }
-        }
-    }
-    for rule in staged_rules {
-        if let Some(ref bytes) = rule.bytes {
-            write_file_atomic(&tmp_rules.join(&rule.leaf), bytes, 0o600)?;
-        }
-    }
-
-    let tmp_cfg = tmp_root.join("config.json");
-    write_file_atomic(&tmp_cfg, cfg_json.as_bytes(), 0o600)?;
-
-    let check_bin = if let Some((sb_bytes, is_zip)) = staged_sb {
-        let tmp_bin_dir = tmp_root.join("bin");
-        ensure_private_dir(&tmp_bin_dir)?;
-        extract_sing_box_archive(sb_bytes, *is_zip, &tmp_bin_dir)?
-    } else {
-        layout.sing_box_binary()
-    };
-
-    let status = std::process::Command::new(&check_bin)
-        .args(["check", "-D"])
-        .arg(&tmp_root)
-        .arg("-c")
-        .arg(&tmp_cfg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|err| format!("run candidate sing-box check: {err}"))?;
-    if !status.success() {
-        return Err(
-            "candidate sing-box check failed; keeping current installation unchanged".to_string(),
-        );
-    }
-    Ok(())
 }
 
 /// Execute `sbc upgrade [--json]`.
@@ -2025,79 +1987,18 @@ pub async fn cmd_config(
         } => {
             let raw = read_subscription_link_from_stdin("New subscription link: ")?;
             let link = SubscriptionLink::parse(&raw)?;
-            let portal = PortalClient::default();
-            let local_version = build_version().to_string();
-            let keys = trusted_public_keys();
-            let (envelope, etag, manifest) = match portal
-                .fetch_envelope_and_manifest(&link, None, &local_version, &keys, false)
-                .await?
-            {
-                EnvelopeAndManifestFetch::Updated {
-                    envelope,
-                    etag,
-                    manifest,
-                } => (*envelope, etag, manifest),
-                EnvelopeAndManifestFetch::NotModified => {
-                    return Err("unexpected 304 Not Modified for new subscription link".into());
-                }
-            };
-            let usage = portal.fetch_usage(&link).await.ok().flatten();
-            let staged_rules = if let Some(manifest) = manifest {
-                stage_rule_sets_from_manifest(
-                    &portal,
-                    &link,
-                    &manifest,
-                    &envelope,
-                    &storage.layout().rules_dir(),
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-
-            let was_proxy = {
-                let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-                let cfg = storage.load_config()?;
-                let mut creds = storage
-                    .load_credentials()?
-                    .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
-                let mut state = storage.load_state()?;
-                creds.subscription_link = Secret::from(link.base_url());
-                state.envelope = Some(envelope);
-                state.etag = etag;
-                state.usage = usage;
-                state.last_refresh_at = Some(now_utc_rfc3339());
-                if let Some(tun) = state.active_tun.as_mut() {
-                    tun.tun_update_available = true;
-                }
-                // Synthesize & validate candidate config BEFORE committing rules, credentials, or ETag.
-                let rendered = storage.synthesize_config(
-                    Layout::current_os(),
-                    &cfg,
-                    &creds,
-                    &state,
-                    false,
-                    None,
-                )?;
-                commit_staged_rule_sets(&storage.layout().rules_dir(), &staged_rules)?;
-                storage.write_runtime_config(&rendered)?;
-                storage.save_credentials(&creds)?;
-                storage.save_state(&state)?;
-                cfg.capture_mode == CaptureMode::Proxy
-            };
-
-            if was_proxy {
-                let svc = PlatformService::detect(storage.layout())?;
-                if svc.is_active() {
-                    svc.restart()?;
-                }
-            }
+            let _lock = FileLock::acquire(&storage.layout().lock_file())?;
+            let summary =
+                perform_refresh_locked(storage, Some(&link), &trusted_public_keys()).await?;
 
             if json_out {
                 print_json(&json!({
                     "schema_version": JSON_SCHEMA_VERSION,
                     "link": link.masked(),
-                    "reloaded": was_proxy,
+                    "reloaded": summary.updated && summary.proxy_snapshot == Some(ProxySnapshot::Applied),
+                    "proxy_snapshot": summary.proxy_snapshot,
+                    "updated": summary.updated,
+                    "tun_reapply_needed": summary.tun_reapply_needed,
                 }))?;
                 return Ok(());
             }
@@ -2167,7 +2068,7 @@ async fn cmd_config_brutal(
         if let Some(creds) = storage.load_credentials()? {
             let mut state = storage.load_state()?;
             if state.envelope.is_some() {
-                let rendered = storage.synthesize_config(
+                storage.synthesize_config(
                     Layout::current_os(),
                     &cfg,
                     &creds,
@@ -2175,7 +2076,6 @@ async fn cmd_config_brutal(
                     false,
                     None,
                 )?;
-                storage.write_runtime_config(&rendered)?;
             }
             if cfg.capture_mode == CaptureMode::Tun
                 && let Some(tun) = state.active_tun.as_mut()
@@ -2310,28 +2210,31 @@ async fn cmd_config_schedule(
 /// Supervisor maintenance runner sharing the exact verified refresh/upgrade pipeline with CLI.
 struct CliMaintenanceRunner {
     storage: ClientStorage,
-    reload: Arc<Notify>,
 }
 
 impl MaintenanceRunner for CliMaintenanceRunner {
-    fn run_refresh(&self) -> Result<(), String> {
+    fn run_refresh(&self) -> Result<Tick, String> {
         let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
-            return Ok(());
+            return Ok(Tick::Busy);
         };
+        let cfg = self.storage.load_config()?;
+        if cfg.capture_mode == CaptureMode::Off || !cfg.schedules.refresh_enabled {
+            return Ok(Tick::Done);
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("build maintenance runtime: {err}"))?;
-        let summary = rt.block_on(perform_refresh_locked(&self.storage, false))?;
-        if summary.updated && !summary.tun_reapply_needed {
-            self.reload.notify_one();
-        }
-        Ok(())
+        rt.block_on(perform_refresh_locked(
+            &self.storage,
+            None,
+            &trusted_public_keys(),
+        ))?;
+        Ok(Tick::Done)
     }
 
-    fn run_upgrade_check(&self) -> Result<(), String> {
-        let checker = PortalMaintenanceRunner::new(self.storage.clone(), build_version());
-        checker.run_upgrade_check()
+    fn run_upgrade_check(&self) -> Result<Tick, String> {
+        check_for_upgrades(&self.storage)
     }
 }
 
@@ -2343,13 +2246,10 @@ pub async fn cmd_run(storage: &ClientStorage) -> Result<(), CliError> {
         let _ = tx.send(true);
     });
 
-    let reload = Arc::new(Notify::new());
     let opts = SupervisorOptions {
         maintenance: Arc::new(CliMaintenanceRunner {
             storage: storage.clone(),
-            reload: Arc::clone(&reload),
         }),
-        reload: Some(reload),
         ..SupervisorOptions::default()
     };
     run_supervisor(storage, opts, rx).await?;
@@ -2598,48 +2498,5 @@ mod tests {
         assert_eq!(summary.median_ttfb_ms, Some(180.0));
         assert_eq!(summary.issue, "timeout");
         assert!(!summary.url.contains("Gs7Ne0JyRFlItsrdAAky8w"));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn validate_staged_upgrade_aborts_on_failing_check_without_touching_live_files() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("sbc-upg-check-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let layout = Layout {
-            config: dir.join("config"),
-            data: dir.join("data"),
-            exe_suffix: String::new(),
-        };
-        std::fs::create_dir_all(layout.bin_dir()).unwrap();
-        std::fs::create_dir_all(layout.rules_dir()).unwrap();
-
-        let fake_sb = layout.sing_box_binary();
-        std::fs::write(&fake_sb, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake_sb, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(layout.rules_dir().join("existing.srs"), b"live-rule").unwrap();
-
-        let cfg_json = r#"{"inbounds":[]}"#;
-        let staged = vec![crate::install_ops::StagedRuleSet {
-            leaf: "existing.srs".to_string(),
-            bytes: Some(b"new-bad-rule".to_vec()),
-        }];
-        let err = validate_staged_upgrade(&layout, None, &staged, cfg_json).unwrap_err();
-        assert!(err.contains("keeping current installation unchanged"));
-        assert_eq!(
-            std::fs::read(layout.rules_dir().join("existing.srs")).unwrap(),
-            b"live-rule"
-        );
-
-        // Passing check succeeds and still never touches live files.
-        std::fs::write(&fake_sb, "#!/bin/sh\nexit 0\n").unwrap();
-        validate_staged_upgrade(&layout, None, &staged, cfg_json).unwrap();
-        assert_eq!(
-            std::fs::read(layout.rules_dir().join("existing.srs")).unwrap(),
-            b"live-rule"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

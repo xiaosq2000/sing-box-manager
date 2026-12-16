@@ -77,8 +77,7 @@ impl PlatformService {
             ClientOs::Windows => {
                 let user_id = detect_windows_user_id(&RealCommandRunner)?;
                 Ok(Self::Windows(WindowsTaskService {
-                    tasks_dir: layout.tasks_dir(),
-                    sbc_bin: layout.sbc_binary(),
+                    layout: layout.clone(),
                     user_id,
                     runner: RealCommandRunner,
                 }))

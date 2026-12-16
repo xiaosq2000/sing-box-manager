@@ -24,7 +24,6 @@ pub const DIRECT_SYSTEM_TAG: &str = "direct-system";
 pub const MIXED_INBOUND_TAG: &str = "mixed";
 pub const TUN_INBOUND_TAG: &str = "tun-in";
 pub const LINUX_TUN_INTERFACE: &str = "sbc-tun0";
-pub const CACHE_FILE: &str = "cache.db";
 pub const API_SERVICE_TAG: &str = "connection-api";
 
 pub const ADGUARD_RULE_SET_TAG: &str = "AdGuard-DNS-Filter";
@@ -194,11 +193,8 @@ pub struct LocalClientOptions {
     pub active_route: Option<RouteStrategy>,
     pub active_protocol: Option<Protocol>,
     pub brutal_override: Option<BrutalBandwidth>,
-    /// When set for `DesktopTun`, emits offline `type: "local"` rule sets pointing to
-    /// `<tun_rules_dir>/<snapshot_filename>` so the root TUN unit never fetches remote rules.
+    /// Root-owned snapshot directory for Linux TUN. Otherwise use rules/ under -D.
     pub tun_rules_dir: Option<String>,
-    /// Optional explicit absolute `cache_file.path` (e.g. `/var/lib/sbc-tun/cache.db`).
-    pub tun_cache_path: Option<String>,
 }
 
 impl LocalClientOptions {
@@ -213,7 +209,6 @@ impl LocalClientOptions {
             active_protocol: None,
             brutal_override: None,
             tun_rules_dir: None,
-            tun_cache_path: None,
         }
     }
 }
@@ -578,8 +573,6 @@ pub struct RuleSetConfig {
     pub update_interval: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_client: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub initial_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -628,7 +621,8 @@ pub struct HttpClientConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExperimentalConfig {
-    pub cache_file: CacheFileConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_file: Option<CacheFileConfig>,
     pub clash_api: ClashApiExperimental,
 }
 
@@ -636,8 +630,6 @@ pub struct ExperimentalConfig {
 pub struct CacheFileConfig {
     pub enabled: bool,
     pub store_dns: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -929,11 +921,7 @@ fn synthesize_client(
         });
     }
 
-    let rule_sets_src = if envelope.routing.rule_sets.is_empty() {
-        default_rule_sets()
-    } else {
-        envelope.routing.rule_sets.clone()
-    };
+    let rule_sets_src = client_rule_sets(envelope);
     let tun_rules_dir = (profile == ClientProfile::DesktopTun)
         .then(|| opts.and_then(|o| o.tun_rules_dir.as_deref()))
         .flatten();
@@ -976,23 +964,21 @@ fn synthesize_client(
         inbounds,
         outbounds,
         route,
-        http_clients: vec![HttpClientConfig {
-            tag: "rule-downloads",
-            detour: PROXY_TAG,
-        }],
+        http_clients: if is_mobile_tun {
+            vec![HttpClientConfig {
+                tag: "rule-downloads",
+                detour: PROXY_TAG,
+            }]
+        } else {
+            Vec::new()
+        },
         experimental: Some(ExperimentalConfig {
-            cache_file: CacheFileConfig {
+            // sing-box restores cached selectors and modes before honoring configured
+            // defaults. On desktop only sbc persists these choices, including offline edits.
+            cache_file: is_mobile_tun.then_some(CacheFileConfig {
                 enabled: true,
                 store_dns: true,
-                path: if is_mobile_tun {
-                    None
-                } else {
-                    Some(
-                        opts.and_then(|o| o.tun_cache_path.clone())
-                            .unwrap_or_else(|| CACHE_FILE.to_string()),
-                    )
-                },
-            },
+            }),
             clash_api,
         }),
         services: Vec::new(),
@@ -1178,6 +1164,28 @@ fn hijack_dns_rule() -> RouteRule {
         action: Some("hijack-dns"),
         ..RouteRule::default()
     }
+}
+
+/// Staging and synthesis must use the same snapshots, including older envelopes.
+pub fn client_rule_sets(envelope: &Envelope) -> std::borrow::Cow<'_, [RuleSetRef]> {
+    if envelope.routing.rule_sets.is_empty() {
+        default_rule_sets().into()
+    } else {
+        envelope.routing.rule_sets.as_slice().into()
+    }
+}
+
+/// A subscription may name a file in rules/, never a path on the local host.
+pub fn rule_snapshot_leaf(path: &str) -> Result<&str, ConfigError> {
+    path.strip_prefix("rules/")
+        .filter(|leaf| {
+            leaf.ends_with(".srs")
+                && !leaf.starts_with('.')
+                && leaf
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        })
+        .ok_or_else(|| ConfigError("invalid local rule snapshot path".into()))
 }
 
 fn build_client_route(
@@ -1366,19 +1374,9 @@ fn build_client_route(
 
     let mut rule_set = Vec::with_capacity(rule_sets_src.len());
     for rs in rule_sets_src {
-        if let Some(dir) = tun_rules_dir {
-            let leaf = rs
-                .path
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-                .ok_or_else(|| {
-                    ConfigError(format!(
-                        "invalid TUN rule snapshot path {:?} for {}",
-                        rs.path, rs.tag
-                    ))
-                })?;
-            let clean_dir = dir.trim_end_matches('/');
+        if !is_mobile_tun {
+            let leaf = rule_snapshot_leaf(&rs.path)?;
+            let clean_dir = tun_rules_dir.unwrap_or("rules").trim_end_matches('/');
             rule_set.push(RuleSetConfig {
                 rule_set_type: "local",
                 tag: rs.tag.clone(),
@@ -1387,7 +1385,6 @@ fn build_client_route(
                 url: None,
                 update_interval: None,
                 http_client: None,
-                initial_path: None,
             });
         } else {
             rule_set.push(RuleSetConfig {
@@ -1398,7 +1395,6 @@ fn build_client_route(
                 url: Some(rs.url.clone()),
                 update_interval: Some("1d"),
                 http_client: Some("rule-downloads"),
-                initial_path: (!is_mobile_tun).then(|| rs.path.clone()),
             });
         }
     }
@@ -1407,7 +1403,7 @@ fn build_client_route(
         rule_set,
         rules,
         final_outbound: PROXY_TAG,
-        default_http_client: Some("rule-downloads"),
+        default_http_client: is_mobile_tun.then_some("rule-downloads"),
         auto_detect_interface: is_desktop_tun.then_some(true),
     })
 }

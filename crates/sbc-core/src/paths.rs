@@ -226,6 +226,10 @@ impl Layout {
         self.data.join("runtime")
     }
 
+    pub fn proxy_lock(&self) -> PathBuf {
+        self.runtime_dir().join("proxy.lock")
+    }
+
     pub fn runtime_config(&self) -> PathBuf {
         self.runtime_dir().join("sing-box.json")
     }
@@ -341,9 +345,15 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Stri
     }
 
     if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        // Never move state/configuration out of the way. Only an in-use
+        // Windows executable is allowed the non-atomic retirement fallback.
         #[cfg(windows)]
         {
-            if retire_and_replace_windows(&tmp_path, path, file_name).is_ok() {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && retire_and_replace_windows(&tmp_path, path, file_name).is_ok()
+            {
                 return Ok(());
             }
         }
@@ -445,6 +455,15 @@ impl FileLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+// Win32 may defer range-lock release after CloseHandle. In particular, a
+// successful stop/readiness probe must not keep the next supervisor out.
+#[cfg(windows)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
     }
 }
 

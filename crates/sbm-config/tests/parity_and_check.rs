@@ -251,7 +251,7 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
         hy2.hop_interval = Some("45s".to_string());
     }
 
-    let opts = LocalClientOptions {
+    let mut opts = LocalClientOptions {
         os: ClientOs::Linux,
         listen_port: 1088,
         local_auth: Some(LocalProxyAuth {
@@ -269,7 +269,6 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
             down_mbps: 500,
         }),
         tun_rules_dir: None,
-        tun_cache_path: None,
     };
 
     let mixed = synthesize_desktop_mixed(&env, &opts)
@@ -294,10 +293,25 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
     );
     assert_eq!(mixed["experimental"]["clash_api"]["secret"], "clash-secret");
 
+    opts.tun_rules_dir = Some("/etc/sbc-tun/rules".into());
     let tun = synthesize_desktop_tun(&env, &opts)
         .expect("desktop tun")
         .to_value()
         .expect("value");
+    assert!(tun["experimental"].get("cache_file").is_none());
+    assert!(
+        tun["route"]["rule_set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| {
+                s["type"] == "local"
+                    && s["path"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("/etc/sbc-tun/rules/")
+            })
+    );
     assert_eq!(tun["inbounds"][0]["type"], "tun");
     assert_eq!(tun["inbounds"][0]["interface_name"], "sbc-tun0");
     assert_eq!(tun["inbounds"][0]["auto_redirect"], true);
@@ -346,19 +360,68 @@ fn find_sing_box_binary() -> Option<PathBuf> {
     cached.is_file().then_some(cached)
 }
 
+#[test]
+fn desktop_snapshots_use_local_defaults_and_reject_untrusted_filenames() {
+    let mut env = sample_envelope(false);
+    env.routing.rule_sets.clear();
+    let opts = LocalClientOptions::defaults_for(ClientOs::Linux);
+    let mixed = synthesize_desktop_mixed(&env, &opts).unwrap();
+    for (rule, expected) in mixed.route.rule_set.iter().zip(default_rule_sets()) {
+        assert_eq!(rule.rule_set_type, "local");
+        assert_eq!(rule.path.as_deref(), Some(expected.path.as_str()));
+        assert!(rule.url.is_none());
+    }
+    env.routing.rule_sets = default_rule_sets();
+    for path in [
+        "rules/../x.srs",
+        "rules/..\\x.srs",
+        "rules/a:s.srs",
+        "/tmp/x.srs",
+        "rules/x",
+    ] {
+        env.routing.rule_sets[0].path = path.into();
+        assert!(synthesize_desktop_mixed(&env, &opts).is_err());
+        assert!(synthesize_desktop_tun(&env, &opts).is_err());
+    }
+}
+
 fn run_sing_box_check(binary: &Path, label: &str, json_text: &str) {
     let dir = env::temp_dir().join(format!("sbm-config-check-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
+    if label.starts_with("desktop-") {
+        let src = dir.join("test-rule.json");
+        let snapshot = dir.join("test-rule.srs");
+        fs::create_dir_all(dir.join("rules")).unwrap();
+        fs::write(
+            &src,
+            r#"{"version":3,"rules":[{"domain":["fixture.invalid"]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            Command::new(binary)
+                .args(["rule-set", "compile", "--output"])
+                .arg(&snapshot)
+                .arg(&src)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for rs in default_rule_sets() {
+            fs::copy(&snapshot, dir.join(rs.path)).unwrap();
+        }
+    }
     let cfg_path = dir.join(format!("{label}.json"));
     fs::write(&cfg_path, json_text).expect("write config");
 
     let output = Command::new(binary)
-        .args(["check", "-c"])
+        .args(["check", "-D"])
+        .arg(&dir)
+        .arg("-c")
         .arg(&cfg_path)
         .output()
         .unwrap_or_else(|err| panic!("spawn sing-box check for {label}: {err}"));
 
-    let _ = fs::remove_file(&cfg_path);
+    let _ = fs::remove_dir_all(&dir);
     assert!(
         output.status.success(),
         "sing-box check failed for {label}:\nstdout: {}\nstderr: {}",
