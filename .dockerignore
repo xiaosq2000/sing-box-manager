@@ -1,9 +1,0 @@
-.git/
-.env
-.env.*
-.pixi/
-.worktrees/
-**/__pycache__
-releases/
-deployments/
-target/

@@ -74,10 +74,6 @@ pub type ReadinessCheckFn = Arc<dyn Fn(u16, &str) -> Result<(), String> + Send +
 
 /// Transactional state-machine controller coordinating `ClientStorage`, `ServiceManager`,
 /// `ShellEnvAdapter`, optional `DesktopProxy`, and `TunBackend`.
-///
-/// Note: Docker daemon drop-in (`proxy_scopes.docker`) is intentionally toggled explicitly via
-/// `sbc scope docker on|off --yes` and never restarted implicitly during `sbc on`/`sbc off`
-/// to avoid disrupting running user containers or prompting unexpectedly for `sudo`.
 pub struct CaptureController<S, E, D, T>
 where
     S: ServiceManager,

@@ -15,8 +15,8 @@ use sbc_core::paths::{Layout, current_uid};
 #[cfg(windows)]
 use sbc_core::scopes::WindowsDesktopProxy;
 use sbc_core::scopes::{
-    CommandRunner, DesktopProxy, DockerDaemon, GnomeDesktopProxy, MacOsDesktopProxy,
-    RealCommandRunner, ScopeState, is_gnome_session,
+    CommandRunner, DesktopProxy, GnomeDesktopProxy, MacOsDesktopProxy, RealCommandRunner,
+    ScopeState, is_gnome_session,
 };
 use sbc_core::service::{
     LaunchdUserService, ServiceManager, SystemdUserService, WindowsTaskService,
@@ -464,11 +464,6 @@ pub async fn build_diagnostic_requester(
         }
     }
     Ok(req)
-}
-
-/// Detect the optional Linux Docker daemon adapter.
-pub fn detect_docker() -> Result<DockerDaemon<RealCommandRunner>, String> {
-    DockerDaemon::detect(Layout::current_os(), RealCommandRunner)
 }
 
 /// Resolve the current user's home directory across Unix and Windows.
