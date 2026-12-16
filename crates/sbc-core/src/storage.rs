@@ -312,6 +312,12 @@ pub struct ClientState {
     pub envelope: Option<Envelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// Identifies the active link during an explicit credentials change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_id: Option<String>,
+    /// Signed logical filename -> SHA-256. Blobs live at rules/<digest>.srs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rule_digests: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +330,47 @@ pub struct ClientState {
     pub active_tun: Option<ActiveTunState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_upgrade_check_at: Option<String>,
+}
+
+/// Only a validated content digest can become a local path component.
+pub fn rule_blob(digest: &str) -> Result<String, String> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid rule SHA-256".into());
+    }
+    Ok(format!("{}.srs", digest.to_ascii_lowercase()))
+}
+
+impl ClientState {
+    /// Exclude usage, ETag, schedules and live selector changes from the restart decision.
+    pub fn proxy_revision(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&(&self.envelope, &self.rule_digests))
+            .map_err(|e| format!("fingerprint subscription: {e}"))?;
+        Ok(sbm_crypto::sha256_hex(&bytes))
+    }
+
+    /// Retain signed logical paths in the envelope; translate only the local view.
+    fn local_envelope(&self) -> Result<std::borrow::Cow<'_, Envelope>, String> {
+        let env = self
+            .envelope
+            .as_ref()
+            .ok_or("no cached subscription envelope in state.json")?;
+        if self.rule_digests.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(env)); // pre-v0.4, until first refresh
+        }
+        let mut local = env.clone();
+        local.routing.rule_sets = sbm_config::client_rule_sets(env).into_owned();
+        for rule in &mut local.routing.rule_sets {
+            let leaf = sbm_config::rule_snapshot_leaf(&rule.path).map_err(|e| e.to_string())?;
+            let digest = self
+                .rule_digests
+                .get(leaf)
+                .ok_or("missing rule digest; run `sbc refresh`")?;
+            rule.path = format!("rules/{}", rule_blob(digest)?);
+        }
+        Ok(std::borrow::Cow::Owned(local))
+    }
 }
 
 /// Generate a cryptographically random lowercase hex secret of `num_bytes` random bytes.
@@ -375,7 +422,6 @@ pub struct SynthesisParams {
     pub shared_host: bool,
     pub local_sbc_version: String,
     pub tun_rules_dir: Option<String>,
-    pub tun_cache_path: Option<String>,
 }
 
 impl SynthesisParams {
@@ -391,7 +437,6 @@ impl SynthesisParams {
             shared_host,
             local_sbc_version: local_sbc_version.into(),
             tun_rules_dir: None,
-            tun_cache_path: None,
         }
     }
 }
@@ -441,8 +486,23 @@ impl ClientStorage {
             return Ok(None);
         }
         let data = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
-        let creds: CredentialsStore = serde_json::from_slice(&data)
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(flatten)]
+            creds: CredentialsStore,
+            pending_link: Option<Secret<String>>,
+        }
+        let File {
+            mut creds,
+            pending_link,
+        } = serde_json::from_slice(&data)
             .map_err(|err| format!("parse {}: {err}", path.display()))?;
+        if let Some(link) = pending_link
+            && self.load_state()?.link_id
+                == Some(sbm_crypto::sha256_hex(link.expose_secret().as_bytes()))
+        {
+            creds.subscription_link = link;
+        }
         Ok(Some(creds))
     }
 
@@ -453,6 +513,36 @@ impl ClientStorage {
             .map_err(|err| format!("serialize credentials.json: {err}"))?;
         data.push(b'\n');
         write_file_atomic(&self.layout.credentials_file(), &data, 0o600)
+    }
+
+    /// Only an explicit link replacement touches credentials. Keep both links
+    /// usable across interruption; the state rename selects the new one.
+    pub fn change_link(
+        &self,
+        mut creds: CredentialsStore,
+        link: String,
+        state: &mut ClientState,
+    ) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct Pending<'a> {
+            #[serde(flatten)]
+            creds: &'a CredentialsStore,
+            pending_link: &'a str,
+        }
+        let data = serde_json::to_vec(&Pending {
+            creds: &creds,
+            pending_link: &link,
+        })
+        .map_err(|e| format!("serialize subscription credentials: {e}"))?;
+        write_file_atomic(&self.layout.credentials_file(), &data, 0o600)?;
+        state.link_id = Some(sbm_crypto::sha256_hex(link.as_bytes()));
+        let result = self.save_state(state);
+        if result.is_ok() {
+            creds.subscription_link = Secret::from(link);
+        }
+        // Compaction is optional: even if interrupted, lookup uses state.link_id.
+        let _ = self.save_credentials(&creds);
+        result
     }
 
     /// Load `state.json`, returning [`ClientState::default`] if absent.
@@ -503,10 +593,7 @@ impl ClientStorage {
         state: &ClientState,
         params: &SynthesisParams,
     ) -> Result<SingBoxConfig, String> {
-        let envelope = state
-            .envelope
-            .as_ref()
-            .ok_or_else(|| "no cached subscription envelope in state.json".to_string())?;
+        let envelope = state.local_envelope()?;
         check_minimum_sbc_version(
             &params.local_sbc_version,
             &envelope.release.minimum_sbc_version,
@@ -543,14 +630,45 @@ impl ClientStorage {
                 .brutal_override
                 .map(BrutalOverride::to_config_bandwidth),
             tun_rules_dir: params.tun_rules_dir.clone(),
-            tun_cache_path: params.tun_cache_path.clone(),
         };
 
         if params.for_tun {
-            synthesize_desktop_tun(envelope, &opts).map_err(|err| err.to_string())
+            synthesize_desktop_tun(&envelope, &opts).map_err(|err| err.to_string())
         } else {
-            synthesize_desktop_mixed(envelope, &opts).map_err(|err| err.to_string())
+            synthesize_desktop_mixed(&envelope, &opts).map_err(|err| err.to_string())
         }
+    }
+
+    /// Only send a conditional request when all signed local snapshots are intact.
+    /// Old state files have no digests and get a full validation on the next refresh.
+    pub fn snapshots_intact(&self, state: &ClientState) -> bool {
+        let Some(envelope) = state.envelope.as_ref() else {
+            return false;
+        };
+        let rules = sbm_config::client_rule_sets(envelope);
+        rules.len() == state.rule_digests.len()
+            && rules.iter().all(|rs| {
+                let Ok(leaf) = sbm_config::rule_snapshot_leaf(&rs.path) else {
+                    return false;
+                };
+                state.rule_digests.get(leaf).is_some_and(|digest| {
+                    let Ok(blob) = rule_blob(digest) else {
+                        return false;
+                    };
+                    let path = self.layout.rules_dir().join(blob);
+                    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                        && fs::read(path)
+                            .is_ok_and(|bytes| sbm_crypto::verify_sha256_hex(&bytes, digest))
+                })
+            })
+    }
+
+    /// Legacy state is migrated at the next verified refresh.
+    pub fn check_local_rules(&self, state: &ClientState) -> Result<(), String> {
+        if !state.rule_digests.is_empty() && !self.snapshots_intact(state) {
+            return Err("local rule snapshots are missing or damaged; run `sbc refresh`".into());
+        }
+        Ok(())
     }
 
     /// Convenience wrapper using host shared-host detection and installed/crate `sbc` version.
@@ -574,7 +692,6 @@ impl ClientStorage {
             shared_host: is_shared_host(),
             local_sbc_version: local_ver,
             tun_rules_dir: None,
-            tun_cache_path: None,
         };
         self.synthesize_config_with(config, creds, state, &params)
     }
@@ -749,6 +866,41 @@ mod tests {
         });
         cfg.auth_mode = AuthMode::Off;
         assert!(resolve_local_auth(&cfg, &creds, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_credentials_follow_only_the_committed_link() {
+        let root = env::temp_dir().join(format!("sbc-links-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let mut state = ClientState::default();
+        storage.save_state(&state).unwrap();
+        let pending = serde_json::json!({
+            "subscription_link":"old", "pending_link":"new",
+            "clash_api_secret":"fixture", "tun_api_secret":"fixture"
+        });
+        fs::write(storage.layout().credentials_file(), pending.to_string()).unwrap();
+        let current = || {
+            storage
+                .load_credentials()
+                .unwrap()
+                .unwrap()
+                .subscription_link
+        };
+        assert_eq!(current().expose_secret(), "old");
+        state.link_id = Some(sbm_crypto::sha256_hex(b"new"));
+        storage.save_state(&state).unwrap();
+        assert_eq!(current().expose_secret(), "new");
+        let creds = storage.load_credentials().unwrap().unwrap();
+        storage
+            .change_link(creds, "third".into(), &mut state)
+            .unwrap();
+        assert_eq!(current().expose_secret(), "third");
+        assert!(
+            !fs::read_to_string(storage.layout().credentials_file())
+                .unwrap()
+                .contains("pending_link")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

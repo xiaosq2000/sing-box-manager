@@ -24,6 +24,42 @@ On first install, `sbc` asks the OS for a free HTTP/SOCKS5 port on `127.0.0.1` a
 
 If you paused the service with `sbc service stop`, run `sbc off` before changing the port and `sbc on` to resume. Update any applications configured manually.
 
+## Client subscriptions and rules
+
+```sh
+sbc config schedule                         # show both schedules
+sbc config schedule refresh on --interval 6h
+sbc config schedule upgrade check --interval 24h
+sbc refresh --json                          # manual, even with scheduling off
+```
+
+While capture is enabled, `sbc` refreshes the subscription and its rule snapshots
+every six hours by default. `sbc off` stops background checks. Overdue checks run
+when capture resumes. The daily upgrade check is informational: only an explicit
+`sbc upgrade` updates binaries.
+
+Desktop profiles use local rules, not independent downloads by the core. Before
+saving an update, `sbc` checks the signed manifest, snapshot digests and candidate
+configuration with `sing-box check`. If a local snapshot is missing or corrupt,
+run `sbc refresh` to fetch it again.
+
+Rule files are named by their content SHA-256. A refresh adds missing files and
+atomically replaces `state.json` to select the complete subscription. It leaves
+preferences, credentials and the old rule files alone. An interrupted refresh
+can leave unused files, but cannot select a partial set. Only an explicit link
+change also stages new credentials.
+
+The proxy supervisor generates the launch configuration and restarts its child
+when the committed subscription or rule references change. A new ETag alone
+does not cause a restart. Check `proxy_snapshot` in `sbc status --json`:
+`applied` means the supervised child started with the saved snapshot and its
+controller is ready. `pending`, `failed` and `unknown` do not confirm activation.
+Linux TUN keeps the last applied system snapshot until you run `sbc mode tun`.
+
+Desktop `sing-box` does not persist its selector, route or DNS cache. A newly
+generated profile starts with the choices saved by `sbc`, even after offline
+changes. Mobile profiles keep their existing rule downloads and cache.
+
 ## Operator setup, one-step deploy, and rollback
 
 ```sh

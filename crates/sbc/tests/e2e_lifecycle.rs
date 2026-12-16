@@ -530,6 +530,21 @@ fn run_sbc_json(sbc: &Path, args: &[&str]) -> Value {
     })
 }
 
+fn wait_for_applied_snapshot(sbc: &Path) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = run_sbc_json(sbc, &["status", "--json"]);
+        if status["proxy_snapshot"] == "applied" && status["core_ready"] == true {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "proxy did not confirm the new snapshot"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn read_pid(layout: &Layout) -> Option<String> {
     fs::read_to_string(layout.pid_file())
         .ok()
@@ -810,7 +825,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         format!("sbc {E2E_VER_OLD}")
     );
 
-    let st = run_sbc_json(&sbc_bin, &["status", "--json"]);
+    let st = wait_for_applied_snapshot(&sbc_bin);
     assert_eq!(st["schema_version"], 1);
     assert_eq!(st["installed"], true);
     assert_eq!(st["capture_mode"], "proxy");
@@ -854,6 +869,9 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     assert_eq!(sch_r["schedules"]["refresh_enabled"], false);
     assert_eq!(sch_r["schedules"]["refresh_interval_secs"], 1800);
+    let restarted = wait_for_applied_snapshot(&sbc_bin);
+    assert_eq!(restarted["protocol"], "snell");
+    assert_eq!(restarted["route"], "gfw-proxy");
 
     {
         let mut g = portal_state.lock().unwrap();
@@ -891,9 +909,62 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     // 6. Refresh subscription (update -> 304 Not Modified).
     let ref1 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
     assert_eq!(ref1["updated"], true);
+    wait_for_applied_snapshot(&sbc_bin);
+    let stable = read_pid(&layout).unwrap();
     let ref2 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
     assert_eq!(ref2["updated"], false);
+    assert_eq!(ref2["proxy_snapshot"], "applied");
+    assert_eq!(read_pid(&layout).as_deref(), Some(stable.as_str()));
     wait_for_proxy_page(proxy_port, "reached-snell");
+
+    // Reuse the already cached e2e.invalid set as the reject filter. No new
+    // download is necessary, but the changed binding must change real traffic.
+    let mut blocked = compiled_rules.clone();
+    let deny = blocked
+        .iter()
+        .find(|(r, _)| r.tag == sbm_config::GFWLIST_TAG)
+        .unwrap()
+        .1
+        .clone();
+    blocked
+        .iter_mut()
+        .find(|(r, _)| r.tag == sbm_config::ADGUARD_RULE_SET_TAG)
+        .unwrap()
+        .1 = deny;
+    for (etag, rules) in [("deny", &blocked), ("restore", &compiled_rules)] {
+        let (bytes, signature, digest) = build_signed_manifest(
+            &seed_b64,
+            E2E_VER_NEW,
+            &sb_version,
+            platform,
+            &sbc_new,
+            &sb_archive_name,
+            &sb_archive_bytes,
+            rules,
+        );
+        {
+            let mut g = portal_state.lock().unwrap();
+            g.manifest_bytes = bytes;
+            g.manifest_sig = signature;
+            g.envelope = make_envelope(E2E_VER_NEW, &digest);
+            g.etag = format!("\"{etag}\"");
+            for (rule, bytes) in rules {
+                g.files.insert(rule.path.clone(), bytes.clone());
+            }
+        }
+        let changed = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
+        assert_eq!(changed["updated"], true);
+        assert_eq!(changed["updated_rules"], 0);
+        let status = wait_for_applied_snapshot(&sbc_bin);
+        assert_eq!(status["protocol"], "snell");
+        if etag == "deny" {
+            let response = fetch_via_http_proxy(proxy_port, "http://e2e.invalid/");
+            assert!(!response.is_ok_and(|body| body.contains("reached-snell")));
+            assert_eq!(wait_for_applied_snapshot(&sbc_bin)["protocol"], "snell");
+        } else {
+            wait_for_proxy_page(proxy_port, "reached-snell");
+        }
+    }
 
     // 7. Full uninstall removes service, sing-box, and config/data directories.
     let uninst = run_sbc_json(&sbc_bin, &["uninstall", "--yes", "--json"]);

@@ -1,14 +1,12 @@
 //! Client installation, uninstallation, and all-or-nothing Ed25519-verified artifact syncing.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use sbc_core::paths::{
     FileLock, Layout, UninstallSentinel, cleanup_retired_binaries, clear_uninstall_sentinels,
-    current_platform_tag, ensure_private_dir, now_utc_rfc3339, remove_if_present,
-    write_file_atomic,
+    current_platform_tag, ensure_private_dir, now_utc_rfc3339, write_file_atomic,
 };
 use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient, extract_sing_box_archive};
 use sbc_core::service::ServiceManager;
@@ -20,14 +18,11 @@ use sbc_core::storage::{
 };
 use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
-    verify_artifact_bytes,
 };
 use sbc_core::tun::TunBackend;
 #[cfg(windows)]
 use sbc_core::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
-use sbm_model::{
-    ArtifactKind, ClientManifest, ClientOs, Envelope, Protocol, RouteStrategy, Secret,
-};
+use sbm_model::{ArtifactKind, ClientManifest, ClientOs, Protocol, RouteStrategy, Secret};
 use sbm_ui::Ui;
 use serde_json::json;
 
@@ -39,99 +34,7 @@ use crate::platform::{
     PlatformService, PlatformTun, build_controller, confirm_interactive, install_self_binary,
     pick_loopback_port, read_subscription_link_from_stdin,
 };
-
-/// Verified rule-set `.srs` payload staged in memory prior to atomic disk commit.
-pub struct StagedRuleSet {
-    pub leaf: String,
-    pub bytes: Option<Vec<u8>>, // None means existing file on disk already matches digest
-}
-
-/// Download and SHA-256 verify every rule set referenced by `envelope` before writing to disk.
-///
-/// Fails closed if any referenced rule set is missing from the signed manifest.
-pub async fn stage_rule_sets_from_manifest(
-    portal: &PortalClient,
-    link: &SubscriptionLink,
-    manifest: &ClientManifest,
-    envelope: &Envelope,
-    rules_dir: &Path,
-) -> Result<Vec<StagedRuleSet>, String> {
-    let mut staged = Vec::with_capacity(envelope.routing.rule_sets.len());
-
-    for rs in &envelope.routing.rule_sets {
-        let artifact = manifest
-            .find_rule_set_by_path(&rs.path)
-            .or_else(|| {
-                manifest
-                    .artifacts
-                    .iter()
-                    .find(|a| a.kind == ArtifactKind::RuleSet && a.tag.as_deref() == Some(&rs.tag))
-            })
-            .ok_or_else(|| {
-                format!(
-                    "rule set `{}` ({}) is missing from the signed manifest",
-                    rs.tag, rs.path
-                )
-            })?;
-
-        let leaf = Path::new(&rs.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-            .ok_or_else(|| format!("invalid rule-set path in envelope: {:?}", rs.path))?
-            .to_string();
-
-        let dest = rules_dir.join(&leaf);
-        if dest.is_file()
-            && let Ok(existing) = fs::read(&dest)
-            && verify_artifact_bytes(artifact, &existing).is_ok()
-        {
-            staged.push(StagedRuleSet { leaf, bytes: None });
-            continue;
-        }
-        let bytes = portal
-            .download_verified_artifact(link, manifest, &artifact.path)
-            .await?;
-        staged.push(StagedRuleSet {
-            leaf,
-            bytes: Some(bytes),
-        });
-    }
-
-    Ok(staged)
-}
-
-/// Atomically write staged rule-set files and clean up retired `.srs` files no longer referenced.
-pub fn commit_staged_rule_sets(
-    rules_dir: &Path,
-    staged: &[StagedRuleSet],
-) -> Result<usize, String> {
-    ensure_private_dir(rules_dir)?;
-    let mut kept_names: BTreeSet<String> = BTreeSet::new();
-    let mut updated = 0usize;
-
-    for item in staged {
-        kept_names.insert(item.leaf.clone());
-        if let Some(ref bytes) = item.bytes {
-            write_file_atomic(&rules_dir.join(&item.leaf), bytes, 0o600)?;
-            updated += 1;
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir(rules_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && s.ends_with(".srs")
-                && !kept_names.contains(s)
-            {
-                let _ = remove_if_present(&entry.path());
-            }
-        }
-    }
-
-    Ok(updated)
-}
+use crate::snapshots::StagedRules;
 
 /// Download and SHA-256 verify the platform `sing-box` archive without modifying `bin_dir`.
 pub async fn download_sing_box_from_manifest(
@@ -229,17 +132,14 @@ pub async fn cmd_install(
     // 1. Fetch & verify all remote inputs and binaries BEFORE mutating live disk state.
     let keys = trusted_public_keys();
     let (envelope, etag, manifest) = match portal
-        .fetch_envelope_and_manifest(&link, None, &local_version, &keys, true)
+        .fetch_envelope_and_manifest(&link, None, &local_version, &keys)
         .await?
     {
         EnvelopeAndManifestFetch::Updated {
             envelope,
             etag,
-            manifest: Some(manifest),
+            manifest,
         } => (*envelope, etag, manifest),
-        EnvelopeAndManifestFetch::Updated { manifest: None, .. } => {
-            return Err("signed manifest was missing during initial install".to_string());
-        }
         EnvelopeAndManifestFetch::NotModified => {
             return Err("unexpected 304 Not Modified during initial install".to_string());
         }
@@ -267,11 +167,10 @@ pub async fn cmd_install(
         None => None,
     };
 
-    let (sb_archive, sb_is_zip) =
+    let staged_sb =
         download_sing_box_from_manifest(&portal, &link, &manifest, platform_tag).await?;
     let staged_rules =
-        stage_rule_sets_from_manifest(&portal, &link, &manifest, &envelope, &layout.rules_dir())
-            .await?;
+        StagedRules::fetch(&portal, &link, &manifest, &envelope, &layout.rules_dir()).await?;
 
     // 2. Validate candidate config synthesis, then commit binaries, rules, config, and shell rc atomically.
     let (shell_rc_note, config_final) = {
@@ -330,22 +229,26 @@ pub async fn cmd_install(
         let state = ClientState {
             envelope: Some(envelope),
             etag,
+            rule_digests: staged_rules.digests.clone(),
             usage,
             installed_sbc_version: Some(local_version.clone()),
             installed_sing_box_version: Some(manifest.sing_box_version.clone()),
             pending_upgrade: None,
             active_tun: None,
             last_refresh_at: Some(now_utc_rfc3339()),
+            last_upgrade_check_at: Some(now_utc_rfc3339()),
+            ..ClientState::default()
         };
 
         // Synthesize candidate runtime config BEFORE committing any files to disk.
         let rendered =
             storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
 
-        commit_sing_box_archive(&sb_archive, sb_is_zip, &layout.bin_dir())?;
-        commit_staged_rule_sets(&layout.rules_dir(), &staged_rules)?;
+        let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
+        staged_rules.validate(layout, Some(&staged_sb), &json)?;
+        commit_sing_box_archive(&staged_sb.0, staged_sb.1, &layout.bin_dir())?;
+        staged_rules.publish(&layout.rules_dir())?;
         install_self_binary(&layout.sbc_binary())?;
-        storage.write_runtime_config(&rendered)?;
         storage.save_config(&cfg)?;
         storage.save_credentials(&creds)?;
         storage.save_state(&state)?;
