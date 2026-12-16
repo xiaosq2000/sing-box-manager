@@ -125,7 +125,7 @@ fn main() -> ExitCode {
     }
 
     // -----------------------------------------------------------------------
-    // 2. Async commands & interactive 4-tab TUI (Tokio initialized on demand)
+    // 2. Async commands & interactive TUI (Tokio initialized on demand)
     // -----------------------------------------------------------------------
     let storage = match default_storage() {
         Ok(s) => s,

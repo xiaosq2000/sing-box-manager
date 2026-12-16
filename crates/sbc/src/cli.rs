@@ -52,8 +52,8 @@ pub fn clap_styles() -> clap::builder::Styles {
 #[command(
     name = "sbc",
     version = build_version(),
-    about = "sing-box client CLI and interactive 4-tab TUI",
-    long_about = "sing-box client CLI and interactive 4-tab TUI.\nRunning `sbc` on an interactive terminal launches the TUI.",
+    about = "sing-box client CLI and interactive line selector",
+    long_about = "sing-box client CLI and interactive line selector.\nRunning `sbc` on an interactive terminal launches the TUI.",
     styles = clap_styles(),
     disable_help_subcommand = false,
 )]
@@ -75,7 +75,7 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Launch interactive 4-tab Ratatui TUI
+    /// Launch the interactive line selector and diagnostics
     Tui,
 
     /// Print sbc version
@@ -429,7 +429,7 @@ pub enum ConfigCommand {
         #[command(subcommand)]
         target: Option<ScheduleCommand>,
     },
-    /// Show or select TUI theme (`auto`, `rose-pine-main`, `rose-pine-dawn`)
+    /// Show or select CLI output theme (`auto`, `rose-pine-main`, `rose-pine-dawn`)
     Theme {
         /// Target theme
         choice: Option<ThemeArg>,

@@ -1,360 +1,335 @@
-//! Pure state machine, navigation, mouse hit-testing, and scroll clamping for the 4-tab `sbc` TUI.
-
-use std::collections::BTreeMap;
-
+//! Pure input and snapshot state. The browsing cursor is never a network target.
+use crate::commands::{CheckTargetResult, IpObservation, StatusSnapshot, selection::Line};
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
 use sbc_core::clash::{ClashConnection, ConnectionsSnapshot};
 use sbc_core::diagnostic::{CheckPreset, DiagnosticSample};
-use sbc_core::storage::{BrutalOverride, CaptureMode, ClientConfig, ClientState};
+use sbc_core::storage::{CaptureMode, ClientConfig, ClientState};
+use sbm_config::ClientNodes;
 use sbm_model::{Protocol, ROUTE_STRATEGIES, RouteStrategy, redact_subscription_tokens};
-use sbm_ui::{ColorPolicy, Glyphs, Spinner, ThemeChoice, TuiTheme, safe_text};
+use sbm_ui::{
+    ColorPolicy, Glyphs, safe_text,
+    tui::{ListArea, Ui},
+};
+use std::collections::BTreeMap;
 
-use crate::commands::{CheckTargetResult, IpObservation, StatusSnapshot};
-
-/// Top-level 4-tab navigation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    Overview,
-    Routes,
-    Diagnostics,
-    Live,
-}
-
-impl Tab {
-    pub const ALL: [Self; 4] = [Self::Overview, Self::Routes, Self::Diagnostics, Self::Live];
-
-    pub const fn number(self) -> usize {
-        match self {
-            Self::Overview => 1,
-            Self::Routes => 2,
-            Self::Diagnostics => 3,
-            Self::Live => 4,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Overview => "Overview",
-            Self::Routes => "Routes",
-            Self::Diagnostics => "Diagnostics",
-            Self::Live => "Live",
-        }
-    }
-
-    pub const fn full_title(self) -> &'static str {
-        match self {
-            Self::Overview => "1 Overview",
-            Self::Routes => "2 Routes",
-            Self::Diagnostics => "3 Diagnostics",
-            Self::Live => "4 Live",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Overview => Self::Routes,
-            Self::Routes => Self::Diagnostics,
-            Self::Diagnostics => Self::Live,
-            Self::Live => Self::Overview,
-        }
-    }
-
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::Overview => Self::Live,
-            Self::Routes => Self::Overview,
-            Self::Diagnostics => Self::Routes,
-            Self::Live => Self::Diagnostics,
-        }
-    }
-}
-
-/// Interactive actions listed in Tab 1 (`Overview`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverviewItem {
-    CaptureOff,
-    CaptureProxy,
-    CaptureTun,
-    ScopeShell,
-    ScopeDesktop,
-    RefreshSubscription,
-    UpgradeBinaries,
-}
-
-impl OverviewItem {
-    pub const ALL: [Self; 7] = [
-        Self::CaptureOff,
-        Self::CaptureProxy,
-        Self::CaptureTun,
-        Self::ScopeShell,
-        Self::ScopeDesktop,
-        Self::RefreshSubscription,
-        Self::UpgradeBinaries,
-    ];
-}
-
-/// Entry inside Tab 2 (`Routes & Protocols`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RouteProtoItem {
-    Route(RouteStrategy),
-    Protocol(Protocol),
-}
-
-/// Sub-view inside Tab 4 (`Connections & Logs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveSubView {
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Page {
+    #[default]
+    Home,
     Connections,
     Logs,
+    Diagnostics,
 }
 
-/// Toast banner severity shown in the bottom notification strip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToastKind {
-    Info,
-    Ok,
-    Warn,
-    Err,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Popup {
+    Menu,
+    Route,
+    Mode,
+    Subscription,
+    Scopes,
+    ConfirmUpgrade,
+    Help,
 }
 
-/// Transient toast notification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Toast {
-    pub kind: ToastKind,
-    pub message: String,
-    pub ttl_ticks: u16,
+impl Popup {
+    pub fn count(self) -> usize {
+        match self {
+            Self::Menu => 6,
+            Self::Route => ROUTE_STRATEGIES.len(),
+            Self::Mode => {
+                if cfg!(target_os = "linux") {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Subscription | Self::ConfirmUpgrade | Self::Scopes => 2,
+            Self::Help => 0,
+        }
+    }
 }
 
-/// Privileged or terminal-owning action that requires suspending the Ratatui alternate screen
-/// (e.g., interactive `sudo` prompts for Linux TUN).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PendingAction {
-    EnableTun,
-    DisableCapture,
-}
-
-/// Async background command requested by the pure state machine and executed by `tui/mod.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
-    RefreshAll,
-    EnableProxy,
-    DisableCapture,
-    ToggleShell(bool),
-    ToggleDesktop(bool),
-    RefreshSubscription,
-    UpgradeBinaries,
-    SwitchRoute(RouteStrategy),
-    SwitchProtocol(Protocol),
-    ProbeProtocolDelays,
-    RunIpCheck { dual_stack: bool },
-    RunCheckPreset(CheckPreset),
-    RunSpeedTest { size_mb: u64 },
-    CloseConnection(String),
-    SuspendFor(PendingAction),
     Quit,
+    Status,
+    Capture(CaptureMode),
+    Shell(bool),
+    Desktop(bool),
+    Refresh,
+    Upgrade,
+    Route(RouteStrategy),
+    Switch(Line),
+    Probe,
+    Diagnose,
+    Sites(CheckPreset),
+    Ip(bool),
+    Speed,
+    Close(String),
 }
 
-/// Deterministic clickable layout map computed by `render` for accurate mouse hit-testing.
-#[derive(Debug, Clone, Default)]
-pub struct HitMap {
-    /// Only tabs that completely fit inside the current viewport width are stored here.
-    pub tabs: Vec<(Tab, Rect)>,
-    pub master_area: Rect,
-    pub inspector_area: Rect,
-    pub master_rows: Vec<(usize, Rect)>,
-    /// Maximum valid vertical scroll offset for the active inspector pane.
-    pub inspector_max_scroll: u16,
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Focus {
+    pub node: usize,
+    pub protocol: Option<usize>,
 }
 
-impl HitMap {
-    pub fn tab_at(&self, col: u16, row: u16) -> Option<Tab> {
-        self.tabs
-            .iter()
-            .find(|(_, rect)| rect_contains(*rect, col, row))
-            .map(|(tab, _)| *tab)
-    }
-
-    pub fn master_row_at(&self, col: u16, row: u16) -> Option<usize> {
-        self.master_rows
-            .iter()
-            .find(|(_, rect)| rect_contains(*rect, col, row))
-            .map(|(idx, _)| *idx)
-    }
+/// No endpoints or secrets in display rows. Use the same policy and tags as synthesis.
+pub struct Node {
+    pub id: String,
+    pub name: String,
+    pub protocols: Vec<(Protocol, String)>,
+    pub tls: bool,
 }
 
-pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
-    rect.width > 0
-        && rect.height > 0
-        && col >= rect.x
-        && col < rect.x.saturating_add(rect.width)
-        && row >= rect.y
-        && row < rect.y.saturating_add(rect.height)
+#[derive(Default)]
+pub struct Diagnostics {
+    pub ip: Option<IpObservation>,
+    pub latency: Option<u64>,
+    pub sites: Vec<CheckTargetResult>,
+    pub speed: Option<DiagnosticSample>,
+    pub visible: bool,
 }
 
-/// Complete pure UI state for the 4-tab `sbc` TUI.
 pub struct AppState {
-    pub tab: Tab,
-    pub theme: TuiTheme,
-    pub glyphs: Glyphs,
-    pub color: ColorPolicy,
-    pub spinner: Spinner,
-    pub hydrating: bool,
-    pub show_help: bool,
-    pub should_quit: bool,
-    pub toast: Option<Toast>,
-    pub hit_map: HitMap,
-
-    // Persisted / live snapshot state
-    pub status: Option<StatusSnapshot>,
+    pub ui: Ui,
+    pub page: Page,
+    pub popup: Option<Popup>,
+    pub choice: usize,
+    pub focus: Focus,
+    pub list: ListArea,
+    pub nodes: Vec<Node>,
     pub config: ClientConfig,
-    pub client_state: ClientState,
-
-    // Tab 1: Overview
-    pub overview_index: usize,
-    pub overview_inspector_scroll: u16,
-
-    // Tab 2: Routes & Protocols
-    pub route_proto_items: Vec<RouteProtoItem>,
-    pub route_proto_index: usize,
-    pub route_proto_scroll: usize,
-    pub route_inspector_scroll: u16,
-    pub protocol_delays: BTreeMap<String, Result<u64, String>>,
-    pub probing_delays: bool,
-    pub(super) delay_generation: u64,
-
-    // Tab 3: Diagnostics
-    pub diag_preset: CheckPreset,
-    pub diag_dual_stack: bool,
-    pub diag_ip: Option<IpObservation>,
-    pub diag_checks: Vec<CheckTargetResult>,
-    pub diag_check_index: usize,
-    pub diag_check_scroll: usize,
-    pub diag_speed: Option<DiagnosticSample>,
-    pub diag_running_label: Option<String>,
-    pub diag_inspector_scroll: u16,
-
-    // Tab 4: Connections & Logs
-    pub live_view: LiveSubView,
+    pub state: ClientState,
+    pub status: Option<StatusSnapshot>,
+    pub busy: Option<AppEffect>,
+    pub generation: u64,
+    pub frame: u64,
+    pub notice: Option<(String, u64)>,
+    pub delays: BTreeMap<String, Option<u64>>,
+    pub diag: Diagnostics,
+    pub preset: CheckPreset,
+    pub dual_stack: bool,
+    pub details_index: usize,
     pub connections: ConnectionsSnapshot,
-    pub conn_index: usize,
-    pub conn_scroll: usize,
     pub conn_filter: String,
     pub conn_filtering: bool,
-    pub live_inspector_scroll: u16,
     pub logs: Vec<String>,
     pub logs_follow: bool,
-    pub logs_index: usize,
-    pub logs_scroll: usize,
+}
+
+pub fn clean(text: &str) -> String {
+    redact_subscription_tokens(&safe_text(text))
 }
 
 impl AppState {
-    pub fn new(theme_choice: ThemeChoice, glyphs: Glyphs, color: ColorPolicy) -> Self {
-        let mut state = Self {
-            tab: Tab::Overview,
-            theme: TuiTheme::for_choice(theme_choice),
-            glyphs,
-            color,
-            spinner: Spinner::new(false),
-            hydrating: true,
-            show_help: false,
-            should_quit: false,
-            toast: None,
-            hit_map: HitMap::default(),
-            status: None,
+    pub fn new(glyphs: Glyphs, color: ColorPolicy) -> Self {
+        Self {
+            ui: Ui {
+                zh: true,
+                color: color == ColorPolicy::Enabled,
+                glyphs,
+            },
+            page: Page::Home,
+            popup: None,
+            choice: 0,
+            focus: Focus::default(),
+            list: ListArea::default(),
+            nodes: Vec::new(),
             config: ClientConfig::default(),
-            client_state: ClientState::default(),
-            overview_index: 0,
-            overview_inspector_scroll: 0,
-            route_proto_items: Vec::new(),
-            route_proto_index: 0,
-            route_proto_scroll: 0,
-            route_inspector_scroll: 0,
-            protocol_delays: BTreeMap::new(),
-            probing_delays: false,
-            delay_generation: 0,
-            diag_preset: CheckPreset::Default,
-            diag_dual_stack: false,
-            diag_ip: None,
-            diag_checks: Vec::new(),
-            diag_check_index: 0,
-            diag_check_scroll: 0,
-            diag_speed: None,
-            diag_running_label: None,
-            diag_inspector_scroll: 0,
-            live_view: LiveSubView::Connections,
+            state: ClientState::default(),
+            status: None,
+            busy: None,
+            generation: 0,
+            frame: 0,
+            notice: None,
+            delays: BTreeMap::new(),
+            diag: Diagnostics::default(),
+            preset: CheckPreset::Default,
+            dual_stack: false,
+            details_index: 0,
             connections: ConnectionsSnapshot::default(),
-            conn_index: 0,
-            conn_scroll: 0,
             conn_filter: String::new(),
             conn_filtering: false,
-            live_inspector_scroll: 0,
-            logs: Vec::new(),
+            logs: vec![],
             logs_follow: true,
-            logs_index: 0,
-            logs_scroll: 0,
-        };
-        state.rebuild_route_proto_items();
-        state
-    }
-
-    pub fn set_toast(&mut self, kind: ToastKind, message: impl Into<String>) {
-        self.toast = Some(Toast {
-            kind,
-            message: safe_text(&message.into()),
-            ttl_ticks: 40, // ~5 seconds at 125 ms ticks
-        });
-    }
-
-    pub fn tick(&mut self) {
-        self.spinner.advance();
-        if let Some(ref mut toast) = self.toast {
-            if toast.ttl_ticks <= 1 {
-                self.toast = None;
-            } else {
-                toast.ttl_ticks -= 1;
-            }
         }
+    }
+
+    pub fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        self.ui.t(zh, en)
+    }
+
+    /// Keep transient feedback separate from persistent snapshot warnings.
+    pub fn notify(&mut self, message: &str) {
+        self.notice = Some((clean(message), self.frame + 45));
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.capture_mode != CaptureMode::Off
+    }
+
+    pub fn live(&self) -> Option<&Line> {
+        self.status
+            .as_ref()
+            .filter(|s| self.enabled() && s.core_ready)?
+            .lines
+            .live_line
+            .as_ref()
+    }
+
+    pub fn current(&self) -> Option<&Line> {
+        if self.enabled() {
+            self.live()
+        } else {
+            self.status.as_ref()?.lines.saved_line.as_ref()
+        }
+    }
+
+    pub fn route(&self) -> RouteStrategy {
+        self.status
+            .as_ref()
+            .and_then(|s| s.live_route)
+            .unwrap_or(self.config.active_route)
     }
 
     pub fn apply_snapshot(
         &mut self,
         status: StatusSnapshot,
         config: ClientConfig,
-        client_state: ClientState,
+        state: ClientState,
     ) {
-        self.hydrating = false;
-        if self.selected_node_id() != status.lines.current().map(|l| l.node.as_str())
-            || self.client_state.envelope != client_state.envelope
+        let changed = self.state.envelope != state.envelope
+            || self.state.rule_digests != state.rule_digests
             || self.config.capture_mode != config.capture_mode
-            || self.client_state.active_tun != client_state.active_tun
+            || self.state.active_tun != state.active_tun;
+        // Retain the browsing target by stable identity, never by row number.
+        let previous = self.nodes.get(self.focus.node).map(|n| {
+            (
+                &n.id,
+                self.focus
+                    .protocol
+                    .and_then(|p| n.protocols.get(p))
+                    .map(|p| p.0),
+            )
+        });
+        if changed
+            || self.live() != status.lines.live_line.as_ref()
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.live_route != status.live_route)
         {
-            self.delay_generation += 1;
-            self.probing_delays = false;
-            self.protocol_delays.clear();
+            self.diag = Diagnostics::default();
         }
+        if changed || status.lines.live_line.is_none() {
+            self.delays.clear();
+            self.connections = ConnectionsSnapshot::default();
+        }
+        if !changed && self.status.is_some() {
+            self.status = Some(status);
+            self.config = config;
+            self.state = state;
+            self.clamp_details();
+            return;
+        }
+        let nodes = state
+            .envelope
+            .as_ref()
+            .and_then(|e| ClientNodes::desktop(e).ok());
+        let choices: Vec<_> = nodes
+            .as_ref()
+            .map(|set| {
+                set.nodes
+                    .iter()
+                    .map(|node| {
+                        let name = clean(&node.name);
+                        let ambiguous =
+                            set.nodes.iter().filter(|n| n.name == node.name).count() > 1;
+                        Node {
+                            id: node.id.clone(),
+                            name: if name.is_empty() {
+                                node.id.clone()
+                            } else if ambiguous {
+                                format!("{} · {name}", node.id)
+                            } else {
+                                name
+                            },
+                            protocols: node
+                                .protocols
+                                .enabled_protocols()
+                                .into_iter()
+                                .map(|p| (p, set.tag(node, p)))
+                                .collect(),
+                            tls: node.tls.enabled,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let retained =
+            previous.and_then(|(id, p)| choices.iter().position(|n| &n.id == id).map(|i| (i, p)));
+        let active = status.lines.current();
+        let (node, protocol) = retained.unwrap_or_else(|| {
+            (
+                active
+                    .and_then(|l| choices.iter().position(|n| n.id == l.node))
+                    .unwrap_or(0),
+                if choices.len() == 1 {
+                    active.map(|l| l.protocol)
+                } else {
+                    None
+                },
+            )
+        });
+        let protocol = choices.get(node).and_then(|n| {
+            protocol
+                .and_then(|p| n.protocols.iter().position(|(v, _)| *v == p))
+                .or_else(|| (choices.len() == 1).then_some(0))
+        });
+        self.focus = Focus { node, protocol };
+        self.nodes = choices;
         self.status = Some(status);
         self.config = config;
-        self.client_state = client_state;
-        self.rebuild_route_proto_items();
+        self.state = state;
+        self.clamp_details();
     }
 
-    pub fn rebuild_route_proto_items(&mut self) {
-        let mut items: Vec<RouteProtoItem> = ROUTE_STRATEGIES
-            .iter()
-            .copied()
-            .map(RouteProtoItem::Route)
-            .collect();
-        let protos = crate::commands::available_protocols_from_state(
-            &self.client_state,
-            self.selected_node_id(),
-        );
-        for p in protos {
-            items.push(RouteProtoItem::Protocol(p));
+    pub fn rows(&self) -> Vec<Focus> {
+        let mut rows = vec![];
+        for (node, choice) in self.nodes.iter().enumerate() {
+            if self.nodes.len() > 1 {
+                rows.push(Focus {
+                    node,
+                    protocol: None,
+                });
+            }
+            if self.focus.node == node && self.focus.protocol.is_some() {
+                rows.extend((0..choice.protocols.len()).map(|p| Focus {
+                    node,
+                    protocol: Some(p),
+                }));
+            }
         }
-        self.route_proto_items = items;
-        self.clamp_selections();
+        rows
+    }
+
+    pub fn focused_line(&self) -> Option<Line> {
+        let n = self.nodes.get(self.focus.node)?;
+        Some(Line {
+            node: n.id.clone(),
+            protocol: n.protocols.get(self.focus.protocol?)?.0,
+        })
+    }
+
+    pub fn tags(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .flat_map(|n| n.protocols.iter().map(|(_, tag)| tag.clone()))
+            .collect()
     }
 
     pub fn filtered_connections(&self) -> Vec<&ClashConnection> {
@@ -380,519 +355,320 @@ impl AppState {
             .collect()
     }
 
-    pub fn push_log_line(&mut self, line: String) {
-        const MAX_LOG_RING: usize = 500;
-        let clean = redact_subscription_tokens(&safe_text(&line));
-        if clean.is_empty() {
-            return;
-        }
-        self.logs.push(clean);
-        if self.logs.len() > MAX_LOG_RING {
-            let overflow = self.logs.len() - MAX_LOG_RING;
-            self.logs.drain(0..overflow);
-            self.logs_scroll = self.logs_scroll.saturating_sub(overflow);
-            self.logs_index = self.logs_index.saturating_sub(overflow);
-        }
-        if self.logs_follow && !self.logs.is_empty() {
-            self.logs_index = self.logs.len() - 1;
-        }
-    }
-
-    pub fn active_capture_mode(&self) -> CaptureMode {
-        self.config.capture_mode
-    }
-
-    pub fn active_route_str(&self) -> &str {
-        self.status
-            .as_ref()
-            .map(|s| s.route.as_str())
-            .unwrap_or_else(|| self.config.active_route.as_str())
-    }
-
-    pub fn selected_node_id(&self) -> Option<&str> {
-        self.status
-            .as_ref()
-            .and_then(|s| s.lines.current())
-            .map(|line| line.node.as_str())
-            .or_else(|| self.client_state.selection(&self.config).0)
-    }
-
-    pub fn active_protocol_str(&self) -> Option<&str> {
-        self.status.as_ref().and_then(|s| s.protocol.as_deref())
-    }
-
-    pub fn brutal_override(&self) -> Option<BrutalOverride> {
-        self.config.brutal_override
-    }
-
-    pub fn clamp_selections(&mut self) {
-        self.overview_index = self
-            .overview_index
-            .min(OverviewItem::ALL.len().saturating_sub(1));
-        if self.route_proto_items.is_empty() {
-            self.route_proto_index = 0;
-            self.route_proto_scroll = 0;
+    pub fn clamp_details(&mut self) {
+        let count = match self.page {
+            Page::Home => return,
+            Page::Connections => self.filtered_connections().len(),
+            Page::Logs => self.logs.len(),
+            Page::Diagnostics => self.diag.sites.len(),
+        };
+        let last = count.saturating_sub(1);
+        self.details_index = if self.page == Page::Logs && self.logs_follow {
+            last
         } else {
-            let max = self.route_proto_items.len() - 1;
-            self.route_proto_index = self.route_proto_index.min(max);
-            self.route_proto_scroll = self.route_proto_scroll.min(max);
-        }
-        if self.diag_checks.is_empty() {
-            self.diag_check_index = 0;
-            self.diag_check_scroll = 0;
+            self.details_index.min(last)
+        };
+    }
+
+    fn open(&mut self, popup: Popup, index: usize) {
+        self.popup = Some(popup);
+        self.choice = index.min(popup.count().saturating_sub(1));
+        self.notice = None;
+    }
+
+    fn page(&mut self, page: Page) {
+        self.page = page;
+        self.details_index = 0;
+        self.clamp_details();
+    }
+
+    fn select(&mut self, i: usize) {
+        if let Some(popup) = self.popup {
+            self.choice = i.min(popup.count().saturating_sub(1));
+        } else if self.page == Page::Home {
+            let rows = self.rows();
+            if let Some(focus) = rows.get(i.min(rows.len().saturating_sub(1))) {
+                self.focus = *focus;
+                self.diag.visible = false;
+                self.notice = None;
+            }
         } else {
-            let max = self.diag_checks.len() - 1;
-            self.diag_check_index = self.diag_check_index.min(max);
-            self.diag_check_scroll = self.diag_check_scroll.min(max);
-        }
-        let filtered_len = self.filtered_connections().len();
-        if filtered_len == 0 {
-            self.conn_index = 0;
-            self.conn_scroll = 0;
-        } else {
-            let max = filtered_len - 1;
-            self.conn_index = self.conn_index.min(max);
-            self.conn_scroll = self.conn_scroll.min(max);
-        }
-        if self.logs.is_empty() {
-            self.logs_index = 0;
-            self.logs_scroll = 0;
-        } else {
-            let max = self.logs.len() - 1;
-            self.logs_index = self.logs_index.min(max);
-            self.logs_scroll = self.logs_scroll.min(max);
+            if self.page == Page::Logs {
+                self.logs_follow = false;
+            }
+            self.details_index = i;
+            self.clamp_details();
         }
     }
 
-    /// Handle one keyboard event and return any resulting async effect.
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppEffect> {
-        // Ignore Windows key-release events; permit key-repeat only for scrolling/navigation/editing.
-        match key.kind {
-            KeyEventKind::Release => return None,
-            KeyEventKind::Repeat => {
-                let repeat_allowed = matches!(
-                    key.code,
-                    KeyCode::Down
-                        | KeyCode::Up
-                        | KeyCode::PageDown
-                        | KeyCode::PageUp
-                        | KeyCode::Backspace
-                        | KeyCode::Char('j' | 'k' | 'J' | 'K')
-                );
-                if !repeat_allowed {
-                    return None;
+    fn move_by(&mut self, delta: isize) {
+        let current = if self.popup.is_some() {
+            self.choice
+        } else if self.page == Page::Home {
+            self.rows()
+                .iter()
+                .position(|r| *r == self.focus)
+                .unwrap_or(0)
+        } else {
+            self.details_index
+        };
+        self.select(current.saturating_add_signed(delta));
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(i) = self.list.index(mouse.column, mouse.row) {
+                    self.select(i);
                 }
             }
-            KeyEventKind::Press => {}
+            MouseEventKind::ScrollUp => self.move_by(-1),
+            MouseEventKind::ScrollDown => self.move_by(1),
+            _ => {}
         }
+    }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
-            return Some(AppEffect::Quit);
-        }
-
-        if self.show_help {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char('q') => {
-                    self.show_help = false;
-                }
-                _ => {}
+    fn confirm(&mut self, popup: Popup) -> Option<AppEffect> {
+        use AppEffect as E;
+        let i = self.choice;
+        self.popup = None;
+        match (popup, i) {
+            (Popup::Menu, 0) => return Some(E::Diagnose),
+            (Popup::Menu, 1) => self.page(Page::Connections),
+            (Popup::Menu, 2) => self.open(Popup::Subscription, 0),
+            (Popup::Menu, 3) => self.open(
+                Popup::Mode,
+                usize::from(self.config.capture_mode == CaptureMode::Tun),
+            ),
+            (Popup::Menu, 4) => self.open(Popup::Scopes, 0),
+            (Popup::Menu, 5) => self.open(Popup::Help, 0),
+            (Popup::Route, i) => return ROUTE_STRATEGIES.get(i).copied().map(E::Route),
+            (Popup::Mode, 0) => return Some(E::Capture(CaptureMode::Proxy)),
+            (Popup::Mode, 1) if cfg!(target_os = "linux") => {
+                return Some(E::Capture(CaptureMode::Tun));
             }
-            return None;
+            (Popup::Subscription, 0) => return Some(E::Refresh),
+            (Popup::Subscription, 1) => self.open(Popup::ConfirmUpgrade, 0),
+            (Popup::ConfirmUpgrade, 1) => return Some(E::Upgrade),
+            (Popup::Scopes, 0) => return Some(E::Shell(!self.config.proxy_scopes.shell)),
+            (Popup::Scopes, 1) => return Some(E::Desktop(!self.config.proxy_scopes.desktop)),
+            _ => {}
         }
+        None
+    }
 
-        // Filter input mode inside Tab 4 Connections.
-        if self.tab == Tab::Live
-            && self.live_view == LiveSubView::Connections
-            && self.conn_filtering
+    pub fn handle_key(&mut self, event: KeyEvent) -> Option<AppEffect> {
+        use AppEffect as E;
+        let key = event.code;
+        if event.kind == KeyEventKind::Release
+            || (event.kind == KeyEventKind::Repeat
+                && !matches!(
+                    key,
+                    Key::Up
+                        | Key::Down
+                        | Key::PageUp
+                        | Key::PageDown
+                        | Key::Backspace
+                        | Key::Char('j' | 'k')
+                ))
         {
-            match key.code {
-                KeyCode::Esc | KeyCode::Enter => {
-                    self.conn_filtering = false;
-                }
-                KeyCode::Backspace => {
-                    self.conn_filter.pop();
-                    self.clamp_selections();
-                }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.conn_filter.push(ch);
-                    self.clamp_selections();
-                }
-                _ => {}
-            }
             return None;
         }
-
-        // Global navigation & actions.
-        match key.code {
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-                return Some(AppEffect::Quit);
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            return (key == Key::Char('c')).then_some(E::Quit);
+        }
+        if self.conn_filtering {
+            match key {
+                Key::Esc | Key::Enter => self.conn_filtering = false,
+                Key::Backspace => {
+                    self.conn_filter.pop();
+                }
+                Key::Char(c) if self.conn_filter.len() < 200 => self.conn_filter.push(c),
+                _ => {}
             }
-            KeyCode::Char('?') => {
-                self.show_help = true;
-                return None;
+            self.details_index = 0;
+            return None;
+        }
+        if key == Key::Char('q') {
+            return Some(E::Quit);
+        }
+        let effect = match key {
+            Key::Char('L') => {
+                self.ui.zh = !self.ui.zh;
+                self.notice = None;
+                None
             }
-            KeyCode::Char('1') => {
-                self.tab = Tab::Overview;
-                return None;
+            Key::Up | Key::Char('k') => {
+                self.move_by(-1);
+                None
             }
-            KeyCode::Char('2') => {
-                self.tab = Tab::Routes;
-                return None;
+            Key::Down | Key::Char('j') => {
+                self.move_by(1);
+                None
             }
-            KeyCode::Char('3') => {
-                self.tab = Tab::Diagnostics;
-                return None;
+            Key::PageDown => {
+                self.move_by(6);
+                None
             }
-            KeyCode::Char('4') => {
-                self.tab = Tab::Live;
-                return None;
+            Key::PageUp => {
+                self.move_by(-6);
+                None
             }
-            KeyCode::Tab => {
-                self.tab = self.tab.next();
-                return None;
+            Key::Esc if self.popup.is_some() => {
+                self.popup = None;
+                None
             }
-            KeyCode::BackTab => {
-                self.tab = self.tab.prev();
-                return None;
+            Key::Char('?') => {
+                if self.popup == Some(Popup::Help) {
+                    self.popup = None;
+                } else {
+                    self.open(Popup::Help, 0);
+                }
+                None
             }
-            KeyCode::Char('r') => {
-                self.set_toast(ToastKind::Info, "Refreshing status...");
-                return Some(AppEffect::RefreshAll);
+            Key::Enter | Key::Char(' ') if self.popup.is_some() => self.confirm(self.popup?),
+            _ if self.popup.is_some() => None,
+            Key::Esc if self.page == Page::Connections && !self.conn_filter.is_empty() => {
+                self.conn_filter.clear();
+                self.details_index = 0;
+                None
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.move_selection(1);
-                return None;
+            Key::Esc | Key::Left | Key::Char('h') if self.page != Page::Home => {
+                self.page(Page::Home);
+                None
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.move_selection(-1);
-                return None;
+            Key::Char('R') => Some(E::Status),
+            _ => match self.page {
+                Page::Home => self.home_key(key),
+                Page::Diagnostics => match key {
+                    Key::Char('d') => Some(E::Diagnose),
+                    Key::Char('s') => Some(E::Speed),
+                    Key::Char('i') => Some(E::Ip(self.dual_stack)),
+                    Key::Char('v') => {
+                        self.dual_stack = !self.dual_stack;
+                        None
+                    }
+                    Key::Char('m') => {
+                        self.preset = next_check_preset(self.preset);
+                        None
+                    }
+                    Key::Char('c') => Some(E::Sites(self.preset)),
+                    _ => None,
+                },
+                Page::Connections | Page::Logs => match key {
+                    Key::Char('t' | ' ') => {
+                        self.page(if self.page == Page::Connections {
+                            Page::Logs
+                        } else {
+                            Page::Connections
+                        });
+                        None
+                    }
+                    Key::Char('/') if self.page == Page::Connections => {
+                        self.conn_filtering = true;
+                        None
+                    }
+                    Key::Char('x') if self.page == Page::Connections => self
+                        .filtered_connections()
+                        .get(self.details_index)
+                        .map(|c| E::Close(c.id.clone())),
+                    Key::Char('f') if self.page == Page::Logs => {
+                        self.logs_follow = !self.logs_follow;
+                        self.clamp_details();
+                        None
+                    }
+                    _ => None,
+                },
+            },
+        }?;
+        if self.busy.is_some() {
+            self.notify(self.t("请等待当前任务完成", "Wait for the current task"));
+            return None;
+        }
+        if matches!(
+            effect,
+            E::Probe | E::Diagnose | E::Sites(_) | E::Ip(_) | E::Speed
+        ) && self.live().is_none()
+        {
+            self.notify(if !self.enabled() {
+                self.t("代理已关闭", "Proxy is off")
+            } else {
+                self.t(
+                    "当前连接未确认，请先检查代理状态",
+                    "No verified live connection",
+                )
+            });
+            return None;
+        }
+        self.notice = None;
+        match effect {
+            E::Probe => {
+                self.delays.clear();
+                self.diag.visible = false;
             }
-            KeyCode::PageDown | KeyCode::Char('J') => {
-                self.scroll_inspector(3);
-                return None;
+            E::Diagnose => {
+                self.diag = Diagnostics {
+                    visible: true,
+                    ..Default::default()
+                };
+                self.details_index = 0;
             }
-            KeyCode::PageUp | KeyCode::Char('K') => {
-                self.scroll_inspector(-3);
-                return None;
+            E::Speed => {
+                self.diag.visible = true;
+                self.diag.speed = None;
+            }
+            E::Ip(_) => self.diag.ip = None,
+            E::Sites(_) => {
+                self.diag.sites.clear();
+                self.details_index = 0;
             }
             _ => {}
         }
-
-        // Tab-specific shortcuts.
-        match self.tab {
-            Tab::Overview => self.handle_overview_key(key.code),
-            Tab::Routes => self.handle_routes_key(key.code),
-            Tab::Diagnostics => self.handle_diagnostics_key(key.code),
-            Tab::Live => self.handle_live_key(key.code),
-        }
+        self.generation += 1;
+        self.busy = Some(effect.clone());
+        Some(effect)
     }
 
-    fn handle_overview_key(&mut self, code: KeyCode) -> Option<AppEffect> {
-        if code != KeyCode::Enter && code != KeyCode::Char(' ') {
-            return None;
-        }
-        let item = OverviewItem::ALL[self.overview_index];
-        match item {
-            OverviewItem::CaptureOff => {
-                if self.config.capture_mode == CaptureMode::Tun {
-                    Some(AppEffect::SuspendFor(PendingAction::DisableCapture))
-                } else {
-                    self.set_toast(ToastKind::Info, "Disabling capture...");
-                    Some(AppEffect::DisableCapture)
-                }
+    fn home_key(&mut self, key: Key) -> Option<AppEffect> {
+        use AppEffect as E;
+        match key {
+            Key::Esc if self.diag.visible || self.notice.is_some() => {
+                self.diag.visible = false;
+                self.notice = None;
             }
-            OverviewItem::CaptureProxy => {
-                self.set_toast(ToastKind::Info, "Enabling Proxy capture...");
-                Some(AppEffect::EnableProxy)
+            Key::Left | Key::Char('h') | Key::Esc if self.nodes.len() > 1 => {
+                self.focus.protocol = None;
+                self.diag.visible = false;
             }
-            OverviewItem::CaptureTun => Some(AppEffect::SuspendFor(PendingAction::EnableTun)),
-            OverviewItem::ScopeShell => {
-                let next = !self.config.proxy_scopes.shell;
-                Some(AppEffect::ToggleShell(next))
+            Key::Enter | Key::Char(' ') if self.focus.protocol.is_some() => {
+                return self.focused_line().map(E::Switch);
             }
-            OverviewItem::ScopeDesktop => {
-                let next = !self.config.proxy_scopes.desktop;
-                Some(AppEffect::ToggleDesktop(next))
-            }
-            OverviewItem::RefreshSubscription => {
-                self.set_toast(ToastKind::Info, "Refreshing subscription...");
-                Some(AppEffect::RefreshSubscription)
-            }
-            OverviewItem::UpgradeBinaries => {
-                self.set_toast(ToastKind::Info, "Checking verified upgrade manifest...");
-                Some(AppEffect::UpgradeBinaries)
-            }
-        }
-    }
-
-    fn handle_routes_key(&mut self, code: KeyCode) -> Option<AppEffect> {
-        match code {
-            KeyCode::Char('p') if !self.probing_delays => {
-                if self
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.lines.tun_reapply_needed)
-                {
-                    self.set_toast(
-                        ToastKind::Warn,
-                        "Reapply the TUN snapshot before testing these lines",
-                    );
-                    return None;
-                }
-                self.delay_generation += 1;
-                self.probing_delays = true;
-                self.set_toast(ToastKind::Info, "Probing protocol delays...");
-                Some(AppEffect::ProbeProtocolDelays)
-            }
-            KeyCode::Enter => match self.route_proto_items.get(self.route_proto_index).cloned() {
-                Some(RouteProtoItem::Route(route)) => {
-                    self.set_toast(
-                        ToastKind::Info,
-                        format!("Switching route to {}...", route.as_str()),
-                    );
-                    Some(AppEffect::SwitchRoute(route))
-                }
-                Some(RouteProtoItem::Protocol(proto)) => {
-                    self.set_toast(
-                        ToastKind::Info,
-                        format!("Switching protocol to {}...", proto.display_name()),
-                    );
-                    Some(AppEffect::SwitchProtocol(proto))
-                }
-                None => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn handle_diagnostics_key(&mut self, code: KeyCode) -> Option<AppEffect> {
-        match code {
-            KeyCode::Char('i') => {
-                self.diag_running_label = Some("Observing exit IP...".to_string());
-                Some(AppEffect::RunIpCheck {
-                    dual_stack: self.diag_dual_stack,
-                })
-            }
-            KeyCode::Char('v') => {
-                self.diag_dual_stack = !self.diag_dual_stack;
-                self.set_toast(
-                    ToastKind::Info,
-                    format!(
-                        "Dual-stack IPv6 probe: {}",
-                        if self.diag_dual_stack { "on" } else { "off" }
-                    ),
-                );
-                None
-            }
-            KeyCode::Char('m') => {
-                self.diag_preset = next_check_preset(self.diag_preset);
-                self.set_toast(
-                    ToastKind::Info,
-                    format!("Preset selected: {}", preset_label(self.diag_preset)),
-                );
-                None
-            }
-            KeyCode::Char('c') => {
-                self.diag_running_label = Some(format!(
-                    "Running {} connectivity matrix...",
-                    preset_label(self.diag_preset)
-                ));
-                Some(AppEffect::RunCheckPreset(self.diag_preset))
-            }
-            KeyCode::Char('s') => {
-                self.diag_running_label = Some("Running 20 MB download speed test...".to_string());
-                Some(AppEffect::RunSpeedTest {
-                    size_mb: sbc_core::diagnostic::DEFAULT_SPEED_MB,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn handle_live_key(&mut self, code: KeyCode) -> Option<AppEffect> {
-        match code {
-            KeyCode::Char('t') | KeyCode::Char(' ') => {
-                self.live_view = match self.live_view {
-                    LiveSubView::Connections => LiveSubView::Logs,
-                    LiveSubView::Logs => LiveSubView::Connections,
-                };
-                self.live_inspector_scroll = 0;
-                None
-            }
-            KeyCode::Char('/') if self.live_view == LiveSubView::Connections => {
-                self.conn_filtering = true;
-                None
-            }
-            KeyCode::Esc
-                if self.live_view == LiveSubView::Connections && !self.conn_filter.is_empty() =>
+            Key::Right | Key::Char('l' | ' ') | Key::Enter
+                if self.focus.protocol.is_none() && !self.nodes.is_empty() =>
             {
-                self.conn_filter.clear();
-                self.clamp_selections();
-                None
+                self.focus.protocol = Some(0);
+                self.diag.visible = false;
             }
-            KeyCode::Char('x') if self.live_view == LiveSubView::Connections => {
-                let id = self
-                    .filtered_connections()
-                    .get(self.conn_index)
-                    .map(|c| c.id.clone());
-                if let Some(conn_id) = id {
-                    self.set_toast(ToastKind::Info, "Closing connection...");
-                    return Some(AppEffect::CloseConnection(conn_id));
-                }
-                None
+            Key::Char('o') if self.enabled() => return Some(E::Capture(CaptureMode::Off)),
+            Key::Char('o') if self.config.last_capture_tun && cfg!(target_os = "linux") => {
+                self.open(Popup::Mode, 1)
             }
-            KeyCode::Char('f') if self.live_view == LiveSubView::Logs => {
-                self.logs_follow = !self.logs_follow;
-                if self.logs_follow && !self.logs.is_empty() {
-                    self.logs_index = self.logs.len() - 1;
-                }
-                self.set_toast(
-                    ToastKind::Info,
-                    if self.logs_follow {
-                        "Log tail: following"
-                    } else {
-                        "Log tail: paused"
-                    },
-                );
-                None
-            }
-            _ => None,
+            Key::Char('o') => return Some(E::Capture(CaptureMode::Proxy)),
+            Key::Char('r') => self.open(
+                Popup::Route,
+                ROUTE_STRATEGIES
+                    .iter()
+                    .position(|&r| r == self.route())
+                    .unwrap_or(0),
+            ),
+            Key::Char('m') => self.open(Popup::Menu, 0),
+            Key::Char('p') => return Some(E::Probe),
+            Key::Char('d') => return Some(E::Diagnose),
+            Key::Char('s') => return Some(E::Speed),
+            Key::Char('v') => self.page(Page::Diagnostics),
+            _ => {}
         }
-    }
-
-    /// Handle mouse click hit-testing (only clickable for tabs fitting viewport width) and wheel scroll.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<AppEffect> {
-        if self.show_help {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.show_help = false;
-            }
-            return None;
-        }
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(tab) = self.hit_map.tab_at(mouse.column, mouse.row) {
-                    self.tab = tab;
-                    return None;
-                }
-                if let Some(row_idx) = self.hit_map.master_row_at(mouse.column, mouse.row) {
-                    self.select_master_row(row_idx);
-                }
-                None
-            }
-            MouseEventKind::ScrollDown => {
-                if rect_contains(self.hit_map.inspector_area, mouse.column, mouse.row) {
-                    self.scroll_inspector(2);
-                } else {
-                    self.move_selection(1);
-                }
-                None
-            }
-            MouseEventKind::ScrollUp => {
-                if rect_contains(self.hit_map.inspector_area, mouse.column, mouse.row) {
-                    self.scroll_inspector(-2);
-                } else {
-                    self.move_selection(-1);
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    fn select_master_row(&mut self, idx: usize) {
-        match self.tab {
-            Tab::Overview => {
-                self.overview_index = idx.min(OverviewItem::ALL.len().saturating_sub(1));
-                self.overview_inspector_scroll = 0;
-            }
-            Tab::Routes => {
-                if !self.route_proto_items.is_empty() {
-                    self.route_proto_index = idx.min(self.route_proto_items.len() - 1);
-                    self.route_inspector_scroll = 0;
-                }
-            }
-            Tab::Diagnostics => {
-                if !self.diag_checks.is_empty() {
-                    self.diag_check_index = idx.min(self.diag_checks.len() - 1);
-                    self.diag_inspector_scroll = 0;
-                }
-            }
-            Tab::Live => match self.live_view {
-                LiveSubView::Connections => {
-                    let len = self.filtered_connections().len();
-                    if len > 0 {
-                        self.conn_index = idx.min(len - 1);
-                        self.live_inspector_scroll = 0;
-                    }
-                }
-                LiveSubView::Logs => {
-                    if !self.logs.is_empty() {
-                        self.logs_index = idx.min(self.logs.len() - 1);
-                        self.logs_follow = false;
-                        self.live_inspector_scroll = 0;
-                    }
-                }
-            },
-        }
-    }
-
-    pub fn move_selection(&mut self, delta: isize) {
-        let step = |cur: usize, len: usize| -> usize {
-            if len == 0 {
-                return 0;
-            }
-            if delta >= 0 {
-                cur.saturating_add(delta as usize).min(len - 1)
-            } else {
-                cur.saturating_sub(delta.unsigned_abs())
-            }
-        };
-        match self.tab {
-            Tab::Overview => {
-                self.overview_index = step(self.overview_index, OverviewItem::ALL.len());
-                self.overview_inspector_scroll = 0;
-            }
-            Tab::Routes => {
-                self.route_proto_index = step(self.route_proto_index, self.route_proto_items.len());
-                self.route_inspector_scroll = 0;
-            }
-            Tab::Diagnostics => {
-                self.diag_check_index = step(self.diag_check_index, self.diag_checks.len());
-                self.diag_inspector_scroll = 0;
-            }
-            Tab::Live => match self.live_view {
-                LiveSubView::Connections => {
-                    let len = self.filtered_connections().len();
-                    self.conn_index = step(self.conn_index, len);
-                    self.live_inspector_scroll = 0;
-                }
-                LiveSubView::Logs => {
-                    let prev = self.logs_index;
-                    self.logs_index = step(self.logs_index, self.logs.len());
-                    if self.logs_index != prev && self.logs_index + 1 < self.logs.len() {
-                        self.logs_follow = false;
-                    }
-                    self.live_inspector_scroll = 0;
-                }
-            },
-        }
-    }
-
-    pub fn scroll_inspector(&mut self, delta: i16) {
-        let max_scroll = self.hit_map.inspector_max_scroll;
-        let slot = match self.tab {
-            Tab::Overview => &mut self.overview_inspector_scroll,
-            Tab::Routes => &mut self.route_inspector_scroll,
-            Tab::Diagnostics => &mut self.diag_inspector_scroll,
-            Tab::Live => &mut self.live_inspector_scroll,
-        };
-        if delta >= 0 {
-            *slot = slot.saturating_add(delta as u16).min(max_scroll);
-        } else {
-            *slot = slot.saturating_sub(delta.unsigned_abs()).min(max_scroll);
-        }
+        None
     }
 }
 

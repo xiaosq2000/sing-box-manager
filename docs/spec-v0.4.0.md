@@ -28,7 +28,7 @@
 - 绘制不做 I/O，移动光标不发请求。显式任务立即反馈，任务标题旁一个动画，按步骤更新，完成即停。结果绑定目标和任务代次，过期结果不得覆盖新状态。区分已保存、实际生效、执行中、失败和未知。
 - 共享字宽、样式、图标与脱敏；两端保持独立业务状态。秘密不进入列表、历史、错误展示、快照或日志。
 
-依据：[共享 UI](../crates/sbm-ui/src/lib.rs) · [共享布局](../crates/sbm-ui/src/tui.rs) · [原型测试](../crates/sbm-ui/examples/tui-preview/tests.rs)
+依据：[共享 UI](../crates/sbm-ui/src/lib.rs) · [共享布局](../crates/sbm-ui/src/tui.rs) · [客户端交互测试](../crates/sbc/src/tui/tests.rs) · [原型测试](../crates/sbm-ui/examples/tui-preview/tests.rs)
 
 ## 3. sbc：选线和诊断
 
