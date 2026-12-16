@@ -150,6 +150,9 @@ where
         {
             let _ = self.service.stop();
             config.capture_mode = fallback_mode;
+            if was_tun {
+                config.last_capture_tun = true;
+            }
             let _ = self.storage.save_config(&config);
             return Err(err);
         }
@@ -158,6 +161,9 @@ where
             let _ = self.clear_proxy_scopes(&config, local_auth.as_ref());
             let _ = self.service.stop();
             config.capture_mode = CaptureMode::Off;
+            if was_tun {
+                config.last_capture_tun = true;
+            }
             let _ = self.storage.save_config(&config);
             return Err(err);
         }
@@ -893,6 +899,7 @@ mod tests {
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Off
         );
+        assert!(storage.load_config().unwrap().last_capture_tun);
         *service.fail_start.lock().unwrap() = false;
 
         // 6. Auth-enabled local proxy refuses desktop scope cleanly.

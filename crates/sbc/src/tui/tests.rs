@@ -454,3 +454,56 @@ fn upgrade_defaults_to_cancel_and_route_opens_on_the_live_strategy() {
     press(&mut a, 'j');
     assert_eq!(press(&mut a, ' '), Some(E::Route(RouteStrategy::Global)));
 }
+
+#[test]
+fn live_connection_refresh_preserves_selection_by_id() {
+    use sbc_core::clash::{ClashConnection, ClashConnectionMetadata};
+
+    let conn = |id: &str| ClashConnection {
+        id: id.to_string(),
+        metadata: ClashConnectionMetadata {
+            network: "tcp".to_string(),
+            host: format!("{id}.example.invalid"),
+            destination_ip: "198.51.100.1".to_string(),
+            destination_port: "443".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut a = populated_state();
+    a.page = Page::Connections;
+    update_live(
+        &mut a,
+        Live::Connections(ConnectionsSnapshot {
+            connections: vec![conn("c1"), conn("c2"), conn("c3")],
+            ..Default::default()
+        }),
+    );
+    press(&mut a, 'j');
+    assert_eq!(a.details_index, 1);
+    assert_eq!(press(&mut a, 'x'), Some(E::Close("c2".to_string())));
+    a.busy = None;
+
+    // Earlier connection closes and ordering shifts; cursor must stay on c2.
+    update_live(
+        &mut a,
+        Live::Connections(ConnectionsSnapshot {
+            connections: vec![conn("c3"), conn("c2")],
+            ..Default::default()
+        }),
+    );
+    assert_eq!(a.details_index, 1);
+    assert_eq!(press(&mut a, 'x'), Some(E::Close("c2".to_string())));
+    a.busy = None;
+
+    // c2 moves to index 0.
+    update_live(
+        &mut a,
+        Live::Connections(ConnectionsSnapshot {
+            connections: vec![conn("c2"), conn("c3")],
+            ..Default::default()
+        }),
+    );
+    assert_eq!(a.details_index, 0);
+    assert_eq!(press(&mut a, 'x'), Some(E::Close("c2".to_string())));
+}

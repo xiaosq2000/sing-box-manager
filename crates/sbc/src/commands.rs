@@ -289,6 +289,12 @@ pub(crate) async fn status_for(
             ProxySnapshot::Applied if !core_ready => ProxySnapshot::Unknown,
             status => status,
         });
+    if cfg.capture_mode == CaptureMode::Proxy
+        && !state.rule_digests.is_empty()
+        && proxy_snapshot != Some(ProxySnapshot::Applied)
+    {
+        live_tag = None;
+    }
     let lines = selection::line_status(cfg, state, live_tag.as_deref());
     let active_protocol = lines
         .live_line
@@ -1418,13 +1424,19 @@ async fn perform_upgrade_locked(
     }
 
     let any_changed = sbc_changed || sb_changed || rules_changed;
+    if rules_changed {
+        candidate_state.etag = None;
+    }
     if any_changed && let Some(tun) = candidate_state.active_tun.as_mut() {
         tun.tun_update_available = true;
     }
     state = candidate_state;
     storage.save_state(&state)?;
 
-    if restart_service && any_changed && cfg.capture_mode == CaptureMode::Proxy {
+    if restart_service
+        && ((any_changed && cfg.capture_mode == CaptureMode::Proxy)
+            || (sbc_changed && cfg.capture_mode == CaptureMode::Tun))
+    {
         let svc = PlatformService::detect(layout)?;
         if svc.is_active() {
             svc.restart()?;

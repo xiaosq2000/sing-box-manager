@@ -192,8 +192,20 @@ fn live_worker(st: ClientStorage, page: Page, tx: mpsc::Sender<Live>) -> JoinHan
 fn update_live(app: &mut AppState, msg: Live) {
     match msg {
         Live::Connections(mut snapshot) => {
+            let selected_id = (app.page == Page::Connections)
+                .then(|| {
+                    app.filtered_connections()
+                        .get(app.details_index)
+                        .map(|c| c.id.clone())
+                })
+                .flatten();
             snapshot.connections.truncate(4096);
             app.connections = snapshot;
+            if let Some(id) = selected_id
+                && let Some(pos) = app.filtered_connections().iter().position(|c| c.id == id)
+            {
+                app.details_index = pos;
+            }
         }
         Live::Tail(tail) => app.logs = tail.iter().map(|line| clean(line)).collect(),
         Live::Entry(line) => {
@@ -480,14 +492,19 @@ async fn run_action(
             .await
             .map_err(|e| e.to_string())?,
         E::Probe => probe(resolve_clash(st, true)?, tags, seq, tx).await,
-        E::Ip(dual) => send(Update::Ip(Box::new(run_ip_observation(st, *dual).await?))).await,
+        E::Ip(dual) => {
+            let _ = resolve_clash(st, true)?;
+            send(Update::Ip(Box::new(run_ip_observation(st, *dual).await?))).await
+        }
         E::Sites(preset) => {
+            let _ = resolve_clash(st, true)?;
             send(Update::Sites(
                 run_check_matrix(st, preset.targets(), 1).await?,
             ))
             .await
         }
         E::Speed => {
+            let _ = resolve_clash(st, true)?;
             send(Update::Speed(Box::new(
                 run_speed_test(st, DEFAULT_SPEED_MB).await?,
             )))
