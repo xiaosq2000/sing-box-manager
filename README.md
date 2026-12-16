@@ -26,6 +26,23 @@ On first install, `sbc` asks the OS for a free HTTP/SOCKS5 port on `127.0.0.1` a
 
 If you paused the service with `sbc service stop`, run `sbc off` before changing the port and `sbc on` to resume. Update any applications configured manually.
 
+## Client node selection
+
+```sh
+sbc node                           # selectable nodes, protocols, saved and live lines
+sbc node sg-edge                   # keep the current protocol if available
+sbc node sg-edge --protocol trojan # require this exact pair
+sbc protocol hysteria2             # change only the current node's protocol
+sbc node --json
+```
+
+With `manual` selection, the desktop client can switch among authorized nodes.
+Without `--protocol`, it tries the current protocol, the subscription default,
+then the first supported protocol on the target. An invalid explicit pair fails
+without changing the selection. `auto` follows the subscription default node;
+`pinned` only offers the assigned node. An offline switch is saved, not reported
+as live. Reapply a pending Linux TUN snapshot with `sbc mode tun`.
+
 ## Client subscriptions and rules
 
 ```sh

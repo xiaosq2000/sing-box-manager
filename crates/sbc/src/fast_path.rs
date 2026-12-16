@@ -143,6 +143,10 @@ _sbc_dynamic_complete() {
             COMPREPLY=( $(compgen -W "$(sbc __complete routes 2>/dev/null)" -- "$cur") )
             return 0
             ;;
+        node)
+            COMPREPLY=( $(compgen -W "$(sbc __complete nodes 2>/dev/null)" -- "$cur") )
+            return 0
+            ;;
         protocol|-p|--protocol)
             COMPREPLY=( $(compgen -W "$(sbc __complete protocols 2>/dev/null)" -- "$cur") )
             return 0
@@ -159,7 +163,11 @@ complete -F _sbc_dynamic_complete -o bashdefault -o default sbc
             );
         }
         CompletionShellArg::Zsh => {
-            // Wire generated `_sbc` route/protocol positional arguments to dynamic `__complete` helpers.
+            // Wire generated positional arguments to dynamic helpers.
+            script = script.replace(
+                "Target node ID:_default",
+                "Target node ID:_sbc_complete_nodes",
+            );
             script = script.replace(
                 "`direct`, `ai-only`, `gfw-proxy`, `china-direct`, `global`):_default",
                 "`direct`, `ai-only`, `gfw-proxy`, `china-direct`, `global`):_sbc_complete_routes",
@@ -170,7 +178,12 @@ complete -F _sbc_dynamic_complete -o bashdefault -o default sbc
             );
             script.push_str(
                 r#"
-# Dynamic route & protocol completion helpers via `sbc __complete`
+# Dynamic completion helpers via `sbc __complete`
+_sbc_complete_nodes() {
+    local -a items
+    items=(${(f)"$(sbc __complete nodes 2>/dev/null)"})
+    _describe 'node' items
+}
 _sbc_complete_routes() {
     local -a items
     items=(${(f)"$(sbc __complete routes 2>/dev/null)"})
@@ -189,6 +202,7 @@ _sbc_complete_protocols() {
                 r#"
 # Dynamic route & protocol completions via `sbc __complete`
 complete -c sbc -n "__fish_seen_subcommand_from route" -a "(sbc __complete routes 2>/dev/null)"
+complete -c sbc -n "__fish_seen_subcommand_from node" -a "(sbc __complete nodes 2>/dev/null)"
 complete -c sbc -n "__fish_seen_subcommand_from protocol" -a "(sbc __complete protocols 2>/dev/null)"
 complete -c sbc -n "__fish_seen_subcommand_from theme" -a "(sbc __complete themes 2>/dev/null)"
 "#,
@@ -203,6 +217,7 @@ complete -c sbc -n "__fish_seen_subcommand_from theme" -a "(sbc __complete theme
                 )
             };
             script = script.replace("'sbc;route' {", &inject("'sbc;route' {", "routes"));
+            script = script.replace("'sbc;node' {", &inject("'sbc;node' {", "nodes"));
             script = script.replace("'sbc;protocol' {", &inject("'sbc;protocol' {", "protocols"));
             script = script.replace(
                 "'sbc;config;theme' {",
@@ -221,12 +236,31 @@ pub fn dynamic_completions(storage: &ClientStorage, kind: &str) -> Vec<String> {
             .iter()
             .map(|r| r.as_str().to_string())
             .collect(),
+        "nodes" => storage
+            .load_state()
+            .ok()
+            .and_then(|state| {
+                let env = state.envelope.as_ref()?;
+                let nodes = sbm_config::ClientNodes::desktop(env).ok()?;
+                Some(
+                    nodes
+                        .nodes
+                        .iter()
+                        .filter(|n| !n.id.is_empty())
+                        .map(|n| n.id.clone())
+                        .collect(),
+                )
+            })
+            .unwrap_or_default(),
         "protocols" => {
             if let Ok(state) = storage.load_state()
                 && let Some(env) = state.envelope
             {
                 let mut seen = Vec::new();
-                for node in &env.nodes {
+                let Ok(nodes) = sbm_config::ClientNodes::desktop(&env) else {
+                    return Vec::new();
+                };
+                for node in nodes.nodes {
                     for proto in node.protocols.enabled_protocols() {
                         let name = proto.as_str().to_string();
                         if !seen.contains(&name) {
