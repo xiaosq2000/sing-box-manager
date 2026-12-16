@@ -515,14 +515,20 @@ fn replace_toml_section_version(
     fs::write(path, out).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
+/// Conda/Pixi workspace versions forbid `-`, so SemVer prereleases map `-` to `.`
+/// (e.g. `0.4.0-rc.1` -> `0.4.0.rc.1`).
+fn pixi_version_for_semver(semver: &str) -> String {
+    semver.replace('-', ".")
+}
+
 fn check_version(root: &Path, expected_tag: Option<&str>) -> Result<String, String> {
     let cargo_ver = read_toml_section_version(&root.join("Cargo.toml"), "[workspace.package]")?;
     let pixi_ver = read_toml_section_version(&root.join("pixi.toml"), "[workspace]")?;
     validate_semver(&cargo_ver)?;
-    validate_semver(&pixi_ver)?;
-    if cargo_ver != pixi_ver {
+    let expected_pixi = pixi_version_for_semver(&cargo_ver);
+    if pixi_ver != expected_pixi {
         return Err(format!(
-            "version mismatch: Cargo.toml has {cargo_ver:?} while pixi.toml has {pixi_ver:?}"
+            "version mismatch: Cargo.toml has {cargo_ver:?} (expected pixi.toml {expected_pixi:?}) while pixi.toml has {pixi_ver:?}"
         ));
     }
     if let Some(tag) = expected_tag {
@@ -539,7 +545,8 @@ fn check_version(root: &Path, expected_tag: Option<&str>) -> Result<String, Stri
 fn bump_version(root: &Path, new_version: &str, update_lock: bool) -> Result<(), String> {
     validate_semver(new_version)?;
     replace_toml_section_version(&root.join("Cargo.toml"), "[workspace.package]", new_version)?;
-    replace_toml_section_version(&root.join("pixi.toml"), "[workspace]", new_version)?;
+    let pixi_ver = pixi_version_for_semver(new_version);
+    replace_toml_section_version(&root.join("pixi.toml"), "[workspace]", &pixi_ver)?;
     if update_lock {
         let status = Command::new("cargo")
             .current_dir(root)
@@ -893,6 +900,17 @@ mod tests {
 
         assert_eq!(check_version(&dir, Some("v0.1.0")).unwrap(), "0.1.0");
         assert!(check_version(&dir, Some("v0.2.0")).is_err());
+
+        bump_version(&dir, "0.4.0-rc.1", false).unwrap();
+        assert_eq!(
+            check_version(&dir, Some("v0.4.0-rc.1")).unwrap(),
+            "0.4.0-rc.1"
+        );
+        assert!(
+            fs::read_to_string(dir.join("pixi.toml"))
+                .unwrap()
+                .contains("version = \"0.4.0.rc.1\"")
+        );
 
         bump_version(&dir, "1.0.0", false).unwrap();
         assert_eq!(check_version(&dir, Some("v1.0.0")).unwrap(), "1.0.0");
