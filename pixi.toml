@@ -78,3 +78,6 @@ cmd = "cargo run --locked -p sbm --"
 
 [tasks.sbc]
 cmd = "cargo run --locked -p sbc --"
+
+[tasks.tui-preview]
+cmd = "cargo run --quiet --locked -p sbm-ui --example tui-preview --"

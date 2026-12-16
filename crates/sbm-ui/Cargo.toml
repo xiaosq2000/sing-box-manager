@@ -9,4 +9,13 @@ workspace = true
 
 [dependencies]
 anstyle.workspace = true
+ratatui.workspace = true
 unicode-width.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+crossterm.workspace = true
+
+[[example]]
+name = "tui-preview"
+test = true

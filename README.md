@@ -14,6 +14,8 @@ pixi run check
 pixi run sbm --help
 ```
 
+Try the [interactive TUI preview](docs/tui-preview.md) with `pixi run tui-preview`. It uses fixtures only and does not change the installed clients or servers.
+
 ## Client proxy port
 
 On first install, `sbc` asks the OS for a free HTTP/SOCKS5 port on `127.0.0.1` and saves it. Reinstalls, restarts, and upgrades keep that number.
