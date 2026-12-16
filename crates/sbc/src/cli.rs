@@ -126,7 +126,7 @@ pub enum Command {
     /// Print POSIX or PowerShell proxy environment commands
     Env(EnvArgs),
 
-    /// Show or toggle the desktop proxy scope
+    /// Show or toggle OS proxy scopes (desktop, docker)
     Scope {
         #[command(subcommand)]
         action: ScopeCommand,
@@ -398,37 +398,23 @@ pub enum ScopeCommand {
         /// Target state (`on` or `off`)
         state: Option<OnOffArg>,
     },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum PortArg {
-    Auto,
-    Number(u16),
-}
-
-impl std::str::FromStr for PortArg {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            _ => value
-                .parse::<u16>()
-                .ok()
-                .filter(|p| *p >= 1024)
-                .map(Self::Number)
-                .ok_or("expected a port from 1024 to 65535 or 'auto'"),
-        }
-    }
+    /// Show or toggle Linux Docker daemon systemd proxy drop-in
+    Docker {
+        /// Target state (`on` or `off`)
+        state: Option<OnOffArg>,
+        /// Confirm restarting the Docker daemon via sudo
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// Show or set the local proxy port, or choose a free one once (`auto`)
+    /// Show or change the local HTTP/SOCKS5 proxy port
     Port {
-        /// A port from 1024 to 65535, or `auto`
+        /// Set a port (1024..65535) or choose a free one once with `auto`
         #[arg(value_name = "PORT|auto")]
-        port: Option<PortArg>,
+        port: Option<String>,
     },
     /// Show, set (1..10000 Mbps), or clear local Hysteria2 Brutal override
     Brutal(BrutalArgs),

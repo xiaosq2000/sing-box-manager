@@ -146,21 +146,18 @@ impl IsolatedEnv {
             .unwrap();
     }
 
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(sbc_bin());
-        cmd.args(args)
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(sbc_bin())
+            .args(args)
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
             .env("LOCALAPPDATA", self.root.join("localappdata"))
             .env("NO_COLOR", "1")
-            .stdin(Stdio::null());
-        cmd
-    }
-
-    fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("spawn sbc binary")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn sbc binary")
     }
 }
 
@@ -178,66 +175,6 @@ fn parse_json(out: &Output) -> Value {
             String::from_utf8_lossy(&out.stderr)
         )
     })
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn schedule_commit_rechecks_a_login_start_and_preflights_proxy_credentials() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let env = IsolatedEnv::new("schedule-login");
-    env.seed_installed();
-    let mut cfg = env.storage.load_config().unwrap();
-    cfg.capture_mode = CaptureMode::Tun;
-    env.storage.save_config(&cfg).unwrap();
-
-    let units = env.root.join("xdg-config/systemd/user");
-    fs::create_dir_all(&units).unwrap();
-    fs::write(units.join("sbc.service"), "").unwrap();
-    let stub = env.root.join("systemctl");
-    // Simulate a login starting the timer after preflight. The second
-    // query must occur after publication, not just twice before commit.
-    fs::write(
-        &stub,
-        r#"#!/bin/sh
-case "$2" in
-    show)
-        while read -r key eq value; do
-            if [ "$key" = refresh_enabled ] && [ "$value" = false ]; then
-                echo active
-                exit 0
-            fi
-        done < "$XDG_CONFIG_HOME/sbc/config.toml"
-        echo inactive ;;
-    restart) : > "$HOME/restarted" ;;
-    *) exit 1 ;;
-esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    let change = |value| {
-        env.command(&["config", "schedule", "refresh", value, "--json"])
-            .env("PATH", &env.root)
-            .output()
-            .unwrap()
-    };
-    let out = change("off");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(env.root.join("home/restarted").exists());
-
-    // The fixture has no API port. An active proxy cannot be verified, so
-    // reject the update before publishing a schedule it cannot apply.
-    cfg = env.storage.load_config().unwrap();
-    cfg.capture_mode = CaptureMode::Proxy;
-    env.storage.save_config(&cfg).unwrap();
-    let rejected = change("on");
-    assert!(!rejected.status.success());
-    assert_eq!(env.storage.load_config().unwrap(), cfg);
 }
 
 #[test]
@@ -289,63 +226,53 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
 }
 
 #[test]
-fn auto_port_is_a_one_time_selection_and_docker_notice_is_one_time_only() {
-    let env = IsolatedEnv::new("ports");
+fn port_auto_saves_a_number_and_rejects_the_controller_port() {
+    let env = IsolatedEnv::new("port");
     env.seed_installed();
-    let path = env.storage.layout().config_file();
-    let old = fs::read_to_string(&path).unwrap();
-    fs::write(
-        &path,
-        old.replace("[proxy_scopes]", "[proxy_scopes]\ndocker = true"),
-    )
-    .unwrap();
+    let mut creds = env.storage.load_credentials().unwrap().unwrap();
+    creds.clash_api_port = 19091;
+    env.storage.save_credentials(&creds).unwrap();
 
-    // A background refresh may reserialize config before the first interactive command.
-    let mut refreshed = env.storage.load_config().unwrap();
-    assert!(refreshed.proxy_scopes.legacy_docker);
-    refreshed.active_protocol = None;
-    env.storage.save_config(&refreshed).unwrap();
-    assert!(
-        env.storage
-            .load_config()
-            .unwrap()
-            .proxy_scopes
-            .legacy_docker
-    );
-
-    // The pending warning must not be skipped when refresh holds the config lock.
-    let guard = sbc_core::paths::FileLock::acquire(&env.storage.layout().lock_file()).unwrap();
-    let set = std::thread::scope(|scope| {
-        let cmd = scope.spawn(|| env.run(&["config", "port", "auto", "--json"]));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        drop(guard);
-        cmd.join().unwrap()
-    });
-    assert!(set.status.success());
-    assert!(String::from_utf8_lossy(&set.stderr).contains("http-proxy.conf"));
-    let result = parse_json(&set);
+    let change = env.run(&["config", "port", "auto", "--json"]);
+    assert!(change.status.success());
+    let result = parse_json(&change);
     let port = result["listen_port"].as_u64().unwrap();
-    assert!(port >= 1024);
+    assert!((1024..=65535).contains(&port));
     assert_ne!(port, 1080);
+    assert_ne!(port, 19091);
     assert_eq!(result["reloaded"], false);
-    assert!(result.get("docker_reapply_needed").is_none());
-    assert!(!fs::read_to_string(&path).unwrap().contains("docker"));
+    for invalid in ["0", "1023", "19091", "65536", "random"] {
+        assert!(!env.run(&["config", "port", invalid]).status.success());
+    }
     let query = env.run(&["config", "port"]);
-    assert!(query.status.success());
-    assert!(query.stderr.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&query.stdout).trim(),
         port.to_string()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn port_change_does_not_start_a_stopped_service() {
+    let env = IsolatedEnv::new("port-stopped");
+    env.seed_installed();
+    let mut cfg = env.storage.load_config().unwrap();
+    cfg.capture_mode = CaptureMode::Proxy;
+    env.storage.save_config(&cfg).unwrap();
+
+    let out = Command::new(sbc_bin())
+        .args(["config", "port", "auto"])
+        .env("PATH", env.root.join("empty"))
+        .env("XDG_CONFIG_HOME", env.root.join("xdg-config"))
+        .env("XDG_DATA_HOME", env.root.join("xdg-data"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sbc off"));
     assert_eq!(
-        parse_json(&env.run(&["config", "port", "--json"]))["listen_port"],
-        port
+        env.storage.load_config().unwrap().listen_port,
+        cfg.listen_port
     );
-    for arg in ["0", "1023", "65536", "automatic"] {
-        assert!(!env.run(&["config", "port", arg]).status.success());
-    }
-    assert!(!env.run(&["scope", "docker"]).status.success());
-    assert!(!String::from_utf8_lossy(&env.run(&["scope", "--help"]).stdout).contains("docker"));
 }
 
 #[test]
@@ -361,8 +288,6 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
     assert_eq!(sj["installed"], true);
     assert_eq!(sj["account"], "alice");
     assert_eq!(sj["capture_mode"], "off");
-    assert!(sj.get("docker_scope_saved").is_none());
-    assert!(sj.get("docker_scope_state").is_none());
 
     let mode = env.run(&["mode", "--json"]);
     assert!(mode.status.success());
@@ -570,10 +495,10 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
     assert!(!app.show_help);
 
     app.tab = Tab::Overview;
-    app.overview_index = 2; // OverviewItem::CaptureTun
+    app.overview_index = 5; // OverviewItem::ScopeDocker
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        Some(AppEffect::SuspendFor(PendingAction::EnableTun))
+        Some(AppEffect::SuspendFor(PendingAction::ToggleDocker(true)))
     );
 
     // Render across extreme dimensions including (10, 2) and (1, 1) with zero panics,

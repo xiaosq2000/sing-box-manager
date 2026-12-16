@@ -210,8 +210,7 @@ impl<R: WindowsRegistry> WindowsEnvironment<R> {
         }
     }
 
-    /// Validate ownership without changing registry values or notifying applications.
-    pub fn check_enable(
+    pub fn enable(
         &self,
         wanted: &BTreeMap<String, RegValue>,
         previous: Option<&BTreeMap<String, RegValue>>,
@@ -232,15 +231,6 @@ impl<R: WindowsRegistry> WindowsEnvironment<R> {
                 }
             }
         }
-        Ok(())
-    }
-
-    pub fn enable(
-        &self,
-        wanted: &BTreeMap<String, RegValue>,
-        previous: Option<&BTreeMap<String, RegValue>>,
-    ) -> Result<(), String> {
-        self.check_enable(wanted, previous)?;
         let changes: BTreeMap<String, Option<RegValue>> = wanted
             .iter()
             .map(|(k, v)| (k.clone(), Some(v.clone())))
@@ -847,35 +837,6 @@ mod tests {
         );
 
         inet.disable().unwrap();
-    }
-
-    #[test]
-    fn preflight_rejects_foreign_environment_without_mutating_registry() {
-        let reg = MemRegistry::default();
-        let env = WindowsEnvironment::new(reg.clone());
-        let old = windows_env_proxy_values(1080, None);
-        let new = windows_env_proxy_values(9090, None);
-        env.enable(&old, None).unwrap();
-        env.check_enable(&new, Some(&old)).unwrap();
-        assert_eq!(env.state(1080, None).unwrap(), WinProxyState::On);
-        let foreign = BTreeMap::from([(
-            "ALL_PROXY".to_string(),
-            Some(RegValue {
-                text: "http://127.0.0.1:12345".into(),
-                kind: RegValueKind::String,
-            }),
-        )]);
-        reg.apply_values(ENVIRONMENT_KEY, &foreign, NotifyKind::None)
-            .unwrap();
-        assert!(
-            env.check_enable(&new, Some(&old))
-                .unwrap_err()
-                .contains("ALL_PROXY")
-        );
-        assert_eq!(
-            reg.read_values(ENVIRONMENT_KEY, &["HTTP_PROXY"]).unwrap()["HTTP_PROXY"],
-            old["HTTP_PROXY"]
-        );
     }
 
     #[test]

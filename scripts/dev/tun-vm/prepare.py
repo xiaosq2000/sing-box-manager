@@ -215,7 +215,8 @@ def prepare(assets: Path, binary: Path) -> None:
         'theme = "auto"\n\n'
         "[proxy_scopes]\n"
         "shell = true\n"
-        "desktop = false\n\n"
+        "desktop = false\n"
+        "docker = false\n\n"
         "[schedules]\n"
         "refresh_enabled = false\n"
         "refresh_interval_secs = 21600\n"

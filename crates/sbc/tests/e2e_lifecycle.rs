@@ -486,8 +486,7 @@ fn fetch_via_http_proxy(proxy_port: u16, url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&resp).to_string())
 }
 
-#[track_caller]
-fn wait_for_proxy_page(stage: &str, proxy_port: u16, expected_marker: &str) {
+fn wait_for_proxy_page(proxy_port: u16, expected_marker: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last = String::new();
     while Instant::now() < deadline {
@@ -499,7 +498,7 @@ fn wait_for_proxy_page(stage: &str, proxy_port: u16, expected_marker: &str) {
         thread::sleep(Duration::from_millis(250));
     }
     panic!(
-        "{stage}: HTTP proxy on 127.0.0.1:{proxy_port} never returned `{expected_marker}`; last={last:?}"
+        "HTTP proxy on 127.0.0.1:{proxy_port} never returned `{expected_marker}`; last={last:?}"
     );
 }
 
@@ -770,25 +769,6 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             if !self.armed {
                 return;
             }
-            if thread::panicking() {
-                let saved = sbc_core::storage::ClientStorage::new(self.layout.clone())
-                    .load_config()
-                    .ok()
-                    .map(|cfg| cfg.listen_port);
-                let runtime = fs::read(self.layout.runtime_config())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .and_then(|cfg| cfg["inbounds"][0]["listen_port"].as_u64());
-                eprintln!(
-                    "saved port={saved:?}, runtime port={runtime:?}, child pid={:?}, possibly alive={}",
-                    read_pid(&self.layout),
-                    self.layout.child_may_be_running()
-                );
-                #[cfg(windows)]
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", r"Get-ScheduledTask -TaskPath '\' -TaskName sbc | Format-List State; Get-ScheduledTaskInfo -TaskPath '\' -TaskName sbc | Format-List LastRunTime,LastTaskResult"])
-                    .status();
-            }
             if thread::panicking()
                 && let Ok(log_text) = fs::read_to_string(self.layout.log_file())
             {
@@ -840,7 +820,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(st["protocol"], "trojan");
     assert_eq!(st["usage"]["total_bytes"], 5_000_000);
     let proxy_port = st["listen_port"].as_u64().unwrap() as u16;
-    wait_for_proxy_page("installation", proxy_port, "reached-trojan");
+    wait_for_proxy_page(proxy_port, "reached-trojan");
 
     // 3. Hot-switch route & protocol (`trojan` -> `snell` v6) without restarting sing-box.
     let pid_before = read_pid(&layout).expect("sing-box pid file present");
@@ -857,7 +837,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         pid_before, pid_after,
         "hot-switching route/protocol unexpectedly restarted sing-box"
     );
-    wait_for_proxy_page("hot switch", proxy_port, "reached-snell");
+    wait_for_proxy_page(proxy_port, "reached-snell");
 
     // 4. Configure schedules and verify tampered manifest rejection during upgrade.
     let sch_r = run_sbc_json(
@@ -874,7 +854,6 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     assert_eq!(sch_r["schedules"]["refresh_enabled"], false);
     assert_eq!(sch_r["schedules"]["refresh_interval_secs"], 1800);
-    wait_for_proxy_page("schedule change", proxy_port, "reached-snell");
 
     {
         let mut g = portal_state.lock().unwrap();
@@ -885,7 +864,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         !bad_upg.status.success(),
         "tampered manifest must be rejected"
     );
-    wait_for_proxy_page("rejected upgrade", proxy_port, "reached-snell");
+    wait_for_proxy_page(proxy_port, "reached-snell");
 
     // 5. Publish valid signed upgrade (`1.0.0-e2e.2`) and verify atomic self-replacement.
     {
@@ -907,27 +886,14 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         String::from_utf8_lossy(&ver_new.stdout).trim(),
         format!("sbc {E2E_VER_NEW}")
     );
-    wait_for_proxy_page("upgrade", proxy_port, "reached-snell");
+    wait_for_proxy_page(proxy_port, "reached-snell");
 
     // 6. Refresh subscription (update -> 304 Not Modified).
     let ref1 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
     assert_eq!(ref1["updated"], true);
     let ref2 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
     assert_eq!(ref2["updated"], false);
-    wait_for_proxy_page("refresh", proxy_port, "reached-snell");
-
-    // A one-shot live port change must survive a new Proxy session.
-    let change = run_sbc_json(&sbc_bin, &["config", "port", "auto", "--json"]);
-    assert_eq!(change["reloaded"], true);
-    let selected = change["listen_port"].as_u64().unwrap() as u16;
-    assert_ne!(selected, proxy_port);
-    wait_for_proxy_page("live port change", selected, "reached-snell");
-    run_sbc_json(&sbc_bin, &["off", "--json"]);
-    let saved = run_sbc_json(&sbc_bin, &["config", "port", "--json"]);
-    assert_eq!(saved["listen_port"], selected);
-    let enabled = run_sbc_json(&sbc_bin, &["on", "--json"]);
-    assert_eq!(enabled["listen_port"], selected);
-    wait_for_proxy_page("off/on", selected, "reached-snell");
+    wait_for_proxy_page(proxy_port, "reached-snell");
 
     // 7. Full uninstall removes service, sing-box, and config/data directories.
     let uninst = run_sbc_json(&sbc_bin, &["uninstall", "--yes", "--json"]);

@@ -18,7 +18,7 @@ use crate::paths::{Layout, ensure_private_dir, write_file_atomic};
 use crate::portal::check_minimum_sbc_version;
 use crate::trust::{is_shared_host, should_enable_local_auth};
 
-/// Compatibility fallback for old configurations. Install selects an actual free port.
+/// Default local mixed HTTP/SOCKS5 listen port.
 pub const DEFAULT_LISTEN_PORT: u16 = 1080;
 
 /// Default username for local proxy authentication on shared hosts.
@@ -86,9 +86,8 @@ pub struct ProxyScopes {
     pub shell: bool,
     #[serde(default)]
     pub desktop: bool,
-    /// Background saves must preserve the notice until a user-facing command emits it.
-    #[serde(default, alias = "docker", skip_serializing_if = "std::ops::Not::not")]
-    pub legacy_docker: bool,
+    #[serde(default)]
+    pub docker: bool,
 }
 
 impl Default for ProxyScopes {
@@ -96,7 +95,7 @@ impl Default for ProxyScopes {
         Self {
             shell: true,
             desktop: false,
-            legacy_docker: false,
+            docker: false,
         }
     }
 }

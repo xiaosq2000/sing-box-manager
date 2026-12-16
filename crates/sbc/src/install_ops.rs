@@ -11,10 +11,9 @@ use sbc_core::paths::{
     write_file_atomic,
 };
 use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient, extract_sing_box_archive};
-use sbc_core::ports::pick_loopback_port;
 use sbc_core::service::ServiceManager;
 #[cfg(not(windows))]
-use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block, stage_rc_block};
+use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
 use sbc_core::storage::{
     AuthMode, CaptureMode, ClientState, ClientStorage, CredentialsStore,
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret,
@@ -38,7 +37,7 @@ use crate::cli::{InstallArgs, JSON_SCHEMA_VERSION, UninstallArgs, theme_choice_f
 use crate::platform::user_home_dir;
 use crate::platform::{
     PlatformService, PlatformTun, build_controller, confirm_interactive, install_self_binary,
-    read_subscription_link_from_stdin,
+    pick_loopback_port, read_subscription_link_from_stdin,
 };
 
 /// Verified rule-set `.srs` payload staged in memory prior to atomic disk commit.
@@ -192,6 +191,19 @@ pub fn commit_sbc_binary(bytes: &[u8], sbc_dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A running installation may itself own the saved port. Never probe or replace it.
+fn install_ports(saved: Option<u16>, api: Option<u16>) -> Result<(u16, u16), String> {
+    let proxy = match saved {
+        Some(port) => port,
+        None => pick_loopback_port(&[])?,
+    };
+    let api = match api {
+        Some(port) if port >= 1024 && port != proxy => port,
+        _ => pick_loopback_port(&[proxy])?,
+    };
+    Ok((proxy, api))
+}
+
 /// Execute `sbc install` from a subscription link read on stdin (or hidden TTY prompt).
 pub async fn cmd_install(
     storage: &ClientStorage,
@@ -255,28 +267,23 @@ pub async fn cmd_install(
         None => None,
     };
 
-    let staged_sb =
+    let (sb_archive, sb_is_zip) =
         download_sing_box_from_manifest(&portal, &link, &manifest, platform_tag).await?;
     let staged_rules =
         stage_rule_sets_from_manifest(&portal, &link, &manifest, &envelope, &layout.rules_dir())
             .await?;
 
-    // 2. Validate the candidate and hand off the existing installation under the config lock.
-    let (shell_rc_note, config_final, service_note, previous_port) = {
-        let lock = FileLock::acquire(&layout.lock_file())?;
+    // 2. Validate candidate config synthesis, then commit binaries, rules, config, and shell rc atomically.
+    let (shell_rc_note, config_final) = {
+        let _lock = FileLock::acquire(&layout.lock_file())?;
         ensure_private_dir(&layout.config)?;
         ensure_private_dir(&layout.data)?;
 
-        let existing_cfg = storage.load_config()?;
+        let mut cfg = storage.load_config()?;
         let existing_creds = storage.load_credentials()?;
-        let previous_port = (existing_creds.is_some() && layout.config_file().is_file())
-            .then_some(existing_cfg.listen_port);
         let shared = is_shared_host();
 
-        let auth_mode = args
-            .auth
-            .map(AuthMode::from)
-            .unwrap_or(existing_cfg.auth_mode);
+        let auth_mode = args.auth.map(AuthMode::from).unwrap_or(cfg.auth_mode);
         let need_auth = should_enable_local_auth(auth_mode, shared);
 
         let local_proxy_auth = match existing_creds
@@ -291,10 +298,10 @@ pub async fn cmd_install(
             None => None,
         };
 
-        let clash_api_port = match existing_creds.as_ref().map(|c| c.clash_api_port) {
-            Some(port) if port >= 1024 && Some(port) != previous_port => port,
-            _ => pick_loopback_port(&[existing_cfg.listen_port])?,
-        };
+        let saved =
+            (existing_creds.is_some() && layout.config_file().is_file()).then_some(cfg.listen_port);
+        let (listen_port, clash_api_port) =
+            install_ports(saved, existing_creds.as_ref().map(|c| c.clash_api_port))?;
         let clash_api_secret = existing_creds
             .as_ref()
             .map(|c| c.clash_api_secret.clone())
@@ -314,7 +321,7 @@ pub async fn cmd_install(
             tun_api_secret,
         };
 
-        let mut cfg = existing_cfg;
+        cfg.listen_port = listen_port;
         cfg.auth_mode = auth_mode;
         cfg.capture_mode = CaptureMode::Proxy;
         cfg.active_route = route_override.unwrap_or(envelope.routing.default_route);
@@ -334,47 +341,37 @@ pub async fn cmd_install(
         // Synthesize candidate runtime config BEFORE committing any files to disk.
         let rendered =
             storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
-        crate::commands::validate_staged_upgrade(
-            layout,
-            Some(&staged_sb),
-            &staged_rules,
-            &rendered.to_json_pretty().map_err(|e| e.to_string())?,
-        )?;
 
-        // Commit artifacts only after checking compatibility and confirming that
-        // no previous supervisor still owns this installation.
-        // Reject malformed shell files before stopping the old installation.
-        #[cfg(not(windows))]
-        if !args.no_rc {
-            let (path, shell) = shell_rc_target(args)?;
-            stage_rc_block(&path, &layout.sbc_binary(), shell)?;
-        }
-        let ctl = build_controller(storage)?;
-        let mut artifacts_installed = false;
-        let activation = ctl.install_proxy(&lock, &mut cfg, &creds, &state, || {
-            commit_sing_box_archive(&staged_sb.0, staged_sb.1, &layout.bin_dir())?;
-            install_self_binary(&layout.sbc_binary())?;
-            commit_staged_rule_sets(&layout.rules_dir(), &staged_rules)?;
-            artifacts_installed = true;
-            Ok(())
-        });
-        // Preserve the recovery command in PATH even if the new service fails
-        // to start. Never edit shell files after a failed preflight.
-        let shell = if artifacts_installed {
-            configure_shell_integration(layout, args)
-        } else {
-            Ok(None)
-        };
-        let service_note = activation.map_err(|err| match &shell {
-            Err(rc) => format!("{err}; shell integration also failed: {rc}"),
-            Ok(_) => err,
-        })?.map(|err| format!(
-            "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
-        ));
-        let rc_note =
-            shell.map_err(|err| format!("sbc installed, but shell integration failed: {err}"))?;
-        (rc_note, cfg, service_note, previous_port)
+        commit_sing_box_archive(&sb_archive, sb_is_zip, &layout.bin_dir())?;
+        commit_staged_rule_sets(&layout.rules_dir(), &staged_rules)?;
+        install_self_binary(&layout.sbc_binary())?;
+        storage.write_runtime_config(&rendered)?;
+        storage.save_config(&cfg)?;
+        storage.save_credentials(&creds)?;
+        storage.save_state(&state)?;
+
+        let rc_note = configure_shell_integration(layout, args)?;
+        (rc_note, cfg)
     };
+
+    // 3. Register OS user service and activate Proxy capture; fall back cleanly to foreground `sbc run`
+    //    on headless containers/clusters that lack a user service manager (e.g. no `systemd --user`).
+    let mut service_installed = false;
+    let mut service_note: Option<String> = None;
+    match PlatformService::detect(layout).and_then(|svc| svc.install()) {
+        Ok(()) => {
+            service_installed = true;
+            let ctl = build_controller(storage)?;
+            ctl.enable_proxy().map_err(|err| {
+                format!("{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`", config_final.listen_port)
+            })?;
+        }
+        Err(err) => {
+            service_note = Some(format!(
+                "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
+            ));
+        }
+    }
 
     if json_out {
         println!(
@@ -382,7 +379,7 @@ pub async fn cmd_install(
             serde_json::to_string_pretty(&json!({
                 "schema_version": JSON_SCHEMA_VERSION,
                 "installed": true,
-                "service_installed": service_note.is_none(),
+                "service_installed": service_installed,
                 "service_note": service_note,
                 "sbc_version": local_version,
                 "sing_box_version": manifest.sing_box_version,
@@ -411,12 +408,6 @@ pub async fn cmd_install(
                 12
             )
         );
-        println!("{}", ui.kv("Port", "sbc config port", 12));
-        if let Some(old) = previous_port
-            && old != config_final.listen_port
-        {
-            println!("{}", ui.warn(&format!("Proxy port {old} was busy; selected {}. Update any manually configured applications.", config_final.listen_port)));
-        }
         println!("{}", ui.kv("Route", config_final.active_route.as_str(), 12));
         if let Some(proto) = config_final.active_protocol {
             println!("{}", ui.kv("Protocol", proto.display_name(), 12));
@@ -433,15 +424,6 @@ pub async fn cmd_install(
         }
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn shell_rc_target(args: &InstallArgs) -> Result<(PathBuf, &'static str), String> {
-    let name = args.shell.map(|s| s.as_str()).unwrap_or_else(detect_shell);
-    Ok((
-        rc_file_for(&user_home_dir()?, name, Layout::current_os())?,
-        name,
-    ))
 }
 
 fn configure_shell_integration(
@@ -463,7 +445,9 @@ fn configure_shell_integration(
         if args.no_rc {
             return Ok(Some("skipped (--no-rc)".to_string()));
         }
-        let (rc_path, shell_name) = shell_rc_target(args)?;
+        let home = user_home_dir()?;
+        let shell_name = args.shell.map(|s| s.as_str()).unwrap_or_else(detect_shell);
+        let rc_path = rc_file_for(&home, shell_name, Layout::current_os())?;
         add_rc_block(&rc_path, &layout.sbc_binary(), shell_name)?;
         Ok(Some(format!("updated {}", rc_path.display())))
     }
@@ -623,3 +607,22 @@ fn spawn_windows_detached_cleanup(layout: &Layout, sentinel: &Path) {
 
 #[cfg(not(windows))]
 fn spawn_windows_detached_cleanup(_layout: &Layout, _sentinel: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_selects_once_and_reinstall_keeps_a_bound_port() {
+        let (proxy, api) = install_ports(None, None).unwrap();
+        assert!(proxy >= 1024 && api >= 1024);
+        assert_ne!(proxy, api);
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let saved = listener.local_addr().unwrap().port();
+        let (kept, api) = install_ports(Some(saved), Some(saved)).unwrap();
+        assert_eq!(kept, saved);
+        assert_ne!(api, saved);
+        assert_eq!(install_ports(Some(saved), Some(api)).unwrap(), (saved, api));
+    }
+}

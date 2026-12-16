@@ -1,7 +1,12 @@
-//! Desktop system-proxy adapters (GNOME `gsettings`, macOS `networksetup`, Windows WinInet).
+//! Desktop system-proxy adapters (GNOME `gsettings`, macOS `networksetup`, Windows WinInet)
+//! and Linux Docker daemon systemd proxy drop-in controller.
 
+use std::fs;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use sbm_model::ClientOs;
 
 use crate::shell::NO_PROXY;
 use crate::win32::{WinProxyState, WindowsInternetProxy, WindowsRegistry};
@@ -11,11 +16,15 @@ const GNOME_SCHEMA: &str = "org.gnome.system.proxy";
 const GNOME_SCHEMES: [&str; 4] = ["http", "https", "ftp", "socks"];
 const GNOME_CHECK_SCHEMES: [&str; 3] = ["http", "https", "socks"];
 
-/// Detected state of the desktop system proxy.
+/// Default Linux Docker daemon systemd drop-in file path.
+pub const DOCKER_DROP_IN_PATH: &str = "/etc/systemd/system/docker.service.d/http-proxy.conf";
+
+/// Detected state of an OS proxy scope (`desktop` or `docker`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeState {
     Off,
     On,
+    Stale,
     Other,
 }
 
@@ -24,6 +33,7 @@ impl ScopeState {
         match self {
             Self::Off => "off",
             Self::On => "on",
+            Self::Stale => "stale",
             Self::Other => "other",
         }
     }
@@ -343,6 +353,99 @@ impl<R: WindowsRegistry> DesktopProxy for WindowsDesktopProxy<R> {
     }
 }
 
+/// Linux Docker daemon systemd drop-in controller.
+pub struct DockerDaemon<R: CommandRunner> {
+    pub drop_in_path: PathBuf,
+    pub runner: R,
+}
+
+impl<R: CommandRunner> DockerDaemon<R> {
+    /// Detect Docker daemon on native Linux.
+    pub fn detect(os: ClientOs, runner: R) -> Result<Self, String> {
+        if os != ClientOs::Linux {
+            return Err("Docker daemon proxy drop-in is supported only on Linux".to_string());
+        }
+        runner
+            .run("systemctl", &["cat", "docker.service"], None)
+            .map_err(|_| "Docker is not installed here".to_string())?;
+        Ok(Self {
+            drop_in_path: PathBuf::from(DOCKER_DROP_IN_PATH),
+            runner,
+        })
+    }
+
+    /// Exact systemd drop-in content matching 1.x byte-for-byte.
+    pub fn render_drop_in(port: u16) -> String {
+        let proxy = format!("http://{LOCAL_HOST}:{port}");
+        format!(
+            "[Service]\n\
+             Environment=\"http_proxy={proxy}\"\n\
+             Environment=\"https_proxy={proxy}\"\n\
+             Environment=\"no_proxy={NO_PROXY}\"\n\
+             Environment=\"HTTP_PROXY={proxy}\"\n\
+             Environment=\"HTTPS_PROXY={proxy}\"\n\
+             Environment=\"NO_PROXY={NO_PROXY}\"\n"
+        )
+    }
+
+    pub fn state(&self, port: u16) -> Result<ScopeState, String> {
+        let content = match fs::read_to_string(&self.drop_in_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(ScopeState::Off),
+            Err(err) => return Err(format!("read {}: {err}", self.drop_in_path.display())),
+        };
+        match parse_docker_drop_in_port(&content) {
+            None => Ok(ScopeState::Other),
+            Some(written) if written == port => Ok(ScopeState::On),
+            Some(_) => Ok(ScopeState::Stale),
+        }
+    }
+
+    pub fn enable(&self, port: u16) -> Result<(), String> {
+        let parent = self
+            .drop_in_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/etc/systemd/system/docker.service.d"));
+        let parent_str = parent.to_string_lossy().to_string();
+        let path_str = self.drop_in_path.to_string_lossy().to_string();
+        self.runner
+            .run("sudo", &["mkdir", "-p", &parent_str], None)?;
+        let content = Self::render_drop_in(port);
+        self.runner
+            .run("sudo", &["tee", &path_str], Some(content.as_bytes()))?;
+        self.restart()
+    }
+
+    pub fn disable(&self) -> Result<(), String> {
+        let path_str = self.drop_in_path.to_string_lossy().to_string();
+        self.runner.run("sudo", &["rm", "-f", &path_str], None)?;
+        self.restart()
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        self.runner
+            .run("sudo", &["systemctl", "daemon-reload"], None)?;
+        self.runner
+            .run("sudo", &["systemctl", "restart", "docker"], None)?;
+        Ok(())
+    }
+}
+
+fn parse_docker_drop_in_port(content: &str) -> Option<u16> {
+    const PREFIX: &str = "Environment=\"http_proxy=http://127.0.0.1:";
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix(PREFIX)
+            && let Some(port_text) = rest.strip_suffix('"')
+            && let Ok(port) = port_text.parse::<u16>()
+            && content.trim_end_matches('\n')
+                == DockerDaemon::<RealCommandRunner>::render_drop_in(port).trim_end_matches('\n')
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -392,5 +495,32 @@ mod tests {
         assert_eq!(gnome.state(2080).unwrap(), ScopeState::Other);
         gnome.disable().unwrap();
         assert_eq!(gnome.state(1080).unwrap(), ScopeState::Off);
+    }
+
+    #[test]
+    fn docker_drop_in_parses_on_stale_and_other() {
+        let dir = std::env::temp_dir().join(format!("sbc-docker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("http-proxy.conf");
+
+        let daemon = DockerDaemon {
+            drop_in_path: path.clone(),
+            runner: FakeGsettings::default(),
+        };
+        assert_eq!(daemon.state(1080).unwrap(), ScopeState::Off);
+
+        fs::write(&path, DockerDaemon::<FakeGsettings>::render_drop_in(1080)).unwrap();
+        assert_eq!(daemon.state(1080).unwrap(), ScopeState::On);
+        assert_eq!(daemon.state(2080).unwrap(), ScopeState::Stale);
+
+        fs::write(
+            &path,
+            "[Service]\nEnvironment=\"HTTP_PROXY=http://corp:8080\"\n",
+        )
+        .unwrap();
+        assert_eq!(daemon.state(1080).unwrap(), ScopeState::Other);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

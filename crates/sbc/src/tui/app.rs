@@ -80,17 +80,19 @@ pub enum OverviewItem {
     CaptureTun,
     ScopeShell,
     ScopeDesktop,
+    ScopeDocker,
     RefreshSubscription,
     UpgradeBinaries,
 }
 
 impl OverviewItem {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::CaptureOff,
         Self::CaptureProxy,
         Self::CaptureTun,
         Self::ScopeShell,
         Self::ScopeDesktop,
+        Self::ScopeDocker,
         Self::RefreshSubscription,
         Self::UpgradeBinaries,
     ];
@@ -128,11 +130,12 @@ pub struct Toast {
 }
 
 /// Privileged or terminal-owning action that requires suspending the Ratatui alternate screen
-/// (e.g., interactive `sudo` prompts for Linux TUN).
+/// (e.g., interactive `sudo` prompts for Linux TUN or Docker daemon restarts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     EnableTun,
     DisableCapture,
+    ToggleDocker(bool),
 }
 
 /// Async background command requested by the pure state machine and executed by `tui/mod.rs`.
@@ -596,6 +599,10 @@ impl AppState {
             OverviewItem::ScopeDesktop => {
                 let next = !self.config.proxy_scopes.desktop;
                 Some(AppEffect::ToggleDesktop(next))
+            }
+            OverviewItem::ScopeDocker => {
+                let next = !self.config.proxy_scopes.docker;
+                Some(AppEffect::SuspendFor(PendingAction::ToggleDocker(next)))
             }
             OverviewItem::RefreshSubscription => {
                 self.set_toast(ToastKind::Info, "Refreshing subscription...");

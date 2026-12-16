@@ -407,8 +407,8 @@
             <p>执行 <code>sbc route ai-only</code> 或 <code>sbc route gfw-proxy</code>，大流量海外镜像与科研数据集将自动走直连，仅 AI 或被封站点走代理。</p>
           </details>
           <details>
-            <summary>如何配置桌面应用或使用 Linux TUN 模式？</summary>
-            <p><code>sbc scope desktop on</code> 设置系统桌面代理。需要手动配置的应用可使用 <code>127.0.0.1</code> 和 <code>sbc config port</code> 显示的端口。本机独享 Linux 可使用 <code>sbc mode tun</code> 接管系统流量。</p>
+            <summary>桌面应用、Docker 或 Linux TUN 模式有什么区别？</summary>
+            <p><code>sbc scope desktop on</code> 将浏览器等桌面软件指向本机代理；Linux 上 <code>sbc scope docker on</code> 单独接管 Docker 守护进程；若需要全系统无感接管，本机独享 Linux 可使用 <code>sbc mode tun</code>（无需先关代理，自动无缝切换）。</p>
           </details>
           <details>
             <summary>订阅链接或二维码不慎泄露如何处理？</summary>

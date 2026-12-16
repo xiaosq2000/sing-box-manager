@@ -15,8 +15,8 @@ use sbc_core::paths::{Layout, current_uid};
 #[cfg(windows)]
 use sbc_core::scopes::WindowsDesktopProxy;
 use sbc_core::scopes::{
-    CommandRunner, DesktopProxy, GnomeDesktopProxy, MacOsDesktopProxy, RealCommandRunner,
-    ScopeState, is_gnome_session,
+    CommandRunner, DesktopProxy, DockerDaemon, GnomeDesktopProxy, MacOsDesktopProxy,
+    RealCommandRunner, ScopeState, is_gnome_session,
 };
 use sbc_core::service::{
     LaunchdUserService, ServiceManager, SystemdUserService, WindowsTaskService,
@@ -77,7 +77,8 @@ impl PlatformService {
             ClientOs::Windows => {
                 let user_id = detect_windows_user_id(&RealCommandRunner)?;
                 Ok(Self::Windows(WindowsTaskService {
-                    layout: layout.clone(),
+                    tasks_dir: layout.tasks_dir(),
+                    sbc_bin: layout.sbc_binary(),
                     user_id,
                     runner: RealCommandRunner,
                 }))
@@ -87,14 +88,6 @@ impl PlatformService {
 }
 
 impl ServiceManager for PlatformService {
-    fn foreground_only(&self) -> bool {
-        match self {
-            Self::Linux(s) => s.foreground_only(),
-            Self::Darwin(s) => s.foreground_only(),
-            Self::Windows(s) => s.foreground_only(),
-        }
-    }
-
     fn install(&self) -> Result<(), String> {
         match self {
             Self::Linux(s) => s.install(),
@@ -127,11 +120,11 @@ impl ServiceManager for PlatformService {
         }
     }
 
-    fn active_checked(&self) -> Result<bool, String> {
+    fn is_active(&self) -> bool {
         match self {
-            Self::Linux(s) => s.active_checked(),
-            Self::Darwin(s) => s.active_checked(),
-            Self::Windows(s) => s.active_checked(),
+            Self::Linux(s) => s.is_active(),
+            Self::Darwin(s) => s.is_active(),
+            Self::Windows(s) => s.is_active(),
         }
     }
 
@@ -170,19 +163,6 @@ impl PlatformShellEnv {
 }
 
 impl ShellEnvAdapter for PlatformShellEnv {
-    fn check_enable(
-        &self,
-        port: u16,
-        auth: Option<&LocalProxyAuth>,
-        previous: Option<(u16, Option<&LocalProxyAuth>)>,
-    ) -> Result<(), String> {
-        match self {
-            Self::Posix(p) => p.check_enable(port, auth, previous),
-            #[cfg(windows)]
-            Self::Windows(w) => w.check_enable(port, auth, previous),
-        }
-    }
-
     fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
         match self {
             Self::Posix(p) => p.enable(port, auth),
@@ -368,9 +348,7 @@ pub fn build_controller(storage: &ClientStorage) -> Result<HostCaptureController
                 client
                     .wait_ready(Duration::from_secs(20))
                     .await
-                    .map_err(|err| {
-                        format!("sing-box did not become ready: {err}; check `sbc logs -n 30`")
-                    })
+                    .map_err(|err| format!("sing-box did not become ready: {err}"))
             })
         })
         .join()
@@ -486,6 +464,11 @@ pub async fn build_diagnostic_requester(
         }
     }
     Ok(req)
+}
+
+/// Detect the optional Linux Docker daemon adapter.
+pub fn detect_docker() -> Result<DockerDaemon<RealCommandRunner>, String> {
+    DockerDaemon::detect(Layout::current_os(), RealCommandRunner)
 }
 
 /// Resolve the current user's home directory across Unix and Windows.
@@ -605,6 +588,19 @@ pub fn confirm_interactive(question: &str) -> Result<bool, String> {
     ))
 }
 
+/// Ask the OS for a free port. This selects a number, not a reservation for sing-box.
+pub fn pick_loopback_port(exclude: &[u16]) -> Result<u16, String> {
+    for _ in 0..8 {
+        let addr = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|err| format!("allocate loopback port: {err}"))?;
+        if addr.port() >= 1024 && !exclude.contains(&addr.port()) {
+            return Ok(addr.port());
+        }
+    }
+    Err("could not allocate a distinct loopback port".into())
+}
+
 /// Ensure the currently running binary is copied into `dest` atomically with executable permissions.
 pub fn install_self_binary(dest: &Path) -> Result<(), String> {
     let current = env::current_exe().map_err(|err| format!("locate current sbc binary: {err}"))?;
@@ -634,5 +630,15 @@ mod tests {
             Some("S-1-5-21-1234567890-1001".to_string())
         );
         assert_eq!(parse_windows_sid("garbage"), None);
+    }
+
+    #[test]
+    fn allocates_distinct_loopback_ports() {
+        let api = pick_loopback_port(&[]).unwrap();
+        let previous = pick_loopback_port(&[api]).unwrap();
+        let port = pick_loopback_port(&[previous, api]).unwrap();
+        assert!(port >= 1024);
+        assert_ne!(port, previous);
+        assert_ne!(port, api);
     }
 }

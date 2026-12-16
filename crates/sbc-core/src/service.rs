@@ -3,12 +3,10 @@
 //! thin supervisor unit (`sbc run`).
 
 use std::fs;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
 
-use crate::paths::{FileLock, Layout, remove_if_present, write_file_atomic};
+use crate::paths::{remove_if_present, write_file_atomic};
 use crate::scopes::CommandRunner;
-use crate::storage::{CaptureMode, ClientStorage};
 
 /// Unified user-space service manager controlling the single `sbc run` supervisor unit.
 pub trait ServiceManager: Send + Sync {
@@ -16,15 +14,7 @@ pub trait ServiceManager: Send + Sync {
     fn start(&self) -> Result<(), String>;
     fn stop(&self) -> Result<(), String>;
     fn restart(&self) -> Result<(), String>;
-    /// Mutations must distinguish an inactive unit from an unreachable manager.
-    fn active_checked(&self) -> Result<bool, String>;
-    /// Only an installation without a job can be edited while the manager is offline.
-    fn foreground_only(&self) -> bool {
-        false
-    }
-    fn is_active(&self) -> bool {
-        self.active_checked().unwrap_or(false)
-    }
+    fn is_active(&self) -> bool;
     fn remove(&self) -> Result<(), String>;
 }
 
@@ -43,16 +33,11 @@ pub struct SystemdUserService<R: CommandRunner> {
 
 impl<R: CommandRunner> SystemdUserService<R> {
     pub fn render_unit(&self) -> String {
-        // systemd also counts explicit, successful starts (install, config
-        // changes, upgrade, refresh, on). Permit bursts without removing the
-        // crash-loop limit: ten automatic retries at 5s would trip it.
         let escaped = systemd_quote_arg(&self.sbc_bin.to_string_lossy());
         format!(
             "[Unit]\n\
              Description=sbc user supervisor\n\
              After=network-online.target\n\
-             StartLimitIntervalSec=60s\n\
-             StartLimitBurst=10\n\
              \n\
              [Service]\n\
              ExecStart={escaped} run\n\
@@ -73,16 +58,7 @@ impl<R: CommandRunner> SystemdUserService<R> {
 }
 
 impl<R: CommandRunner> ServiceManager for SystemdUserService<R> {
-    fn foreground_only(&self) -> bool {
-        matches!(
-            self.unit_dir.join(SYSTEMD_UNIT_NAME).try_exists(),
-            Ok(false)
-        )
-    }
-
     fn install(&self) -> Result<(), String> {
-        // A headless installation must not leave a dormant service definition.
-        self.systemctl(&["show", "--property=Version", "--value"])?;
         fs::create_dir_all(&self.unit_dir)
             .map_err(|err| format!("create {}: {err}", self.unit_dir.display()))?;
         let unit_path = self.unit_dir.join(SYSTEMD_UNIT_NAME);
@@ -107,19 +83,9 @@ impl<R: CommandRunner> ServiceManager for SystemdUserService<R> {
         Ok(())
     }
 
-    fn active_checked(&self) -> Result<bool, String> {
-        // Unlike is-active --quiet, show distinguishes a stopped unit from a bus error.
-        let state = self.systemctl(&[
-            "show",
-            "--property=ActiveState",
-            "--value",
-            SYSTEMD_UNIT_NAME,
-        ])?;
-        match state.trim() {
-            "inactive" | "failed" => Ok(false),
-            "active" | "activating" | "deactivating" | "reloading" | "refreshing" => Ok(true),
-            other => Err(format!("uncertain sbc.service state: {other}")),
-        }
+    fn is_active(&self) -> bool {
+        self.systemctl(&["is-active", "--quiet", SYSTEMD_UNIT_NAME])
+            .is_ok()
     }
 
     fn remove(&self) -> Result<(), String> {
@@ -192,13 +158,7 @@ impl<R: CommandRunner> LaunchdUserService<R> {
 }
 
 impl<R: CommandRunner> ServiceManager for LaunchdUserService<R> {
-    fn foreground_only(&self) -> bool {
-        matches!(self.plist_path().try_exists(), Ok(false))
-    }
-
     fn install(&self) -> Result<(), String> {
-        self.runner
-            .run("launchctl", &["print", &self.domain()], None)?;
         fs::create_dir_all(&self.agents_dir)
             .map_err(|err| format!("create {}: {err}", self.agents_dir.display()))?;
         write_file_atomic(&self.plist_path(), self.render_plist().as_bytes(), 0o644)
@@ -228,17 +188,11 @@ impl<R: CommandRunner> ServiceManager for LaunchdUserService<R> {
         Ok(())
     }
 
-    fn active_checked(&self) -> Result<bool, String> {
+    fn is_active(&self) -> bool {
         let target = format!("{}/{LAUNCHD_LABEL}", self.domain());
-        // An unqualified `list` may refer to an SSH bootstrap domain. Only
-        // accept explicit absence in the target GUI domain as a stopped job.
-        match self.runner.run("launchctl", &["print", &target], None) {
-            Ok(_) => Ok(true),
-            Err(err) if err.contains(&format!("Could not find service \"{LAUNCHD_LABEL}\"")) => {
-                Ok(false)
-            }
-            Err(err) => Err(err),
-        }
+        self.runner
+            .run("launchctl", &["print", &target], None)
+            .is_ok()
     }
 
     fn remove(&self) -> Result<(), String> {
@@ -261,22 +215,27 @@ pub const WINDOWS_TASK_NAME: &str = "sbc";
 
 /// Windows Task Scheduler manager for the single `sbc` supervisor task.
 pub struct WindowsTaskService<R: CommandRunner> {
-    pub layout: Layout,
+    pub tasks_dir: PathBuf,
+    pub sbc_bin: PathBuf,
     pub user_id: String,
     pub runner: R,
 }
 
 impl<R: CommandRunner> WindowsTaskService<R> {
     pub fn xml_path(&self) -> PathBuf {
-        self.layout
-            .tasks_dir()
-            .join(format!("{WINDOWS_TASK_NAME}.xml"))
+        self.tasks_dir.join(format!("{WINDOWS_TASK_NAME}.xml"))
     }
 
     pub fn render_xml(&self, logon_type: &str) -> String {
         let user = escape_xml(&self.user_id);
-        let cmd = escape_xml(&self.layout.sbc_binary().to_string_lossy());
-        let work_dir = self.layout.data.to_string_lossy();
+        let cmd = escape_xml(&self.sbc_bin.to_string_lossy());
+        let work_dir = self
+            .sbc_bin
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy()
+            .to_string();
         let work_dir_xml = escape_xml(&work_dir);
 
         format!(
@@ -327,34 +286,9 @@ impl<R: CommandRunner> WindowsTaskService<R> {
         )
     }
 
-    fn task_state(&self) -> Result<String, String> {
-        let cmd = format!(
-            r"$task = Get-ScheduledTask -ErrorAction Stop | Where-Object {{ $_.TaskPath -eq '\' -and $_.TaskName -eq '{WINDOWS_TASK_NAME}' }}; if ($null -eq $task) {{ 'Absent' }} else {{ $task.State }}"
-        );
-        let out = self.runner.run(
-            "powershell.exe",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &cmd,
-            ],
-            None,
-        )?;
-        match out.trim() {
-            state @ ("Running" | "Queued" | "Ready" | "Disabled" | "Absent") => {
-                Ok(state.to_string())
-            }
-            state => Err(format!("uncertain sbc scheduled task state: {state}")),
-        }
-    }
-
     fn register_with_logon(&self, logon_type: &str) -> Result<(), String> {
-        let tasks_dir = self.layout.tasks_dir();
-        fs::create_dir_all(&tasks_dir)
-            .map_err(|err| format!("create {}: {err}", tasks_dir.display()))?;
+        fs::create_dir_all(&self.tasks_dir)
+            .map_err(|err| format!("create {}: {err}", self.tasks_dir.display()))?;
         let xml_path = self.xml_path();
         let utf16 = encode_utf16le_bom(&self.render_xml(logon_type));
         write_file_atomic(&xml_path, &utf16, 0o644)?;
@@ -369,51 +303,19 @@ impl<R: CommandRunner> WindowsTaskService<R> {
 }
 
 impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
-    fn foreground_only(&self) -> bool {
-        matches!(self.xml_path().try_exists(), Ok(false))
-    }
-
     fn install(&self) -> Result<(), String> {
-        self.active_checked()?;
-        let fresh = self.foreground_only();
-        let result = self.register_with_logon("S4U").or_else(|s4u_err| {
-            self.register_with_logon("InteractiveToken")
-                .map_err(|int_err| format!("S4U: {s4u_err}; InteractiveToken: {int_err}"))
-        });
-        if fresh && result.is_err() {
-            remove_if_present(&self.xml_path())?;
+        match self.register_with_logon("S4U") {
+            Ok(()) => Ok(()),
+            Err(s4u_err) => self
+                .register_with_logon("InteractiveToken")
+                .map_err(|int_err| format!("S4U: {s4u_err}; InteractiveToken: {int_err}")),
         }
-        result
     }
 
     fn start(&self) -> Result<(), String> {
         self.runner
             .run("schtasks.exe", &["/Run", "/TN", WINDOWS_TASK_NAME], None)?;
-        // /Run only acknowledges the request. A queued task is not running,
-        // and an Off-mode supervisor is allowed to exit immediately.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let state = self.task_state()?;
-            match state.as_str() {
-                "Running" => return Ok(()),
-                "Ready"
-                    if ClientStorage::new(self.layout.clone())
-                        .load_config()?
-                        .capture_mode
-                        == CaptureMode::Off =>
-                {
-                    return Ok(());
-                }
-                "Ready" | "Queued" if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                _ => {
-                    return Err(format!(
-                        "Windows scheduled task `sbc` did not start (state: {state})"
-                    ));
-                }
-            }
-        }
+        Ok(())
     }
 
     fn stop(&self) -> Result<(), String> {
@@ -421,29 +323,18 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
             .runner
             .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None);
         if let Err(err) = end_res
-            && self.active_checked()?
+            && self.is_active()
         {
             return Err(err);
         }
         // Wait for Task Scheduler to terminate the task before returning so a subsequent
         // `/Run` is not dropped by `MultipleInstancesPolicy=IgnoreNew`.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        // Scheduler state can change before the old process releases its
-        // lock. Starting in that gap makes the replacement exit immediately.
-        let lock = self.layout.supervisor_lock();
-        while self.active_checked()?
-            || (lock
-                .try_exists()
-                .map_err(|e| format!("check {}: {e}", lock.display()))?
-                && FileLock::try_acquire(&lock)?.is_none())
-        {
-            if Instant::now() >= deadline {
-                return Err(
-                    "Windows scheduled task `sbc` or its supervisor did not stop within 15s"
-                        .to_string(),
-                );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while self.is_active() {
+            if std::time::Instant::now() >= deadline {
+                return Err("Windows scheduled task `sbc` did not stop within 15s".to_string());
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
         Ok(())
     }
@@ -453,8 +344,23 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
         self.start()
     }
 
-    fn active_checked(&self) -> Result<bool, String> {
-        Ok(matches!(self.task_state()?.as_str(), "Running" | "Queued"))
+    fn is_active(&self) -> bool {
+        let cmd =
+            format!("(Get-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}' -ErrorAction Stop).State");
+        self.runner
+            .run(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &cmd,
+                ],
+                None,
+            )
+            .is_ok_and(|out| out.trim() == "Running")
     }
 
     fn remove(&self) -> Result<(), String> {
@@ -498,7 +404,6 @@ mod tests {
     struct RecordingRunner {
         calls: Arc<Mutex<Vec<Vec<String>>>>,
         fail_if_contains: Option<String>,
-        output: Option<String>,
     }
 
     impl CommandRunner for RecordingRunner {
@@ -516,10 +421,7 @@ mod tests {
             {
                 return Err("simulated failure".to_string());
             }
-            Ok(self
-                .output
-                .clone()
-                .unwrap_or_else(|| "active\n".to_string()))
+            Ok("\"\\sbc\",\"N/A\",\"Running\"\n".to_string())
         }
     }
 
@@ -538,48 +440,12 @@ mod tests {
         svc.install().unwrap();
         let text = fs::read_to_string(dir.join(SYSTEMD_UNIT_NAME)).unwrap();
         assert!(text.contains("ExecStart=\"/opt/sbc/cli/sbc\" run"));
-        // Allow a short burst of legitimate CLI operations while still
-        // cutting off repeated automatic restart failures.
-        assert!(text.contains("StartLimitIntervalSec=60s\n"));
-        assert!(text.contains("StartLimitBurst=10\n"));
-        assert!(text.contains("RestartSec=5s\n"));
 
         svc.start().unwrap();
         assert!(svc.is_active());
         svc.remove().unwrap();
         assert!(!dir.join(SYSTEMD_UNIT_NAME).exists());
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn systemd_status_query_failure_is_not_confirmed_inactivity() {
-        let svc = SystemdUserService {
-            unit_dir: PathBuf::new(),
-            sbc_bin: PathBuf::new(),
-            runner: RecordingRunner {
-                fail_if_contains: Some("show".into()),
-                ..RecordingRunner::default()
-            },
-        };
-        assert!(svc.active_checked().is_err());
-    }
-
-    #[test]
-    fn launchd_does_not_use_the_callers_domain_to_confirm_absence() {
-        let svc = LaunchdUserService {
-            agents_dir: PathBuf::new(),
-            sbc_bin: PathBuf::new(),
-            log_path: PathBuf::new(),
-            uid: 501,
-            runner: RecordingRunner {
-                fail_if_contains: Some("print".into()),
-                ..Default::default()
-            },
-        };
-        assert!(svc.active_checked().is_err());
-        let calls = svc.runner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0][2], format!("gui/501/{LAUNCHD_LABEL}"));
     }
 
     #[test]
@@ -603,127 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn unreachable_managers_do_not_create_dormant_jobs() {
-        let dir = std::env::temp_dir().join(format!("sbc-no-job-{}", std::process::id()));
-        let mac = LaunchdUserService {
-            agents_dir: dir.clone(),
-            sbc_bin: dir.join("sbc"),
-            log_path: dir.join("log"),
-            uid: 501,
-            runner: RecordingRunner {
-                fail_if_contains: Some("print".into()),
-                ..Default::default()
-            },
-        };
-        assert!(mac.install().is_err());
-        assert!(mac.foreground_only());
-        for failure in ["powershell.exe", "/Create"] {
-            let win = WindowsTaskService {
-                layout: Layout::in_dir(&dir),
-                user_id: String::new(),
-                runner: RecordingRunner {
-                    fail_if_contains: Some(failure.into()),
-                    output: Some("Absent".into()),
-                    ..Default::default()
-                },
-            };
-            assert!(win.install().is_err());
-            assert!(win.foreground_only());
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn windows_shutdown_requires_an_unambiguous_state() {
-        for state in [
-            "Unknown", "", "Ready", "Disabled", "Absent", "Running", "Queued",
-        ] {
-            let svc = WindowsTaskService {
-                layout: Layout::in_dir(std::path::Path::new("unused")),
-                user_id: String::new(),
-                runner: RecordingRunner {
-                    output: Some(state.into()),
-                    ..Default::default()
-                },
-            };
-            match state {
-                "Ready" | "Disabled" | "Absent" => assert_eq!(svc.active_checked(), Ok(false)),
-                "Running" | "Queued" => assert_eq!(svc.active_checked(), Ok(true)),
-                _ => assert!(svc.active_checked().is_err()),
-            }
-        }
-    }
-
-    #[test]
-    fn windows_restart_does_not_report_success_for_a_disabled_task() {
-        let svc = WindowsTaskService {
-            layout: Layout::in_dir(&std::env::temp_dir().join("sbc-disabled-task")),
-            user_id: String::new(),
-            runner: RecordingRunner {
-                output: Some("Disabled".into()),
-                ..Default::default()
-            },
-        };
-        // schtasks /Run can accept a request without the task ever running.
-        assert!(svc.restart().unwrap_err().contains("Disabled"));
-    }
-
-    #[test]
-    fn windows_restart_waits_for_supervisor_exit_and_new_task_start() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct DelayedTask {
-            old: Mutex<Option<FileLock>>,
-            polls: AtomicUsize,
-        }
-        impl CommandRunner for DelayedTask {
-            fn run(
-                &self,
-                program: &str,
-                args: &[&str],
-                _: Option<&[u8]>,
-            ) -> Result<String, String> {
-                if program == "schtasks.exe" {
-                    if args[0] == "/Run" {
-                        assert!(
-                            self.old.lock().unwrap().is_none(),
-                            "old supervisor still running"
-                        );
-                    }
-                    return Ok(String::new());
-                }
-                // The scheduler reports Ready before the previous process exits.
-                Ok(match self.polls.fetch_add(1, Ordering::SeqCst) {
-                    0 => "Ready",
-                    1 => {
-                        self.old.lock().unwrap().take();
-                        "Ready"
-                    }
-                    2 => "Queued",
-                    3 => "Running",
-                    _ => panic!("unexpected task poll"),
-                }
-                .into())
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("sbc-restart-{}", std::process::id()));
-        let layout = Layout::in_dir(&dir);
-        let old = FileLock::acquire(&layout.supervisor_lock()).unwrap();
-        let svc = WindowsTaskService {
-            layout,
-            user_id: String::new(),
-            runner: DelayedTask {
-                old: Mutex::new(Some(old)),
-                polls: AtomicUsize::new(0),
-            },
-        };
-        svc.restart().unwrap();
-        assert_eq!(svc.runner.polls.load(Ordering::SeqCst), 4);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn windows_task_falls_back_from_s4u_to_interactive_token() {
         let dir = std::env::temp_dir().join(format!("sbc-svc-win-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -744,12 +489,13 @@ mod tests {
                         return Err("S4U denied by policy".to_string());
                     }
                 }
-                Ok("Absent".to_string())
+                Ok(String::new())
             }
         }
 
         let svc = WindowsTaskService {
-            layout: Layout::in_dir(&dir),
+            tasks_dir: dir.clone(),
+            sbc_bin: PathBuf::from(r"C:\Users\Alice\sbc\cli\sbc.exe"),
             user_id: "S-1-5-21-1000".to_string(),
             runner: FailFirstCreate(Arc::clone(&attempts)),
         };
