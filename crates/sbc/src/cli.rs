@@ -126,7 +126,7 @@ pub enum Command {
     /// Print POSIX or PowerShell proxy environment commands
     Env(EnvArgs),
 
-    /// Show or toggle OS proxy scopes (desktop, docker)
+    /// Show or toggle the desktop system proxy scope
     Scope {
         #[command(subcommand)]
         action: ScopeCommand,
@@ -397,14 +397,6 @@ pub enum ScopeCommand {
     Desktop {
         /// Target state (`on` or `off`)
         state: Option<OnOffArg>,
-    },
-    /// Show or toggle Linux Docker daemon systemd proxy drop-in
-    Docker {
-        /// Target state (`on` or `off`)
-        state: Option<OnOffArg>,
-        /// Confirm restarting the Docker daemon via sudo
-        #[arg(short = 'y', long)]
-        yes: bool,
     },
 }
 

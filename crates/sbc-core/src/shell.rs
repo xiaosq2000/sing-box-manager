@@ -11,7 +11,7 @@ use sbm_model::{ClientOs, percent_encode_component};
 
 use crate::paths::{Layout, ensure_private_dir, remove_if_present, write_file_atomic};
 
-/// Destinations that bypass the local proxy across shells, desktops, and Docker.
+/// Destinations that bypass the local proxy across shells and desktops.
 pub const NO_PROXY: &str = "localhost,127.0.0.0/8,::1,host.docker.internal";
 
 const PROXY_BASE_VARS: [&str; 6] = [

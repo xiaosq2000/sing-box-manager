@@ -495,10 +495,10 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
     assert!(!app.show_help);
 
     app.tab = Tab::Overview;
-    app.overview_index = 5; // OverviewItem::ScopeDocker
+    app.overview_index = 2; // OverviewItem::CaptureTun
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        Some(AppEffect::SuspendFor(PendingAction::ToggleDocker(true)))
+        Some(AppEffect::SuspendFor(PendingAction::EnableTun))
     );
 
     // Render across extreme dimensions including (10, 2) and (1, 1) with zero panics,

@@ -21,7 +21,6 @@ use sbc_core::state_machine::ScopeToggleOutcome;
 use sbc_core::storage::{
     AuthMode, BrutalOverride, CaptureMode, ClientState, ClientStorage,
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
-    resolve_local_auth,
 };
 use sbc_core::supervisor::{
     MaintenanceRunner, PortalMaintenanceRunner, SupervisorOptions, read_log_tail, run_supervisor,
@@ -53,8 +52,7 @@ use crate::install_ops::{
 };
 use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
-    clash_client_for_state, confirm_interactive, detect_docker, pick_loopback_port,
-    read_subscription_link_from_stdin,
+    clash_client_for_state, pick_loopback_port, read_subscription_link_from_stdin,
 };
 
 fn ui_for(storage: &ClientStorage) -> Ui {
@@ -225,8 +223,6 @@ pub struct StatusSnapshot {
     pub shell_scope_active: bool,
     pub desktop_scope_saved: bool,
     pub desktop_scope_state: String,
-    pub docker_scope_saved: bool,
-    pub docker_scope_state: String,
     pub sbc_version: String,
     pub sing_box_version: Option<String>,
     pub pending_upgrade: Option<sbc_core::storage::PendingUpgrade>,
@@ -320,11 +316,6 @@ pub async fn collect_status(
         .map(|s| s.as_str().to_string())
         .unwrap_or_else(|| "unavailable".to_string());
 
-    let docker_scope_state = detect_docker()
-        .and_then(|d| d.state(cfg.listen_port))
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_else(|_| "unavailable".to_string());
-
     Ok(StatusSnapshot {
         schema_version: JSON_SCHEMA_VERSION,
         installed,
@@ -341,8 +332,6 @@ pub async fn collect_status(
         shell_scope_active,
         desktop_scope_saved: cfg.proxy_scopes.desktop,
         desktop_scope_state,
-        docker_scope_saved: cfg.proxy_scopes.docker,
-        docker_scope_state,
         sbc_version: build_version().to_string(),
         sing_box_version: state.installed_sing_box_version,
         pending_upgrade: state.pending_upgrade,
@@ -397,10 +386,9 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
         ui.kv("Protocol", snap.protocol.as_deref().unwrap_or("none"), 12)
     );
     let scopes = format!(
-        "shell={} desktop={} docker={}",
+        "shell={} desktop={}",
         if snap.shell_scope_active { "on" } else { "off" },
-        snap.desktop_scope_state,
-        snap.docker_scope_state
+        snap.desktop_scope_state
     );
     println!("{}", ui.kv("Scopes", &scopes, 12));
 
@@ -1724,47 +1712,7 @@ pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), 
     Ok(())
 }
 
-/// Unified locked Docker proxy scope helper shared by CLI (`sbc scope docker`) and TUI.
-///
-/// Verifies drop-in ownership on BOTH enable and disable (never deleting another tool's
-/// `http-proxy.conf`) and enforces local proxy authentication compatibility.
-pub fn apply_docker_scope(storage: &ClientStorage, enable: bool) -> Result<(), String> {
-    let docker = detect_docker()?;
-    let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-    let mut cfg = storage.load_config()?;
-    let creds = storage.load_credentials()?;
-
-    let current = docker.state(cfg.listen_port)?;
-    if current == ScopeState::Other {
-        return Err(
-            "Docker http-proxy.conf is managed by another tool; refusing to overwrite or remove it"
-                .to_string(),
-        );
-    }
-
-    if enable {
-        let auth_active = creds
-            .as_ref()
-            .and_then(|c| resolve_local_auth(&cfg, c, is_shared_host()).ok())
-            .flatten()
-            .is_some();
-        if auth_active {
-            return Err(
-                "Docker proxy drop-in does not support password-protected local proxy; set `sbc config auth off` first"
-                    .to_string(),
-            );
-        }
-        docker.enable(cfg.listen_port)?;
-    } else if current != ScopeState::Off {
-        docker.disable()?;
-    }
-
-    cfg.proxy_scopes.docker = enable;
-    storage.save_config(&cfg)?;
-    Ok(())
-}
-
-/// Execute `sbc scope <desktop|docker> ...`.
+/// Execute `sbc scope desktop ...`.
 pub async fn cmd_scope(
     storage: &ClientStorage,
     action: &ScopeCommand,
@@ -1835,68 +1783,6 @@ pub async fn cmd_scope(
             );
             Ok(())
         }
-        ScopeCommand::Docker { state: None, .. } => {
-            let cfg = storage.load_config()?;
-            let live = detect_docker()
-                .and_then(|d| d.state(cfg.listen_port))
-                .map(|s| s.as_str().to_string())
-                .unwrap_or_else(|_| "unavailable".to_string());
-            if json_out {
-                print_json(&json!({
-                    "schema_version": JSON_SCHEMA_VERSION,
-                    "scope": "docker",
-                    "saved": cfg.proxy_scopes.docker,
-                    "live": live,
-                }))?;
-                return Ok(());
-            }
-            let ui = ui_for(storage);
-            println!("{}", ui.header("Docker proxy scope"));
-            println!(
-                "{}",
-                ui.kv(
-                    "Saved",
-                    if cfg.proxy_scopes.docker { "on" } else { "off" },
-                    10
-                )
-            );
-            println!("{}", ui.kv("Live", &live, 10));
-            Ok(())
-        }
-        ScopeCommand::Docker {
-            state: Some(on_off),
-            yes,
-        } => {
-            let enable = on_off.as_bool();
-            if !yes {
-                let action_word = if enable { "enable" } else { "disable" };
-                let ok = confirm_interactive(&format!(
-                    "Restart Docker daemon via sudo to {action_word} sbc proxy drop-in?"
-                ))?;
-                if !ok {
-                    return Err("cancelled".into());
-                }
-            }
-
-            apply_docker_scope(storage, enable)?;
-
-            if json_out {
-                print_json(&json!({
-                    "schema_version": JSON_SCHEMA_VERSION,
-                    "scope": "docker",
-                    "enabled": enable,
-                }))?;
-                return Ok(());
-            }
-            println!(
-                "{}",
-                ui_for(storage).ok(&format!(
-                    "Docker proxy scope {}",
-                    if enable { "enabled" } else { "disabled" }
-                ))
-            );
-            Ok(())
-        }
     }
 }
 
@@ -1920,7 +1806,7 @@ pub async fn cmd_config(
             Ok(())
         }
         ConfigCommand::Port { port: Some(value) } => {
-            let (port, prev_port, was_proxy, docker_saved, desktop_moved) = {
+            let (port, prev_port, was_proxy, desktop_moved) = {
                 let _lock = FileLock::acquire(&storage.layout().lock_file())?;
                 let mut cfg = storage.load_config()?;
                 let prev = cfg.listen_port;
@@ -1940,7 +1826,6 @@ pub async fn cmd_config(
                 if was_proxy && !PlatformService::detect(storage.layout())?.is_active() {
                     return Err("Cannot confirm an active proxy service. If you used `sbc service stop`, run `sbc off` before changing the port.".into());
                 }
-                let docker_saved = cfg.proxy_scopes.docker;
 
                 // Release an sbc-owned desktop proxy bound to `prev` before switching port so
                 // `enable_proxy()` does not classify the old sbc port as a foreign proxy.
@@ -1962,13 +1847,13 @@ pub async fn cmd_config(
                             desktop.disable()?;
                             desktop_moved = true;
                         }
-                        ScopeState::Off | ScopeState::Stale => {}
+                        ScopeState::Off => {}
                     }
                 }
 
                 cfg.listen_port = port;
                 storage.save_config(&cfg)?;
-                (port, prev, was_proxy, docker_saved, desktop_moved)
+                (port, prev, was_proxy, desktop_moved)
             };
 
             if was_proxy {
@@ -1994,18 +1879,11 @@ pub async fn cmd_config(
                     "schema_version": JSON_SCHEMA_VERSION,
                     "listen_port": port,
                     "reloaded": was_proxy,
-                    "docker_reapply_needed": docker_saved && prev_port != port,
                 }))?;
                 return Ok(());
             }
             let ui = ui_for(storage);
             println!("{}", ui.ok(&format!("Local listen port set to {port}")));
-            if docker_saved && prev_port != port {
-                println!(
-                    "{}",
-                    ui.warn("Docker drop-in still targets the old port; run `sbc scope docker on --yes` to update")
-                );
-            }
             Ok(())
         }
         ConfigCommand::Brutal(args) => cmd_config_brutal(storage, args, json_out).await,
@@ -2043,12 +1921,6 @@ pub async fn cmd_config(
                 if will_enable && cfg.proxy_scopes.desktop {
                     return Err(
                         "disable desktop scope (`sbc scope desktop off`) before enabling local proxy authentication"
-                            .into(),
-                    );
-                }
-                if will_enable && cfg.proxy_scopes.docker {
-                    return Err(
-                        "disable Docker scope (`sbc scope docker off --yes`) before enabling local proxy authentication"
                             .into(),
                     );
                 }

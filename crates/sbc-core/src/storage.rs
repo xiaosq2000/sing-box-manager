@@ -86,8 +86,6 @@ pub struct ProxyScopes {
     pub shell: bool,
     #[serde(default)]
     pub desktop: bool,
-    #[serde(default)]
-    pub docker: bool,
 }
 
 impl Default for ProxyScopes {
@@ -95,7 +93,6 @@ impl Default for ProxyScopes {
         Self {
             shell: true,
             desktop: false,
-            docker: false,
         }
     }
 }
@@ -752,6 +749,21 @@ mod tests {
         });
         cfg.auth_mode = AuthMode::Off;
         assert!(resolve_local_auth(&cfg, &creds, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_docker_scope_is_ignored_and_not_saved() {
+        for enabled in [true, false] {
+            let legacy = format!(
+                "version = 1\n[proxy_scopes]\nshell = false\ndesktop = true\ndocker = {enabled}\n"
+            );
+            let cfg: ClientConfig = toml::from_str(&legacy).unwrap();
+            cfg.validate().unwrap();
+            assert!(!cfg.proxy_scopes.shell);
+            assert!(cfg.proxy_scopes.desktop);
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            assert!(!saved.contains("docker"));
+        }
     }
 
     #[test]
