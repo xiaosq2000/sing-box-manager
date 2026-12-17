@@ -62,16 +62,22 @@ download_sbc() {
 	url="$link/files/sbc/$os-$arch/sbc"
 	say 'Downloading sbc for %s...' "$os-$arch"
 	if command -v curl >/dev/null 2>&1; then
-		if [ "${link#https://}" != "$link" ]; then
-			status=$(printf 'url = "%s"\n' "$url" | curl -sS --max-redirs 0 --proto '=https' --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
-				fail 'the download failed; check the link'
-		else
-			status=$(printf 'url = "%s"\n' "$url" | curl -sS --max-redirs 0 --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
-				fail 'the download failed; check the link'
+		set -- -sS
+		if [ -t 2 ]; then
+			set -- -S --progress-bar
 		fi
+		if [ "${link#https://}" != "$link" ]; then
+			set -- "$@" --proto '=https'
+		fi
+		status=$(printf 'url = "%s"\n' "$url" | curl "$@" --max-redirs 0 --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
+			fail 'the download failed; check the link'
 		[ "$status" = "200" ] || fail 'the download failed; check the link'
 	elif command -v wget >/dev/null 2>&1; then
-		printf '%s\n' "$url" | wget -q --max-redirect=0 --no-proxy -O "$sbc" -i - ||
+		set -- -q
+		if [ -t 2 ] && wget --help 2>&1 | grep -q -- --show-progress; then
+			set -- -q --show-progress
+		fi
+		printf '%s\n' "$url" | wget "$@" --max-redirect=0 --no-proxy -O "$sbc" -i - ||
 			fail 'the download failed; check the link'
 	else
 		fail 'curl or wget is needed'
