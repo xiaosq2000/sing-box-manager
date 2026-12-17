@@ -13,39 +13,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify-and-build:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
-        with:
-          locked: true
-          environments: default rust-cross
-          cache: true
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.97.1"
           components: rustfmt, clippy
-          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, x86_64-apple-darwin, aarch64-apple-darwin, x86_64-pc-windows-gnu
-      - name: Restore Rust cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-rust-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-rust-v1-
+          shared-key: rust-check
+          save-if: false
       - name: Verify tag matches Cargo.toml and pixi.toml versions
         run: cargo run --locked --package xtask -- check-version --tag "${GITHUB_REF_NAME}"
       - name: Fetch pinned sing-box binary for sbm-config validation
-        run: pixi run fetch-sing-box
+        run: bash scripts/dev/fetch-sing-box.sh
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Run Rust formatting, Clippy, and workspace tests
@@ -55,27 +42,184 @@ jobs:
           cargo test --workspace --locked
         env:
           SBM_REQUIRE_SING_BOX: "1"
-      - name: Build deterministic release binaries and SHA256SUMS
-        run: pixi run -e rust-cross cargo xtask release-assets --repro-check --out-dir "$RUNNER_TEMP/release-assets"
-      - name: Verify SHA256SUMS and Linux musl binaries
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: sbc
+            platform: linux-amd64
+            target: x86_64-unknown-linux-musl
+            binary: sbc
+            asset: sbc-linux-amd64
+            verify_linux: true
+          - package: sbc
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            binary: sbc
+            asset: sbc-linux-arm64
+            verify_linux: false
+          - package: sbc
+            platform: darwin-amd64
+            target: x86_64-apple-darwin
+            binary: sbc
+            asset: sbc-darwin-amd64
+            verify_linux: false
+          - package: sbc
+            platform: darwin-arm64
+            target: aarch64-apple-darwin
+            binary: sbc
+            asset: sbc-darwin-arm64
+            verify_linux: false
+          - package: sbc
+            platform: windows-amd64
+            target: x86_64-pc-windows-gnu
+            binary: sbc.exe
+            asset: sbc-windows-amd64.exe
+            verify_linux: false
+          - package: sbm
+            platform: linux-amd64
+            target: x86_64-unknown-linux-musl
+            binary: sbm
+            asset: sbm-linux-amd64
+            verify_linux: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
+        with:
+          locked: true
+          environments: rust-cross
+          cache: true
+          cache-write: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.97.1"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-cross-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}
+          save-if: false
+      - name: Build deterministic ${{ matrix.asset }} with reproducibility check
         run: |
-          cd "$RUNNER_TEMP/release-assets"
-          sha256sum -c SHA256SUMS
+          set -euo pipefail
           ver="${GITHUB_REF_NAME#v}"
-          chmod +x sbm-linux-amd64 sbc-linux-amd64
-          test "$(./sbm-linux-amd64 version)" = "sbm $ver"
-          ./sbm-linux-amd64 --help >/dev/null
-          test "$(./sbc-linux-amd64 version)" = "sbc $ver"
-          ./sbc-linux-amd64 --help >/dev/null
+          log="$RUNNER_TEMP/xtask-build.log"
+          pixi run -e rust-cross cargo xtask "build-${{ matrix.package }}" \
+            --target "${{ matrix.target }}" \
+            --version "$ver" \
+            --repro-check \
+            --out-dir "$RUNNER_TEMP/out" | tee "$log"
+          ok_line=$(grep -E "^OK package=${{ matrix.package }} target=${{ matrix.target }} size=[0-9]+ sha256=[0-9a-f]{64} repro=PASS$" "$log" | tail -n 1)
+          test -n "$ok_line" || { echo "missing xtask repro=PASS output" >&2; exit 1; }
+          built_sha=$(printf '%s\n' "$ok_line" | sed -n 's/.* sha256=\([0-9a-f]\{64\}\) .*/\1/p')
+          test "${#built_sha}" -eq 64 || { echo "invalid build sha256" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/asset"
+          src="$RUNNER_TEMP/out/${{ matrix.package }}/${{ matrix.target }}/${{ matrix.binary }}"
+          dest="$RUNNER_TEMP/asset/${{ matrix.asset }}"
+          cp "$src" "$dest"
+          if [[ ! -f "$dest" || -L "$dest" || ! -s "$dest" ]]; then
+            echo "invalid built release asset: $dest" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$built_sha" "${{ matrix.asset }}" > "$RUNNER_TEMP/asset/${{ matrix.asset }}.sha256"
+          (cd "$RUNNER_TEMP/asset" && sha256sum -c "${{ matrix.asset }}.sha256")
+      - name: Verify Linux musl binary
+        if: matrix.verify_linux
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          bin="$RUNNER_TEMP/asset/${{ matrix.asset }}"
+          chmod +x "$bin"
+          test "$("$bin" version)" = "${{ matrix.package }} $ver"
+          "$bin" --help >/dev/null
+      - name: Upload built release asset and build-time checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-asset-${{ matrix.asset }}
+          path: ${{ runner.temp }}/asset/*
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download built release binaries and checksum sidecars
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-asset-*
+          merge-multiple: true
+          path: release-assets
+      - name: Assemble SHA256SUMS from build-time checksums and verify binaries
+        run: |
+          set -euo pipefail
+          cd release-assets
+          expected=(
+            sbc-darwin-amd64
+            sbc-darwin-arm64
+            sbc-linux-amd64
+            sbc-linux-arm64
+            sbc-windows-amd64.exe
+            sbm-linux-amd64
+          )
+          allowed=()
+          for asset in "${expected[@]}"; do
+            allowed+=("$asset" "${asset}.sha256")
+          done
+          mapfile -t actual < <(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          mapfile -t expected_sorted < <(printf '%s\n' "${allowed[@]}" | LC_ALL=C sort)
+          if [ "${#actual[@]}" -ne "${#expected_sorted[@]}" ]; then
+            echo "unexpected artifact file count: got ${#actual[@]}, expected ${#expected_sorted[@]}" >&2
+            printf '  %s\n' "${actual[@]}" >&2
+            exit 1
+          fi
+          for i in "${!expected_sorted[@]}"; do
+            if [ "${actual[$i]}" != "${expected_sorted[$i]}" ]; then
+              echo "unexpected artifact entry at $i: got '${actual[$i]}', expected '${expected_sorted[$i]}'" >&2
+              exit 1
+            fi
+          done
+          : > SHA256SUMS
+          for asset in "${expected[@]}"; do
+            if [[ ! -f "$asset" || -L "$asset" || ! -s "$asset" ]]; then
+              echo "invalid release asset: $asset" >&2
+              exit 1
+            fi
+            sidecar="${asset}.sha256"
+            if [[ ! -f "$sidecar" || -L "$sidecar" || ! -s "$sidecar" ]]; then
+              echo "invalid checksum sidecar: $sidecar" >&2
+              exit 1
+            fi
+            line=$(cat "$sidecar")
+            hash_part=${line%%  *}
+            if [[ ! "$hash_part" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "malformed checksum digest in $sidecar" >&2
+              exit 1
+            fi
+            if ! cmp -s <(printf '%s  %s\n' "$hash_part" "$asset") "$sidecar"; then
+              echo "non-canonical checksum sidecar: $sidecar" >&2
+              exit 1
+            fi
+            printf '%s  %s\n' "$hash_part" "$asset" >> SHA256SUMS
+          done
+          sha256sum -c SHA256SUMS
+          rm -f -- ./*.sha256
+          cat SHA256SUMS
       - name: Upload verified release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
-          path: ${{ runner.temp }}/release-assets/*
+          path: release-assets/*
+          if-no-files-found: error
           retention-days: 1
 
   verify-native:
-    needs: verify-and-build
+    needs: assemble
     strategy:
       fail-fast: false
       matrix:
@@ -84,7 +228,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Download release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: release-assets
@@ -113,14 +257,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   publish:
-    needs: [verify-and-build, verify-native]
+    needs: [assemble, verify-native]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - name: Download verified release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: release-assets

@@ -890,3 +890,494 @@ fn public_repository_and_clean_slate_invariants_hold() {
         broken.join("\n")
     );
 }
+
+#[test]
+fn ci_macos_scope_and_workflow_matrices_match_policy() {
+    let root = workspace_root();
+    let script = root.join("scripts/dev/ci-macos-scope.py");
+    assert!(script.is_file(), "missing {}", script.display());
+
+    let run_scope = |event: &str, has_label: bool, paths: &[&str]| -> (String, String, String) {
+        let out_file = std::env::temp_dir().join(format!(
+            "sbm-macos-scope-{}-{}.out",
+            std::process::id(),
+            event
+        ));
+        let _ = fs::remove_file(&out_file);
+        let mut cmd = Command::new("python3");
+        cmd.current_dir(&root)
+            .arg(&script)
+            .args([
+                "--event",
+                event,
+                "--has-label",
+                if has_label { "true" } else { "false" },
+                "--github-output",
+            ])
+            .arg(&out_file)
+            .arg("--paths")
+            .args(paths);
+        let output = cmd.output().expect("run ci-macos-scope.py");
+        assert!(
+            output.status.success(),
+            "ci-macos-scope.py failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let raw = fs::read_to_string(&out_file).expect("read github-output file");
+        let _ = fs::remove_file(&out_file);
+        let run_macos = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("run_macos="))
+            .expect("missing run_macos= output")
+            .to_string();
+        let run_e2e = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("run_e2e="))
+            .expect("missing run_e2e= output")
+            .to_string();
+        assert_eq!(
+            raw.lines().count(),
+            2,
+            "GITHUB_OUTPUT must emit only fixed run_macos/run_e2e booleans: {raw:?}"
+        );
+        (run_macos, run_e2e, stdout)
+    };
+
+    // 1. Non-PR events always run both macOS and sbc E2E jobs.
+    assert_eq!(
+        run_scope("push", false, &["README.md"]).0,
+        "true",
+        "push must run macOS"
+    );
+    assert_eq!(
+        run_scope("push", false, &["README.md"]).1,
+        "true",
+        "push must run sbc E2E"
+    );
+    assert_eq!(
+        run_scope("workflow_dispatch", false, &["README.md"]).0,
+        "true"
+    );
+    assert_eq!(
+        run_scope("workflow_dispatch", false, &["README.md"]).1,
+        "true"
+    );
+
+    // 2. Unrelated PRs skip both macOS and sbc E2E; ci:macos label forces macOS even on docs PRs.
+    let (m, e, _) = run_scope("pull_request", false, &["README.md", "docs/spec-v0.4.0.md"]);
+    assert_eq!((m.as_str(), e.as_str()), ("false", "false"));
+    let (m, e, _) = run_scope("pull_request", true, &["README.md"]);
+    assert_eq!((m.as_str(), e.as_str()), ("true", "false"));
+
+    // 3. Non-macOS sbc PRs run Linux/Windows E2E without queuing macOS unless labeled.
+    let (m, e, _) = run_scope("pull_request", false, &["crates/sbc/src/tui/app.rs"]);
+    assert_eq!((m.as_str(), e.as_str()), ("false", "true"));
+    let (m, e, _) = run_scope("pull_request", true, &["crates/sbc/src/tui/app.rs"]);
+    assert_eq!((m.as_str(), e.as_str()), ("true", "true"));
+
+    // 4. macOS-scoped runtime, cross-toolchain, dependency, and workflow files trigger macOS.
+    for path in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "pixi.toml",
+        "pixi.lock",
+        "rust-toolchain.toml",
+        "crates/sbc-core/src/service.rs",
+        "crates/sbc-core/src/scopes.rs",
+        "crates/sbc-core/src/shell.rs",
+        "crates/sbc/src/platform.rs",
+        "crates/sbc/src/snapshots.rs",
+        "crates/sbc/src/tui/mod.rs",
+        "crates/sbm-config/src/lib.rs",
+        "scripts/client/install.sh",
+        "xtask/src/main.rs",
+        ".cargo/config.toml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/sbc.yml",
+        ".github/workflows/release.yml",
+    ] {
+        let (m, _, _) = run_scope("pull_request", false, &[path]);
+        assert_eq!(m, "true", "expected macOS scope match for {path}");
+    }
+
+    // 5. Untrusted PR filenames containing legacy runner commands must never echo to stdout.
+    let (m, _, stdout) = run_scope("pull_request", false, &["xtask/##[add-mask]true"]);
+    assert_eq!(m, "true");
+    assert!(
+        !stdout.contains("##["),
+        "scope helper must never echo untrusted filenames to stdout: {stdout:?}"
+    );
+
+    // 6. Synthetic Git merge, rename (--no-renames), and non-UTF-8 fail-safe fixtures.
+    let git_fixture = Command::new("python3")
+        .current_dir(&root)
+        .args([
+            "-c",
+            r##"
+import importlib.util, subprocess, tempfile
+from pathlib import Path
+
+script = Path("scripts/dev/ci-macos-scope.py").resolve()
+with tempfile.TemporaryDirectory(prefix="sbm-ci-scope-") as td:
+    def git(*args):
+        subprocess.run(["git", *args], cwd=td, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.com")
+    Path(td, "scripts/client").mkdir(parents=True)
+    Path(td, "scripts/client/install.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    Path(td, "README.md").write_text("base\n", encoding="utf-8")
+    git("add", ".")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "base")
+
+    # Branch 1: rename a macOS-scoped file outside scope (must still trigger macOS via --no-renames).
+    git("checkout", "-qb", "pr-rename")
+    git("mv", "scripts/client/install.sh", "docs_moved_install.sh")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "rename install.sh")
+    git("checkout", "-q", "main")
+    Path(td, "README.md").write_text("main-advanced\n", encoding="utf-8")
+    git("add", "README.md")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "advance main")
+    git("-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "merge rename", "pr-rename")
+    out = subprocess.check_output(
+        ["python3", str(script), "--event", "pull_request", "--has-label", "false", "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=true" in out and "run_e2e=true" in out, out
+    assert "docs_moved_install.sh" not in out and "install.sh" not in out, out
+
+    # Branch 2: non-UTF-8 path in git diff must fail safe to true instead of crashing.
+    spec = importlib.util.spec_from_file_location("scope", str(script))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    orig_run = mod.subprocess.run
+    class FakeResult:
+        def __init__(self, rc, stdout=b""):
+            self.returncode = rc
+            self.stdout = stdout
+    def fake_run(cmd, **kwargs):
+        if "rev-parse" in cmd:
+            return FakeResult(0)
+        return FakeResult(0, b"bad-\xff-name\x00")
+    mod.subprocess.run = fake_run
+    assert mod.git_changed_paths("", "") is None
+    assert mod.decide_macos("pull_request", False, None)[0] is True
+    assert mod.decide_sbc_e2e("pull_request", None)[0] is True
+    mod.subprocess.run = orig_run
+"##,
+        ])
+        .output()
+        .expect("run synthetic git scope fixtures");
+    assert!(
+        git_fixture.status.success(),
+        "synthetic git scope fixture failed:\n{}",
+        String::from_utf8_lossy(&git_fixture.stderr)
+    );
+
+    // 7. Every exact path exists, and every macOS/Darwin runtime file under sbc/sbc-core/sbm-config is covered.
+    let probe = Command::new("python3")
+        .current_dir(&root)
+        .args([
+            "-c",
+            r#"
+import importlib.util, pathlib
+
+spec = importlib.util.spec_from_file_location("scope", "scripts/dev/ci-macos-scope.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+missing = [
+    p
+    for p in sorted(mod.MACOS_EXACT_PATHS | mod.SBC_E2E_EXACT_PATHS)
+    if not pathlib.Path(p).exists()
+]
+assert not missing, f"stale exact paths in ci-macos-scope.py: {missing}"
+
+uncovered = []
+for base in ("crates/sbc/src", "crates/sbc-core/src", "crates/sbm-config/src"):
+    for f in pathlib.Path(base).rglob("*.rs"):
+        text = f.read_text(encoding="utf-8")
+        if ('target_os = "macos"' in text or "ClientOs::Darwin" in text) and not mod.matches_macos_path(
+            f.as_posix()
+        ):
+            uncovered.append(f.as_posix())
+assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.py: {uncovered}"
+"#,
+        ])
+        .output()
+        .expect("verify ci-macos-scope.py path invariants");
+    assert!(
+        probe.status.success(),
+        "ci-macos-scope.py invariant check failed:\n{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+
+    // 8. Validate complete workflow matrices, permissions, upload fail-closed flags, and release chain.
+    let load_wf = |name: &str| -> YamlValue {
+        let raw = fs::read_to_string(root.join(".github/workflows").join(name)).unwrap();
+        serde_yaml_ng::from_str(&raw).unwrap()
+    };
+
+    for wf_name in ["ci.yml", "sbc.yml", "release.yml"] {
+        let doc = load_wf(wf_name);
+        let jobs = doc["jobs"].as_mapping().expect("jobs mapping");
+        for (job_key, job) in jobs {
+            let jname = job_key.as_str().unwrap_or("");
+            if let Some(perm_val) = job.get("permissions") {
+                assert!(
+                    wf_name == "release.yml" && jname == "publish",
+                    "{wf_name}:{jname} must not elevate job-level permissions: {perm_val:?}"
+                );
+                let perms = perm_val
+                    .as_mapping()
+                    .expect("release.yml:publish permissions must be a mapping");
+                assert_eq!(perms.len(), 1);
+                assert_eq!(
+                    perms
+                        .get(YamlValue::String("contents".into()))
+                        .and_then(YamlValue::as_str),
+                    Some("write")
+                );
+            }
+            if let Some(steps) = job["steps"].as_sequence() {
+                for step in steps {
+                    if let Some(uses) = step["uses"].as_str()
+                        && uses.starts_with("actions/upload-artifact@")
+                    {
+                        assert_eq!(
+                            step["with"]["if-no-files-found"].as_str(),
+                            Some("error"),
+                            "{wf_name}:{jname} upload-artifact must set if-no-files-found: error"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // sbc.yml must not filter triggers with workflow-level paths (so main pushes and ci:macos override reach scope).
+    let sbc_doc = load_wf("sbc.yml");
+    let sbc_on = sbc_doc
+        .get(YamlValue::String("on".into()))
+        .or_else(|| sbc_doc.get(YamlValue::Bool(true)))
+        .and_then(YamlValue::as_mapping)
+        .expect("sbc.yml on");
+    for trigger in ["push", "pull_request"] {
+        assert!(
+            sbc_on
+                .get(YamlValue::String(trigger.into()))
+                .and_then(|t| t.get("paths"))
+                .is_none(),
+            "sbc.yml:{trigger} must not define workflow-level paths filters"
+        );
+    }
+
+    // Exact 6-row cross-build matrix mappings for CI and Release (no duplicates or drift).
+    let expected_ci_rows: Vec<(&str, &str, &str, &str, bool, bool)> = vec![
+        (
+            "sbc",
+            "linux-amd64",
+            "x86_64-unknown-linux-musl",
+            "sbc",
+            true,
+            false,
+        ),
+        (
+            "sbc",
+            "linux-arm64",
+            "aarch64-unknown-linux-musl",
+            "sbc",
+            false,
+            false,
+        ),
+        (
+            "sbc",
+            "darwin-amd64",
+            "x86_64-apple-darwin",
+            "sbc",
+            false,
+            false,
+        ),
+        (
+            "sbc",
+            "darwin-arm64",
+            "aarch64-apple-darwin",
+            "sbc",
+            false,
+            true,
+        ),
+        (
+            "sbc",
+            "windows-amd64",
+            "x86_64-pc-windows-gnu",
+            "sbc.exe",
+            false,
+            true,
+        ),
+        (
+            "sbm",
+            "linux-amd64",
+            "x86_64-unknown-linux-musl",
+            "sbm",
+            true,
+            false,
+        ),
+    ];
+    let ci_doc = load_wf("ci.yml");
+    let ci_include = ci_doc["jobs"]["rust-cross"]["strategy"]["matrix"]["include"]
+        .as_sequence()
+        .expect("ci.yml rust-cross matrix include");
+    assert_eq!(ci_include.len(), expected_ci_rows.len());
+    let actual_ci_rows: Vec<(&str, &str, &str, &str, bool, bool)> = ci_include
+        .iter()
+        .map(|entry| {
+            (
+                entry["package"].as_str().unwrap(),
+                entry["platform"].as_str().unwrap(),
+                entry["target"].as_str().unwrap(),
+                entry["binary"].as_str().unwrap(),
+                entry["verify_linux"].as_bool().unwrap(),
+                entry["upload_artifact"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(actual_ci_rows, expected_ci_rows);
+
+    let expected_rel_rows: Vec<(&str, &str, &str, &str, &str, bool)> = vec![
+        (
+            "sbc",
+            "linux-amd64",
+            "x86_64-unknown-linux-musl",
+            "sbc",
+            "sbc-linux-amd64",
+            true,
+        ),
+        (
+            "sbc",
+            "linux-arm64",
+            "aarch64-unknown-linux-musl",
+            "sbc",
+            "sbc-linux-arm64",
+            false,
+        ),
+        (
+            "sbc",
+            "darwin-amd64",
+            "x86_64-apple-darwin",
+            "sbc",
+            "sbc-darwin-amd64",
+            false,
+        ),
+        (
+            "sbc",
+            "darwin-arm64",
+            "aarch64-apple-darwin",
+            "sbc",
+            "sbc-darwin-arm64",
+            false,
+        ),
+        (
+            "sbc",
+            "windows-amd64",
+            "x86_64-pc-windows-gnu",
+            "sbc.exe",
+            "sbc-windows-amd64.exe",
+            false,
+        ),
+        (
+            "sbm",
+            "linux-amd64",
+            "x86_64-unknown-linux-musl",
+            "sbm",
+            "sbm-linux-amd64",
+            true,
+        ),
+    ];
+    let rel_doc = load_wf("release.yml");
+    let rel_include = rel_doc["jobs"]["build"]["strategy"]["matrix"]["include"]
+        .as_sequence()
+        .expect("release.yml build matrix include");
+    assert_eq!(rel_include.len(), expected_rel_rows.len());
+    let actual_rel_rows: Vec<(&str, &str, &str, &str, &str, bool)> = rel_include
+        .iter()
+        .map(|entry| {
+            (
+                entry["package"].as_str().unwrap(),
+                entry["platform"].as_str().unwrap(),
+                entry["target"].as_str().unwrap(),
+                entry["binary"].as_str().unwrap(),
+                entry["asset"].as_str().unwrap(),
+                entry["verify_linux"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(actual_rel_rows, expected_rel_rows);
+
+    // Release reproducibility & CI main-push reproducibility invariants (checked on actual build steps).
+    let rel_build_run = rel_doc["jobs"]["build"]["steps"]
+        .as_sequence()
+        .expect("release.yml build steps")
+        .iter()
+        .find_map(|step| {
+            let name = step["name"].as_str()?;
+            name.starts_with("Build deterministic")
+                .then(|| step["run"].as_str().expect("release build run script"))
+        })
+        .expect("release.yml deterministic build step");
+    assert!(
+        rel_build_run.contains("cargo xtask \"build-${{ matrix.package }}\"")
+            && rel_build_run.contains("--repro-check"),
+        "release.yml build step must run xtask with --repro-check"
+    );
+
+    let ci_cross_run = ci_doc["jobs"]["rust-cross"]["steps"]
+        .as_sequence()
+        .expect("ci.yml rust-cross steps")
+        .iter()
+        .find_map(|step| {
+            let name = step["name"].as_str()?;
+            name.starts_with("Cross-build")
+                .then(|| step["run"].as_str().expect("ci cross-build run script"))
+        })
+        .expect("ci.yml cross-build step");
+    assert!(
+        ci_cross_run.contains("GITHUB_EVENT_NAME")
+            && ci_cross_run.contains("GITHUB_REF_NAME")
+            && ci_cross_run.contains("--repro-check"),
+        "ci.yml rust-cross step must run --repro-check on main pushes"
+    );
+    fn needs_list(job: &YamlValue) -> Vec<&str> {
+        if let Some(s) = job["needs"].as_str() {
+            vec![s]
+        } else {
+            job["needs"]
+                .as_sequence()
+                .expect("needs sequence")
+                .iter()
+                .map(|v| v.as_str().expect("need str"))
+                .collect()
+        }
+    }
+    assert_eq!(
+        needs_list(&rel_doc["jobs"]["assemble"]),
+        vec!["verify", "build"]
+    );
+    assert_eq!(
+        needs_list(&rel_doc["jobs"]["verify-native"]),
+        vec!["assemble"]
+    );
+    assert_eq!(
+        needs_list(&rel_doc["jobs"]["publish"]),
+        vec!["assemble", "verify-native"]
+    );
+    let native_oses: Vec<&str> = rel_doc["jobs"]["verify-native"]["strategy"]["matrix"]["os"]
+        .as_sequence()
+        .expect("verify-native matrix.os")
+        .iter()
+        .map(|v| v.as_str().expect("os str"))
+        .collect();
+    assert_eq!(native_oses, vec!["macos-latest", "windows-latest"]);
+}
