@@ -60,7 +60,9 @@ fn run_install_sh_fixture(
     let _ = fs::remove_dir_all(&bin_dir);
     fs::create_dir_all(&bin_dir).unwrap();
 
-    for tool in ["cat", "chmod", "cp", "mktemp", "rm", "sed", "sh", "tr"] {
+    for tool in [
+        "cat", "chmod", "cp", "grep", "mktemp", "rm", "sed", "sh", "tr",
+    ] {
         let which = Command::new("sh")
             .args(["-c", &format!("command -v {tool}")])
             .output()
@@ -97,6 +99,10 @@ esac
 "#;
 
     const FAKE_WGET: &str = r#"#!/bin/sh
+if [ "$1" = --help ]; then
+    if [ -z "${FAKE_OLD_WGET:-}" ]; then echo '  --show-progress'; fi
+    exit 0
+fi
 url="" out="" prev=""
 for arg in "$@"; do
     case "$prev" in
@@ -158,6 +164,17 @@ fi
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    #[cfg(target_os = "linux")]
+    if extra_env.contains(&("FAKE_TTY", "1")) {
+        // A fresh PTY master satisfies isatty(2) without touching the user's terminal.
+        cmd.stderr(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/ptmx")
+                .unwrap(),
+        );
+    }
     let out = cmd.output().expect("run install.sh");
     let log_text = fs::read_to_string(&log).unwrap_or_default();
     (out, log_text)
@@ -214,6 +231,14 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
         "install.sh failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"Subscription link: \nDownloading sbc for linux-amd64...\n"
+    );
+    assert!(log.contains("curl args: -sS "));
+    assert!(!log.contains("--progress-bar"));
+    assert!(log.contains("--noproxy *"));
     assert!(log.contains("--proto =https"));
     assert!(log.contains("--max-redirs 0"));
     assert!(log.contains(&format!("curl url: {link}/files/sbc/linux-amd64/sbc")));
@@ -228,10 +253,38 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
     // 2. wget fallback keeps link off command lines too.
     let (out, log) = run_install_sh_fixture(&work, &[], &link, "Darwin", "arm64", false, true, &[]);
     assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"Subscription link: \nDownloading sbc for darwin-arm64...\n"
+    );
+    assert!(log.contains("wget args: -q "));
+    assert!(!log.contains("--show-progress"));
+    assert!(log.contains("--no-proxy"));
     assert!(log.contains("--max-redirect=0"));
     assert!(log.contains(&format!("wget url: {link}/files/sbc/darwin-arm64/sbc")));
     assert!(log.contains(&format!("sbc stdin: {link}")));
     assert_no_token_in_argv(&log, tok);
+
+    #[cfg(target_os = "linux")]
+    for (curl, old_wget) in [(true, false), (false, false), (false, true)] {
+        let mut env = vec![("FAKE_TTY", "1")];
+        if old_wget {
+            env.push(("FAKE_OLD_WGET", "1"));
+        }
+        let (out, log) =
+            run_install_sh_fixture(&work, &[], &link, "Linux", "x86_64", curl, !curl, &env);
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert_no_token_in_argv(&log, tok);
+        if curl {
+            assert!(log.contains("curl args: -S --progress-bar "));
+            assert!(!log.contains("-sS"));
+            assert!(log.contains("-w %{http_code} -K - -o "));
+        } else {
+            assert!(log.contains("wget args: -q "));
+            assert_eq!(log.contains("--show-progress"), !old_wget);
+        }
+    }
 
     // 3. Download failures, HTTP redirects, and empty bodies stop before executing `sbc install`.
     for (with_curl, with_wget, env_pairs) in [
@@ -325,6 +378,17 @@ fn install_ps1_preserves_windows_powershell_51_compatibility() {
     assert!(text.is_ascii(), "install.ps1 must be pure-English ASCII");
     assert!(text.contains("credentials.json"));
     assert!(text.contains("--auth") && text.contains("--route") && text.contains("--protocol"));
+
+    assert!(text.contains("New-Object Text.UTF8Encoding($false)"));
+    for stream in ["StandardOutput", "StandardError"] {
+        assert!(text.contains(&format!("$process.StartInfo.{stream}Encoding = $utf8")));
+    }
+    assert_eq!(
+        text.matches("$link = Read-SbcLink").count(),
+        1,
+        "Windows E2E prompt hook"
+    );
+    assert!(text.contains("Read-Host 'Subscription link' -AsSecureString"));
 
     let forbidden_ps7 = [
         "$IsWindows",

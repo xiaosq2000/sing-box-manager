@@ -29,13 +29,111 @@ function Write-Fixture {
 }
 
 $engine = (Get-Process -Id $PID).Path
-$source = '$value = [Console]::In.ReadToEnd(); [Console]::Out.Write($value); [Console]::Error.Write("child stderr"); exit 7'
+$source = '$value = [Console]::In.ReadToEnd(); [Console]::Out.Write($value); [Console]::Error.Write("child stderr progress=$env:SBC_PROGRESS"); exit 7'
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
 $script:fixtureLink = 'https://vpn.example.com/sub/abcdefghijklmnopqrstuv'
 $result = Invoke-SbcProgram $engine @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) $script:fixtureLink
 Assert-Test ($result.Code -eq 7) 'Child exit status was lost'
 Assert-Test ($result.Output.Contains('[subscription link]') -and $result.Output.Contains('child stderr')) 'Pipe output was lost'
 Assert-Test (-not $result.Output.Contains('abcdefghijklmnopqrstuv')) 'Child output leaked a credential'
+Assert-Test ($result.Output.Contains('progress=0')) 'Captured child enabled progress'
+
+# StringReader completes both reads synchronously, forcing a WaitAny tie.
+& {
+    function Get-SbcConsoleWidth { return 6 }
+    function Write-Host {
+        param([string] $Object, [switch] $NoNewline)
+        [void]$seen.Append($Object)
+        if (-not $NoNewline) { [void]$seen.Append("`n") }
+    }
+    foreach ($summary in @('', "installed`n")) {
+        $seen = New-Object Text.StringBuilder
+        $pipes = @{
+            StandardError = [IO.StringReader]::new("spinner`r       `r")
+            StandardOutput = [IO.StringReader]::new($summary)
+        }
+        $output = Receive-SbcOutput $pipes '' -Stream
+        Assert-Test ($output -eq ("spinner`r       `r" + $summary).Trim()) 'Summary preceded the stderr clear'
+        Assert-Test ($seen.ToString() -eq "spinne`r      `r$summary") 'Wrapped progress or extra line after clear'
+    }
+}
+
+# Write UTF-8 bytes independent of the console code page. The child waits for
+# acknowledgement of its first CR frame, so buffering until exit cannot pass.
+$source = @'
+$link = [Console]::In.ReadToEnd().Trim()
+$out = [Console]::OpenStandardOutput()
+$err = [Console]::OpenStandardError()
+function Send-Bytes($pipe, $text) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+    $pipe.Write($bytes, 0, $bytes.Length)
+    $pipe.Flush()
+}
+Send-Bytes $err "progress=$env:SBC_PROGRESS $link`r"
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while (-not [IO.File]::Exists($env:SBC_TEST_FRAME)) {
+    if ($timer.ElapsedMilliseconds -gt 10000) { exit 9 }
+    [Threading.Thread]::Sleep(20)
+}
+# Cross a read boundary inside the token, then exceed a pipe buffer while stdout is idle.
+Send-Bytes $err (('x' * (4096 - $link.Length + 10)) + $link + "`r")
+Send-Bytes $err (('y' * 100000) + $link + "`n")
+Send-Bytes $err ([string][char]0x2717 + "`r/sub/zyxwvutsrqponmlkjihgfe`n")
+Send-Bytes $out "columns=$env:COLUMNS`n"
+Send-Bytes $out ([string][char]0x2713 + [char]0x4e2d + [char]0x6587 + "`r`n")
+Send-Bytes $out ($link.Substring($link.Length - 22))
+'@
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
+$oldFrame = $env:SBC_TEST_FRAME
+$oldProgress = $env:SBC_PROGRESS
+$oldColumns = $env:COLUMNS
+$framePath = Join-Path ([IO.Path]::GetTempPath()) ('sbc-frame-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $env:SBC_TEST_FRAME = $framePath
+    $env:SBC_PROGRESS = ''
+    $env:COLUMNS = $null
+    & {
+        function Get-SbcConsoleWidth { return 48 }
+        $seen = New-Object Text.StringBuilder
+        function Write-Host {
+            param([string] $Object, [switch] $NoNewline)
+            [void]$seen.Append($Object)
+            if ($NoNewline -and $Object -eq "progress=1 [subscription link]`r") {
+                [IO.File]::WriteAllText($env:SBC_TEST_FRAME, 'seen')
+            }
+        }
+        $result = Invoke-SbcProgram $engine @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) $script:fixtureLink -Stream
+        Assert-Test ($result.Code -eq 0) 'Child did not receive acknowledgement of live progress'
+        $length = $seen.Length
+        Assert-Test (Show-SbcResult $result) 'Streamed command failed'
+        Assert-Test ($length -eq $seen.Length) 'Show-SbcResult replayed streamed output'
+        foreach ($text in @($result.Output, $seen.ToString())) {
+            Assert-Test ($text.Contains('columns=48')) 'Child did not receive the console width'
+            Assert-Test ($text.Contains([string][char]0x2713 + [char]0x4e2d + [char]0x6587)) 'UTF-8 stdout was corrupted'
+            Assert-Test ($text.Contains([string][char]0x2717)) 'UTF-8 stderr was corrupted'
+            Assert-Test ($text.Contains("[subscription link]`r")) 'Lost CR frame'
+            Assert-Test ($text.Contains('[long line omitted]')) 'Oversized line was not discarded'
+            Assert-Test ($text.Contains('[subscription token]')) 'Unterminated final segment was lost'
+            Assert-Test ($text -notmatch 'abcdefghij|mnopqrstuv|zyxwvutsrq|vpn\.example\.com') 'Stream leaked a credential'
+        }
+    }
+    $env:SBC_PROGRESS = '0'
+    Assert-Test ((Get-SbcConsoleWidth) -eq 0) 'Explicit progress opt-out was ignored'
+}
+finally {
+    [IO.File]::Delete($framePath)
+    $env:SBC_TEST_FRAME = $oldFrame
+    $env:SBC_PROGRESS = $oldProgress
+    $env:COLUMNS = $oldColumns
+}
+
+$known = Format-SbcDownload 1MB 2MB 1000
+Assert-Test ($known -match '\[=+ +\] +50%' -and $known.Contains('MiB/s')) 'Missing known-length progress bar'
+$unknown = Format-SbcDownload 1MB -1 1000
+Assert-Test ($unknown -match 'Windows [-\\|/] ' -and $unknown.Contains('MiB/s') -and -not $unknown.Contains('%')) 'Missing spinner'
+if ([Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) {
+    Assert-Test ((Get-SbcConsoleWidth) -eq 0) 'Redirected console enabled progress'
+}
 
 foreach ($value in @($script:fixtureLink, ($script:fixtureLink + '/'), 'http://127.0.0.1:8123/sub/abcdefghijklmnopqrstuv')) {
     [void](Get-SbcUri $value)
@@ -48,6 +146,11 @@ foreach ($value in @('', 'http://vpn.example.com/sub/abcdefghijklmnopqrstuv', ($
 $policies = Get-ExecutionPolicy -List | Out-String
 & ([scriptblock]::Create([IO.File]::ReadAllText($installer))) -Help
 Assert-Test ((Get-ExecutionPolicy -List | Out-String) -eq $policies) 'Help changed execution policy'
+
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    Write-Host 'Passed portable bootstrapper fixtures; Windows-only scenarios skipped.'
+    return
+}
 
 $oldLocal = $env:LOCALAPPDATA
 $oldLanguage = $env:SBC_LANG
@@ -79,7 +182,7 @@ function Invoke-SbcRequest {
     Write-Fixture $Destination 'fixture executable'
 }
 function Invoke-SbcProgram {
-    param([string] $Binary, [string[]] $Arguments, [string] $InputText = '')
+    param([string] $Binary, [string[]] $Arguments, [string] $InputText = '', [switch] $Stream)
     Assert-Test (-not (($Arguments -join ' ').Contains('abcdefghijklmnopqrstuv'))) 'Credential in command arguments'
     if ($Arguments[0] -eq 'install') { Assert-Test ($InputText -eq $script:fixtureLink) 'Install did not receive link on stdin' }
     else { Assert-Test (-not $InputText) 'Unexpected credential on another command' }

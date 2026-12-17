@@ -60,8 +60,54 @@ function Get-SbcUri {
     return $uri
 }
 
+function Get-SbcConsoleWidth {
+    if ($env:SBC_PROGRESS -eq '0' -or $env:CI -in @('true', '1')) { return 0 }
+    try {
+        if ($Host.Name -eq 'ConsoleHost' -and
+            -not [Console]::IsOutputRedirected -and -not [Console]::IsErrorRedirected) {
+            return [Math]::Max(0, [Console]::WindowWidth - 1)
+        }
+    }
+    catch { }
+    return 0
+}
+
+function Write-SbcLine {
+    param($Display, [string] $Text, [switch] $Inline)
+    if ($Inline) {
+        if ($Display.Limit -and $Text.Length -gt $Display.Limit) {
+            $Text = $Text.Substring(0, $Display.Limit)
+        }
+        Write-Host -NoNewline ($Text.PadRight($Display.Width) + "`r")
+        $Display.Width = $Text.TrimEnd().Length
+    }
+    else {
+        # An empty LF after CR commits the previous frame without erasing it.
+        if ($Text) { $Text = $Text.PadRight($Display.Width) }
+        Write-Host $Text
+        $Display.Width = 0
+    }
+}
+
+function Format-SbcDownload {
+    param([long] $Bytes, [long] $Total, [long] $Milliseconds)
+    $mib = $Bytes / 1MB
+    $speed = $mib * 1000 / [Math]::Max(1L, $Milliseconds)
+    if ($Total -gt 0) {
+        $fraction = [Math]::Min(1.0, [double]$Bytes / $Total)
+        $bar = ('=' * [Math]::Floor(14 * $fraction)).PadRight(14)
+        return 'Downloading sbc for Windows [{0}] {1,3}% {2:F1}/{3:F1} MiB {4:F1} MiB/s' -f
+            $bar, [Math]::Floor(100 * $fraction), $mib, ($Total / 1MB), $speed
+    }
+    $spinner = '-\|/'[[int]([Math]::Floor($Milliseconds / 100) % 4)]
+    return 'Downloading sbc for Windows {0} {1:F1} MiB {2:F1} MiB/s' -f $spinner, $mib, $speed
+}
+
 function Invoke-SbcRequest {
     param([Uri] $Uri, [string] $Destination)
+    $display = @{ Width = 0; Limit = Get-SbcConsoleWidth }
+    if ($display.Limit) { Write-SbcLine $display 'Downloading sbc for Windows...' -Inline }
+    else { Write-Host 'Downloading sbc for Windows...' }
     $response = $null
     $stream = $null
     $file = $null
@@ -75,9 +121,27 @@ function Invoke-SbcRequest {
         if ([int]$response.StatusCode -ne 200) { throw 'HTTP request failed' }
         $stream = $response.GetResponseStream()
         $file = [IO.File]::Create($Destination)
-        $stream.CopyTo($file)
+        $buffer = New-Object byte[] 65536
+        $total = $response.ContentLength
+        $bytes = 0L
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $nextUpdate = 0L
+        while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $file.Write($buffer, 0, $count)
+            $bytes += $count
+            if ($display.Limit -and $timer.ElapsedMilliseconds -ge $nextUpdate) {
+                Write-SbcLine $display (Format-SbcDownload $bytes $total $timer.ElapsedMilliseconds) -Inline
+                $nextUpdate = $timer.ElapsedMilliseconds + 100
+            }
+        }
+        if (-not $bytes -or ($total -gt 0 -and $bytes -ne $total)) { throw 'Incomplete download' }
+        if ($display.Limit) {
+            Write-SbcLine $display (Format-SbcDownload $bytes $total $timer.ElapsedMilliseconds) -Inline
+            Write-SbcLine $display ('Downloaded sbc for Windows ({0:F1} MiB)' -f ($bytes / 1MB))
+        }
     }
     catch {
+        if ($display.Width) { Write-SbcLine $display 'Download failed.' }
         throw 'The request failed. Check the subscription link and network connection.'
     }
     finally {
@@ -94,8 +158,69 @@ function Read-SbcLink {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
 }
 
+function Receive-SbcOutput {
+    param($Process, [string] $InputText, [switch] $Stream)
+    $output = New-Object Text.StringBuilder
+    $display = @{ Width = 0; Limit = Get-SbcConsoleWidth }
+    $token = ''
+    if ($InputText -cmatch '/sub/([A-Za-z0-9_-]{22})') { $token = $Matches[1] }
+
+    # Keep one read outstanding on each pipe, even when the other is silent.
+    # WaitAny prefers the first ready task: clear progress before the stdout summary.
+    $pipes = @(foreach ($reader in @($Process.StandardError, $Process.StandardOutput)) {
+        $buffer = New-Object char[] 4096
+        [pscustomobject]@{
+            Reader = $reader
+            Buffer = $buffer
+            Task = $reader.ReadAsync($buffer, 0, $buffer.Length)
+            Pending = ''
+            Overflow = $false
+        }
+    })
+    while ($pipes.Count) {
+        $index = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pipes.Task)
+        $pipe = $pipes[$index]
+        $count = $pipe.Task.Result
+        if ($count) {
+            $chunk = [string]::new($pipe.Buffer, 0, $count)
+            $pipe.Task = $pipe.Reader.ReadAsync($pipe.Buffer, 0, $pipe.Buffer.Length)
+        }
+        else {
+            $pipes = @($pipes | Where-Object { $_ -ne $pipe })
+            if (-not $pipe.Pending -and -not $pipe.Overflow) { continue }
+            $chunk = "`n"
+        }
+
+        # Redact complete CR frames and LF lines only. Discard oversized lines
+        # through the next delimiter rather than exposing a split credential.
+        $parts = [regex]::Split($pipe.Pending + $chunk, '([\r\n])')
+        for ($i = 0; $i -lt $parts.Count - 1; $i += 2) {
+            $line = $parts[$i]
+            $end = $parts[$i + 1]
+            if ($pipe.Overflow -or $line.Length -gt 64KB) {
+                $line = '[long line omitted]'
+                $pipe.Overflow = $false
+            }
+            else {
+                if ($InputText) { $line = $line.Replace($InputText, '[subscription link]') }
+                $line = $line -replace '(?:https?://[^/\s]+)?/sub/[A-Za-z0-9_-]{22}', '[subscription link]'
+                if ($token) { $line = $line.Replace($token, '[subscription token]') }
+            }
+            [void]$output.Append($line).Append($end)
+            if ($Stream) { Write-SbcLine $display $line -Inline:($end -eq "`r") }
+        }
+        $pipe.Pending = $parts[-1]
+        if ($pipe.Pending.Length -gt 64KB) {
+            $pipe.Overflow = $true
+            $pipe.Pending = ''
+        }
+    }
+    if ($display.Width) { Write-Host '' }
+    return $output.ToString().Trim()
+}
+
 function Invoke-SbcProgram {
-    param([string] $Binary, [string[]] $Arguments, [string] $InputText = '')
+    param([string] $Binary, [string[]] $Arguments, [string] $InputText = '', [switch] $Stream)
     $process = New-Object Diagnostics.Process
     try {
         $process.StartInfo.FileName = $Binary
@@ -105,15 +230,23 @@ function Invoke-SbcProgram {
         $process.StartInfo.RedirectStandardInput = $true
         $process.StartInfo.RedirectStandardOutput = $true
         $process.StartInfo.RedirectStandardError = $true
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        $process.StartInfo.StandardOutputEncoding = $utf8
+        $process.StartInfo.StandardErrorEncoding = $utf8
+        $process.StartInfo.EnvironmentVariables['SBC_PROGRESS'] = '0'
+        if ($Stream -and $env:SBC_PROGRESS -ne '0') {
+            $process.StartInfo.EnvironmentVariables['SBC_PROGRESS'] = '1'
+            $width = Get-SbcConsoleWidth
+            if ($width -gt 0 -and -not $process.StartInfo.EnvironmentVariables['COLUMNS']) {
+                $process.StartInfo.EnvironmentVariables['COLUMNS'] = [string]$width
+            }
+        }
         [void]$process.Start()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
         if ($InputText) { $process.StandardInput.WriteLine($InputText) }
         $process.StandardInput.Close()
+        $output = Receive-SbcOutput $process $InputText -Stream:$Stream
         $process.WaitForExit()
-        $output = $stdout.Result + $stderr.Result
-        if ($InputText) { $output = $output.Replace($InputText, '[subscription link]') }
-        return @{ Code = $process.ExitCode; Output = $output.Trim() }
+        return @{ Code = $process.ExitCode; Output = $output; Streamed = $Stream.IsPresent }
     }
     catch { throw 'The client command could not run.' }
     finally { $process.Dispose() }
@@ -121,7 +254,7 @@ function Invoke-SbcProgram {
 
 function Show-SbcResult {
     param($Result)
-    if ($Result.Output) { Write-Host $Result.Output }
+    if ($Result.Output -and -not $Result.Streamed) { Write-Host ($Result.Output -replace '\r\n?', "`n") }
     return ($Result.Code -eq 0)
 }
 
@@ -150,7 +283,6 @@ function Install-Sbc {
         $link = $uri.AbsoluteUri.TrimEnd('/')
         [void][IO.Directory]::CreateDirectory($work)
         $binary = Join-Path $work 'sbc.exe'
-        Write-Host 'Downloading sbc for Windows...'
         Invoke-SbcRequest -Uri ([Uri]($link + '/files/sbc/windows-amd64/sbc')) -Destination $binary
         $arguments = @('install')
         if ($Auth) { $arguments += @('--auth', $Auth) }
@@ -158,7 +290,8 @@ function Install-Sbc {
         if ($Protocol) { $arguments += @('--protocol', $Protocol) }
         $installed = $false
         try {
-            $installed = Show-SbcResult (Invoke-SbcProgram $binary $arguments $link)
+            $stream = (Get-SbcConsoleWidth) -gt 0
+            $installed = Show-SbcResult (Invoke-SbcProgram $binary $arguments $link -Stream:$stream)
         }
         catch { $installed = $false }
         if (-not $installed) {
