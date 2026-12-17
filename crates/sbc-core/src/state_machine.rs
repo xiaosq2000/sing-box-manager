@@ -167,6 +167,10 @@ where
             let _ = self.storage.save_config(&config);
             return Err(err);
         }
+        if state.pending_activation_retry {
+            state.pending_activation_retry = false;
+            self.storage.save_state(&state)?;
+        }
         Ok(())
     }
 
@@ -269,6 +273,7 @@ where
                     tun_update_available: false,
                 };
                 state.active_tun = Some(active.clone());
+                state.pending_activation_retry = false;
                 if let Err(save_err) = self.storage.save_state(&state) {
                     return Err(format!(
                         "Linux TUN is ACTIVE ({}), but persisting state.json failed: {save_err}",
@@ -315,6 +320,10 @@ where
         }
         config.capture_mode = CaptureMode::Off;
         self.storage.save_config(&config)?;
+        if state.pending_activation_retry {
+            state.pending_activation_retry = false;
+            self.storage.save_state(&state)?;
+        }
         self.service.stop()?;
         Ok(())
     }
@@ -832,7 +841,7 @@ pub(crate) mod tests {
         let desktop = FakeDesktop::default();
         let tun = FakeTun::default();
 
-        let ctl = CaptureController {
+        let mut ctl = CaptureController {
             os: ClientOs::Linux,
             shared_host: false,
             local_sbc_version: "2.0.0".to_string(),
@@ -850,8 +859,22 @@ pub(crate) mod tests {
             })),
         };
 
+        let mark_retry = || {
+            let mut state = storage.load_state().unwrap();
+            state.pending_activation_retry = true;
+            storage.save_state(&state).unwrap();
+        };
+        mark_retry();
+        let ready = ctl
+            .readiness_check
+            .replace(Arc::new(|_, _| Err("not ready".into())));
+        assert_eq!(ctl.enable_proxy().unwrap_err(), "not ready");
+        assert!(storage.load_state().unwrap().pending_activation_retry);
+        ctl.readiness_check = ready;
+
         // 1. Off -> Proxy enables service, env.sh, and opted-in desktop proxy.
         ctl.enable_proxy().unwrap();
+        assert!(!storage.load_state().unwrap().pending_activation_retry);
         assert_eq!(
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Proxy
@@ -869,9 +892,11 @@ pub(crate) mod tests {
 
         // 3. Re-enable Proxy -> Failed Proxy -> Tun rolls back cleanly to Proxy!
         ctl.enable_proxy().unwrap();
+        mark_retry();
         *tun.fail_apply.lock().unwrap() = true;
         let err = ctl.enable_tun().unwrap_err();
         assert!(err.contains("previous Proxy mode restored"));
+        assert!(storage.load_state().unwrap().pending_activation_retry);
         assert_eq!(
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Proxy
@@ -882,6 +907,7 @@ pub(crate) mod tests {
         // 4. Successful Proxy -> Tun derives ipv4-only policy and rule-sensitive source hash!
         *tun.fail_apply.lock().unwrap() = false;
         let active_tun = ctl.enable_tun().unwrap();
+        assert!(!storage.load_state().unwrap().pending_activation_retry);
         assert_eq!(active_tun.interface, "sbc-tun0");
         assert_eq!(active_tun.ipv6_policy, "ipv4-only");
         assert_eq!(
@@ -938,8 +964,10 @@ pub(crate) mod tests {
         ctl.enable_tun().unwrap();
 
         // 5. Tun -> Proxy failure after teardown persists honest Off (not dead Tun!).
+        mark_retry();
         *service.fail_start.lock().unwrap() = true;
         assert!(ctl.enable_proxy().is_err());
+        assert!(storage.load_state().unwrap().pending_activation_retry);
         assert!(!tun.is_active());
         assert_eq!(
             storage.load_config().unwrap().capture_mode,

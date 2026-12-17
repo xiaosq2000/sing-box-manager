@@ -22,4 +22,5 @@ pub mod store;
 pub mod supervisor;
 pub mod trust;
 pub mod tun;
+pub mod update;
 pub mod win32;

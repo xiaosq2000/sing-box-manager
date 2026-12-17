@@ -174,6 +174,10 @@ pub enum Command {
         shell: CompletionShellArg,
     },
 
+    /// Offline read-only verification under the invoking user's identity.
+    #[command(name = "_verify-candidate", hide = true)]
+    InternalVerifyCandidate(InternalVerifyCandidateArgs),
+
     /// Hidden root helper applying Linux hardened TUN transactionally
     #[command(name = "_tun-apply", hide = true)]
     InternalTunApply(InternalTunApplyArgs),
@@ -513,6 +517,18 @@ pub struct UninstallArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InternalVerifyCandidateArgs {
+    #[arg(long)]
+    pub config_dir: PathBuf,
+    #[arg(long)]
+    pub data_dir: PathBuf,
+    #[arg(long)]
+    pub core: PathBuf,
+    #[arg(long)]
+    pub candidate_dir: PathBuf,
 }
 
 #[derive(Debug, Args)]

@@ -347,14 +347,13 @@ sudo -u sbc-tun touch "$marker"
 sudo systemctl daemon-reload
 absent sbc mode tun --json >"$HOME/failed-apply.log" 2>&1
 grep -F 'TUN service failed verification: the sbc-tun0 interface is missing' "$HOME/failed-apply.log"
+absent grep -F 'rollback incomplete' "$HOME/failed-apply.log"
+# The failed apply must not return until the prior data path is usable.
 sudo test ! -e "$marker"
+ip link show sbc-tun0 >/dev/null
+assert_path ordinary.fixture.test direct
 sudo rm "$dropin/fixture.conf" "$helper"
 sudo systemctl daemon-reload
-for _ in $(seq 50); do
-	if ip link show sbc-tun0 >/dev/null 2>&1; then break; fi
-	sleep 0.2
-done
-ip link show sbc-tun0 >/dev/null
 assert_modes
 restored_pid=$(tun_pid)
 [ "$restored_pid" != "$migrated_pid" ]

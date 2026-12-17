@@ -473,19 +473,39 @@ async fn run_action(
         E::Route(route) => return Ok(switched(apply_route_change(st, *route).await?)),
         E::Refresh => {
             let result = perform_refresh(st).await?;
-            return Ok(Some(if result.updated {
+            return Ok(Some(if result.rules_not_updated {
+                if result.disk_committed {
+                    ("订阅已保存，规则未更新", "Saved; kept existing rules")
+                } else {
+                    (
+                        "订阅未变，规则未更新",
+                        "Subscription unchanged; kept existing rules",
+                    )
+                }
+            } else if result.pending_activation_retry || result.activation_error.is_some() {
+                ("已保存，请重试激活", "Saved; retry activation")
+            } else if result.updated {
                 ("订阅已保存", "Subscription saved")
             } else {
                 ("订阅已是最新", "Subscription up to date")
             }));
         }
         E::Upgrade => {
-            let result = perform_upgrade(st, true).await?;
-            return Ok(Some(if result.upgraded {
-                ("升级完成，请重新打开 sbc", "Updated; reopen sbc")
-            } else {
-                ("已是最新版本", "Already up to date")
-            }));
+            let result = perform_upgrade(st).await?;
+            return Ok(Some(
+                if result.pending_activation_retry || result.activation_error.is_some() {
+                    ("已保存，请重试激活", "Saved; retry activation")
+                } else if result.software_only {
+                    (
+                        "仅软件，未验证订阅",
+                        "Software only; no subscription verified",
+                    )
+                } else if result.upgraded {
+                    ("升级完成，请重新打开 sbc", "Updated; reopen sbc")
+                } else {
+                    ("已是最新版本", "Already up to date")
+                },
+            ));
         }
         E::Close(id) => resolve_clash(st, false)?
             .close_connection(id)

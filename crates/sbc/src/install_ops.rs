@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
-use sbc_core::model::{BinaryChangeDecision, compare_semver};
+use sbc_core::model::compare_semver;
 use sbc_core::paths::{
-    FileLock, Layout, UninstallSentinel, cleanup_retired_binaries, clear_uninstall_sentinels,
-    current_platform_tag, ensure_private_dir, now_utc_rfc3339, write_file_atomic,
+    FileLock, Layout, UninstallSentinel, clear_uninstall_sentinels, current_platform_tag,
+    ensure_private_dir, now_utc_rfc3339,
 };
 use sbc_core::portal::PortalClient;
 use sbc_core::service::ServiceManager;
@@ -25,7 +25,7 @@ use sbc_core::trust::{
 use sbc_core::tun::TunBackend;
 #[cfg(windows)]
 use sbc_core::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
-use sbm_model::{ClientOs, ManifestArtifact, Protocol, RouteStrategy, Secret};
+use sbm_model::{ClientOs, Protocol, RouteStrategy, Secret};
 use sbm_ui::Ui;
 use serde_json::json;
 
@@ -38,62 +38,6 @@ use crate::platform::{
     pick_loopback_port, read_subscription_link_from_stdin,
 };
 use crate::snapshots::{check_and_publish_core, stage_core};
-
-/// v0.4 did not persist the executable digest. In that case only a byte-for-byte
-/// match can establish same-version identity; a mismatch is not permission to repair.
-pub(crate) fn sbc_change(
-    state: &ClientState,
-    path: &Path,
-    version: &str,
-    artifact: &ManifestArtifact,
-) -> Result<BinaryChangeDecision, String> {
-    let installed = state
-        .installed_sbc_version
-        .as_deref()
-        .unwrap_or_else(|| build_version());
-    let local = fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file())
-        .and_then(|_| fs::read(path).ok());
-    let intact = local
-        .as_ref()
-        .is_some_and(|bytes| verify_artifact_bytes(artifact, bytes).is_ok());
-    let trusted =
-        state
-            .installed_sbc_sha256
-            .as_deref()
-            .unwrap_or(if intact { &artifact.sha256 } else { "" });
-    let decision =
-        BinaryChangeDecision::decide(installed, trusted, version, &artifact.sha256, intact)?;
-    match decision {
-        BinaryChangeDecision::RejectSameVersionDigestMismatch => Err(format!(
-            "sbc {version}: same version but different digest; refusing replacement"
-        )),
-        BinaryChangeDecision::SkipDowngrade
-            if local.as_ref().is_none_or(|bytes| {
-                state
-                    .installed_sbc_sha256
-                    .as_ref()
-                    .is_some_and(|digest| !sbm_crypto::verify_sha256_hex(bytes, digest))
-            }) =>
-        {
-            Err("installed sbc is missing or damaged; refusing downgrade".into())
-        }
-        _ => Ok(decision),
-    }
-}
-
-/// Atomically install already-verified `sbc` binary bytes into `sbc_dest`.
-pub fn commit_sbc_binary(bytes: &[u8], sbc_dest: &Path) -> Result<(), String> {
-    if let Some(parent) = sbc_dest.parent() {
-        ensure_private_dir(parent)?;
-    }
-    write_file_atomic(sbc_dest, bytes, 0o755)?;
-    if let Some(parent) = sbc_dest.parent() {
-        let _ = cleanup_retired_binaries(parent);
-    }
-    Ok(())
-}
 
 /// Explicit reinstall already verified the installer. Enforce known
 /// version and digest pins, but do not require the files being repaired to work.
@@ -624,7 +568,7 @@ mod tests {
             ..Default::default()
         };
         storage.save_state(&previous).unwrap();
-        let artifact = ManifestArtifact {
+        let artifact = sbm_model::ManifestArtifact {
             kind: sbm_model::ArtifactKind::SingBox,
             platform: Some(current_platform_tag().into()),
             tag: None,

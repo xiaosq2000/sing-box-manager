@@ -29,10 +29,10 @@ pub struct CoreSnapshot {
 }
 
 /// Unique private workspace on the executable filesystem (not a possibly noexec /tmp).
-struct Workspace(PathBuf);
+pub(crate) struct Workspace(pub(crate) PathBuf);
 
 impl Workspace {
-    fn new(layout: &Layout) -> Result<Self, String> {
+    pub(crate) fn new(layout: &Layout) -> Result<Self, String> {
         ensure_private_dir(&layout.data)?;
         let nonce = random_hex_secret(16)?;
         let dir = layout

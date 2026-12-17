@@ -357,6 +357,9 @@ pub struct ClientState {
     pub active_core: Option<CoreSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_upgrade: Option<PendingUpgrade>,
+    /// An update of a previously active user service still needs activation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_activation_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tun: Option<ActiveTunState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -481,8 +484,13 @@ impl ClientState {
             .as_ref()
             .map(SubscriptionSnapshot::runtime_fingerprint_fields);
         let core_id = self.active_core.as_ref().map(|core| &core.content_id);
-        let bytes = serde_json::to_vec(&(fields, self.effective_rule_role_digests()?, core_id))
-            .map_err(|e| format!("fingerprint subscription: {e}"))?;
+        let bytes = serde_json::to_vec(&(
+            fields,
+            self.effective_rule_role_digests()?,
+            core_id,
+            self.invalidated_selection,
+        ))
+        .map_err(|e| format!("fingerprint subscription: {e}"))?;
         Ok(sbm_crypto::sha256_hex(&bytes))
     }
 }

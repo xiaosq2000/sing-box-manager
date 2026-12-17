@@ -1,6 +1,7 @@
 //! One signed, offline snapshot pipeline for installation, subscription changes and upgrades.
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use super::{Workspace, ensure_store, require_directory};
@@ -68,7 +69,7 @@ impl StagedRules {
     }
 
     /// Validate a staged `sing-box` binary + staged rule-sets + synthesized config inside an
-    /// isolated temporary directory via `sing-box check -D <tmp> -c <tmp/config.json>` BEFORE
+    /// isolated temporary directory via `sing-box check -D <tmp> -c stdin` BEFORE
     /// committing any file to the live installation.
     pub fn validate(
         &self,
@@ -76,6 +77,11 @@ impl StagedRules {
         check_bin: &Path,
         cfg_json: &str,
     ) -> Result<(), String> {
+        let workspace = self.prepare_check(layout)?;
+        Self::check(&workspace.0, check_bin, cfg_json)
+    }
+
+    pub(crate) fn prepare_check(&self, layout: &Layout) -> Result<Workspace, String> {
         let workspace = Workspace::new(layout)?;
         let tmp_root = &workspace.0;
         let tmp_rules = tmp_root.join("rules");
@@ -104,25 +110,31 @@ impl StagedRules {
             write_file_atomic(&tmp_rules.join(leaf), bytes, 0o600)?;
         }
 
-        let tmp_cfg = tmp_root.join("config.json");
-        write_file_atomic(&tmp_cfg, cfg_json.as_bytes(), 0o600)?;
+        Ok(workspace)
+    }
 
+    /// The candidate process never writes config or credentials to disk.
+    pub(crate) fn check(tmp_root: &Path, check_bin: &Path, cfg_json: &str) -> Result<(), String> {
         let mut check = std::process::Command::new(check_bin);
         #[cfg(target_os = "linux")]
         check.env("LD_LIBRARY_PATH", check_bin.parent().unwrap());
         #[cfg(target_os = "macos")]
         check.env("DYLD_LIBRARY_PATH", check_bin.parent().unwrap());
-        let status = check
+        let mut child = check
             .args(["check", "-D"])
             .arg(tmp_root)
             .arg("-c")
-            .arg(&tmp_cfg)
-            .stdin(std::process::Stdio::null())
+            .arg("stdin")
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
+            .spawn()
             .map_err(|err| format!("run candidate sing-box check: {err}"))?;
-        if !status.success() {
+        let sent = child.stdin.take().unwrap().write_all(cfg_json.as_bytes());
+        let status = child
+            .wait()
+            .map_err(|e| format!("wait for sing-box check: {e}"))?;
+        if sent.is_err() || !status.success() {
             return Err(
                 "candidate sing-box check failed; keeping current installation unchanged"
                     .to_string(),
@@ -234,7 +246,11 @@ mod tests {
         );
 
         // Passing check succeeds and still never touches live files.
-        std::fs::write(&fake_sb, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &fake_sb,
+            "#!/bin/sh\ntest \"$5\" = stdin && grep inbounds >/dev/null\n",
+        )
+        .unwrap();
         staged.validate(&layout, &fake_sb, cfg_json).unwrap();
         assert_eq!(
             std::fs::read(layout.rules_dir().join("existing.srs")).unwrap(),

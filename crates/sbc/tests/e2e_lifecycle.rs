@@ -299,6 +299,7 @@ fn start_upstream_sing_box(
 }
 
 struct PortalState {
+    envelope_requests: usize,
     envelope: Envelope,
     etag: String,
     usage: Usage,
@@ -388,7 +389,7 @@ fn handle_portal_conn(mut stream: TcpStream, state: Arc<Mutex<PortalState>>) {
             .then(|| v.trim().to_string())
     });
 
-    let guard = state.lock().unwrap();
+    let mut guard = state.lock().unwrap();
     let sub_prefix = format!("/sub/{E2E_TOKEN}");
 
     let (status, content_type, extra_hdr, body): (&str, &str, String, Vec<u8>) =
@@ -400,6 +401,7 @@ fn handle_portal_conn(mut stream: TcpStream, state: Arc<Mutex<PortalState>>) {
                 guard.install_ps1.clone(),
             )
         } else if path_and_query == format!("{sub_prefix}?format=sbc") {
+            guard.envelope_requests += 1;
             if if_none_match.as_deref() == Some(guard.etag.as_str()) {
                 (
                     "304 Not Modified",
@@ -749,6 +751,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         .expect("read install.ps1");
 
     let portal_state = Arc::new(Mutex::new(PortalState {
+        envelope_requests: 0,
         envelope: make_envelope(E2E_VER_OLD, &digest_old),
         etag: "\"etag-1\"".to_string(),
         usage: Usage {
@@ -900,6 +903,43 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     wait_for_proxy_page(proxy_port, "reached-snell");
 
+    // A portal floor too new for the running process cannot block upgrading
+    // against its last committed snapshot. A signed but non-runnable candidate
+    // still may not replace either entry or state.
+    let broken = b"not an executable";
+    let (bytes, sig, _) = build_signed_manifest(
+        &seed_b64,
+        E2E_VER_NEW,
+        &sb_version,
+        platform,
+        broken,
+        &sb_archive_name,
+        &sb_archive_bytes,
+        &compiled_rules,
+    );
+    {
+        let mut g = portal_state.lock().unwrap();
+        g.files
+            .insert(format!("sbc/{platform}/sbc"), broken.to_vec());
+        g.manifest_bytes = bytes;
+        g.manifest_sig = sig;
+        g.envelope = make_envelope(E2E_VER_NEW, &digest_new);
+        g.envelope.release.minimum_sbc_version = E2E_VER_NEW.into();
+        g.etag = "\"etag-2\"".to_string();
+    }
+    let saved = fs::read(layout.state_file()).unwrap();
+    let entry = fs::read(&sbc_bin).unwrap();
+    let rejected = run_sbc(&sbc_bin, &["refresh", "--json"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("sbc upgrade"));
+    let requests = portal_state.lock().unwrap().envelope_requests;
+    let rejected = run_sbc(&sbc_bin, &["upgrade", "--json"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("transitional"));
+    assert_eq!(fs::read(layout.state_file()).unwrap(), saved);
+    assert_eq!(fs::read(&sbc_bin).unwrap(), entry);
+    wait_for_proxy_page(proxy_port, "reached-snell");
+
     // 5. Publish valid signed upgrade (`1.0.0-e2e.2`) and verify atomic self-replacement.
     {
         let mut g = portal_state.lock().unwrap();
@@ -907,10 +947,13 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             .insert(format!("sbc/{platform}/sbc"), sbc_new.clone());
         g.manifest_bytes = manifest_new;
         g.manifest_sig = sig_new;
-        g.envelope = make_envelope(E2E_VER_NEW, &digest_new);
-        g.etag = "\"etag-2\"".to_string();
     }
     let upg_res = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
+    assert_eq!(portal_state.lock().unwrap().envelope_requests, requests);
+    assert_eq!(upg_res["schema_version"], 1);
+    assert_eq!(upg_res["disk_committed"], true);
+    assert_eq!(upg_res["subscription_verified"], true);
+    assert_eq!(upg_res["software_only"], false);
     assert_eq!(upg_res["upgraded"], true);
     assert_eq!(upg_res["sbc_updated"], true);
     assert_eq!(upg_res["sbc_version"], E2E_VER_NEW);
@@ -927,12 +970,27 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     wait_for_proxy_page(proxy_port, "reached-snell");
 
+    wait_for_applied_snapshot(&sbc_bin);
+    let after_upgrade = read_pid(&layout).unwrap();
+    let repeat = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
+    assert_eq!(repeat["upgraded"], false);
+    assert_eq!(repeat["activation"], "not_requested");
+    assert_eq!(portal_state.lock().unwrap().envelope_requests, requests);
+    assert_eq!(read_pid(&layout).as_deref(), Some(after_upgrade.as_str()));
+
     // 6. Release-only 200 and 304 both preserve the running snapshot.
     let ref1 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
     assert_eq!(ref1["updated"], false);
     wait_for_applied_snapshot(&sbc_bin);
     let stable = read_pid(&layout).unwrap();
+    portal_state.lock().unwrap().usage.total_bytes += 1;
     let ref2 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
+    assert_eq!(ref2["activation"], "not_requested");
+    assert_eq!(ref2["subscription_verified"], false);
+    assert_eq!(
+        storage.load_state().unwrap().usage.unwrap().total_bytes,
+        5_000_001
+    );
     assert_eq!(ref2["updated"], false);
     assert_eq!(ref2["proxy_snapshot"], "applied");
     assert_eq!(read_pid(&layout).as_deref(), Some(stable.as_str()));

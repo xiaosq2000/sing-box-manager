@@ -23,11 +23,9 @@ use crate::clash::ClashClient;
 use crate::paths::{
     FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present, write_file_atomic,
 };
-use crate::portal::PortalClient;
-use crate::storage::{
-    CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, PendingUpgrade, UpgradeMode,
-};
-use crate::trust::{SubscriptionLink, trusted_public_keys};
+use crate::service::ServiceManager;
+use crate::storage::{CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, UpgradeMode};
+use crate::update::{UpdateExecutor, UpdateIntent};
 
 /// Default per-file log size cap (2 MiB × 2 files = 4 MiB total).
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -169,6 +167,7 @@ pub fn jittered_duration(base: Duration, pct: u8) -> Duration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
     Done,
+    RulesNotUpdated,
     Busy,
 }
 
@@ -177,54 +176,31 @@ pub trait MaintenanceRunner: Send + Sync {
     fn run_upgrade_check(&self) -> Result<Tick, String>;
 }
 
-/// Check for new binaries only. Subscription updates use the CLI's signed snapshot
-/// pipeline, never a bare envelope fetch that can advance an unverified ETag.
-pub fn check_for_upgrades(storage: &ClientStorage) -> Result<Tick, String> {
-    let Some(_lock) = FileLock::try_acquire(&storage.layout().lock_file())? else {
-        return Ok(Tick::Busy);
-    };
-    let cfg = storage.load_config()?;
-    if cfg.capture_mode == CaptureMode::Off || cfg.schedules.upgrade_mode == UpgradeMode::Off {
-        return Ok(Tick::Done);
-    }
-    let Some(creds) = storage.load_credentials()? else {
-        return Ok(Tick::Done);
-    };
-    let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
-    let mut state = storage.load_state()?;
-    let key_refs = trusted_public_keys();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("build maintenance runtime: {err}"))?;
-    let catalog = rt.block_on(PortalClient::default().fetch_catalog(&link, &key_refs))?;
-    let newer = |installed: Option<&str>, candidate: &str| -> Result<Option<String>, String> {
-        if let Some(version) = installed
-            && crate::model::compare_semver(candidate, version)?.is_gt()
-        {
-            return Ok(Some(candidate.to_owned()));
-        }
-        Ok(None)
-    };
-    let new_sbc = newer(state.installed_sbc_version.as_deref(), &catalog.sbc_version)?;
-    let new_sb = newer(
-        state.installed_sing_box_version.as_deref(),
-        &catalog.sing_box_version,
-    )?;
+/// The supervisor owns scheduling, not a second subscription or upgrade pipeline.
+pub struct UpdateMaintenance<S> {
+    pub storage: ClientStorage,
+    pub service: S,
+}
 
-    let checked_at = now_utc_rfc3339();
-    state.last_upgrade_check_at = Some(checked_at.clone());
-    if new_sbc.is_some() || new_sb.is_some() {
-        state.pending_upgrade = Some(PendingUpgrade {
-            sbc_version: new_sbc,
-            sing_box_version: new_sb,
-            checked_at,
-        });
-    } else {
-        state.pending_upgrade = None;
+impl<S: ServiceManager> UpdateMaintenance<S> {
+    fn tick(&self, intent: UpdateIntent) -> Result<Tick, String> {
+        let executor = UpdateExecutor::new(&self.storage, &self.service)?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build maintenance runtime: {e}"))?
+            .block_on(executor.scheduled(intent))
     }
-    storage.save_state(&state)?;
-    Ok(Tick::Done)
+}
+
+impl<S: ServiceManager> MaintenanceRunner for UpdateMaintenance<S> {
+    fn run_refresh(&self) -> Result<Tick, String> {
+        self.tick(UpdateIntent::ScheduledRefresh)
+    }
+
+    fn run_upgrade_check(&self) -> Result<Tick, String> {
+        self.tick(UpdateIntent::ScheduledUpgradeCheck)
+    }
 }
 
 /// Default no-op maintenance callbacks for lightweight tests.
@@ -288,7 +264,23 @@ impl ProxySnapshot {
     }
 }
 
+pub fn proxy_pid(layout: &Layout) -> Option<u32> {
+    fs::read_to_string(layout.pid_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 pub fn proxy_snapshot(layout: &Layout, state: &ClientState) -> ProxySnapshot {
+    proxy_snapshot_after(layout, state, None)
+}
+
+fn proxy_snapshot_after(
+    layout: &Layout,
+    state: &ClientState,
+    prior_pid: Option<u32>,
+) -> ProxySnapshot {
     let dir = layout.runtime_dir();
     let Ok(receipt) = fs::read_to_string(dir.join("proxy.snapshot")) else {
         return ProxySnapshot::Unknown;
@@ -303,13 +295,35 @@ pub fn proxy_snapshot(layout: &Layout, state: &ClientState) -> ProxySnapshot {
     if state.proxy_revision().as_deref() != Ok(revision) {
         return ProxySnapshot::Pending;
     }
+    let current = proxy_pid(layout);
+    if prior_pid.is_some() && current == prior_pid {
+        return ProxySnapshot::Pending;
+    }
     if pid == "failed" {
         return ProxySnapshot::Failed;
     }
-    if fs::read_to_string(layout.pid_file()).is_ok_and(|s| s.trim() == pid) {
+    if current.is_some() && pid.parse::<u32>().ok() == current {
         ProxySnapshot::Applied
     } else {
         ProxySnapshot::Unknown
+    }
+}
+
+/// A service-manager acknowledgement precedes both supervisor preparation
+/// (including core hashing) and the child's own startup (including NTP).
+/// Old and transient failure receipts are not final while a restart is in flight.
+pub async fn wait_proxy_applied(
+    layout: &Layout,
+    state: &ClientState,
+    prior_pid: Option<u32>,
+) -> ProxySnapshot {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let snapshot = proxy_snapshot_after(layout, state, prior_pid);
+        if snapshot == ProxySnapshot::Applied || tokio::time::Instant::now() >= deadline {
+            return snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -352,6 +366,7 @@ impl Launch {
         let layout = storage.layout();
         let pid = pid.to_string();
         let mut ready = false;
+        let readiness_deadline = Instant::now() + Duration::from_secs(15);
         let mut last = None;
         let mut checked = Instant::now();
         loop {
@@ -361,7 +376,13 @@ impl Launch {
                     .wait_ready(Duration::from_secs(3))
                     .await
                     .is_ok();
-                self.record(layout, if ready { &pid } else { "failed" }, log);
+                // Keep watching for replacement commits during slow startup.
+                // A single short probe timeout is not a failed launch.
+                if ready {
+                    self.record(layout, &pid, log);
+                } else if Instant::now() >= readiness_deadline {
+                    self.record(layout, "failed", log);
+                }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
             let modified = fs::metadata(layout.state_file())
@@ -535,6 +556,8 @@ pub async fn run_supervisor(
         };
 
         if let Some(pid) = child.id() {
+            // Do not carry a previous child's failure into this startup.
+            let _ = remove_if_present(&receipt);
             let _ = fs::write(storage.layout().pid_file(), format!("{pid}\n"));
             log.write_event(&format!("started child pid={pid}"));
         }
@@ -690,8 +713,12 @@ async fn run_maintenance(
         let delay = match result {
             Ok(Tick::Busy) => Duration::from_secs(15),
             other => {
-                if let Err(err) = other {
-                    log.write_event(&format!("scheduled {name} failed: {err}"));
+                match other {
+                    Ok(Tick::RulesNotUpdated) => log.write_event(
+                        "subscription saved; rules not updated (kept trusted local rules)",
+                    ),
+                    Err(err) => log.write_event(&format!("scheduled {name} failed: {err}")),
+                    _ => {}
                 }
                 jittered_duration(Duration::from_secs(interval), jitter_pct)
             }
@@ -786,6 +813,49 @@ mod tests {
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Unknown);
         launch.record(&layout, "failed", &log);
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Failed);
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_waits_for_the_new_owner_even_after_a_transient_failure() {
+        let dir = std::env::temp_dir().join(format!("sbc-restart-{}", std::process::id()));
+        let layout = Layout::in_dir(&dir);
+        ensure_private_dir(&layout.runtime_dir()).unwrap();
+        let state = ClientState::default();
+        let revision = state.proxy_revision().unwrap();
+        let receipt = layout.runtime_dir().join("proxy.snapshot");
+        let lock = FileLock::acquire(&layout.proxy_lock()).unwrap();
+        fs::write(layout.pid_file(), "7\n").unwrap();
+        fs::write(&receipt, format!("7 {revision}")).unwrap();
+        // A CLI-only upgrade does not change the revision. Neither the
+        // surviving old child nor failed probes at 5s can confirm the restart.
+        let prior = proxy_pid(&layout);
+        let delay = tokio::time::sleep;
+        let startup = async {
+            delay(Duration::from_secs(1)).await;
+            fs::write(&receipt, format!("failed {revision}")).unwrap();
+            delay(Duration::from_secs(6)).await;
+            fs::write(layout.pid_file(), "8\n").unwrap();
+            delay(Duration::from_secs(6)).await;
+            fs::write(&receipt, format!("8 {revision}")).unwrap();
+        };
+        let start = tokio::time::Instant::now();
+        let ((), (observed, elapsed)) = tokio::join!(startup, async {
+            let snapshot = wait_proxy_applied(&layout, &state, prior).await;
+            (snapshot, start.elapsed())
+        });
+        assert_eq!(observed, ProxySnapshot::Applied);
+        assert!(elapsed >= Duration::from_secs(13));
+        assert_eq!(
+            wait_proxy_applied(&layout, &state, Some(8)).await,
+            ProxySnapshot::Pending
+        );
+        fs::write(&receipt, format!("failed {revision}")).unwrap();
+        assert_eq!(
+            wait_proxy_applied(&layout, &state, prior).await,
+            ProxySnapshot::Failed
+        );
         drop(lock);
         fs::remove_dir_all(dir).unwrap();
     }

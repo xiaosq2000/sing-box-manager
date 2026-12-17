@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::path::Path;
 
 use sbm_crypto::{verify_manifest_b64, verify_sha256_hex};
