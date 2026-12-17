@@ -165,16 +165,27 @@ function Receive-SbcOutput {
     $token = ''
     if ($InputText -cmatch '/sub/([A-Za-z0-9_-]{22})') { $token = $Matches[1] }
 
-    # Framework StreamReader.ReadAsync can block its caller on a process pipe.
-    # Give each blocking read loop its own runspace; only this thread renders.
+    # Publish each pipe read immediately, without StreamReader trying to fill
+    # a character buffer. Keep partial UTF-8 sequences across reads per pipe.
     $pump = {
-        param($Reader, $Queue)
+        param($Source, $Queue)
         $ErrorActionPreference = 'Stop'
         try {
-            $buffer = [char[]]::new(4096)
-            while (($count = $Reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                $Queue.Add([string]::new($buffer, 0, $count))
-            }
+            $utf8 = [Text.UTF8Encoding]::new($false)
+            $decoder = $utf8.GetDecoder()
+            $bytes = [byte[]]::new(4096)
+            $chars = [char[]]::new($utf8.GetMaxCharCount($bytes.Length))
+            $first = $true
+            do {
+                $read = $Source.Read($bytes, 0, $bytes.Length)
+                $count = $decoder.GetChars($bytes, 0, $read, $chars, 0, ($read -eq 0))
+                if ($count) {
+                    $offset = 0
+                    if ($first -and [int]$chars[0] -eq 0xfeff) { $offset = 1 }
+                    $first = $false
+                    if ($count -gt $offset) { $Queue.Add([string]::new($chars, $offset, $count - $offset)) }
+                }
+            } while ($read)
         }
         finally { $Queue.Add('') } # EOF also wakes the consumer on read failure.
     }
@@ -194,13 +205,15 @@ function Receive-SbcOutput {
             if ($pipe.Reader -is [IO.StringReader]) {
                 # In-memory reads cannot block. Prime both queues before draining.
                 $pipe.Queue = [Collections.Concurrent.BlockingCollection[string]]::new()
-                & $pump $pipe.Reader $pipe.Queue
+                $text = $pipe.Reader.ReadToEnd()
+                if ($text) { $pipe.Queue.Add($text) }
+                $pipe.Queue.Add('')
                 continue
             }
             # Bound the backlog if console writes are slower than the child.
             $pipe.Queue = [Collections.Concurrent.BlockingCollection[string]]::new(16)
             $pipe.Worker = [powershell]::Create()
-            [void]$pipe.Worker.AddScript($pump.ToString()).AddArgument($pipe.Reader).AddArgument($pipe.Queue)
+            [void]$pipe.Worker.AddScript($pump.ToString()).AddArgument($pipe.Reader.BaseStream).AddArgument($pipe.Queue)
             $pipe.Invocation = $pipe.Worker.BeginInvoke()
         }
 
@@ -284,7 +297,31 @@ function Invoke-SbcProgram {
                 $process.StartInfo.EnvironmentVariables['COLUMNS'] = [string]$width
             }
         }
-        [void]$process.Start()
+        # Framework creates and auto-flushes the stdin writer during Start().
+        # On CP65001 this can prefix the link with a BOM before WriteLine runs.
+        $restoreEncoding = $null
+        try {
+            if ($process.StartInfo.PSObject.Properties['StandardInputEncoding']) {
+                $process.StartInfo.StandardInputEncoding = $utf8
+            }
+            else {
+                # A headless host may have no console handle to query or update.
+                try {
+                    $original = [Console]::InputEncoding
+                    if ($original.GetPreamble().Length) {
+                        [Console]::InputEncoding = $utf8
+                        $restoreEncoding = $original
+                    }
+                }
+                catch { }
+            }
+            [void]$process.Start()
+        }
+        finally {
+            if ($null -ne $restoreEncoding) {
+                try { [Console]::InputEncoding = $restoreEncoding } catch { }
+            }
+        }
         if ($InputText) { $process.StandardInput.WriteLine($InputText) }
         $process.StandardInput.Close()
         $output = Receive-SbcOutput $process $InputText -Stream:$Stream

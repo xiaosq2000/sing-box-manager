@@ -22,6 +22,14 @@ function Assert-Throws {
     try { & $Body } catch { $failure = $_.Exception.Message }
     Assert-Test ($failure -like ('*' + $Message + '*')) "Expected failure '$Message', got '$failure'"
 }
+function Format-FixtureTrace {
+    param([string] $Text)
+    # Do not rely on the code under test for safe diagnostics.
+    $safe = $Text.Replace($script:fixtureLink, '[subscription link]')
+    $safe = $safe -replace '/sub/[A-Za-z0-9_-]{22}|abcdefghijklmnopqrstuv|zyxwvutsrqponmlkjihgfe', '[subscription token]'
+    $json = ConvertTo-Json -InputObject $safe -Compress
+    return [regex]::Replace($json, '[^\x20-\x7E]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+}
 function Write-Fixture {
     param([string] $Path, [string] $Content)
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
@@ -32,6 +40,8 @@ $engine = (Get-Process -Id $PID).Path
 $source = '$value = [Console]::In.ReadToEnd(); [Console]::Out.Write($value); [Console]::Error.Write("child stderr progress=$env:SBC_PROGRESS"); exit 7'
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
 $script:fixtureLink = 'https://vpn.example.com/sub/abcdefghijklmnopqrstuv'
+$trace = Format-FixtureTrace ($script:fixtureLink + "`r`n" + [char]0xfeff + 'abcdefghijklmnopqrstuv')
+Assert-Test ($trace.Contains('\r\n') -and $trace -match '\\ufeff' -and $trace -notmatch 'abcdefghijklmnopqrstuv') 'Unsafe failure trace'
 $result = Invoke-SbcProgram $engine @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) $script:fixtureLink
 Assert-Test ($result.Code -eq 7) 'Child exit status was lost'
 Assert-Test ($result.Output.Contains('[subscription link]') -and $result.Output.Contains('child stderr')) 'Pipe output was lost'
@@ -58,10 +68,27 @@ Assert-Test ($result.Output.Contains('progress=0')) 'Captured child enabled prog
     }
 }
 
+# Split a three-byte character at the first 4096-byte read boundary. Only
+# the initial BOM is a preamble; a later U+FEFF is part of the text.
+$expected = ('x' * 4092) + [char]0x2713 + [char]0xfeff + 'tail'
+$bytes = [Text.Encoding]::UTF8.GetBytes([string][char]0xfeff + $expected)
+$reader = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes))
+try {
+    $pipes = @{ StandardError = $reader; StandardOutput = [IO.StringReader]::new('') }
+    $decoded = Receive-SbcOutput $pipes ''
+    Assert-Test ([string]::Equals($decoded, $expected, [StringComparison]::Ordinal)) 'Split UTF-8 character or BOM mishandled'
+}
+finally { $reader.Dispose() }
+
 # Write UTF-8 bytes independent of the console code page. The child waits for
 # acknowledgement of its first CR frame, so buffering until exit cannot pass.
 $source = @'
-$link = [Console]::In.ReadToEnd().Trim()
+# Read UTF-8 without consuming a BOM, just as the native client would.
+$stdin = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false), $false)
+$link = $stdin.ReadToEnd()
+if ($link.Length -and [int]$link[0] -eq 0xfeff) { [Console]::Error.WriteLine('BOM on stdin'); exit 8 }
+$link = $link.Trim()
+if (-not $env:SBC_TEST_FRAME) { [Console]::Error.WriteLine('Missing acknowledgement path'); exit 10 }
 $out = [Console]::OpenStandardOutput()
 $err = [Console]::OpenStandardError()
 function Send-Bytes($pipe, $text) {
@@ -69,7 +96,8 @@ function Send-Bytes($pipe, $text) {
     $pipe.Write($bytes, 0, $bytes.Length)
     $pipe.Flush()
 }
-Send-Bytes $err "progress=$env:SBC_PROGRESS $link`r"
+# Start a new frame even if the encoded-command host wrote a prelude.
+Send-Bytes $err "`rprogress=$env:SBC_PROGRESS $link`r"
 $timer = [Diagnostics.Stopwatch]::StartNew()
 while (-not [IO.File]::Exists($env:SBC_TEST_FRAME)) {
     if ($timer.ElapsedMilliseconds -gt 10000) { exit 9 }
@@ -95,15 +123,34 @@ try {
     & {
         function Get-SbcConsoleWidth { return 48 }
         $seen = New-Object Text.StringBuilder
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $timing = @{ First = -1; Ack = -1 }
         function Write-Host {
             param([string] $Object, [switch] $NoNewline)
+            if ($timing.First -lt 0) { $timing.First = $clock.ElapsedMilliseconds }
             [void]$seen.Append($Object)
+            if (-not $NoNewline) { [void]$seen.Append("`n") }
             if ($NoNewline -and $Object -eq "progress=1 [subscription link]`r") {
+                $timing.Ack = $clock.ElapsedMilliseconds
                 [IO.File]::WriteAllText($env:SBC_TEST_FRAME, 'seen')
             }
         }
+        $before = try { [Console]::InputEncoding } catch { $null }
         $result = Invoke-SbcProgram $engine @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) $script:fixtureLink -Stream
-        Assert-Test ($result.Code -eq 0) "Child did not receive acknowledgement of live progress (exit code $($result.Code))"
+        if ($result.Code -ne 0) {
+            $rendered = Format-FixtureTrace $seen.ToString()
+            $captured = Format-FixtureTrace $result.Output
+            $encodingInfo = 'console input encoding unavailable'
+            if ($null -ne $before) {
+                $encodingInfo = "inputCP=$($before.CodePage), preambleBytes=$($before.GetPreamble().Length)"
+            }
+            throw ("Live progress failed (exit code $($result.Code), firstMs=$($timing.First), ackMs=$($timing.Ack), " +
+                "$encodingInfo); seen=$rendered; output=$captured")
+        }
+        $after = try { [Console]::InputEncoding } catch { $null }
+        if ($null -ne $before -and $null -ne $after) {
+            Assert-Test ($before.Equals($after)) 'Console input encoding was not restored'
+        }
         $length = $seen.Length
         Assert-Test (Show-SbcResult $result) 'Streamed command failed'
         Assert-Test ($length -eq $seen.Length) 'Show-SbcResult replayed streamed output'
