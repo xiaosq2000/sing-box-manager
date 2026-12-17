@@ -10,7 +10,7 @@ use sbc_core::diagnostic::{
     CheckPreset, CheckTarget, DiagnosticSample, DiagnosticSites, MAX_CHECK_TARGETS,
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
-use sbc_core::model::{BinaryChangeDecision, compare_semver};
+use sbc_core::model::BinaryChangeDecision;
 use sbc_core::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
 use sbc_core::portal::PortalClient;
 use sbc_core::scopes::{DesktopProxy, ScopeState};
@@ -20,6 +20,7 @@ use sbc_core::storage::{
     AuthMode, BrutalOverride, CaptureMode, ClientStorage, DEFAULT_LOCAL_PROXY_USERNAME,
     StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
+use sbc_core::store::StagedRules;
 use sbc_core::supervisor::{
     MaintenanceRunner, ProxySnapshot, SupervisorOptions, Tick, check_for_upgrades, proxy_snapshot,
     read_log_tail, run_supervisor,
@@ -42,15 +43,12 @@ use crate::cli::{
     parse_speed_size_mb, theme_choice_from_setting, theme_setting_str, upgrade_mode_str,
     validate_brutal_pair,
 };
-use crate::install_ops::{
-    commit_sbc_binary, commit_sing_box_archive, download_sing_box_from_manifest, sbc_change,
-    verify_fixed_core,
-};
+use crate::install_ops::{commit_sbc_binary, sbc_change};
 use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
     clash_client_for_state, pick_loopback_port, read_subscription_link_from_stdin,
 };
-use crate::snapshots::StagedRules;
+use crate::snapshots::{check_and_publish_core, stage_core};
 
 #[cfg(test)]
 mod refresh_tests;
@@ -1185,6 +1183,8 @@ async fn perform_refresh_locked(
         None => SubscriptionLink::parse(creds.subscription_link.expose_secret())?,
     };
     let portal = PortalClient::default();
+    // Refresh cannot repair a damaged core, even on a subscription 304.
+    let check_bin = storage.resolve_active_core_binary(&state)?;
     let link_id = link.link_id();
     let same_link = state.link_id.as_deref() == Some(link_id.as_str()) && replacement.is_none();
     let fetched = portal
@@ -1204,16 +1204,13 @@ async fn perform_refresh_locked(
     state.link_id = Some(link_id);
     state.rule_digests.clear();
     state.rule_role_digests.clone_from(&rules.digests);
-    let changed = Some(state.proxy_revision()?) != previous;
+    let changed = state.mark_runtime_change(previous.as_deref())?;
     let updated = changed || rules.has_updates();
-    if changed && let Some(tun) = state.active_tun.as_mut() {
-        tun.tun_update_available = true;
-    }
     if updated || !same_link {
         let rendered =
             storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
         let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
-        rules.validate(layout, None, &json)?;
+        rules.validate(layout, &check_bin, &json)?;
     }
     let updated_rules = rules.publish(&layout.rules_dir())?;
     if !same_link {
@@ -1349,28 +1346,12 @@ async fn perform_upgrade_locked(
         .installed_sing_box_version
         .as_deref()
         .ok_or("unknown installed sing-box version; reinstall sbc")?;
-    let direction = compare_semver(&catalog.sing_box_version, installed_core)?;
-    let sb_changed = direction.is_gt();
+    let staged_sb = stage_core(storage, &state, &portal, &link, &catalog, platform_tag).await?;
+    let sb_changed = staged_sb.is_some();
     let selected_core = if sb_changed {
         &catalog.sing_box_version
     } else {
         installed_core
-    };
-
-    let staged_sb = if direction.is_lt() {
-        if !layout.sing_box_binary().is_file() {
-            return Err("missing installed sing-box; refusing downgrade".into());
-        }
-        None
-    } else {
-        let archive =
-            download_sing_box_from_manifest(&portal, &link, &catalog, platform_tag).await?;
-        if direction.is_eq() {
-            verify_fixed_core(layout, &archive)?;
-            None
-        } else {
-            Some(archive)
-        }
     };
     let staged_sbc = if sbc_changed {
         Some(
@@ -1418,19 +1399,24 @@ async fn perform_upgrade_locked(
         None
     };
 
-    // 2b. Validate candidate `sing-box` binary + staged rule-sets + config via `sing-box check`
-    //     BEFORE committing ANY live file to disk.
-    if let Some(ref cfg_out) = rendered
-        && (staged_sb.is_some() || rules_changed)
-    {
-        let cfg_json = cfg_out.to_json_pretty().map_err(|e| e.to_string())?;
-        staged_rules.validate(layout, staged_sb.as_ref(), &cfg_json)?;
+    // A software-only install still checks the executable, not a subscription.
+    if sb_changed || rules_changed {
+        let json = match rendered {
+            Some(config) => config.to_json_pretty().map_err(|e| e.to_string())?,
+            None => "{}".into(),
+        };
+        check_and_publish_core(
+            storage,
+            &mut candidate_state,
+            staged_sb,
+            &staged_rules,
+            &json,
+        )?;
     }
 
-    // 3. Commit verified files atomically.
-    if let Some((sb_bytes, is_zip)) = staged_sb {
-        commit_sing_box_archive(&sb_bytes, is_zip, &layout.bin_dir())?;
-    }
+    candidate_state.mark_runtime_change(state.proxy_revision().ok().as_deref())?;
+
+    // Publish immutable objects before selecting them in state.json.
     let rules_updated = if state.envelope.is_some() {
         staged_rules.publish(&layout.rules_dir())?
     } else {
@@ -1441,9 +1427,6 @@ async fn perform_upgrade_locked(
     }
 
     let any_changed = sbc_changed || sb_changed || rules_changed;
-    if any_changed && let Some(tun) = candidate_state.active_tun.as_mut() {
-        tun.tun_update_available = true;
-    }
     storage.save_state(&candidate_state)?;
 
     if restart_service
@@ -1463,9 +1446,10 @@ async fn perform_upgrade_locked(
         rules_updated,
         sbc_version: candidate_state
             .installed_sbc_version
+            .clone()
             .unwrap_or_else(|| build_version().into()),
         sing_box_version: selected_core.to_owned(),
-        tun_reapply_needed: cfg.capture_mode == CaptureMode::Tun && any_changed,
+        tun_reapply_needed: selection::pending_tun(&cfg, &candidate_state),
     })
 }
 

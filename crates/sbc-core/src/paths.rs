@@ -258,8 +258,36 @@ impl Layout {
         self.data.join("bin")
     }
 
-    pub fn sing_box_binary(&self) -> PathBuf {
+    pub fn store_dir(&self) -> PathBuf {
+        self.data.join("store")
+    }
+
+    pub fn core_snapshot_dir(&self, content_id: &str) -> Result<PathBuf, String> {
+        if content_id.len() != 64
+            || !content_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("invalid core content ID".into());
+        }
+        Ok(self.store_dir().join(content_id))
+    }
+
+    pub fn core_snapshot_binary(&self, content_id: &str) -> Result<PathBuf, String> {
+        Ok(self
+            .core_snapshot_dir(content_id)?
+            .join(format!("sing-box{}", self.exe_suffix)))
+    }
+
+    /// Only for installations without a committed core snapshot.
+    pub fn legacy_sing_box_binary(&self) -> PathBuf {
         self.bin_dir().join(format!("sing-box{}", self.exe_suffix))
+    }
+
+    /// Compatibility alias for callers inspecting pre-snapshot installations.
+    /// Launchers must use ClientStorage::resolve_active_core_binary instead.
+    pub fn sing_box_binary(&self) -> PathBuf {
+        self.legacy_sing_box_binary()
     }
 
     pub fn lock_file(&self) -> PathBuf {
@@ -596,7 +624,7 @@ mod tests {
         assert_eq!(win.data, PathBuf::from("/opt/win/sbc"));
         assert_eq!(win.exe_suffix, ".exe");
         assert_eq!(
-            win.sing_box_binary(),
+            win.legacy_sing_box_binary(),
             PathBuf::from("/opt/win/sbc/bin/sing-box.exe")
         );
     }

@@ -1,15 +1,15 @@
 //! Client installation, uninstallation, and all-or-nothing Ed25519-verified artifact syncing.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
-use sbc_core::model::{ArtifactCatalog, BinaryChangeDecision, compare_semver};
+use sbc_core::model::{BinaryChangeDecision, compare_semver};
 use sbc_core::paths::{
     FileLock, Layout, UninstallSentinel, cleanup_retired_binaries, clear_uninstall_sentinels,
     current_platform_tag, ensure_private_dir, now_utc_rfc3339, write_file_atomic,
 };
-use sbc_core::portal::{PortalClient, extract_sing_box_archive};
+use sbc_core::portal::PortalClient;
 use sbc_core::service::ServiceManager;
 #[cfg(not(windows))]
 use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
@@ -17,6 +17,7 @@ use sbc_core::storage::{
     AuthMode, CaptureMode, ClientState, ClientStorage, CredentialsStore,
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret,
 };
+use sbc_core::store::StagedRules;
 use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
     verify_artifact_bytes,
@@ -36,34 +37,7 @@ use crate::platform::{
     PlatformService, PlatformTun, build_controller, confirm_interactive, install_self_binary,
     pick_loopback_port, read_subscription_link_from_stdin,
 };
-use crate::snapshots::StagedRules;
-
-/// Download and SHA-256 verify the platform `sing-box` archive without modifying `bin_dir`.
-pub async fn download_sing_box_from_manifest(
-    portal: &PortalClient,
-    link: &SubscriptionLink,
-    catalog: &ArtifactCatalog,
-    platform_tag: &str,
-) -> Result<(Vec<u8>, bool), String> {
-    let artifact = catalog.sing_box_archive(platform_tag).ok_or_else(|| {
-        format!("signed manifest does not include sing-box for platform {platform_tag}")
-    })?;
-    let bytes = portal
-        .download_verified_artifact(link, catalog, &artifact.path)
-        .await?;
-    Ok((bytes, artifact.path.ends_with(".zip")))
-}
-
-/// Extract already-verified `sing-box` archive bytes into `bin_dir`.
-pub fn commit_sing_box_archive(
-    archive_bytes: &[u8],
-    is_zip: bool,
-    bin_dir: &Path,
-) -> Result<PathBuf, String> {
-    let extracted = extract_sing_box_archive(archive_bytes, is_zip, bin_dir)?;
-    let _ = cleanup_retired_binaries(bin_dir);
-    Ok(extracted)
-}
+use crate::snapshots::{check_and_publish_core, stage_core};
 
 /// v0.4 did not persist the executable digest. In that case only a byte-for-byte
 /// match can establish same-version identity; a mismatch is not permission to repair.
@@ -109,31 +83,6 @@ pub(crate) fn sbc_change(
     }
 }
 
-/// Until the immutable core store is available, v0.4's fixed layout has no
-/// trusted archive receipt. Compare unpacked bytes, never an archive hash to an executable.
-pub(crate) fn verify_fixed_core(layout: &Layout, archive: &(Vec<u8>, bool)) -> Result<(), String> {
-    let nonce = random_hex_secret(12)?;
-    let dir = layout
-        .data
-        .join(format!(".verify-core-{}", nonce.expose_secret()));
-    let result = (|| {
-        extract_sing_box_archive(&archive.0, archive.1, &dir)?;
-        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let current = layout.bin_dir().join(entry.file_name());
-            let expected = fs::read(entry.path()).map_err(|e| e.to_string())?;
-            if !fs::symlink_metadata(&current).is_ok_and(|m| m.is_file())
-                || !fs::read(current).is_ok_and(|bytes| bytes == expected)
-            {
-                return Err("sing-box: same version but different digest or damaged installation; refusing replacement".into());
-            }
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(dir);
-    result
-}
-
 /// Atomically install already-verified `sbc` binary bytes into `sbc_dest`.
 pub fn commit_sbc_binary(bytes: &[u8], sbc_dest: &Path) -> Result<(), String> {
     if let Some(parent) = sbc_dest.parent() {
@@ -146,18 +95,16 @@ pub fn commit_sbc_binary(bytes: &[u8], sbc_dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Explicit reinstall already verified the installer and archive. Enforce known
+/// Explicit reinstall already verified the installer. Enforce known
 /// version and digest pins, but do not require the files being repaired to work.
 fn check_reinstall(
     storage: &ClientStorage,
     sbc_version: &str,
     sbc_sha256: &str,
     core_version: &str,
-) -> Result<(), String> {
-    let Ok(previous) = storage.load_state() else {
-        // Only explicit reinstall may replace an unreadable subscription cache.
-        return Ok(());
-    };
+) -> Result<ClientState, String> {
+    // Only explicit reinstall may replace an unreadable subscription cache.
+    let previous = storage.load_state().unwrap_or_default();
     if let Some(installed) = &previous.installed_sbc_version {
         let direction = compare_semver(sbc_version, installed)?;
         if direction.is_lt() {
@@ -177,7 +124,7 @@ fn check_reinstall(
     {
         return Err("refusing to downgrade installed sing-box".into());
     }
-    Ok(())
+    Ok(previous)
 }
 
 /// A running installation may itself own the saved port. Never probe or replace it.
@@ -257,29 +204,29 @@ pub async fn cmd_install(
         None => None,
     };
 
-    let staged_sb = download_sing_box_from_manifest(&portal, &link, &catalog, platform_tag).await?;
-    let staged_rules = StagedRules::fetch(
-        &portal,
-        &link,
-        &catalog,
-        &catalog.sing_box_version,
-        &layout.rules_dir(),
-    )
-    .await?;
-
-    // 2. Validate candidate config synthesis, then commit binaries, rules, config, and shell rc atomically.
+    // Select and validate against one locked view, including on a v0.4 reinstall.
     let (shell_rc_note, config_final) = {
         let _lock = FileLock::acquire(&layout.lock_file())?;
         ensure_private_dir(&layout.config)?;
         ensure_private_dir(&layout.data)?;
-
-        let mut cfg = storage.load_config()?;
-        check_reinstall(
+        let previous = check_reinstall(
             storage,
             &local_version,
             &sbc.sha256,
             &catalog.sing_box_version,
         )?;
+        let staged_sb =
+            stage_core(storage, &previous, &portal, &link, &catalog, platform_tag).await?;
+        let staged_rules = StagedRules::fetch(
+            &portal,
+            &link,
+            &catalog,
+            &catalog.sing_box_version,
+            &layout.rules_dir(),
+        )
+        .await?;
+        let saved_cfg = storage.load_config()?;
+        let mut cfg = saved_cfg.clone();
         let existing_creds = storage.load_credentials_for_install()?;
         let shared = is_shared_host();
 
@@ -323,13 +270,33 @@ pub async fn cmd_install(
 
         cfg.listen_port = listen_port;
         cfg.auth_mode = auth_mode;
-        cfg.capture_mode = CaptureMode::Proxy;
-        cfg.active_route = route_override.unwrap_or(fetched.snapshot.default_route);
-        cfg.active_node = None;
-        cfg.selection_revision = 0;
-        cfg.active_protocol = protocol_override.or(Some(fetched.snapshot.default_protocol));
+        let same_link = existing_creds
+            .as_ref()
+            .is_some_and(|c| c.subscription_link == creds.subscription_link);
+        if existing_creds.is_none() {
+            cfg.capture_mode = CaptureMode::Proxy;
+        }
+        if !same_link {
+            cfg.active_route = fetched.snapshot.default_route;
+            cfg.active_node = None;
+            cfg.selection_revision = 0;
+            cfg.active_protocol = Some(fetched.snapshot.default_protocol);
+        }
+        if let Some(route) = route_override {
+            cfg.active_route = route;
+        }
+        if let Some(protocol) = protocol_override {
+            cfg.active_protocol = Some(protocol);
+        }
 
-        let state = ClientState {
+        let mut state = ClientState {
+            active_core: previous.active_core.clone(),
+            active_tun: previous.active_tun.clone(),
+            invalidated_selection: if same_link {
+                previous.invalidated_selection
+            } else {
+                None
+            },
             envelope: Some(fetched.envelope),
             etag: fetched.etag,
             link_id: Some(link.link_id()),
@@ -339,19 +306,25 @@ pub async fn cmd_install(
             installed_sbc_version: Some(local_version.clone()),
             installed_sing_box_version: Some(catalog.sing_box_version.clone()),
             pending_upgrade: None,
-            active_tun: None,
             last_refresh_at: Some(now_utc_rfc3339()),
             last_upgrade_check_at: Some(now_utc_rfc3339()),
             ..ClientState::default()
         };
+
+        state.reconcile_selection(&cfg, &fetched.snapshot)?;
 
         // Synthesize candidate runtime config BEFORE committing any files to disk.
         let rendered =
             storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
 
         let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
-        staged_rules.validate(layout, Some(&staged_sb), &json)?;
-        commit_sing_box_archive(&staged_sb.0, staged_sb.1, &layout.bin_dir())?;
+        check_and_publish_core(storage, &mut state, staged_sb, &staged_rules, &json)?;
+        if let Some(tun) = &mut state.active_tun
+            && (cfg != saved_cfg || !same_link)
+        {
+            tun.tun_update_available = true;
+        }
+        state.mark_runtime_change(previous.proxy_revision().ok().as_deref())?;
         staged_rules.publish(&layout.rules_dir())?;
         install_self_binary(&layout.sbc_binary(), &self_bytes)?;
         storage.save_config(&cfg)?;
@@ -366,21 +339,25 @@ pub async fn cmd_install(
     //    on headless containers/clusters that lack a user service manager (e.g. no `systemd --user`).
     let mut service_installed = false;
     let mut service_note: Option<String> = None;
-    match PlatformService::detect(layout).and_then(|svc| svc.install()) {
-        Ok(()) => {
-            service_installed = true;
-            let ctl = build_controller(storage)?;
-            ctl.enable_proxy().map_err(|err| {
-                format!("{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`", config_final.listen_port)
-            })?;
-        }
-        Err(err) => {
-            service_note = Some(format!(
-                "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
-            ));
+    if config_final.capture_mode == CaptureMode::Proxy {
+        match PlatformService::detect(layout).and_then(|svc| svc.install()) {
+            Ok(()) => {
+                service_installed = true;
+                let ctl = build_controller(storage)?;
+                ctl.enable_proxy().map_err(|err| {
+                    format!(
+                        "{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`",
+                        config_final.listen_port
+                    )
+                })?;
+            }
+            Err(err) => {
+                service_note = Some(format!(
+                    "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
+                ));
+            }
         }
     }
-
     if json_out {
         println!(
             "{}",
@@ -412,7 +389,10 @@ pub async fn cmd_install(
             "{}",
             ui.kv(
                 "Capture",
-                &format!("proxy (127.0.0.1:{})", config_final.listen_port),
+                &match config_final.capture_mode {
+                    CaptureMode::Proxy => format!("proxy (127.0.0.1:{})", config_final.listen_port),
+                    other => other.as_str().to_owned(),
+                },
                 12
             )
         );
@@ -620,7 +600,7 @@ fn spawn_windows_detached_cleanup(_layout: &Layout, _sentinel: &Path) {}
 mod tests {
     use super::*;
 
-    fn core_archive(layout: &Layout) -> (Vec<u8>, bool) {
+    fn core_archive(layout: &Layout) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file(
             format!("bin/sing-box{}", layout.exe_suffix),
@@ -628,7 +608,7 @@ mod tests {
         )
         .unwrap();
         std::io::Write::write_all(&mut zip, b"verified").unwrap();
-        (zip.finish().unwrap().into_inner(), true)
+        zip.finish().unwrap().into_inner()
     }
 
     #[test]
@@ -644,22 +624,35 @@ mod tests {
             ..Default::default()
         };
         storage.save_state(&previous).unwrap();
+        let artifact = ManifestArtifact {
+            kind: sbm_model::ArtifactKind::SingBox,
+            platform: Some(current_platform_tag().into()),
+            tag: None,
+            path: "sing-box/fixture.zip".into(),
+            size: archive.len() as u64,
+            sha256: sbm_crypto::sha256_hex(&archive),
+        };
         let repair = || {
-            check_reinstall(&storage, "0.4.0", &digest, "1.14.3").unwrap();
-            commit_sing_box_archive(&archive.0, archive.1, &layout.bin_dir()).unwrap();
+            let mut state = check_reinstall(&storage, "0.4.0", &digest, "1.14.3").unwrap();
+            let core =
+                sbc_core::store::StagedCore::from_archive(layout, &artifact, &archive).unwrap();
+            state.active_core = Some(core.publish(layout).unwrap());
             install_self_binary(&layout.sbc_binary(), b"installer").unwrap();
-            assert_eq!(fs::read(layout.sing_box_binary()).unwrap(), b"verified");
+            let binary = storage.resolve_active_core_binary(&state).unwrap();
+            assert_eq!(fs::read(&binary).unwrap(), b"verified");
             assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"installer");
+            binary
         };
         // Interrupted v0.4 replacement: no installed digest and neither entry exists.
-        assert!(!layout.sbc_binary().exists() && !layout.sing_box_binary().exists());
-        repair();
-        fs::write(layout.sing_box_binary(), b"truncated").unwrap();
+        assert!(!layout.sbc_binary().exists() && !layout.legacy_sing_box_binary().exists());
+        let binary = repair();
+        fs::write(&binary, b"truncated").unwrap();
         fs::write(layout.sbc_binary(), b"damaged").unwrap();
         repair();
         previous.installed_sbc_sha256 = Some(digest.clone());
         storage.save_state(&previous).unwrap();
         fs::remove_file(layout.sbc_binary()).unwrap();
+        fs::remove_file(binary).unwrap();
         repair();
 
         for (sbc, sha, core, reason) in [
@@ -712,25 +705,6 @@ mod tests {
             assert_eq!(creds.clash_api_secret.expose_secret(), "fixture");
             assert_eq!(fs::read_to_string(layout.state_file()).unwrap(), broken);
         }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn fixed_core_must_match_the_unpacked_signed_candidate() {
-        let root = std::env::temp_dir().join(format!("sbc-fixed-core-{}", std::process::id()));
-        let layout = Layout::in_dir(&root);
-        ensure_private_dir(&layout.bin_dir()).unwrap();
-        let archive = core_archive(&layout);
-        let binary = layout.sing_box_binary();
-        fs::write(&binary, b"verified").unwrap();
-        verify_fixed_core(&layout, &archive).unwrap();
-        fs::write(&binary, b"different").unwrap();
-        assert!(
-            verify_fixed_core(&layout, &archive)
-                .unwrap_err()
-                .contains("different digest")
-        );
-        assert_eq!(fs::read(binary).unwrap(), b"different");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -125,6 +125,10 @@ def prepare(assets: Path, binary: Path) -> None:
         "GeoIP-CN": [{"ip_cidr": ["198.18.0.10/32"]}],
     }
 
+    # Keep the signed logical paths separate from the installed v0.4 content store.
+    seed_dir = assets / "seed-rules"
+    seed_dir.mkdir(exist_ok=True)
+    rule_digests = {}
     rules_dir = assets / "rules"
     changed_dir = assets / "changed-rules"
     rules_dir.mkdir(exist_ok=True)
@@ -139,6 +143,9 @@ def prepare(assets: Path, binary: Path) -> None:
             [str(binary), "rule-set", "compile", "--output", str(target), str(source)],
             check=True,
         )
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        rule_digests[target.name] = digest
+        shutil.copy2(target, seed_dir / f"{digest}.srs")
         if tag == "GFWList":
             changed_src = changed_dir / "gfw.json"
             changed_src.write_text(
@@ -239,6 +246,7 @@ def prepare(assets: Path, binary: Path) -> None:
         json.dumps(
             {
                 "envelope": good_env,
+                "rule_digests": rule_digests,
                 "etag": None,
                 "usage": usage,
                 "installed_sbc_version": "1.0.0-tun.1",

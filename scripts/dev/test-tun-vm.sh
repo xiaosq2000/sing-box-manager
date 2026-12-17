@@ -86,7 +86,10 @@ printf '%s\n' "$sb_ver" >"$ASSETS/sing-box.version"
 mkdir -p "$ASSETS/release/sing-box"
 sb_stage="$WORK/sb-pkg/sing-box-${sb_ver}-linux-amd64"
 mkdir -p "$sb_stage"
-install -m 755 "$BINARY" "$sb_stage/sing-box"
+install -m 755 "$ASSETS/sing-box" "$sb_stage/sing-box"
+if [ -f "$ASSETS/libcronet.so" ]; then
+	install -m 644 "$ASSETS/libcronet.so" "$sb_stage/libcronet.so"
+fi
 tar -C "$WORK/sb-pkg" -czf "$ASSETS/release/sing-box/sing-box-${sb_ver}-linux-amd64.tar.gz" "sing-box-${sb_ver}-linux-amd64"
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=TUN-Fixture-CA \
@@ -132,6 +135,7 @@ snell=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snell"]
 
 cp "$ROOT/scripts/dev/tun-vm/fixtures.py" "$ASSETS/fixtures.py"
 cp "$ROOT/scripts/dev/tun-vm/test.sh" "$ASSETS/test.sh"
+cp "$ROOT/scripts/dev/tun-vm/snapshot.py" "$ASSETS/snapshot.py"
 
 python3 - "$ASSETS" "$portal" <<'PY'
 import json, secrets, sys

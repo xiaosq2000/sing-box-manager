@@ -62,6 +62,15 @@ async fn serve(
     etag: &'static str,
     include_edge: bool,
 ) -> (String, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    serve_with_archive(rules, etag, include_edge, None).await
+}
+
+async fn serve_with_archive(
+    rules: Vec<u8>,
+    etag: &'static str,
+    include_edge: bool,
+    archive: Option<Vec<u8>>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let link = format!(
         "http://{}/sub/Gs7Ne0JyRFlItsrdAAky8w",
@@ -83,10 +92,21 @@ async fn serve(
                 size: rules.len() as u64,
                 sha256: sha256_hex(&rules),
             })
+            .chain(archive.as_ref().map(|bytes| ManifestArtifact {
+                kind: ArtifactKind::SingBox,
+                platform: Some(sbc_core::paths::current_platform_tag().into()),
+                tag: None,
+                path: "sing-box/fixture.tar.gz".into(),
+                size: bytes.len() as u64,
+                sha256: sha256_hex(bytes),
+            }))
             .collect(),
     };
     if etag == "missing-role" {
         manifest.artifacts.pop();
+    }
+    if etag == "rollback-core" {
+        manifest.sing_box_version = "1.14.2".into();
     }
     let sbc_bytes = b"fixture sbc";
     manifest.artifacts.push(ManifestArtifact {
@@ -146,6 +166,8 @@ async fn serve(
                 ("503 Service Unavailable", &[])
             } else if path.ends_with("/sbc/test/sbc") {
                 ("200 OK", sbc_bytes)
+            } else if path.ends_with("/fixture.tar.gz") {
+                ("200 OK", archive.as_ref().unwrap())
             } else if path.ends_with(".srs") {
                 ("200 OK", &rules)
             } else {
@@ -160,6 +182,166 @@ async fn serve(
         }
     });
     (link, server, requests)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_version_upgrade_checks_before_migration_and_repairs_libraries_without_losing_tun() {
+    use flate2::{Compression, write::GzEncoder};
+    use sbc_core::paths::write_file_atomic;
+    use std::os::unix::fs::MetadataExt;
+
+    fn pack(script: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (name, data) in [("sing-box", script), ("libcronet.so", b"companion")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, name, data).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    let root = std::env::temp_dir().join(format!("sbc-signed-migration-{}", std::process::id()));
+    let layout = Layout::in_dir(&root);
+    let storage = ClientStorage::new(layout.clone());
+    let cfg = ClientConfig {
+        listen_port: 18945,
+        auth_mode: AuthMode::Off,
+        capture_mode: CaptureMode::Tun,
+        active_node: Some("edge".into()),
+        selection_revision: 27,
+        ..Default::default()
+    };
+    storage.save_config(&cfg).unwrap();
+    let key = encode_key_b64(&public_key_from_seed(&SEED));
+    let keys = [key.as_str()];
+    let upgrade = || super::perform_upgrade_locked(&storage, false, &keys);
+    write_file_atomic(&layout.sbc_binary(), b"fixture sbc", 0o755).unwrap();
+    let legacy = b"#!/bin/sh\nexit 0\n";
+    write_file_atomic(&layout.legacy_sing_box_binary(), legacy, 0o755).unwrap();
+    let (link, portal, requests) = serve_with_archive(
+        b"rules".to_vec(),
+        "old",
+        false,
+        Some(pack(b"#!/bin/sh\nexit 1\n")),
+    )
+    .await;
+    let mut creds = fixture_credentials(link);
+    storage.save_credentials(&creds).unwrap();
+    storage
+        .save_state(&ClientState {
+            installed_sbc_version: Some("0.3.1".into()),
+            installed_sing_box_version: Some("1.14.3".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    perform_refresh_locked(&storage, None, &keys).await.unwrap();
+    assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
+    let mut before = storage.load_state().unwrap();
+    before.active_tun = Some(ActiveTunState {
+        interface: "fixture".into(),
+        api_port: 19091,
+        source_hash: "old".into(),
+        ipv6_policy: "fixture".into(),
+        since: "fixture".into(),
+        tun_update_available: false,
+    });
+    storage.save_state(&before).unwrap();
+    assert!(upgrade().await.unwrap_err().contains("check failed"));
+    assert_eq!(storage.load_state().unwrap(), before);
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(!layout.store_dir().exists());
+    assert_eq!(fs::read(layout.legacy_sing_box_binary()).unwrap(), legacy);
+    portal.abort();
+
+    let script = br#"#!/bin/sh
+test "$1" = check && test -f "$5" && test -f "${0%/*}/libcronet.so"
+"#;
+    let archive = pack(script);
+    let hash = sha256_hex(&archive);
+    let (link, portal, requests) =
+        serve_with_archive(b"rules".to_vec(), "new", false, Some(archive)).await;
+    creds.subscription_link = Secret::from(link);
+    storage.save_credentials(&creds).unwrap();
+    let summary = upgrade().await.unwrap();
+    assert!(summary.sing_box_updated && summary.tun_reapply_needed);
+    let after = storage.load_state().unwrap();
+    assert_eq!(after.active_core.as_ref().unwrap().archive_sha256, hash);
+    assert_eq!(after.fallback(&cfg), Some(SelectionFallback::NodeRemoved));
+    assert_eq!(after.active_tun.as_ref().unwrap().source_hash, "old");
+    assert_eq!(storage.load_config().unwrap(), cfg);
+    assert_eq!(storage.load_credentials().unwrap(), Some(creds.clone()));
+    let binary = storage.resolve_active_core_binary(&after).unwrap();
+    let inode = fs::metadata(&binary).unwrap().ino();
+    let repeated = upgrade().await.unwrap();
+    assert!(!repeated.upgraded && repeated.tun_reapply_needed);
+    assert_eq!(fs::metadata(&binary).unwrap().ino(), inode);
+
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+    // Once selected, refresh and validation cannot silently use the legacy binary.
+    fs::write(layout.legacy_sing_box_binary(), b"not executable").unwrap();
+    perform_refresh_locked(&storage, None, &keys).await.unwrap();
+    let library = binary.with_file_name("libcronet.so");
+    fs::write(&library, b"corrupt").unwrap();
+    assert!(perform_refresh_locked(&storage, None, &keys).await.is_err());
+    assert!(upgrade().await.unwrap().sing_box_updated);
+    assert_eq!(fs::read(&library).unwrap(), b"companion");
+    assert_eq!(storage.load_state().unwrap().active_core, after.active_core);
+    fs::remove_file(&binary).unwrap();
+    assert!(upgrade().await.unwrap().sing_box_updated);
+    storage.resolve_active_core_binary(&after).unwrap();
+    portal.abort();
+
+    // A rolled-back portal cannot replace an intact core or repair a damaged
+    // one. Repairing only sbc must not dirty a matching privileged snapshot.
+    let (link, portal, requests) = serve_with_archive(
+        b"rules".to_vec(),
+        "rollback-core",
+        false,
+        Some(pack(legacy)),
+    )
+    .await;
+    creds.subscription_link = Secret::from(link);
+    storage.save_credentials(&creds).unwrap();
+    let mut applied = storage.load_state().unwrap();
+    applied.active_tun.as_mut().unwrap().tun_update_available = false;
+    storage.save_state(&applied).unwrap();
+    fs::remove_file(layout.sbc_binary()).unwrap();
+    let summary = upgrade().await.unwrap();
+    assert!(summary.sbc_updated && !summary.sing_box_updated && !summary.tun_reapply_needed);
+    assert_eq!(summary.sing_box_version, "1.14.3");
+    assert_eq!(storage.load_state().unwrap().active_core, after.active_core);
+    fs::write(&library, b"corrupt").unwrap();
+    assert!(upgrade().await.unwrap_err().contains("refusing downgrade"));
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    fs::write(&library, b"companion").unwrap();
+    portal.abort();
+
+    // A different signed archive at equal version cannot authorize even a repair.
+    let (link, portal, _) =
+        serve_with_archive(b"rules".to_vec(), "other", false, Some(pack(legacy))).await;
+    creds.subscription_link = Secret::from(link);
+    storage.save_credentials(&creds).unwrap();
+    let pinned = storage.load_state().unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            fs::write(&binary, b"damaged").unwrap();
+        }
+        let bytes = fs::read(&binary).unwrap();
+        assert!(
+            upgrade()
+                .await
+                .unwrap_err()
+                .contains("different archive digest")
+        );
+        assert_eq!(storage.load_state().unwrap(), pinned);
+        assert_eq!(fs::read(&binary).unwrap(), bytes);
+    }
+    portal.abort();
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn real_rule_fixture() -> Option<(PathBuf, ClientStorage, Vec<u8>)> {
@@ -183,7 +365,7 @@ fn real_rule_fixture() -> Option<(PathBuf, ClientStorage, Vec<u8>)> {
     let storage = ClientStorage::new(Layout::in_dir(&dir));
     let layout = storage.layout();
     fs::create_dir_all(layout.bin_dir()).unwrap();
-    fs::copy(&binary, layout.sing_box_binary()).unwrap();
+    fs::copy(&binary, layout.legacy_sing_box_binary()).unwrap();
     let src = dir.join("fixture.json");
     let srs = dir.join("fixture.srs");
     fs::write(

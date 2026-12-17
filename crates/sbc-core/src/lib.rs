@@ -5,7 +5,7 @@
 //! - Thin single-unit `sbc run` supervisor (`PR_SET_PDEATHSIG` / Win32 Job Object + rotating logs)
 //! - Loopback Clash API REST + RFC 6455 WebSocket client
 //! - Pure-Rust `tokio` + `hyper` + `tokio-rustls` diagnostic engine
-//! - Portal client & safe archive extractor
+//! - Portal client & immutable core and rule store
 //! - Cross-platform OS adapters (shell, GNOME/macOS/Windows desktop, Win32 native, Linux TUN)
 
 pub mod clash;
@@ -18,6 +18,7 @@ pub mod service;
 pub mod shell;
 pub mod state_machine;
 pub mod storage;
+pub mod store;
 pub mod supervisor;
 pub mod trust;
 pub mod tun;

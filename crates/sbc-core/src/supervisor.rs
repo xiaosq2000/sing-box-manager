@@ -242,7 +242,7 @@ impl MaintenanceRunner for NoopMaintenance {
 
 /// Runtime options for [`run_supervisor`].
 pub struct SupervisorOptions {
-    /// Override binary to supervise (defaults to `layout.sing_box_binary()`).
+    /// Override binary for child-process tests with custom arguments.
     pub binary_override: Option<PathBuf>,
     /// Replace normal synthesis and supervision inputs for child-process tests.
     pub args_override: Option<Vec<String>>,
@@ -314,12 +314,14 @@ pub fn proxy_snapshot(layout: &Layout, state: &ClientState) -> ProxySnapshot {
 }
 
 struct Launch {
+    binary: PathBuf,
     revision: String,
     controller: ClashClient,
 }
 
 impl Launch {
     fn prepare(storage: &ClientStorage, state: &ClientState) -> Result<Self, String> {
+        let binary = storage.resolve_active_core_binary(state)?;
         storage.check_local_rules(state)?;
         let cfg = storage.load_config()?;
         let creds = storage
@@ -327,6 +329,7 @@ impl Launch {
             .ok_or("missing client credentials")?;
         storage.materialize_runtime_config(Layout::current_os(), &cfg, &creds, state)?;
         Ok(Self {
+            binary,
             revision: state.proxy_revision()?,
             controller: ClashClient::new(creds.clash_api_port, creds.clash_api_secret),
         })
@@ -426,9 +429,6 @@ pub async fn run_supervisor(
     let mut prepared = None;
     let maintenance = tokio::spawn(timer);
 
-    let binary = opts
-        .binary_override
-        .unwrap_or_else(|| storage.layout().sing_box_binary());
     let args = opts.args_override.unwrap_or_else(|| {
         vec![
             "run".to_string(),
@@ -465,15 +465,20 @@ pub async fn run_supervisor(
             None
         };
         let started_at = Instant::now();
-        let mut cmd = Command::new(&binary);
+        let binary = launch
+            .as_ref()
+            .map(|input| &input.binary)
+            .or(opts.binary_override.as_ref())
+            .ok_or("supervisor test arguments require a binary override")?;
+        let mut cmd = Command::new(binary);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
-        cmd.env("LD_LIBRARY_PATH", storage.layout().bin_dir());
+        cmd.env("LD_LIBRARY_PATH", binary.parent().unwrap());
         #[cfg(target_os = "macos")]
-        cmd.env("DYLD_LIBRARY_PATH", storage.layout().bin_dir());
+        cmd.env("DYLD_LIBRARY_PATH", binary.parent().unwrap());
 
         #[cfg(target_os = "linux")]
         #[allow(unsafe_code)]
@@ -761,6 +766,7 @@ mod tests {
         ensure_private_dir(&layout.runtime_dir()).unwrap();
         let mut state = ClientState::default();
         let launch = Launch {
+            binary: layout.legacy_sing_box_binary(),
             revision: state.proxy_revision().unwrap(),
             controller: ClashClient::new(0, sbm_model::Secret::from("test")),
         };
@@ -901,6 +907,85 @@ mod tests {
         assert!(!storage.layout().pid_file().exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_proxy_switches_core_and_library_path_only_on_state_commit() {
+        use crate::storage::AuthMode;
+        use crate::store::tests::publish_fixture;
+
+        let dir = std::env::temp_dir().join(format!("sbc-sup-switch-{}", std::process::id()));
+        let storage = crate::state_machine::tests::seeded_storage(&dir);
+        let layout = storage.layout();
+        let mut cfg = storage.load_config().unwrap();
+        cfg.capture_mode = CaptureMode::Proxy;
+        cfg.auth_mode = AuthMode::Off;
+        storage.save_config(&cfg).unwrap();
+        let mut creds = storage.load_credentials().unwrap().unwrap();
+        creds.clash_api_port = 0; // Never probe an actual controller.
+        storage.save_credentials(&creds).unwrap();
+        let mut state = storage.load_state().unwrap();
+
+        let publish = |version| {
+            let script = format!(
+                r#"#!/bin/sh
+if [ "$(uname)" = Linux ]; then test "$LD_LIBRARY_PATH" = "${{0%/*}}" || exit 1; fi
+echo "{version}:$0" >> "$3/launches"
+exec sleep 30
+"#
+            );
+            publish_fixture(layout, script.as_bytes())
+        };
+        let old = publish("old");
+        state.active_core = Some(old.clone());
+        storage.save_state(&state).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let supervisor = tokio::spawn({
+            let storage = storage.clone();
+            async move { run_supervisor(&storage, SupervisorOptions::default(), rx).await }
+        });
+        let launches = layout.data.join("launches");
+        let wait_for = async |expected: usize| {
+            for _ in 0..160 {
+                let text = fs::read_to_string(&launches).unwrap_or_default();
+                if text.lines().count() >= expected {
+                    return text;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("supervisor did not launch {expected} children");
+        };
+        let first = wait_for(1).await;
+        let next = publish("new");
+        assert_eq!(
+            first,
+            format!(
+                "old:{}\n",
+                layout
+                    .core_snapshot_binary(&old.content_id)
+                    .unwrap()
+                    .display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&launches).unwrap(), first);
+        state.active_core = Some(next.clone());
+        storage.save_state(&state).unwrap();
+        let both = wait_for(2).await;
+        tx.send(true).unwrap();
+        supervisor.await.unwrap().unwrap();
+        assert_eq!(
+            both,
+            format!(
+                "{first}new:{}\n",
+                layout
+                    .core_snapshot_binary(&next.content_id)
+                    .unwrap()
+                    .display()
+            )
+        );
+        crate::store::verify_core_snapshot(layout, &old).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

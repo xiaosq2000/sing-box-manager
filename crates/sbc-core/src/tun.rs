@@ -915,6 +915,13 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
             0,
             opts.identity.as_ref(),
         )?;
+        // A sudo prompt can leave time for the user-side object to change.
+        // Verify the copied executable and libraries before running even the check.
+        if let Some(id) = opts.staged_bin_dir.file_name().and_then(|n| n.to_str())
+            && id != "bin"
+        {
+            crate::store::verify_tun_core_copy(&next_bin, id)?;
+        }
         let staged_sb = next_bin.join("sing-box");
         if !staged_sb.is_file() {
             return Err("staged TUN sing-box binary is missing".to_string());
@@ -1679,7 +1686,15 @@ mod tests {
     }
 
     fn ok_checker() -> SingBoxCheckFn {
-        Arc::new(|uid, gid, _, _, _, check_cfg| {
+        Arc::new(|uid, gid, bin_dir, binary, _, check_cfg| {
+            assert_eq!(binary, bin_dir.join("sing-box"));
+            assert!(
+                bin_dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".next")
+            );
             assert_eq!(uid, 998);
             assert_eq!(gid, 998);
             assert!(check_cfg.is_file());
@@ -1710,9 +1725,12 @@ mod tests {
         let paths = LinuxTunPaths::in_dir(&root);
 
         let stage1 = root.join("stage1");
-        fs::create_dir_all(stage1.join("bin")).unwrap();
+        let layout = crate::paths::Layout {
+            exe_suffix: String::new(),
+            ..crate::paths::Layout::in_dir(&root)
+        };
+        let core1 = crate::store::tests::publish_fixture(&layout, b"sb-v1");
         fs::create_dir_all(stage1.join("rules")).unwrap();
-        fs::write(stage1.join("bin/sing-box"), b"sb-v1").unwrap();
         fs::write(stage1.join("rules/cn.srs"), b"rules-v1").unwrap();
         fs::write(
             stage1.join("config.json"),
@@ -1725,7 +1743,7 @@ mod tests {
         apply_root_tun(RootApplyOptions {
             paths: paths.clone(),
             staged_config: stage1.join("config.json"),
-            staged_bin_dir: stage1.join("bin"),
+            staged_bin_dir: layout.core_snapshot_dir(&core1.content_id).unwrap(),
             staged_rules_dir: stage1.join("rules"),
             owner: TunOwner {
                 uid: 1000,
@@ -1754,9 +1772,14 @@ mod tests {
 
         // Second apply fails verification -> explicit rollback must restore v1 cleanly.
         let stage2 = root.join("stage2");
-        fs::create_dir_all(stage2.join("bin")).unwrap();
         fs::create_dir_all(stage2.join("rules")).unwrap();
-        fs::write(stage2.join("bin/sing-box"), b"sb-v2-bad").unwrap();
+        let core2 = crate::store::tests::publish_fixture(&layout, b"sb-v2");
+        let dir2 = layout.core_snapshot_dir(&core2.content_id).unwrap();
+        assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
+        assert_eq!(
+            fs::read(paths.rules_dir.join("cn.srs")).unwrap(),
+            b"rules-v1"
+        );
         fs::write(stage2.join("rules/cn.srs"), b"rules-v2").unwrap();
         fs::write(
             stage2.join("config.json"),
@@ -1764,25 +1787,45 @@ mod tests {
         )
         .unwrap();
 
-        let err = apply_root_tun(RootApplyOptions {
-            paths: paths.clone(),
-            staged_config: stage2.join("config.json"),
-            staged_bin_dir: stage2.join("bin"),
-            staged_rules_dir: stage2.join("rules"),
-            owner: TunOwner {
-                uid: 1000,
-                user: "alice".to_string(),
-            },
-            euid: 0,
-            runner: runner.clone(),
-            identity: identity.clone(),
-            checker: ok_checker(),
-            verify: Arc::new(|_, _| Err("sbc-tun0 missing".to_string())),
-        })
-        .unwrap_err();
+        let reapply = |verify: TunVerifyFn| {
+            apply_root_tun(RootApplyOptions {
+                paths: paths.clone(),
+                staged_config: stage2.join("config.json"),
+                staged_bin_dir: dir2.clone(),
+                staged_rules_dir: stage2.join("rules"),
+                owner: TunOwner {
+                    uid: 1000,
+                    user: "alice".to_string(),
+                },
+                euid: 0,
+                runner: runner.clone(),
+                identity: identity.clone(),
+                checker: ok_checker(),
+                verify,
+            })
+        };
+        let err = reapply(Arc::new(|_, _| Err("sbc-tun0 missing".to_string()))).unwrap_err();
         assert!(err.contains("sbc-tun0 missing"));
         assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
         assert!(*runner.active.lock().unwrap());
+
+        // A changed user file during a sudo prompt must not reach the checker.
+        fs::write(dir2.join("sing-box"), b"changed").unwrap();
+        let err = reapply(Arc::new(|_, _| Ok(()))).unwrap_err();
+        assert!(err.contains("changed while staging"));
+        assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
+        assert_eq!(
+            fs::read(paths.rules_dir.join("cn.srs")).unwrap(),
+            b"rules-v1"
+        );
+        crate::store::tests::publish_fixture(&layout, b"sb-v2");
+        reapply(Arc::new(|_, _| Ok(()))).unwrap();
+        assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v2");
+        assert_eq!(
+            fs::read(paths.rules_dir.join("cn.srs")).unwrap(),
+            b"rules-v2"
+        );
+        crate::store::verify_core_snapshot(&layout, &core1).unwrap();
 
         // Stop cleans active marker and owner.
         stop_root_tun(&paths, 0, runner.as_ref()).unwrap();

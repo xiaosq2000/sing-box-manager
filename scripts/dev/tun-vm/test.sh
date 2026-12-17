@@ -63,8 +63,9 @@ for path, mode, owner, group in [
 ]:
     info = os.stat(path)
     assert (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) == (mode, owner, group), (path, oct(stat.S_IMODE(info.st_mode)), info.st_uid, info.st_gid)
-for leftover in ("/etc/sbc/tun.backup", "/usr/local/lib/sbc-tun.backup", "/etc/sbc/tun.prev-*"):
-    assert not glob.glob(leftover), leftover
+for live in ("/etc/sbc/tun", "/usr/local/lib/sbc-tun", "/etc/systemd/system/sbc-tun.service"):
+    for suffix in (".backup", ".next", ".prev-*"):
+        assert not glob.glob(live + suffix), live + suffix
 PY
 }
 
@@ -164,7 +165,7 @@ install -m 600 "$ASSETS/credentials.json" "$XDG_CONFIG_HOME/sbc/credentials.json
 install -m 600 "$ASSETS/state.json" "$XDG_CONFIG_HOME/sbc/state.json"
 install -m 755 "$ASSETS/sing-box" "$XDG_DATA_HOME/sbc/bin/sing-box"
 if [ -f "$ASSETS/libcronet.so" ]; then install -m 644 "$ASSETS/libcronet.so" "$XDG_DATA_HOME/sbc/bin/libcronet.so"; fi
-cp "$ASSETS"/rules/*.srs "$XDG_DATA_HOME/sbc/rules/"
+cp "$ASSETS"/seed-rules/*.srs "$XDG_DATA_HOME/sbc/rules/"
 portal=$(sed 's,/sub/.*$,,' "$ASSETS/subscription")
 
 # Ensure user systemd unit exists so `sbc mode tun` can transition cleanly.
@@ -284,51 +285,96 @@ sbc protocol snell --json | python3 -c 'import json,sys; d=json.load(sys.stdin);
 assert_path gfw.fixture.test proxy-alt
 [ "$(/usr/bin/systemctl show -p MainPID --value sbc-tun.service)" = "$switch_pid" ]
 
-step "signed maintenance: tampered rejection, upgrade, refresh, and TUN re-apply"
+tun_pid() { /usr/bin/systemctl show -p MainPID --value sbc-tun.service; }
+
+# Verify state, status, the selected objects and the actual privileged copy.
+# Print only the independently checked applied source hash for comparisons.
+snapshot() {
+	sbc status --json | sudo python3 -I "$ASSETS/snapshot.py" "$1" "$(tun_pid)" \
+		"$XDG_CONFIG_HOME/sbc/state.json" "$XDG_DATA_HOME/sbc"
+}
+
+step "signed maintenance: reject tampering, migrate legacy core without switching TUN"
+legacy_hash=$(snapshot legacy)
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/tampered"
 absent sbc upgrade --json
-[ "$(/usr/bin/systemctl show -p MainPID --value sbc-tun.service)" = "$switch_pid" ]
+[ "$(tun_pid)" = "$switch_pid" ]
+[ "$(snapshot legacy)" = "$legacy_hash" ]
 
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/valid"
-sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sbc_version"]=="1.0.0-tun.2" and d["tun_reapply_needed"], d'
+sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sing_box_updated"] and d["sbc_version"]=="1.0.0-tun.2" and d["tun_reapply_needed"], d'
 [ "$(sbc version)" = 'sbc 1.0.0-tun.2' ]
+[ "$(tun_pid)" = "$switch_pid" ]
+[ "$(snapshot migration-pending)" = "$legacy_hash" ]
+assert_path gfw.fixture.test proxy-alt
+assert_path ordinary.fixture.test direct
+
 sbc mode tun --json >/dev/null
 assert_modes
+migrated_pid=$(tun_pid)
+[ "$migrated_pid" != "$switch_pid" ]
+migrated_hash=$(snapshot migrated)
+[ "$migrated_hash" != "$legacy_hash" ]
 assert_path gfw.fixture.test proxy-alt
+assert_path ordinary.fixture.test direct
 
+step "changed rules stay pending until successful TUN reapply"
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/changed"
 sbc refresh --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["updated"] and d["tun_reapply_needed"], d'
-sbc status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["active_tun"]["tun_update_available"], d'
+[ "$(tun_pid)" = "$migrated_pid" ]
+[ "$(snapshot rules-pending)" = "$migrated_hash" ]
+assert_path ordinary.fixture.test direct
+
+step "post-swap TUN verification failure restores the prior snapshot"
+# The real candidate passes preflight. Only its first service start withholds
+# the interface; rollback starts the restored privileged binary normally.
+helper=/usr/local/bin/tun-fail-once
+dropin=/etc/systemd/system/sbc-tun.service.d
+marker=/var/lib/sbc-tun/fail-once
+cat >"$HOME/fail-once.sh" <<'WRAP'
+#!/bin/sh
+set -eu
+if [ -f /var/lib/sbc-tun/fail-once ]; then
+	rm /var/lib/sbc-tun/fail-once
+	exec sleep 90
+fi
+exec /usr/local/lib/sbc-tun/sing-box run -c /etc/sbc/tun/config.json
+WRAP
+sudo install -o root -g root -m 755 "$HOME/fail-once.sh" "$helper"
+sudo install -d -m 755 "$dropin"
+printf '[Service]\nExecStart=\nExecStart=%s\n' "$helper" | sudo tee "$dropin/fixture.conf" >/dev/null
+sudo -u sbc-tun touch "$marker"
+sudo systemctl daemon-reload
+absent sbc mode tun --json >"$HOME/failed-apply.log" 2>&1
+grep -F 'TUN service failed verification: the sbc-tun0 interface is missing' "$HOME/failed-apply.log"
+sudo test ! -e "$marker"
+sudo rm "$dropin/fixture.conf" "$helper"
+sudo systemctl daemon-reload
+for _ in $(seq 50); do
+	if ip link show sbc-tun0 >/dev/null 2>&1; then break; fi
+	sleep 0.2
+done
+ip link show sbc-tun0 >/dev/null
+assert_modes
+restored_pid=$(tun_pid)
+[ "$restored_pid" != "$migrated_pid" ]
+[ "$(snapshot rules-pending)" = "$migrated_hash" ]
+assert_path ordinary.fixture.test direct
+
+step "retry applies only the new rule selection and clears the pending flag"
 sbc mode tun --json >/dev/null
 assert_modes
-# Changed GFWList now routes ordinary.fixture.test through proxy-alt (snell)!
+[ "$(tun_pid)" != "$restored_pid" ]
+changed_hash=$(snapshot changed)
+[ "$changed_hash" != "$migrated_hash" ]
 assert_path ordinary.fixture.test proxy-alt
 
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/failed"
 absent sbc refresh --json
 assert_modes
-curl -fsS --max-time 5 -X POST "$portal/fixture/sub/good"
-
-step "post-swap TUN verification failure rolls back cleanly"
-prev_bin_sha=$(sudo sha256sum /usr/local/lib/sbc-tun/sing-box | awk '{print $1}')
-prev_cfg_sha=$(sudo sha256sum /etc/sbc/tun/config.json | awk '{print $1}')
-cp -a "$XDG_DATA_HOME/sbc/bin/sing-box" /tmp/real-sing-box.bak
-cat >"$XDG_DATA_HOME/sbc/bin/sing-box" <<'WRAP'
-#!/bin/sh
-if [ "${1:-}" = "check" ]; then
-	exec /opt/tun-e2e/sing-box "$@"
-fi
-exit 1
-WRAP
-chmod 0755 "$XDG_DATA_HOME/sbc/bin/sing-box"
-absent sbc mode tun --json
-mv -f /tmp/real-sing-box.bak "$XDG_DATA_HOME/sbc/bin/sing-box"
-[ "$(sudo sha256sum /usr/local/lib/sbc-tun/sing-box | awk '{print $1}')" = "$prev_bin_sha" ]
-[ "$(sudo sha256sum /etc/sbc/tun/config.json | awk '{print $1}')" = "$prev_cfg_sha" ]
-[ ! -e /usr/local/lib/sbc-tun.backup ] && [ ! -e /etc/sbc/tun.backup ]
-[ ! -e /usr/local/lib/sbc-tun.next ] && [ ! -e /etc/sbc/tun.next ]
-assert_modes
+[ "$(snapshot changed)" = "$changed_hash" ]
 assert_path ordinary.fixture.test proxy-alt
+curl -fsS --max-time 5 -X POST "$portal/fixture/sub/good"
 
 step "disable TUN (sbc off) and confirm full cleanup"
 sbc off --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["capture_mode"]=="off" and not d["active"], d'

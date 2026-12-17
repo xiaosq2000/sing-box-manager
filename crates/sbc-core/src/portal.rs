@@ -1,13 +1,10 @@
 //! Portal client (`Envelope` with `ETag`/304 & `minimum_sbc_version` floor,
-//! `Usage`, Ed25519-verified `ClientManifest` downloads, and safe archive extraction).
+//! `Usage`, Ed25519-verified `ClientManifest` downloads).
 
-use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use flate2::read::GzDecoder;
 use http::{Method, Request, Uri, header};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
@@ -20,13 +17,11 @@ use tokio::net::TcpStream;
 use crate::diagnostic::tls_connector_with_roots;
 pub use crate::model::check_minimum_sbc_version;
 use crate::model::{ArtifactCatalog, SubscriptionSnapshot};
-use crate::paths::{ensure_private_dir, write_file_atomic};
 use crate::storage::ClientState;
 use crate::trust::{SubscriptionLink, verify_artifact_bytes, verify_client_manifest};
 
 const MAX_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 200 * 1024 * 1024;
-const MAX_EXTRACTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A validated subscription and its v1 cache representation. A 304 reuses only
 /// the subscription, never a manifest or a local artifact integrity decision.
@@ -333,177 +328,9 @@ where
     Ok(RawHttpResponse { status, etag, body })
 }
 
-/// Safely extract `sing-box` binary (and optional companion `.so`/`.dylib`/`.dll`) from an
-/// already SHA-256-verified `.tar.gz` or `.zip` archive into `dest_dir`.
-///
-/// Rejects path traversal, symlinks, and uncompressed zip-bombs (> 256 MiB).
-pub fn extract_sing_box_archive(
-    archive_bytes: &[u8],
-    is_zip: bool,
-    dest_dir: &Path,
-) -> Result<PathBuf, String> {
-    ensure_private_dir(dest_dir)?;
-    let mut total_written: u64 = 0;
-    let mut binary_path: Option<PathBuf> = None;
-
-    if is_zip {
-        let cursor = Cursor::new(archive_bytes);
-        let mut archive =
-            zip::ZipArchive::new(cursor).map_err(|err| format!("open zip archive: {err}"))?;
-        for i in 0..archive.len() {
-            let entry = archive
-                .by_index(i)
-                .map_err(|err| format!("read zip entry: {err}"))?;
-            if entry.is_dir() {
-                continue;
-            }
-            if entry.is_symlink() {
-                return Err("archive contains disallowed symlink".to_string());
-            }
-            let Some(name) = validate_archive_member_leaf(entry.name())? else {
-                continue;
-            };
-            let Some((is_bin, mode)) = classify_sing_box_member(&name) else {
-                continue;
-            };
-            let mut data = Vec::new();
-            let mut limited = entry.take(MAX_EXTRACTED_TOTAL_BYTES - total_written + 1);
-            limited
-                .read_to_end(&mut data)
-                .map_err(|err| format!("extract {name}: {err}"))?;
-            total_written = total_written.saturating_add(data.len() as u64);
-            if total_written > MAX_EXTRACTED_TOTAL_BYTES {
-                return Err("extracted archive exceeded size limit".to_string());
-            }
-            let target = dest_dir.join(&name);
-            write_file_atomic(&target, &data, mode)?;
-            if is_bin {
-                binary_path = Some(target);
-            }
-        }
-    } else {
-        let gz = GzDecoder::new(Cursor::new(archive_bytes));
-        let mut archive = tar::Archive::new(gz);
-        let entries = archive
-            .entries()
-            .map_err(|err| format!("read tar.gz entries: {err}"))?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|err| format!("read tar entry: {err}"))?;
-            let kind = entry.header().entry_type();
-            if kind.is_dir() {
-                continue;
-            }
-            if kind.is_symlink() || kind.is_hard_link() {
-                return Err("archive contains disallowed link".to_string());
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let raw_path = entry
-                .path()
-                .map_err(|err| format!("invalid tar entry path: {err}"))?
-                .to_string_lossy()
-                .to_string();
-            let Some(name) = validate_archive_member_leaf(&raw_path)? else {
-                continue;
-            };
-            let Some((is_bin, mode)) = classify_sing_box_member(&name) else {
-                continue;
-            };
-            let mut data = Vec::new();
-            let mut limited = entry.take(MAX_EXTRACTED_TOTAL_BYTES - total_written + 1);
-            limited
-                .read_to_end(&mut data)
-                .map_err(|err| format!("extract {name}: {err}"))?;
-            total_written = total_written.saturating_add(data.len() as u64);
-            if total_written > MAX_EXTRACTED_TOTAL_BYTES {
-                return Err("extracted archive exceeded size limit".to_string());
-            }
-            let target = dest_dir.join(&name);
-            write_file_atomic(&target, &data, mode)?;
-            if is_bin {
-                binary_path = Some(target);
-            }
-        }
-    }
-
-    binary_path.ok_or_else(|| "archive does not contain a sing-box binary".to_string())
-}
-
-fn validate_archive_member_leaf(raw: &str) -> Result<Option<String>, String> {
-    if raw.contains('\\') || raw.contains('\0') {
-        return Err(format!("unsafe archive member path: {raw:?}"));
-    }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        return Err(format!("archive contains absolute path: {raw:?}"));
-    }
-    for comp in p.components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(format!("archive contains path traversal: {raw:?}"));
-        }
-    }
-    Ok(p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-}
-
-fn classify_sing_box_member(leaf: &str) -> Option<(bool, u32)> {
-    if leaf == "sing-box" || leaf.eq_ignore_ascii_case("sing-box.exe") {
-        Some((true, 0o755))
-    } else if leaf.ends_with(".so")
-        || leaf.contains(".so.")
-        || leaf.ends_with(".dylib")
-        || leaf.eq_ignore_ascii_case("libcronet.dll")
-        || leaf.to_ascii_lowercase().ends_with(".dll")
-    {
-        Some((false, 0o644))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-
     use super::*;
-
-    #[test]
-    fn extracts_sing_box_tar_gz_and_rejects_traversal() {
-        let mut tar_buf = Vec::new();
-        {
-            let gz = GzEncoder::new(&mut tar_buf, Compression::fast());
-            let mut builder = tar::Builder::new(gz);
-            let data = b"fake-sing-box-elf";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder
-                .append_data(
-                    &mut header,
-                    "sing-box-1.14.3-linux-amd64/sing-box",
-                    &data[..],
-                )
-                .unwrap();
-            builder.finish().unwrap();
-        }
-        let dir = std::env::temp_dir().join(format!("sbc-extract-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let bin = extract_sing_box_archive(&tar_buf, false, &dir).unwrap();
-        assert_eq!(bin, dir.join("sing-box"));
-        assert_eq!(fs::read(&bin).unwrap(), b"fake-sing-box-elf");
-        let _ = fs::remove_dir_all(&dir);
-
-        // Path traversal rejected.
-        assert!(validate_archive_member_leaf("../evil/sing-box").is_err());
-        assert!(validate_archive_member_leaf("/etc/passwd").is_err());
-    }
 
     #[tokio::test]
     async fn portal_client_handles_304_version_floor_usage_and_signed_downloads() {
