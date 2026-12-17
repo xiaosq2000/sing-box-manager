@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{SubscriptionSnapshot, build_version};
 use crate::paths::{Layout, ensure_private_dir, write_file_atomic};
+pub use crate::store::CoreSnapshot;
 use crate::trust::{is_shared_host, should_enable_local_auth};
 
 /// Default local mixed HTTP/SOCKS5 listen port.
@@ -351,6 +352,9 @@ pub struct ClientState {
     pub installed_sbc_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sing_box_version: Option<String>,
+    /// Committed immutable sing-box snapshot in store/<content_id>/.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_core: Option<CoreSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_upgrade: Option<PendingUpgrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,6 +418,15 @@ impl ClientState {
         !self.rule_role_digests.is_empty() || !self.rule_digests.is_empty()
     }
 
+    /// A user-side commit never replaces the last privileged TUN receipt.
+    pub fn mark_runtime_change(&mut self, previous_revision: Option<&str>) -> Result<bool, String> {
+        let changed = Some(self.proxy_revision()?.as_str()) != previous_revision;
+        if changed && let Some(tun) = &mut self.active_tun {
+            tun.tun_update_available = true;
+        }
+        Ok(changed)
+    }
+
     /// Only v0.4 migration consults the envelope's old logical filenames.
     pub fn effective_rule_role_digests(&self) -> Result<BTreeMap<String, String>, String> {
         let mut roles = self.rule_role_digests.clone();
@@ -467,7 +480,8 @@ impl ClientState {
         let fields = subscription
             .as_ref()
             .map(SubscriptionSnapshot::runtime_fingerprint_fields);
-        let bytes = serde_json::to_vec(&(fields, self.effective_rule_role_digests()?))
+        let core_id = self.active_core.as_ref().map(|core| &core.content_id);
+        let bytes = serde_json::to_vec(&(fields, self.effective_rule_role_digests()?, core_id))
             .map_err(|e| format!("fingerprint subscription: {e}"))?;
         Ok(sbm_crypto::sha256_hex(&bytes))
     }
@@ -554,6 +568,24 @@ impl ClientStorage {
 
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// An explicit selection is authoritative, even if the object needs repair.
+    pub fn resolve_active_core_binary(&self, state: &ClientState) -> Result<PathBuf, String> {
+        if let Some(core) = &state.active_core {
+            return crate::store::verify_core_snapshot(&self.layout, core);
+        }
+        let legacy = self.layout.legacy_sing_box_binary();
+        if !legacy.is_file() {
+            return Err("missing legacy sing-box; run `sbc upgrade`".into());
+        }
+        Ok(legacy)
+    }
+
+    pub fn resolve_active_core_dir(&self, state: &ClientState) -> Result<PathBuf, String> {
+        let mut path = self.resolve_active_core_binary(state)?;
+        path.pop();
+        Ok(path)
     }
 
     /// Load `config.toml`, returning [`ClientConfig::default`] if absent.
@@ -762,6 +794,9 @@ impl ClientStorage {
         let Ok(roles) = state.effective_rule_role_digests() else {
             return false;
         };
+        if !fs::symlink_metadata(self.layout.rules_dir()).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
         !roles.is_empty()
             && roles
                 .values()

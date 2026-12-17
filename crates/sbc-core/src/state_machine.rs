@@ -211,7 +211,15 @@ where
         // Never hand historical or uncommitted objects to the privileged copier.
         ensure_private_dir(&self.storage.layout().runtime_dir())?;
         let staged = TunRules::stage(&self.storage, &state)?;
-        let source_hash = compute_tun_source_hash(&tun_bytes, &staged.path)?;
+        let bin_dir = self.storage.resolve_active_core_dir(&state)?;
+        let core_id = match &state.active_core {
+            Some(core) => core.content_id.clone(),
+            None => {
+                let legacy = self.storage.layout().legacy_sing_box_binary();
+                sha256_hex(&fs::read(legacy).map_err(|e| format!("read legacy sing-box: {e}"))?)
+            }
+        };
+        let source_hash = compute_tun_source_hash(&tun_bytes, &staged.path, &core_id)?;
         let staged_cfg = self.storage.layout().runtime_dir().join("tun-staged.json");
         write_file_atomic(&staged_cfg, &tun_bytes, 0o600)?;
 
@@ -242,7 +250,7 @@ where
 
         let apply_req = TunApplyRequest {
             staged_config: staged_cfg.clone(),
-            bin_dir: self.storage.layout().bin_dir(),
+            bin_dir,
             rules_dir: staged.path.clone(),
             api_port: tun_api_port,
             source_hash,
@@ -520,7 +528,6 @@ pub fn derive_ipv6_policy(cfg: &sbm_config::SingBoxConfig) -> String {
 
 struct TunRules {
     path: std::path::PathBuf,
-    temporary: bool,
 }
 
 impl TunRules {
@@ -528,10 +535,7 @@ impl TunRules {
         let source = storage.layout().rules_dir();
         let roles = state.effective_rule_role_digests()?;
         if roles.is_empty() {
-            return Ok(Self {
-                path: source,
-                temporary: false,
-            });
+            return Err("missing TUN rule bindings; run `sbc refresh`".into());
         }
         let nonce = crate::storage::random_hex_secret(12)?;
         let path = storage
@@ -539,10 +543,7 @@ impl TunRules {
             .runtime_dir()
             .join(format!("tun-rules-{}", nonce.expose_secret()));
         fs::create_dir(&path).map_err(|e| format!("stage TUN rules: {e}"))?;
-        let staged = Self {
-            path,
-            temporary: true,
-        };
+        let staged = Self { path };
         for digest in roles.values().collect::<std::collections::BTreeSet<_>>() {
             let leaf = crate::storage::rule_blob(digest)?;
             let bytes = fs::read(source.join(&leaf)).map_err(|e| format!("read TUN rule: {e}"))?;
@@ -557,17 +558,18 @@ impl TunRules {
 
 impl Drop for TunRules {
     fn drop(&mut self) {
-        if self.temporary {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
-/// Compute a deterministic fingerprint covering BOTH the synthesized TUN config bytes AND
-/// the sorted contents of every `.srs` rule snapshot in `rules_dir`.
-pub fn compute_tun_source_hash(config_bytes: &[u8], rules_dir: &Path) -> Result<String, String> {
+/// Fingerprint the actual core, synthesized config and committed rule bytes.
+pub fn compute_tun_source_hash(
+    config_bytes: &[u8],
+    rules_dir: &Path,
+    core_id: &str,
+) -> Result<String, String> {
     let mut acc = Vec::with_capacity(config_bytes.len() + 256);
-    acc.extend_from_slice(b"config:\n");
+    acc.extend_from_slice(format!("core:{core_id}\nconfig:\n").as_bytes());
     acc.extend_from_slice(config_bytes);
 
     if rules_dir.is_dir() {
@@ -596,7 +598,7 @@ pub fn compute_tun_source_hash(config_bytes: &[u8], rules_dir: &Path) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use sbm_config::{default_rule_sets, direct_exceptions_from_host};
@@ -685,6 +687,7 @@ mod tests {
     struct FakeTun {
         active: Arc<Mutex<bool>>,
         fail_apply: Arc<Mutex<bool>>,
+        applied_dir: Arc<Mutex<std::path::PathBuf>>,
     }
 
     impl TunBackend for FakeTun {
@@ -699,6 +702,7 @@ mod tests {
                 return Err("sudo cancelled".to_string());
             }
             *self.active.lock().unwrap() = true;
+            self.applied_dir.lock().unwrap().clone_from(&req.bin_dir);
             Ok(TunApplyResult {
                 interface: "sbc-tun0".to_string(),
                 api_port: req.api_port,
@@ -713,8 +717,10 @@ mod tests {
         }
     }
 
-    fn seeded_storage(dir: &Path) -> ClientStorage {
+    pub(crate) fn seeded_storage(dir: &Path) -> ClientStorage {
         let storage = ClientStorage::new(Layout::in_dir(dir));
+        ensure_private_dir(&storage.layout().bin_dir()).unwrap();
+        write_file_atomic(&storage.layout().legacy_sing_box_binary(), b"legacy", 0o755).unwrap();
         let mut cfg = ClientConfig::default();
         cfg.proxy_scopes.desktop = true;
         let digest = sha256_hex(b"current");
@@ -747,7 +753,7 @@ mod tests {
                         build_id: "b1".to_string(),
                         manifest_sha256: "a".repeat(64),
                         sbc_version: "2.0.0".to_string(),
-                        minimum_sbc_version: "2.0.0".to_string(),
+                        minimum_sbc_version: "0.3.0".to_string(),
                         sing_box_version: "1.14.3".to_string(),
                         minimum_sing_box_version: "1.14.0".to_string(),
                     },
@@ -885,10 +891,42 @@ mod tests {
         assert!(!storage.layout().env_file().exists());
         assert_eq!(*desktop.enabled_port.lock().unwrap(), None);
 
+        assert_eq!(*tun.applied_dir.lock().unwrap(), storage.layout().bin_dir());
+        // The privileged receipt follows explicit successful applies, never a user-side commit.
+        let mut state = storage.load_state().unwrap();
+        let mut applied = active_tun;
+        for bytes in [b"core1", b"core2"] {
+            let before = state.proxy_revision().unwrap();
+            let old_dir = tun.applied_dir.lock().unwrap().clone();
+            let next = crate::store::tests::publish_fixture(storage.layout(), bytes);
+            let new_dir = storage
+                .layout()
+                .core_snapshot_dir(&next.content_id)
+                .unwrap();
+            state.active_core = Some(next);
+            assert!(state.mark_runtime_change(Some(&before)).unwrap());
+            storage.save_state(&state).unwrap();
+            *tun.fail_apply.lock().unwrap() = true;
+            assert!(ctl.enable_tun().is_err());
+            let pending = storage.load_state().unwrap().active_tun.unwrap();
+            assert_eq!(pending.source_hash, applied.source_hash);
+            assert!(pending.tun_update_available);
+            assert_eq!(*tun.applied_dir.lock().unwrap(), old_dir);
+
+            *tun.fail_apply.lock().unwrap() = false;
+            let updated = ctl.enable_tun().unwrap();
+            assert_ne!(updated.source_hash, applied.source_hash);
+            assert!(!updated.tun_update_available);
+            assert_eq!(*tun.applied_dir.lock().unwrap(), new_dir);
+            state = storage.load_state().unwrap();
+            assert_eq!(state.active_tun.as_ref(), Some(&updated));
+            applied = updated;
+        }
+
         // Changing rule snapshot bytes changes the computed source hash.
-        let h1 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir()).unwrap();
+        let h1 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir(), "core").unwrap();
         fs::write(storage.layout().rules_dir().join("cn.srs"), b"v2").unwrap();
-        let h2 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir()).unwrap();
+        let h2 = compute_tun_source_hash(b"{}", &storage.layout().rules_dir(), "core").unwrap();
         assert_ne!(h1, h2);
 
         ctl.disable().unwrap();

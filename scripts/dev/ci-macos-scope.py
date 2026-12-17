@@ -28,6 +28,7 @@ MACOS_EXACT_PATHS = frozenset(
         "crates/sbc-core/src/scopes.rs",
         "crates/sbc-core/src/service.rs",
         "crates/sbc-core/src/shell.rs",
+        "crates/sbc-core/src/store.rs",
         "crates/sbc-core/src/supervisor.rs",
         "crates/sbc-core/src/trust.rs",
         "crates/sbc/src/platform.rs",
@@ -45,6 +46,7 @@ MACOS_EXACT_PATHS = frozenset(
 
 MACOS_PREFIXES = (
     ".cargo/",
+    "crates/sbc-core/src/store/",
     "xtask/",
 )
 
@@ -115,7 +117,15 @@ def git_changed_paths(base_sha: str, head_sha: str) -> list[str] | None:
     )
     # --no-renames ensures both source and destination paths appear when a file moves.
     if has_merge_parent:
-        diff_args = ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"]
+        diff_args = [
+            "git",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD^1",
+            "HEAD",
+        ]
     elif base_sha and head_sha:
         diff_args = [
             "git",

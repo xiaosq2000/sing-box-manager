@@ -816,6 +816,22 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
 
     let sbc_bin = layout.sbc_binary();
     assert!(sbc_bin.is_file(), "installed sbc binary missing");
+    let storage = sbc_core::storage::ClientStorage::new(layout.clone());
+    let initial = storage.load_state().unwrap();
+    let core = initial
+        .active_core
+        .as_ref()
+        .expect("install must select an immutable core");
+    assert_eq!(core.archive_sha256, sha256_hex(&sb_archive_bytes));
+    assert_eq!(
+        core.binary_sha256,
+        sha256_hex(&fs::read(&sing_box).unwrap())
+    );
+    assert_eq!(
+        storage.resolve_active_core_binary(&initial).unwrap(),
+        layout.core_snapshot_binary(&core.content_id).unwrap()
+    );
+    assert!(!layout.legacy_sing_box_binary().exists());
 
     // 2. Verify version, status, and real proxied traffic over Trojan.
     let ver_out = run_sbc(&sbc_bin, &["version"]);
@@ -898,6 +914,11 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(upg_res["upgraded"], true);
     assert_eq!(upg_res["sbc_updated"], true);
     assert_eq!(upg_res["sbc_version"], E2E_VER_NEW);
+    assert_eq!(
+        storage.load_state().unwrap().active_core,
+        initial.active_core
+    );
+    sbc_core::store::verify_core_snapshot(&layout, core).unwrap();
 
     let ver_new = run_sbc(&sbc_bin, &["version"]);
     assert_eq!(
