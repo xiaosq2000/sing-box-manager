@@ -21,7 +21,7 @@ use sbc::tui::run_tui;
 use sbc_core::paths::Layout;
 use sbc_core::storage::ClientStorage;
 use sbm_model::redact_subscription_tokens;
-use sbm_ui::{ColorPolicy, Glyphs, ThemeChoice, Ui};
+use sbm_ui::{ThemeChoice, Ui};
 use serde_json::json;
 
 fn main() -> ExitCode {
@@ -222,7 +222,7 @@ fn report_error(err: &str, json_out: bool) -> ExitCode {
             .unwrap_or_else(|_| "{\"schema_version\":1,\"error\":\"error\"}".to_string())
         );
     } else {
-        let ui = Ui::new(ThemeChoice::Auto, Glyphs::detect(), ColorPolicy::detect());
+        let ui = Ui::detect_stderr(ThemeChoice::Auto);
         eprintln!("{}", ui.err(&redacted));
     }
     ExitCode::FAILURE

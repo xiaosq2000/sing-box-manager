@@ -2,10 +2,14 @@
 //! `safe_text`, CJK display-width helpers, Rosé Pine & terminal-default themes,
 //! adaptive Nerd Font / Unicode glyphs, `NO_COLOR` policy, `clap` styles, and `Ui` formatter.
 
+mod progress;
 pub mod tui;
+
+pub use progress::render_progress_bar;
 
 use std::env;
 use std::fmt;
+use std::io::{self, IsTerminal};
 use std::str::FromStr;
 
 use anstyle::{AnsiColor, Color, RgbColor as AnsiRgb, Style};
@@ -269,9 +273,45 @@ pub enum ColorPolicy {
     Disabled,
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn enable_vt(stream: &impl std::os::windows::io::AsRawHandle) -> bool {
+    use std::os::windows::io::RawHandle;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleMode(handle: RawHandle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: RawHandle, mode: u32) -> i32;
+    }
+    let handle = stream.as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: the borrowed stream keeps the handle live; mode is writable.
+    unsafe {
+        GetConsoleMode(handle, &mut mode) != 0
+            && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_vt(_: &impl IsTerminal) -> bool {
+    true
+}
+
 impl ColorPolicy {
     pub fn detect() -> Self {
-        Self::detect_with(|key| env::var(key).ok())
+        Self::for_stream(io::stdout().is_terminal(), || enable_vt(&io::stdout()))
+    }
+
+    pub fn detect_stderr() -> Self {
+        Self::for_stream(io::stderr().is_terminal(), || enable_vt(&io::stderr()))
+    }
+
+    fn for_stream(tty: bool, enable: impl FnOnce() -> bool) -> Self {
+        if tty && Self::detect_with(|key| env::var(key).ok()) == Self::Enabled && enable() {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
     }
 
     pub fn detect_with<F>(mut getenv: F) -> Self
@@ -309,6 +349,16 @@ pub struct Glyphs {
     pub arrow: &'static str,
 }
 
+pub fn locale_utf8(mut getenv: impl FnMut(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|k| getenv(k).filter(|v| !v.is_empty()))
+        .is_none_or(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("utf-8") || lower.contains("utf8")
+        })
+}
+
 impl Glyphs {
     pub const UNICODE: Self = Self {
         mode: GlyphMode::Unicode,
@@ -342,16 +392,7 @@ impl Glyphs {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        let locale_utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .find_map(|k| getenv(k).filter(|v| !v.is_empty()))
-            .map(|v| {
-                let lower = v.to_ascii_lowercase();
-                lower.contains("utf-8") || lower.contains("utf8")
-            })
-            .unwrap_or(true);
-
-        if !locale_utf8 {
+        if !locale_utf8(&mut getenv) {
             return Self::UNICODE;
         }
 
@@ -478,6 +519,10 @@ impl Ui {
 
     pub fn detect(theme_choice: ThemeChoice) -> Self {
         Self::new(theme_choice, Glyphs::detect(), ColorPolicy::detect())
+    }
+
+    pub fn detect_stderr(theme_choice: ThemeChoice) -> Self {
+        Self::new(theme_choice, Glyphs::detect(), ColorPolicy::detect_stderr())
     }
 
     fn paint(&self, text: &str, rgb: RgbColor, bold: bool) -> String {
@@ -625,6 +670,19 @@ mod tests {
             ColorPolicy::detect_with(|k| (k == "TERM").then(|| "dumb".to_string())),
             ColorPolicy::Disabled
         );
+    }
+
+    #[test]
+    fn redirected_streams_and_legacy_consoles_are_plain() {
+        assert_eq!(
+            ColorPolicy::for_stream(false, || panic!("pipe")),
+            ColorPolicy::Disabled
+        );
+        assert_eq!(
+            ColorPolicy::for_stream(true, || false),
+            ColorPolicy::Disabled
+        );
+        assert_eq!(ColorPolicy::detect_with(|_| None), ColorPolicy::Enabled);
     }
 
     #[test]

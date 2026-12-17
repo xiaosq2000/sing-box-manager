@@ -11,7 +11,7 @@ use sbc_core::diagnostic::{
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
 use sbc_core::paths::{FileLock, Layout};
-use sbc_core::portal::PortalClient;
+use sbc_core::portal::{PortalClient, ProgressObserver};
 use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
@@ -44,6 +44,7 @@ use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
     clash_client_for_state, pick_loopback_port, read_subscription_link_from_stdin,
 };
+pub(crate) mod progress;
 pub(crate) mod selection;
 pub use selection::{
     LineStatus, apply_line_change, apply_protocol_change, available_protocols_from_state, cmd_node,
@@ -1153,13 +1154,32 @@ pub async fn cmd_speed(
 }
 
 pub async fn perform_refresh(storage: &ClientStorage) -> Result<UpdateReport, String> {
+    refresh(storage, None, None).await
+}
+
+async fn refresh(
+    storage: &ClientStorage,
+    link: Option<&SubscriptionLink>,
+    progress: Option<ProgressObserver>,
+) -> Result<UpdateReport, String> {
     let service = PlatformService::detect(storage.layout())?;
-    UpdateExecutor::new(storage, &service)?.refresh(None).await
+    UpdateExecutor::new(storage, &service)?
+        .refresh_with_progress(link, progress)
+        .await
 }
 
 pub async fn perform_upgrade(storage: &ClientStorage) -> Result<UpdateReport, String> {
+    upgrade(storage, None).await
+}
+
+async fn upgrade(
+    storage: &ClientStorage,
+    progress: Option<ProgressObserver>,
+) -> Result<UpdateReport, String> {
     let service = PlatformService::detect(storage.layout())?;
-    UpdateExecutor::new(storage, &service)?.upgrade().await
+    UpdateExecutor::new(storage, &service)?
+        .upgrade_with_progress(progress)
+        .await
 }
 
 fn show_update(
@@ -1221,7 +1241,7 @@ fn show_update(
 }
 
 pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
-    let report = perform_refresh(storage).await?;
+    let report = refresh(storage, None, progress::observer(json_out)).await?;
     let message = if report.updated {
         format!(
             "Subscription saved ({} new rule files)",
@@ -1234,7 +1254,7 @@ pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), 
 }
 
 pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
-    let report = perform_upgrade(storage).await?;
+    let report = upgrade(storage, progress::observer(json_out)).await?;
     let message = format!(
         "{} (sbc {} / sing-box {}, {} rules updated)",
         if report.upgraded {
@@ -1562,10 +1582,7 @@ pub async fn cmd_config(
         } => {
             let raw = read_subscription_link_from_stdin("New subscription link: ")?;
             let link = SubscriptionLink::parse(&raw)?;
-            let service = PlatformService::detect(storage.layout())?;
-            let report = UpdateExecutor::new(storage, &service)?
-                .refresh(Some(&link))
-                .await?;
+            let report = refresh(storage, Some(&link), progress::observer(json_out)).await?;
             show_update(
                 storage,
                 report,
