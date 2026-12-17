@@ -119,6 +119,7 @@ fn populated_state() -> AppState {
         sbc_version: "2.0.0".to_string(),
         sing_box_version: Some("1.14.3".to_string()),
         pending_upgrade: state.pending_upgrade.clone(),
+        pending_activation_retry: state.pending_activation_retry,
         active_tun: state.active_tun.clone(),
         usage: Some(Usage {
             version: ENVELOPE_VERSION,
@@ -239,6 +240,14 @@ fn moving_or_reordering_does_not_retarget_delays_or_confirm_switches() {
         press(&mut a, ' '),
         Some(E::Switch(line("edge", Protocol::Trojan)))
     );
+}
+
+#[test]
+fn activation_retry_is_visible_even_when_the_old_service_survived() {
+    let mut a = populated_state();
+    a.status.as_mut().unwrap().pending_activation_retry = true;
+    let view = screen(&mut a, 80, 24);
+    assert!(view.contains("重试激活"), "{view}");
 }
 
 #[test]

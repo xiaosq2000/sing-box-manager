@@ -23,11 +23,9 @@ use crate::clash::ClashClient;
 use crate::paths::{
     FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present, write_file_atomic,
 };
-use crate::portal::PortalClient;
-use crate::storage::{
-    CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, PendingUpgrade, UpgradeMode,
-};
-use crate::trust::{SubscriptionLink, trusted_public_keys};
+use crate::service::ServiceManager;
+use crate::storage::{CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, UpgradeMode};
+use crate::update::{UpdateExecutor, UpdateIntent};
 
 /// Default per-file log size cap (2 MiB × 2 files = 4 MiB total).
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -169,6 +167,7 @@ pub fn jittered_duration(base: Duration, pct: u8) -> Duration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
     Done,
+    RulesNotUpdated,
     Busy,
 }
 
@@ -177,54 +176,31 @@ pub trait MaintenanceRunner: Send + Sync {
     fn run_upgrade_check(&self) -> Result<Tick, String>;
 }
 
-/// Check for new binaries only. Subscription updates use the CLI's signed snapshot
-/// pipeline, never a bare envelope fetch that can advance an unverified ETag.
-pub fn check_for_upgrades(storage: &ClientStorage) -> Result<Tick, String> {
-    let Some(_lock) = FileLock::try_acquire(&storage.layout().lock_file())? else {
-        return Ok(Tick::Busy);
-    };
-    let cfg = storage.load_config()?;
-    if cfg.capture_mode == CaptureMode::Off || cfg.schedules.upgrade_mode == UpgradeMode::Off {
-        return Ok(Tick::Done);
-    }
-    let Some(creds) = storage.load_credentials()? else {
-        return Ok(Tick::Done);
-    };
-    let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
-    let mut state = storage.load_state()?;
-    let key_refs = trusted_public_keys();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("build maintenance runtime: {err}"))?;
-    let catalog = rt.block_on(PortalClient::default().fetch_catalog(&link, &key_refs))?;
-    let newer = |installed: Option<&str>, candidate: &str| -> Result<Option<String>, String> {
-        if let Some(version) = installed
-            && crate::model::compare_semver(candidate, version)?.is_gt()
-        {
-            return Ok(Some(candidate.to_owned()));
-        }
-        Ok(None)
-    };
-    let new_sbc = newer(state.installed_sbc_version.as_deref(), &catalog.sbc_version)?;
-    let new_sb = newer(
-        state.installed_sing_box_version.as_deref(),
-        &catalog.sing_box_version,
-    )?;
+/// The supervisor owns scheduling, not a second subscription or upgrade pipeline.
+pub struct UpdateMaintenance<S> {
+    pub storage: ClientStorage,
+    pub service: S,
+}
 
-    let checked_at = now_utc_rfc3339();
-    state.last_upgrade_check_at = Some(checked_at.clone());
-    if new_sbc.is_some() || new_sb.is_some() {
-        state.pending_upgrade = Some(PendingUpgrade {
-            sbc_version: new_sbc,
-            sing_box_version: new_sb,
-            checked_at,
-        });
-    } else {
-        state.pending_upgrade = None;
+impl<S: ServiceManager> UpdateMaintenance<S> {
+    fn tick(&self, intent: UpdateIntent) -> Result<Tick, String> {
+        let executor = UpdateExecutor::new(&self.storage, &self.service)?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build maintenance runtime: {e}"))?
+            .block_on(executor.scheduled(intent))
     }
-    storage.save_state(&state)?;
-    Ok(Tick::Done)
+}
+
+impl<S: ServiceManager> MaintenanceRunner for UpdateMaintenance<S> {
+    fn run_refresh(&self) -> Result<Tick, String> {
+        self.tick(UpdateIntent::ScheduledRefresh)
+    }
+
+    fn run_upgrade_check(&self) -> Result<Tick, String> {
+        self.tick(UpdateIntent::ScheduledUpgradeCheck)
+    }
 }
 
 /// Default no-op maintenance callbacks for lightweight tests.
@@ -690,8 +666,12 @@ async fn run_maintenance(
         let delay = match result {
             Ok(Tick::Busy) => Duration::from_secs(15),
             other => {
-                if let Err(err) = other {
-                    log.write_event(&format!("scheduled {name} failed: {err}"));
+                match other {
+                    Ok(Tick::RulesNotUpdated) => log.write_event(
+                        "subscription saved; rules not updated (kept trusted local rules)",
+                    ),
+                    Err(err) => log.write_event(&format!("scheduled {name} failed: {err}")),
+                    _ => {}
                 }
                 jittered_duration(Duration::from_secs(interval), jitter_pct)
             }

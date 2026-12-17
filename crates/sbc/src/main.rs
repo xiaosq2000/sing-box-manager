@@ -102,6 +102,21 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Some(Command::InternalVerifyCandidate(args)) => {
+            let layout = Layout {
+                config: args.config_dir.clone(),
+                data: args.data_dir.clone(),
+                exe_suffix: std::env::consts::EXE_SUFFIX.into(),
+            };
+            return match sbc_core::update::verify_candidate(layout, &args.core, &args.candidate_dir)
+            {
+                Ok(receipt) => {
+                    println!("{receipt}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(&err, json_out),
+            };
+        }
         Some(Command::InternalTunApply(args)) => {
             return match cmd_internal_tun_apply(args) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -176,6 +191,7 @@ fn main() -> ExitCode {
                 | Command::Init { .. }
                 | Command::Env(_)
                 | Command::InternalComplete { .. }
+                | Command::InternalVerifyCandidate(_)
                 | Command::InternalTunApply(_)
                 | Command::InternalTunOff,
             ) => unreachable!("handled by pre-Tokio synchronous fast path"),

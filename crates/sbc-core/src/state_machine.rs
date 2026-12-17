@@ -315,6 +315,10 @@ where
         }
         config.capture_mode = CaptureMode::Off;
         self.storage.save_config(&config)?;
+        if state.pending_activation_retry {
+            state.pending_activation_retry = false;
+            self.storage.save_state(&state)?;
+        }
         self.service.stop()?;
         Ok(())
     }

@@ -224,6 +224,7 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
     let bare = env.run(&[]);
     assert!(bare.status.success());
     assert!(String::from_utf8_lossy(&bare.stdout).contains("Usage: sbc"));
+    assert!(!String::from_utf8_lossy(&bare.stdout).contains("_verify-candidate"));
 
     // `sbc init`, `sbc env`, `sbc completion`, and `sbc __complete`.
     let init_bash = env.run(&["init", "bash"]);
@@ -252,6 +253,39 @@ fn pre_tokio_fast_path_and_non_tty_help_work_cleanly() {
         .map(str::to_string)
         .collect();
     assert_eq!(lines, vec!["trojan", "hysteria2"]);
+}
+
+#[test]
+fn offline_check_is_read_only_and_rejects_a_missing_expected_snapshot() {
+    let env = IsolatedEnv::new("candidate");
+    env.seed_installed();
+    let layout = env.storage.layout();
+    let staging = env.root.join("candidate");
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("roles.json"), "null").unwrap();
+    let files = [
+        layout.config_file(),
+        layout.credentials_file(),
+        layout.state_file(),
+    ];
+    let before = files.each_ref().map(|f| fs::read(f).unwrap());
+    let _writer = sbc_core::paths::FileLock::acquire(&layout.lock_file()).unwrap();
+    let result = env.invoke(
+        Command::new(sbc_bin())
+            .arg("_verify-candidate")
+            .arg("--config-dir")
+            .arg(&layout.config)
+            .arg("--data-dir")
+            .arg(&layout.data)
+            .arg("--candidate-dir")
+            .arg(&staging)
+            .arg("--core")
+            .arg(layout.legacy_sing_box_binary()),
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("subscription changed"));
+    assert_eq!(files.each_ref().map(|f| fs::read(f).unwrap()), before);
+    assert!(!layout.runtime_config().exists());
 }
 
 #[test]

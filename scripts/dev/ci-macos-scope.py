@@ -47,6 +47,7 @@ MACOS_EXACT_PATHS = frozenset(
 MACOS_PREFIXES = (
     ".cargo/",
     "crates/sbc-core/src/store/",
+    "crates/sbc-core/src/update/",
     "xtask/",
 )
 

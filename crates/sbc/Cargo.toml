@@ -20,6 +20,10 @@ path = "src/lib.rs"
 name = "sbc"
 path = "src/main.rs"
 
+[[test]]
+name = "refresh_tests"
+path = "src/commands/refresh_tests.rs"
+
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true

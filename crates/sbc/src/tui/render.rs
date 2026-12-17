@@ -130,6 +130,8 @@ fn warning(a: &AppState) -> Option<String> {
     let t = |z, e| a.t(z, e);
     let msg = if !s.installed {
         t("尚未安装 · sbc install", "Not installed · sbc install")
+    } else if s.pending_activation_retry {
+        t("已保存 · 请重试激活", "Saved · Retry activation")
     } else if s.lines.tun_reapply_needed {
         t("TUN 使用旧快照 · m 重新应用", "TUN outdated · m Reapply")
     } else if a.nodes.is_empty() {

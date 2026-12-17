@@ -10,8 +10,7 @@ use sbc_core::diagnostic::{
     CheckPreset, CheckTarget, DiagnosticSample, DiagnosticSites, MAX_CHECK_TARGETS,
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
-use sbc_core::model::BinaryChangeDecision;
-use sbc_core::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
+use sbc_core::paths::{FileLock, Layout};
 use sbc_core::portal::PortalClient;
 use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
@@ -20,15 +19,13 @@ use sbc_core::storage::{
     AuthMode, BrutalOverride, CaptureMode, ClientStorage, DEFAULT_LOCAL_PROXY_USERNAME,
     StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
-use sbc_core::store::StagedRules;
 use sbc_core::supervisor::{
-    MaintenanceRunner, ProxySnapshot, SupervisorOptions, Tick, check_for_upgrades, proxy_snapshot,
-    read_log_tail, run_supervisor,
+    ProxySnapshot, SupervisorOptions, UpdateMaintenance, proxy_snapshot, read_log_tail,
+    run_supervisor,
 };
-use sbc_core::trust::{
-    SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
-};
+use sbc_core::trust::{SubscriptionLink, is_shared_host, should_enable_local_auth};
 use sbc_core::tun::TunBackend;
+use sbc_core::update::{ActivationStatus, PlanWarning, UpdateExecutor, UpdateReport};
 use sbm_model::{ClientOs, ROUTE_STRATEGIES, RouteStrategy, Usage, redact_subscription_tokens};
 use sbm_ui::{Ui, format_bytes, safe_text};
 use serde::Serialize;
@@ -43,15 +40,10 @@ use crate::cli::{
     parse_speed_size_mb, theme_choice_from_setting, theme_setting_str, upgrade_mode_str,
     validate_brutal_pair,
 };
-use crate::install_ops::{commit_sbc_binary, sbc_change};
 use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
     clash_client_for_state, pick_loopback_port, read_subscription_link_from_stdin,
 };
-use crate::snapshots::{check_and_publish_core, stage_core};
-
-#[cfg(test)]
-mod refresh_tests;
 pub(crate) mod selection;
 pub use selection::{
     LineStatus, apply_line_change, apply_protocol_change, available_protocols_from_state, cmd_node,
@@ -233,6 +225,7 @@ pub struct StatusSnapshot {
     pub sbc_version: String,
     pub sing_box_version: Option<String>,
     pub pending_upgrade: Option<sbc_core::storage::PendingUpgrade>,
+    pub pending_activation_retry: bool,
     pub active_tun: Option<sbc_core::storage::ActiveTunState>,
     pub usage: Option<Usage>,
     pub last_refresh_at: Option<String>,
@@ -285,6 +278,7 @@ pub(crate) async fn status_for(
     }
     let proxy_snapshot =
         (cfg.capture_mode == CaptureMode::Proxy).then(|| match proxy_snapshot(layout, state) {
+            ProxySnapshot::Applied if state.pending_activation_retry => ProxySnapshot::Pending,
             ProxySnapshot::Applied if !core_ready => ProxySnapshot::Unknown,
             status => status,
         });
@@ -363,6 +357,7 @@ pub(crate) async fn status_for(
         sbc_version: build_version().to_string(),
         sing_box_version: state.installed_sing_box_version.clone(),
         pending_upgrade: state.pending_upgrade.clone(),
+        pending_activation_retry: state.pending_activation_retry,
         active_tun: state.active_tun.clone(),
         usage,
         last_refresh_at: state.last_refresh_at.clone(),
@@ -449,6 +444,12 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
     };
     println!("{}", ui.kv("Versions", &ver, 12));
 
+    if snap.pending_activation_retry {
+        println!(
+            "{}",
+            ui.warn("Saved on disk; retry activation with sbc refresh or sbc upgrade")
+        );
+    }
     if let Some(ref upg) = snap.pending_upgrade {
         let mut parts = Vec::new();
         if let Some(ref v) = upg.sbc_version {
@@ -1151,351 +1152,101 @@ pub async fn cmd_speed(
     }
 }
 
-/// Result of refreshing subscription metadata and rule snapshots (no stdout output).
-#[derive(Debug, Clone, Serialize)]
-pub struct RefreshSummary {
-    pub updated: bool,
-    pub updated_rules: usize,
-    pub proxy_snapshot: Option<ProxySnapshot>,
-    pub tun_reapply_needed: bool,
-    pub last_refresh_at: Option<String>,
+pub async fn perform_refresh(storage: &ClientStorage) -> Result<UpdateReport, String> {
+    let service = PlatformService::detect(storage.layout())?;
+    UpdateExecutor::new(storage, &service)?.refresh(None).await
 }
 
-/// The supervisor, not the caller, applies the committed subscription.
-pub async fn perform_refresh(storage: &ClientStorage) -> Result<RefreshSummary, String> {
-    let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-    perform_refresh_locked(storage, None, &trusted_public_keys()).await
+pub async fn perform_upgrade(storage: &ClientStorage) -> Result<UpdateReport, String> {
+    let service = PlatformService::detect(storage.layout())?;
+    UpdateExecutor::new(storage, &service)?.upgrade().await
 }
 
-async fn perform_refresh_locked(
+fn show_update(
     storage: &ClientStorage,
-    replacement: Option<&SubscriptionLink>,
-    keys: &[&str],
-) -> Result<RefreshSummary, String> {
-    let layout = storage.layout();
-    let cfg = storage.load_config()?;
-    let creds = storage
-        .load_credentials()?
-        .ok_or("sbc is not installed; run `sbc install` first")?;
-    let mut state = storage.load_state()?;
-    let link = match replacement {
-        Some(link) => link.clone(),
-        None => SubscriptionLink::parse(creds.subscription_link.expose_secret())?,
-    };
-    let portal = PortalClient::default();
-    // Refresh cannot repair a damaged core, even on a subscription 304.
-    let check_bin = storage.resolve_active_core_binary(&state)?;
-    let link_id = link.link_id();
-    let same_link = state.link_id.as_deref() == Some(link_id.as_str()) && replacement.is_none();
-    let fetched = portal
-        .fetch_subscription(&link, same_link.then_some(&state), build_version())
-        .await?;
-    // A subscription 304 says nothing about the signed catalog or local bytes.
-    let catalog = portal.fetch_catalog(&link, keys).await?;
-    let core = state
-        .installed_sing_box_version
-        .as_deref()
-        .ok_or("unknown installed sing-box version; run `sbc upgrade`")?;
-    let rules = StagedRules::fetch(&portal, &link, &catalog, core, &layout.rules_dir()).await?;
-    let previous = state.proxy_revision().ok();
-    state.reconcile_selection(&cfg, &fetched.snapshot)?;
-    state.envelope = Some(fetched.envelope);
-    state.etag = fetched.etag;
-    state.link_id = Some(link_id);
-    state.rule_digests.clear();
-    state.rule_role_digests.clone_from(&rules.digests);
-    let changed = state.mark_runtime_change(previous.as_deref())?;
-    let updated = changed || rules.has_updates();
-    if updated || !same_link {
-        let rendered =
-            storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
-        let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
-        rules.validate(layout, &check_bin, &json)?;
-    }
-    let updated_rules = rules.publish(&layout.rules_dir())?;
-    if !same_link {
-        state.usage = None;
-    }
-    if let Ok(usage) = portal.fetch_usage(&link).await {
-        state.usage = usage;
-    }
-    state.last_refresh_at = Some(now_utc_rfc3339());
-    if replacement.is_some() {
-        storage.change_link(creds, link.base_url(), &mut state)?;
-    } else {
-        storage.save_state(&state)?;
-    }
-    // Give a running supervisor a bounded opportunity to confirm its new child.
-    // A timeout does not undo a completed disk commit.
-    let mut snapshot =
-        (cfg.capture_mode == CaptureMode::Proxy).then(|| proxy_snapshot(layout, &state));
-    if updated && snapshot == Some(ProxySnapshot::Pending) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while matches!(
-            snapshot,
-            Some(ProxySnapshot::Pending | ProxySnapshot::Unknown)
-        ) && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            snapshot = Some(proxy_snapshot(layout, &state));
-        }
-    }
-    Ok(RefreshSummary {
-        updated,
-        updated_rules,
-        proxy_snapshot: snapshot,
-        tun_reapply_needed: selection::pending_tun(&cfg, &state),
-        last_refresh_at: state.last_refresh_at,
-    })
-}
-
-/// Execute `sbc refresh [--json]`.
-pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
-    let summary = perform_refresh(storage).await?;
-
+    report: UpdateReport,
+    json_out: bool,
+    message: String,
+    link: Option<String>,
+) -> Result<(), CliError> {
     if json_out {
-        print_json(&json!({
-            "schema_version": JSON_SCHEMA_VERSION,
-            "updated": summary.updated,
-            "updated_rules": summary.updated_rules,
-            "proxy_snapshot": summary.proxy_snapshot,
-            "tun_reapply_needed": summary.tun_reapply_needed,
-            "last_refresh_at": summary.last_refresh_at,
-        }))?;
-        return Ok(());
-    }
-
-    let ui = ui_for(storage);
-    if summary.updated {
-        println!(
-            "{}",
-            ui.ok(&format!(
-                "Subscription saved ({} new rule files)",
-                summary.updated_rules
-            ))
-        );
-    } else {
-        println!("{}", ui.ok("Subscription is already up to date"));
-    }
-    if summary.tun_reapply_needed {
-        println!(
-            "{}",
-            ui.warn("Run `sbc mode tun` to apply updated rules/config to Linux TUN")
-        );
-    }
-    if let Some(status) = summary.proxy_snapshot {
-        println!("{}", ui.kv("Snapshot", status.label(), 12));
-    }
-    Ok(())
-}
-
-/// Result of verified binary/rule upgrade (no stdout output).
-#[derive(Debug, Clone, Serialize)]
-pub struct UpgradeSummary {
-    pub upgraded: bool,
-    pub sbc_updated: bool,
-    pub sing_box_updated: bool,
-    pub rules_updated: usize,
-    pub sbc_version: String,
-    pub sing_box_version: String,
-    pub tun_reapply_needed: bool,
-}
-
-/// Core all-or-nothing verified upgrade routine shared by CLI, TUI, and supervisor.
-///
-/// Downloads and verifies ALL needed binaries and rule sets in memory FIRST before
-/// replacing any live files or updating installed version metadata.
-pub async fn perform_upgrade(
-    storage: &ClientStorage,
-    restart_service: bool,
-) -> Result<UpgradeSummary, String> {
-    let layout = storage.layout();
-    let _lock = FileLock::acquire(&layout.lock_file())?;
-    perform_upgrade_locked(storage, restart_service, &trusted_public_keys()).await
-}
-
-async fn perform_upgrade_locked(
-    storage: &ClientStorage,
-    restart_service: bool,
-    keys: &[&str],
-) -> Result<UpgradeSummary, String> {
-    let layout = storage.layout();
-    let cfg = storage.load_config()?;
-    let creds = storage
-        .load_credentials()?
-        .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
-    let state = storage.load_state()?;
-    let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
-
-    let platform_tag = current_platform_tag();
-    if platform_tag == "unsupported" {
-        return Err("unsupported platform for sbc upgrade".to_string());
-    }
-
-    let portal = PortalClient::default();
-    let catalog = portal.fetch_catalog(&link, keys).await?;
-    let sbc = catalog
-        .sbc_binary(platform_tag)
-        .ok_or("missing signed sbc binary for platform")?;
-    let decision = sbc_change(&state, &layout.sbc_binary(), &catalog.sbc_version, sbc)?;
-    let sbc_changed = matches!(
-        decision,
-        BinaryChangeDecision::Upgrade | BinaryChangeDecision::Repair
-    );
-    let installed_core = state
-        .installed_sing_box_version
-        .as_deref()
-        .ok_or("unknown installed sing-box version; reinstall sbc")?;
-    let staged_sb = stage_core(storage, &state, &portal, &link, &catalog, platform_tag).await?;
-    let sb_changed = staged_sb.is_some();
-    let selected_core = if sb_changed {
-        &catalog.sing_box_version
-    } else {
-        installed_core
-    };
-    let staged_sbc = if sbc_changed {
-        Some(
-            portal
-                .download_verified_artifact(&link, &catalog, &sbc.path)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let staged_rules = if state.envelope.is_some() {
-        StagedRules::fetch(&portal, &link, &catalog, selected_core, &layout.rules_dir()).await?
-    } else {
-        StagedRules::default()
-    };
-
-    let mut candidate_state = state.clone();
-    // A previous publish may have left every blob intact but no complete
-    // bindings. Treat that as a change and validate the signed replacement.
-    let rules_changed = state.envelope.is_some()
-        && (staged_rules.has_updates()
-            || state.effective_rule_role_digests().ok().as_ref() != Some(&staged_rules.digests));
-    candidate_state.rule_digests.clear();
-    candidate_state
-        .rule_role_digests
-        .clone_from(&staged_rules.digests);
-    candidate_state.installed_sing_box_version = Some(selected_core.to_owned());
-    if decision != BinaryChangeDecision::SkipDowngrade {
-        candidate_state.installed_sbc_sha256 = Some(sbc.sha256.to_ascii_lowercase());
-        candidate_state.installed_sbc_version = Some(catalog.sbc_version.clone());
-    }
-    candidate_state.pending_upgrade = None;
-    candidate_state.last_upgrade_check_at = Some(now_utc_rfc3339());
-
-    let rendered = if candidate_state.envelope.is_some() {
-        Some(storage.synthesize_config(
-            Layout::current_os(),
-            &cfg,
-            &creds,
-            &candidate_state,
-            false,
-            None,
-        )?)
-    } else {
-        None
-    };
-
-    // A software-only install still checks the executable, not a subscription.
-    if sb_changed || rules_changed {
-        let json = match rendered {
-            Some(config) => config.to_json_pretty().map_err(|e| e.to_string())?,
-            None => "{}".into(),
-        };
-        check_and_publish_core(
-            storage,
-            &mut candidate_state,
-            staged_sb,
-            &staged_rules,
-            &json,
-        )?;
-    }
-
-    candidate_state.mark_runtime_change(state.proxy_revision().ok().as_deref())?;
-
-    // Publish immutable objects before selecting them in state.json.
-    let rules_updated = if state.envelope.is_some() {
-        staged_rules.publish(&layout.rules_dir())?
-    } else {
-        0
-    };
-    if let Some(sbc_bytes) = staged_sbc {
-        commit_sbc_binary(&sbc_bytes, &layout.sbc_binary())?;
-    }
-
-    let any_changed = sbc_changed || sb_changed || rules_changed;
-    storage.save_state(&candidate_state)?;
-
-    if restart_service
-        && ((any_changed && cfg.capture_mode == CaptureMode::Proxy)
-            || (sbc_changed && cfg.capture_mode == CaptureMode::Tun))
-    {
-        let svc = PlatformService::detect(layout)?;
-        if svc.is_active() {
-            svc.restart()?;
+        let mut value = json!(&report);
+        value["schema_version"] = json!(JSON_SCHEMA_VERSION);
+        value["rules_updated"] = json!(report.updated_rules);
+        if let Some(link) = link {
+            value["link"] = json!(link);
+            value["reloaded"] =
+                json!(report.updated && report.proxy_snapshot == Some(ProxySnapshot::Applied));
         }
-    }
-
-    Ok(UpgradeSummary {
-        upgraded: any_changed,
-        sbc_updated: sbc_changed,
-        sing_box_updated: sb_changed,
-        rules_updated,
-        sbc_version: candidate_state
-            .installed_sbc_version
-            .clone()
-            .unwrap_or_else(|| build_version().into()),
-        sing_box_version: selected_core.to_owned(),
-        tun_reapply_needed: selection::pending_tun(&cfg, &candidate_state),
-    })
-}
-
-/// Execute `sbc upgrade [--json]`.
-pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
-    let summary = perform_upgrade(storage, true).await?;
-
-    if json_out {
-        print_json(&json!({
-            "schema_version": JSON_SCHEMA_VERSION,
-            "upgraded": summary.upgraded,
-            "sbc_updated": summary.sbc_updated,
-            "sing_box_updated": summary.sing_box_updated,
-            "rules_updated": summary.rules_updated,
-            "sbc_version": summary.sbc_version,
-            "sing_box_version": summary.sing_box_version,
-            "tun_reapply_needed": summary.tun_reapply_needed,
-        }))?;
-        return Ok(());
-    }
-
-    let ui = ui_for(storage);
-    if summary.upgraded {
-        println!(
-            "{}",
-            ui.ok(&format!(
-                "Upgraded to sbc {} / sing-box {} ({} rules updated)",
-                summary.sbc_version, summary.sing_box_version, summary.rules_updated
-            ))
-        );
-        if summary.tun_reapply_needed {
+        print_json(&value)?;
+    } else {
+        let ui = ui_for(storage);
+        println!("{}", ui.ok(&message));
+        if report.rules_not_updated {
+            println!("{}", ui.warn("Rules not updated; kept trusted local rules"));
+        }
+        if report.warnings.contains(&PlanWarning::DowngradeSkipped) {
+            println!("{}", ui.warn("Skipped older software from the portal"));
+        }
+        if report.software_only {
+            println!("{}", ui.warn("Software only; no subscription was verified"));
+        }
+        if let Some(status) = report.proxy_snapshot {
+            println!("{}", ui.kv("Snapshot", status.label(), 12));
+        }
+        if let Some(err) = &report.activation_error {
             println!(
                 "{}",
-                ui.warn("Run `sbc mode tun` to apply the upgraded sing-box binary to Linux TUN")
+                ui.warn(&format!(
+                    "Saved on disk; activation failed: {err}. Retry with sbc refresh or sbc upgrade"
+                ))
+            );
+        } else if report.activation == ActivationStatus::Pending {
+            println!(
+                "{}",
+                ui.warn("Saved on disk; service activation unconfirmed")
             );
         }
-    } else {
-        println!(
-            "{}",
-            ui.ok(&format!(
-                "Already up to date (sbc {} / sing-box {})",
-                summary.sbc_version, summary.sing_box_version
-            ))
-        );
+        if report.tun_reapply_needed {
+            println!(
+                "{}",
+                ui.warn("Run `sbc mode tun` to apply the saved snapshot to Linux TUN")
+            );
+        }
+    }
+    if report.activation_error.is_some() {
+        return Err(CliError::SilentFailure);
     }
     Ok(())
+}
+
+pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
+    let report = perform_refresh(storage).await?;
+    let message = if report.updated {
+        format!(
+            "Subscription saved ({} new rule files)",
+            report.updated_rules
+        )
+    } else {
+        "Subscription is already up to date".into()
+    };
+    show_update(storage, report, json_out, message, None)
+}
+
+pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
+    let report = perform_upgrade(storage).await?;
+    let message = format!(
+        "{} (sbc {} / sing-box {}, {} rules updated)",
+        if report.upgraded {
+            "Upgrade saved"
+        } else {
+            "Already up to date"
+        },
+        report.sbc_version,
+        report.sing_box_version,
+        report.updated_rules
+    );
+    show_update(storage, report, json_out, message, None)
 }
 
 /// Execute `sbc scope desktop ...`.
@@ -1811,26 +1562,17 @@ pub async fn cmd_config(
         } => {
             let raw = read_subscription_link_from_stdin("New subscription link: ")?;
             let link = SubscriptionLink::parse(&raw)?;
-            let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-            let summary =
-                perform_refresh_locked(storage, Some(&link), &trusted_public_keys()).await?;
-
-            if json_out {
-                print_json(&json!({
-                    "schema_version": JSON_SCHEMA_VERSION,
-                    "link": link.masked(),
-                    "reloaded": summary.updated && summary.proxy_snapshot == Some(ProxySnapshot::Applied),
-                    "proxy_snapshot": summary.proxy_snapshot,
-                    "updated": summary.updated,
-                    "tun_reapply_needed": summary.tun_reapply_needed,
-                }))?;
-                return Ok(());
-            }
-            println!(
-                "{}",
-                ui_for(storage).ok(&format!("Subscription link updated ({})", link.masked()))
-            );
-            Ok(())
+            let service = PlatformService::detect(storage.layout())?;
+            let report = UpdateExecutor::new(storage, &service)?
+                .refresh(Some(&link))
+                .await?;
+            show_update(
+                storage,
+                report,
+                json_out,
+                format!("Subscription link updated ({})", link.masked()),
+                Some(link.masked()),
+            )
         }
     }
 }
@@ -2031,37 +1773,6 @@ async fn cmd_config_schedule(
     Ok(())
 }
 
-/// Supervisor maintenance runner sharing the exact verified refresh/upgrade pipeline with CLI.
-struct CliMaintenanceRunner {
-    storage: ClientStorage,
-}
-
-impl MaintenanceRunner for CliMaintenanceRunner {
-    fn run_refresh(&self) -> Result<Tick, String> {
-        let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
-            return Ok(Tick::Busy);
-        };
-        let cfg = self.storage.load_config()?;
-        if cfg.capture_mode == CaptureMode::Off || !cfg.schedules.refresh_enabled {
-            return Ok(Tick::Done);
-        }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("build maintenance runtime: {err}"))?;
-        rt.block_on(perform_refresh_locked(
-            &self.storage,
-            None,
-            &trusted_public_keys(),
-        ))?;
-        Ok(Tick::Done)
-    }
-
-    fn run_upgrade_check(&self) -> Result<Tick, String> {
-        check_for_upgrades(&self.storage)
-    }
-}
-
 /// Execute `sbc run` thin user-space supervisor.
 pub async fn cmd_run(storage: &ClientStorage) -> Result<(), CliError> {
     let (tx, rx) = watch::channel(false);
@@ -2071,8 +1782,9 @@ pub async fn cmd_run(storage: &ClientStorage) -> Result<(), CliError> {
     });
 
     let opts = SupervisorOptions {
-        maintenance: Arc::new(CliMaintenanceRunner {
+        maintenance: Arc::new(UpdateMaintenance {
             storage: storage.clone(),
+            service: PlatformService::detect(storage.layout())?,
         }),
         ..SupervisorOptions::default()
     };
@@ -2110,6 +1822,7 @@ pub async fn cmd_service(
     action: ServiceAction,
     json_out: bool,
 ) -> Result<(), CliError> {
+    let _lock = FileLock::acquire(&storage.layout().lock_file())?;
     let svc = PlatformService::detect(storage.layout())?;
     let label = match action {
         ServiceAction::Start => {
@@ -2118,6 +1831,11 @@ pub async fn cmd_service(
         }
         ServiceAction::Stop => {
             svc.stop()?;
+            let mut state = storage.load_state()?;
+            if state.pending_activation_retry {
+                state.pending_activation_retry = false;
+                storage.save_state(&state)?;
+            }
             "stopped"
         }
         ServiceAction::Restart => {
