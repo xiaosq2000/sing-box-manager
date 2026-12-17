@@ -165,54 +165,97 @@ function Receive-SbcOutput {
     $token = ''
     if ($InputText -cmatch '/sub/([A-Za-z0-9_-]{22})') { $token = $Matches[1] }
 
-    # Keep one read outstanding on each pipe, even when the other is silent.
-    # WaitAny prefers the first ready task: clear progress before the stdout summary.
+    # Framework StreamReader.ReadAsync can block its caller on a process pipe.
+    # Give each blocking read loop its own runspace; only this thread renders.
+    $pump = {
+        param($Reader, $Queue)
+        $ErrorActionPreference = 'Stop'
+        try {
+            $buffer = [char[]]::new(4096)
+            while (($count = $Reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $Queue.Add([string]::new($buffer, 0, $count))
+            }
+        }
+        finally { $Queue.Add('') } # EOF also wakes the consumer on read failure.
+    }
     $pipes = @(foreach ($reader in @($Process.StandardError, $Process.StandardOutput)) {
-        $buffer = New-Object char[] 4096
         [pscustomobject]@{
             Reader = $reader
-            Buffer = $buffer
-            Task = $reader.ReadAsync($buffer, 0, $buffer.Length)
+            Queue = $null
+            Worker = $null
+            Invocation = $null
             Pending = ''
             Overflow = $false
         }
     })
-    while ($pipes.Count) {
-        $index = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pipes.Task)
-        $pipe = $pipes[$index]
-        $count = $pipe.Task.Result
-        if ($count) {
-            $chunk = [string]::new($pipe.Buffer, 0, $count)
-            $pipe.Task = $pipe.Reader.ReadAsync($pipe.Buffer, 0, $pipe.Buffer.Length)
-        }
-        else {
-            $pipes = @($pipes | Where-Object { $_ -ne $pipe })
-            if (-not $pipe.Pending -and -not $pipe.Overflow) { continue }
-            $chunk = "`n"
+    $remaining = $pipes.Count
+    try {
+        foreach ($pipe in $pipes) {
+            if ($pipe.Reader -is [IO.StringReader]) {
+                # In-memory reads cannot block. Prime both queues before draining.
+                $pipe.Queue = [Collections.Concurrent.BlockingCollection[string]]::new()
+                & $pump $pipe.Reader $pipe.Queue
+                continue
+            }
+            # Bound the backlog if console writes are slower than the child.
+            $pipe.Queue = [Collections.Concurrent.BlockingCollection[string]]::new(16)
+            $pipe.Worker = [powershell]::Create()
+            [void]$pipe.Worker.AddScript($pump.ToString()).AddArgument($pipe.Reader).AddArgument($pipe.Queue)
+            $pipe.Invocation = $pipe.Worker.BeginInvoke()
         }
 
-        # Redact complete CR frames and LF lines only. Discard oversized lines
-        # through the next delimiter rather than exposing a split credential.
-        $parts = [regex]::Split($pipe.Pending + $chunk, '([\r\n])')
-        for ($i = 0; $i -lt $parts.Count - 1; $i += 2) {
-            $line = $parts[$i]
-            $end = $parts[$i + 1]
-            if ($pipe.Overflow -or $line.Length -gt 64KB) {
-                $line = '[long line omitted]'
-                $pipe.Overflow = $false
+        # Drain ready stderr frames before the stdout summary. Otherwise sleep
+        # until either producer supplies a chunk, including its EOF marker.
+        $queues = $pipes[0].Queue, $pipes[1].Queue
+        while ($remaining) {
+            $chunk = ''
+            $index = 0
+            if (-not $queues[0].TryTake([ref]$chunk)) {
+                $index = [Collections.Concurrent.BlockingCollection[string]]::TakeFromAny($queues, [ref]$chunk)
             }
-            else {
-                if ($InputText) { $line = $line.Replace($InputText, '[subscription link]') }
-                $line = $line -replace '(?:https?://[^/\s]+)?/sub/[A-Za-z0-9_-]{22}', '[subscription link]'
-                if ($token) { $line = $line.Replace($token, '[subscription token]') }
+            $pipe = $pipes[$index]
+            if (-not $chunk) {
+                if ($pipe.Worker) { [void]$pipe.Worker.EndInvoke($pipe.Invocation) }
+                $remaining--
+                if (-not $pipe.Pending -and -not $pipe.Overflow) { continue }
+                $chunk = "`n"
             }
-            [void]$output.Append($line).Append($end)
-            if ($Stream) { Write-SbcLine $display $line -Inline:($end -eq "`r") }
+
+            # Redact complete CR frames and LF lines only. Discard oversized lines
+            # through the next delimiter rather than exposing a split credential.
+            $parts = [regex]::Split($pipe.Pending + $chunk, '([\r\n])')
+            for ($i = 0; $i -lt $parts.Count - 1; $i += 2) {
+                $line = $parts[$i]
+                $end = $parts[$i + 1]
+                if ($pipe.Overflow -or $line.Length -gt 64KB) {
+                    $line = '[long line omitted]'
+                    $pipe.Overflow = $false
+                }
+                else {
+                    if ($InputText) { $line = $line.Replace($InputText, '[subscription link]') }
+                    $line = $line -replace '(?:https?://[^/\s]+)?/sub/[A-Za-z0-9_-]{22}', '[subscription link]'
+                    if ($token) { $line = $line.Replace($token, '[subscription token]') }
+                }
+                [void]$output.Append($line).Append($end)
+                if ($Stream) { Write-SbcLine $display $line -Inline:($end -eq "`r") }
+            }
+            $pipe.Pending = $parts[-1]
+            if ($pipe.Pending.Length -gt 64KB) {
+                $pipe.Overflow = $true
+                $pipe.Pending = ''
+            }
         }
-        $pipe.Pending = $parts[-1]
-        if ($pipe.Pending.Length -gt 64KB) {
-            $pipe.Overflow = $true
-            $pipe.Pending = ''
+    }
+    finally {
+        # On interruption, unblock readers and producers before joining the workers.
+        if ($remaining -and $Process -is [Diagnostics.Process]) {
+            try { if (-not $Process.HasExited) { $Process.Kill() } } catch { }
+        }
+        foreach ($pipe in $pipes) {
+            if ($null -eq $pipe.Queue) { continue }
+            $pipe.Queue.CompleteAdding()
+            if ($pipe.Worker) { $pipe.Worker.Dispose() }
+            $pipe.Queue.Dispose()
         }
     }
     if ($display.Width) { Write-Host '' }

@@ -38,7 +38,7 @@ Assert-Test ($result.Output.Contains('[subscription link]') -and $result.Output.
 Assert-Test (-not $result.Output.Contains('abcdefghijklmnopqrstuv')) 'Child output leaked a credential'
 Assert-Test ($result.Output.Contains('progress=0')) 'Captured child enabled progress'
 
-# StringReader completes both reads synchronously, forcing a WaitAny tie.
+# Both StringReader queues are ready before the first drain.
 & {
     function Get-SbcConsoleWidth { return 6 }
     function Write-Host {
@@ -103,7 +103,7 @@ try {
             }
         }
         $result = Invoke-SbcProgram $engine @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) $script:fixtureLink -Stream
-        Assert-Test ($result.Code -eq 0) 'Child did not receive acknowledgement of live progress'
+        Assert-Test ($result.Code -eq 0) "Child did not receive acknowledgement of live progress (exit code $($result.Code))"
         $length = $seen.Length
         Assert-Test (Show-SbcResult $result) 'Streamed command failed'
         Assert-Test ($length -eq $seen.Length) 'Show-SbcResult replayed streamed output'
