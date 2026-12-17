@@ -581,6 +581,16 @@ impl ClientStorage {
 
     /// Load `credentials.json`, returning `Ok(None)` when not yet installed.
     pub fn load_credentials(&self) -> Result<Option<CredentialsStore>, String> {
+        self.read_credentials(true)
+    }
+
+    /// Explicit install supplies its own verified link. Recover the local proxy/API
+    /// settings without consulting a possibly interrupted link switch in state.json.
+    pub fn load_credentials_for_install(&self) -> Result<Option<CredentialsStore>, String> {
+        self.read_credentials(false)
+    }
+
+    fn read_credentials(&self, resolve_pending: bool) -> Result<Option<CredentialsStore>, String> {
         let path = self.layout.credentials_file();
         if !path.is_file() {
             return Ok(None);
@@ -597,7 +607,8 @@ impl ClientStorage {
             pending_link,
         } = serde_json::from_slice(&data)
             .map_err(|err| format!("parse {}: {err}", path.display()))?;
-        if let Some(link) = pending_link
+        if resolve_pending
+            && let Some(link) = pending_link
             && self.load_state()?.link_id
                 == Some(sbm_crypto::sha256_hex(link.expose_secret().as_bytes()))
         {

@@ -146,6 +146,40 @@ pub fn commit_sbc_binary(bytes: &[u8], sbc_dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Explicit reinstall already verified the installer and archive. Enforce known
+/// version and digest pins, but do not require the files being repaired to work.
+fn check_reinstall(
+    storage: &ClientStorage,
+    sbc_version: &str,
+    sbc_sha256: &str,
+    core_version: &str,
+) -> Result<(), String> {
+    let Ok(previous) = storage.load_state() else {
+        // Only explicit reinstall may replace an unreadable subscription cache.
+        return Ok(());
+    };
+    if let Some(installed) = &previous.installed_sbc_version {
+        let direction = compare_semver(sbc_version, installed)?;
+        if direction.is_lt() {
+            return Err("refusing to downgrade installed sbc".into());
+        }
+        if direction.is_eq()
+            && let Some(digest) = &previous.installed_sbc_sha256
+            && !digest.eq_ignore_ascii_case(sbc_sha256)
+        {
+            return Err(format!(
+                "sbc {sbc_version}: same version but different digest; refusing replacement"
+            ));
+        }
+    }
+    if let Some(installed) = &previous.installed_sing_box_version
+        && compare_semver(core_version, installed)?.is_lt()
+    {
+        return Err("refusing to downgrade installed sing-box".into());
+    }
+    Ok(())
+}
+
 /// A running installation may itself own the saved port. Never probe or replace it.
 fn install_ports(saved: Option<u16>, api: Option<u16>) -> Result<(u16, u16), String> {
     let proxy = match saved {
@@ -240,23 +274,13 @@ pub async fn cmd_install(
         ensure_private_dir(&layout.data)?;
 
         let mut cfg = storage.load_config()?;
-        let existing_creds = storage.load_credentials()?;
-        let previous = storage.load_state()?;
-        if previous.installed_sbc_version.is_some()
-            && sbc_change(&previous, &layout.sbc_binary(), &local_version, sbc)?
-                == BinaryChangeDecision::SkipDowngrade
-        {
-            return Err("refusing to downgrade installed sbc".into());
-        }
-        if let Some(installed) = &previous.installed_sing_box_version {
-            match compare_semver(&catalog.sing_box_version, installed)? {
-                std::cmp::Ordering::Less => {
-                    return Err("refusing to downgrade installed sing-box".into());
-                }
-                std::cmp::Ordering::Equal => verify_fixed_core(layout, &staged_sb)?,
-                std::cmp::Ordering::Greater => {}
-            }
-        }
+        check_reinstall(
+            storage,
+            &local_version,
+            &sbc.sha256,
+            &catalog.sing_box_version,
+        )?;
+        let existing_creds = storage.load_credentials_for_install()?;
         let shared = is_shared_host();
 
         let auth_mode = args.auth.map(AuthMode::from).unwrap_or(cfg.auth_mode);
@@ -596,17 +620,108 @@ fn spawn_windows_detached_cleanup(_layout: &Layout, _sentinel: &Path) {}
 mod tests {
     use super::*;
 
+    fn core_archive(layout: &Layout) -> (Vec<u8>, bool) {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(
+            format!("bin/sing-box{}", layout.exe_suffix),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zip, b"verified").unwrap();
+        (zip.finish().unwrap().into_inner(), true)
+    }
+
+    #[test]
+    fn explicit_reinstall_repairs_legacy_binaries_but_honors_known_pins() {
+        let root = std::env::temp_dir().join(format!("sbc-reinstall-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let layout = storage.layout();
+        let archive = core_archive(layout);
+        let digest = sbm_crypto::sha256_hex(b"installer");
+        let mut previous = ClientState {
+            installed_sbc_version: Some("0.4.0".into()),
+            installed_sing_box_version: Some("1.14.3".into()),
+            ..Default::default()
+        };
+        storage.save_state(&previous).unwrap();
+        let repair = || {
+            check_reinstall(&storage, "0.4.0", &digest, "1.14.3").unwrap();
+            commit_sing_box_archive(&archive.0, archive.1, &layout.bin_dir()).unwrap();
+            install_self_binary(&layout.sbc_binary(), b"installer").unwrap();
+            assert_eq!(fs::read(layout.sing_box_binary()).unwrap(), b"verified");
+            assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"installer");
+        };
+        // Interrupted v0.4 replacement: no installed digest and neither entry exists.
+        assert!(!layout.sbc_binary().exists() && !layout.sing_box_binary().exists());
+        repair();
+        fs::write(layout.sing_box_binary(), b"truncated").unwrap();
+        fs::write(layout.sbc_binary(), b"damaged").unwrap();
+        repair();
+        previous.installed_sbc_sha256 = Some(digest.clone());
+        storage.save_state(&previous).unwrap();
+        fs::remove_file(layout.sbc_binary()).unwrap();
+        repair();
+
+        for (sbc, sha, core, reason) in [
+            (
+                "0.3.9",
+                digest.as_str(),
+                "1.14.3",
+                "downgrade installed sbc",
+            ),
+            (
+                "0.4.1",
+                digest.as_str(),
+                "1.14.2",
+                "downgrade installed sing-box",
+            ),
+            ("0.4.0+other", &"b".repeat(64), "1.14.3", "different digest"),
+        ] {
+            assert!(
+                check_reinstall(&storage, sbc, sha, core)
+                    .unwrap_err()
+                    .contains(reason)
+            );
+        }
+        assert_eq!(storage.load_state().unwrap(), previous);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reinstall_recovers_local_credentials_without_resolving_a_pending_link() {
+        let root = std::env::temp_dir().join(format!("sbc-reinstall-state-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let layout = storage.layout();
+        ensure_private_dir(&layout.config).unwrap();
+        fs::write(
+            layout.credentials_file(),
+            json!({
+                "subscription_link": "old", "pending_link": "new", "clash_api_port": 19091,
+                "clash_api_secret": "fixture", "tun_api_secret": "tun"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for broken in ["{", r#"{"envelope":{"version":999}}"#] {
+            fs::write(layout.state_file(), broken).unwrap();
+            assert!(storage.load_state().is_err());
+            assert!(storage.load_credentials().is_err());
+            check_reinstall(&storage, "0.4.0", &"a".repeat(64), "1.14.3").unwrap();
+            let creds = storage.load_credentials_for_install().unwrap().unwrap();
+            assert_eq!(creds.clash_api_port, 19091);
+            assert_eq!(creds.clash_api_secret.expose_secret(), "fixture");
+            assert_eq!(fs::read_to_string(layout.state_file()).unwrap(), broken);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn fixed_core_must_match_the_unpacked_signed_candidate() {
         let root = std::env::temp_dir().join(format!("sbc-fixed-core-{}", std::process::id()));
         let layout = Layout::in_dir(&root);
         ensure_private_dir(&layout.bin_dir()).unwrap();
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        zip.start_file("bin/sing-box", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        std::io::Write::write_all(&mut zip, b"verified").unwrap();
-        let archive = (zip.finish().unwrap().into_inner(), true);
-        let binary = layout.bin_dir().join("sing-box");
+        let archive = core_archive(&layout);
+        let binary = layout.sing_box_binary();
         fs::write(&binary, b"verified").unwrap();
         verify_fixed_core(&layout, &archive).unwrap();
         fs::write(&binary, b"different").unwrap();

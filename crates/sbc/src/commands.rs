@@ -1388,8 +1388,11 @@ async fn perform_upgrade_locked(
     };
 
     let mut candidate_state = state.clone();
-    let rules_changed = staged_rules.has_updates()
-        || staged_rules.digests != state.effective_rule_role_digests()?;
+    // A previous publish may have left every blob intact but no complete
+    // bindings. Treat that as a change and validate the signed replacement.
+    let rules_changed = state.envelope.is_some()
+        && (staged_rules.has_updates()
+            || state.effective_rule_role_digests().ok().as_ref() != Some(&staged_rules.digests));
     candidate_state.rule_digests.clear();
     candidate_state
         .rule_role_digests
