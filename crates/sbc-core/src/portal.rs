@@ -4,17 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{Method, Request, Uri, header};
-use http_body_util::{BodyExt, Empty};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
-use rustls::pki_types::ServerName;
-use sbm_model::{ENVELOPE_VERSION, Envelope, Usage};
-use tokio::net::TcpStream;
+use sbm_model::{ArtifactKind, ENVELOPE_VERSION, Envelope, Usage};
 
-use crate::diagnostic::tls_connector_with_roots;
+mod transport;
+use transport::{Failure, RawHttpResponse};
+
 pub use crate::model::check_minimum_sbc_version;
 use crate::model::{ArtifactCatalog, SubscriptionSnapshot};
 use crate::storage::ClientState;
@@ -33,11 +28,42 @@ pub struct SubscriptionFetch {
     pub etag: Option<String>,
 }
 
+/// Each `Started` resets byte counts. `Completed` follows successful size and SHA-256 checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferEvent {
+    FetchingSubscription,
+    FetchingUsage,
+    FetchingManifest,
+    Started {
+        resource: String,
+        total_bytes: Option<u64>,
+    },
+    Bytes {
+        bytes_received: u64,
+        total_bytes: Option<u64>,
+    },
+    Retry {
+        attempt: usize,
+        max_attempts: usize,
+        reason: String,
+    },
+    Completed,
+    Verifying,
+    Activating,
+}
+
+pub type ProgressObserver = Arc<dyn Fn(TransferEvent) + Send + Sync>;
+
 /// Portal HTTP/HTTPS client with optional custom `RootCertStore` for isolated tests.
 #[derive(Clone)]
 pub struct PortalClient {
     pub roots: Option<Arc<RootCertStore>>,
+    /// Entire metadata request, or through response headers for artifacts.
     pub timeout: Duration,
+    pub stall_timeout: Duration,
+    pub artifact_timeout: Duration,
+    pub artifact_retries: usize,
+    pub progress: Option<ProgressObserver>,
 }
 
 impl Default for PortalClient {
@@ -45,84 +71,32 @@ impl Default for PortalClient {
         Self {
             roots: None,
             timeout: Duration::from_secs(30),
+            stall_timeout: Duration::from_secs(30),
+            artifact_timeout: Duration::from_secs(600),
+            artifact_retries: 2,
+            progress: None,
         }
     }
 }
 
-struct RawHttpResponse {
-    status: u16,
-    etag: Option<String>,
-    body: Vec<u8>,
-}
-
 impl PortalClient {
-    async fn get_raw(
+    pub fn emit(&self, event: TransferEvent) {
+        if let Some(observer) = &self.progress {
+            observer(event);
+        }
+    }
+
+    async fn metadata(
         &self,
-        url_str: &str,
-        if_none_match: Option<&str>,
-        max_bytes: usize,
+        link: &SubscriptionLink,
+        resource: &str,
+        url: &str,
+        etag: Option<&str>,
+        limit: usize,
     ) -> Result<RawHttpResponse, String> {
-        let uri: Uri = url_str
-            .parse()
-            .map_err(|err| format!("invalid portal URL: {err}"))?;
-        let scheme = uri
-            .scheme_str()
-            .ok_or_else(|| "portal URL missing scheme".to_string())?;
-        let authority = uri
-            .authority()
-            .ok_or_else(|| "portal URL missing host".to_string())?;
-        let host = authority
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = authority
-            .port_u16()
-            .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let path_and_query = uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/")
-            .to_string();
-        let host_hdr = authority.as_str().to_string();
-
-        let fut = async {
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(|err| format!("connect to portal: {err}"))?;
-            if scheme == "https" {
-                let connector = tls_connector_with_roots(self.roots.clone())?;
-                let server_name = ServerName::try_from(host.clone())
-                    .map_err(|err| format!("invalid portal TLS host: {err}"))?;
-                let tls = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|err| format!("portal TLS handshake: {err}"))?;
-                send_http1_get(
-                    TokioIo::new(tls),
-                    &path_and_query,
-                    &host_hdr,
-                    if_none_match,
-                    max_bytes,
-                )
-                .await
-            } else if scheme == "http" {
-                send_http1_get(
-                    TokioIo::new(tcp),
-                    &path_and_query,
-                    &host_hdr,
-                    if_none_match,
-                    max_bytes,
-                )
-                .await
-            } else {
-                Err(format!("unsupported portal URL scheme: {scheme}"))
-            }
-        };
-
-        tokio::time::timeout(self.timeout, fut)
+        self.get_raw(url, etag, limit, None)
             .await
-            .map_err(|_| "portal request timed out".to_string())?
+            .map_err(|err| link.redact(&format!("{resource}: {}", err.message())))
     }
 
     pub async fn fetch_subscription(
@@ -131,6 +105,7 @@ impl PortalClient {
         committed: Option<&ClientState>,
         running: &str,
     ) -> Result<SubscriptionFetch, String> {
+        self.emit(TransferEvent::FetchingSubscription);
         let cached = committed.and_then(|state| {
             if state.link_id.as_deref() != Some(&link.link_id()) {
                 return None;
@@ -150,13 +125,14 @@ impl PortalClient {
             Some((etag, envelope, snapshot))
         });
         let resp = self
-            .get_raw(
+            .metadata(
+                link,
+                "subscription",
                 &link.envelope_url(),
                 cached.as_ref().map(|c| c.0),
                 MAX_ENVELOPE_BYTES,
             )
-            .await
-            .map_err(|err| link.redact(&err))?;
+            .await?;
         if resp.status == 304 {
             let (etag, envelope, snapshot) =
                 cached.ok_or("unexpected 304 without a valid subscription for this link")?;
@@ -171,7 +147,10 @@ impl PortalClient {
             return Err("subscription link was rejected or revoked (HTTP 404)".to_string());
         }
         if resp.status != 200 {
-            return Err(format!("portal answered HTTP {}", resp.status));
+            return Err(format!(
+                "subscription: portal answered HTTP {}",
+                resp.status
+            ));
         }
         let envelope: Envelope = serde_json::from_slice(&resp.body)
             .map_err(|_| "invalid or unsupported subscription; run `sbc upgrade`".to_string())?;
@@ -188,18 +167,18 @@ impl PortalClient {
     /// Fetch structured billing-cycle usage (`GET /sub/<token>/usage`).
     /// Returns `Ok(None)` when traffic collection is disabled (`404`).
     pub async fn fetch_usage(&self, link: &SubscriptionLink) -> Result<Option<Usage>, String> {
+        self.emit(TransferEvent::FetchingUsage);
         let resp = self
-            .get_raw(&link.usage_url(), None, MAX_ENVELOPE_BYTES)
-            .await
-            .map_err(|err| link.redact(&err))?;
+            .metadata(link, "usage", &link.usage_url(), None, MAX_ENVELOPE_BYTES)
+            .await?;
         if resp.status == 404 {
             return Ok(None);
         }
         if !(200..300).contains(&resp.status) {
             return Err(format!("usage endpoint answered HTTP {}", resp.status));
         }
-        let usage: Usage =
-            serde_json::from_slice(&resp.body).map_err(|err| format!("parse Usage: {err}"))?;
+        let usage: Usage = serde_json::from_slice(&resp.body)
+            .map_err(|err| link.redact(&format!("parse Usage: {err}")))?;
         if usage.version != ENVELOPE_VERSION {
             return Err(format!(
                 "unsupported usage version {}; upgrade sbc",
@@ -216,12 +195,18 @@ impl PortalClient {
         link: &SubscriptionLink,
         trusted_keys: &[&str],
     ) -> Result<ArtifactCatalog, String> {
+        self.emit(TransferEvent::FetchingManifest);
         let manifest_url = link.file_url("manifest.json")?;
         let sig_url = link.file_url("manifest.json.sig")?;
         let manifest_resp = self
-            .get_raw(&manifest_url, None, MAX_ENVELOPE_BYTES)
-            .await
-            .map_err(|err| link.redact(&err))?;
+            .metadata(
+                link,
+                "manifest.json",
+                &manifest_url,
+                None,
+                MAX_ENVELOPE_BYTES,
+            )
+            .await?;
         if !(200..300).contains(&manifest_resp.status) {
             return Err(format!(
                 "download manifest.json failed with HTTP {}",
@@ -229,9 +214,8 @@ impl PortalClient {
             ));
         }
         let sig_resp = self
-            .get_raw(&sig_url, None, 16 * 1024)
-            .await
-            .map_err(|err| link.redact(&err))?;
+            .metadata(link, "manifest.json.sig", &sig_url, None, 16 * 1024)
+            .await?;
         if !(200..300).contains(&sig_resp.status) {
             return Err(format!(
                 "download manifest.json.sig failed with HTTP {}",
@@ -241,6 +225,7 @@ impl PortalClient {
         let sig_text = String::from_utf8(sig_resp.body)
             .map_err(|_| "manifest signature is not valid UTF-8".to_string())?;
         verify_client_manifest(&manifest_resp.body, &sig_text, trusted_keys)
+            .map_err(|err| link.redact(&err))
     }
 
     /// Download an artifact selected from the signed catalog and check size and SHA-256.
@@ -250,83 +235,73 @@ impl PortalClient {
         catalog: &ArtifactCatalog,
         path: &str,
     ) -> Result<Vec<u8>, String> {
+        self.download(link, catalog, path, None).await
+    }
+
+    pub(crate) async fn download(
+        &self,
+        link: &SubscriptionLink,
+        catalog: &ArtifactCatalog,
+        path: &str,
+        rule_position: Option<(usize, usize)>,
+    ) -> Result<Vec<u8>, String> {
         let artifact = catalog
             .artifact(path)
             .ok_or("artifact is not listed in the signed catalog")?;
-        let limit = (artifact.size as usize)
-            .saturating_add(1)
-            .min(MAX_ARTIFACT_BYTES);
-        let url = link.file_url(&artifact.path)?;
-        let resp = self
-            .get_raw(&url, None, limit)
-            .await
+        let label = match artifact.kind {
+            ArtifactKind::SingBox => format!("sing-box {}", catalog.sing_box_version),
+            ArtifactKind::Sbc => format!("sbc {}", catalog.sbc_version),
+            ArtifactKind::RuleSet => match rule_position {
+                Some((index, count)) => format!("rules ({index}/{count})"),
+                None => artifact.path.clone(),
+            },
+        };
+        let limit = artifact.size.min(MAX_ARTIFACT_BYTES as u64) as usize;
+        let url = link
+            .file_url(&artifact.path)
             .map_err(|err| link.redact(&err))?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "download {} failed with HTTP {}",
-                artifact.path, resp.status
-            ));
-        }
-        verify_artifact_bytes(artifact, &resp.body)?;
-        Ok(resp.body)
-    }
-}
-
-async fn send_http1_get<T>(
-    io: TokioIo<T>,
-    path_and_query: &str,
-    host_hdr: &str,
-    if_none_match: Option<&str>,
-    max_bytes: usize,
-) -> Result<RawHttpResponse, String>
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = http1::handshake(io)
-        .await
-        .map_err(|err| format!("HTTP handshake: {err}"))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut builder = Request::builder()
-        .method(Method::GET)
-        .uri(path_and_query)
-        .header(header::HOST, host_hdr)
-        .header(header::CONNECTION, "close")
-        .header(header::ACCEPT_ENCODING, "identity");
-    if let Some(etag) = if_none_match {
-        builder = builder.header(header::IF_NONE_MATCH, etag);
-    }
-    let req = builder
-        .body(Empty::<Bytes>::new())
-        .map_err(|err| format!("build portal request: {err}"))?;
-
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|err| format!("portal HTTP request: {err}"))?;
-    let status = resp.status().as_u16();
-    let etag = resp
-        .headers()
-        .get(header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let mut stream = resp.into_body();
-    let mut body = Vec::new();
-    while let Some(frame) = stream.frame().await {
-        let frame = frame.map_err(|err| format!("read portal body: {err}"))?;
-        if let Ok(chunk) = frame.into_data() {
-            if body.len().saturating_add(chunk.len()) > max_bytes {
-                conn_task.abort();
-                return Err("portal response exceeded maximum allowed size".to_string());
+        let max_attempts = self.artifact_retries.saturating_add(1);
+        let total_bytes = Some(artifact.size);
+        let mut attempt = 1;
+        loop {
+            self.emit(TransferEvent::Started {
+                resource: link.redact(&label),
+                total_bytes,
+            });
+            let result = tokio::time::timeout(
+                self.artifact_timeout,
+                self.get_raw(&url, None, limit, total_bytes),
+            )
+            .await
+            .unwrap_or_else(|_| Err(Failure::Transport("download exceeded time limit".into())));
+            match result {
+                Ok(resp) => {
+                    // A complete response is authoritative: never retry a size or SHA mismatch.
+                    verify_artifact_bytes(artifact, &resp.body).map_err(|err| link.redact(&err))?;
+                    self.emit(TransferEvent::Completed);
+                    return Ok(resp.body);
+                }
+                Err(err) => {
+                    let reason = link.redact(&format!("{}: {}", artifact.path, err.message()));
+                    if attempt == max_attempts || matches!(err, Failure::Rejected(_)) {
+                        return Err(reason);
+                    }
+                    self.emit(TransferEvent::Retry {
+                        attempt: attempt + 1,
+                        max_attempts,
+                        reason,
+                    });
+                    let delay = if attempt == 1 { 500 } else { 1500 };
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
             }
-            body.extend_from_slice(&chunk);
         }
     }
-    conn_task.abort();
-    Ok(RawHttpResponse { status, etag, body })
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 #[cfg(test)]
 mod tests {

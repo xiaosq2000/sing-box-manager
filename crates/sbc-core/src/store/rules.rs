@@ -31,7 +31,9 @@ impl StagedRules {
         }
         check_core_rule_compatibility(core_version, &catalog.minimum_sing_box_version)?;
         let mut staged = Self::default();
-        for (tag, artifact) in catalog.resolve_required_rules()? {
+        let rules = catalog.resolve_required_rules()?;
+        let count = rules.len();
+        for (index, (tag, artifact)) in rules.into_iter().enumerate() {
             let leaf = rule_snapshot_leaf(&artifact.path).map_err(|e| e.to_string())?;
             let digest = artifact.sha256.to_ascii_lowercase();
             let blob = rule_blob(&digest)?;
@@ -55,7 +57,7 @@ impl StagedRules {
                 Some(bytes) => bytes,
                 None => {
                     portal
-                        .download_verified_artifact(link, catalog, &artifact.path)
+                        .download(link, catalog, &artifact.path, Some((index + 1, count)))
                         .await?
                 }
             };
