@@ -159,38 +159,42 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("releases/current/client/rules")).expect("mkdir releases");
 
-    // Create a signed-style ClientManifest fixture for /files/ allowlist tests.
-    let manifest_json = serde_json::json!({
-        "version": MANIFEST_VERSION,
-        "build_id": "deadbeef1234",
-        "sbc_version": "1.0.0-test",
-        "sing_box_version": "1.14.3",
-        "minimum_sing_box_version": "1.14.0",
-        "artifacts": [
-            {
-                "kind": "rule-set",
-                "tag": "GeoSite-CN",
-                "path": "rules/GeoSite-CN.srs",
-                "size": 4,
-                "sha256": "0000"
-            }
-        ]
-    });
-    fs::write(
-        dir.join("releases/current/client/manifest.json"),
-        manifest_json.to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("releases/current/client/manifest.json.sig"),
-        "sig\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("releases/current/client/rules/GeoSite-CN.srs"),
-        b"DATA",
-    )
-    .unwrap();
+    // Publish the full v1 shape consumed by v0.4 clients, signed with a fixture key.
+    let seed = [0x32; 32];
+    let public = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
+    let mut manifest = sbm_model::ClientManifest {
+        version: MANIFEST_VERSION,
+        build_id: "deadbeef1234".into(),
+        sbc_version: "1.0.0-test".into(),
+        sing_box_version: "1.14.3".into(),
+        minimum_sing_box_version: "1.14.0".into(),
+        artifacts: sbm_config::default_rule_sets()
+            .into_iter()
+            .map(|rule| sbm_model::ManifestArtifact {
+                kind: sbm_model::ArtifactKind::RuleSet,
+                tag: Some(rule.tag),
+                platform: None,
+                path: rule.path,
+                size: 4,
+                sha256: sbm_crypto::sha256_hex(b"DATA"),
+            })
+            .collect(),
+    };
+    let publish = |manifest: &sbm_model::ClientManifest| {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        let signature =
+            sbm_crypto::sign_manifest_b64(&sbm_crypto::encode_key_b64(&seed), &bytes).unwrap();
+        fs::write(dir.join("releases/current/client/manifest.json"), &bytes).unwrap();
+        fs::write(
+            dir.join("releases/current/client/manifest.json.sig"),
+            signature,
+        )
+        .unwrap();
+        sbm_crypto::sha256_hex(&bytes)
+    };
+    let original_digest = publish(&manifest);
+    let rule_path = &manifest.artifacts[0].path;
+    fs::write(dir.join("releases/current/client").join(rule_path), b"DATA").unwrap();
     fs::write(dir.join("releases/current/client/unlisted.txt"), b"NOPE").unwrap();
 
     let settings = Arc::new(test_settings(&dir));
@@ -243,6 +247,25 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(env.account.username, "alice");
     assert_eq!(env.nodes[0].ip, "127.0.0.1");
     assert_eq!(env.release.minimum_sbc_version, "1.0.0");
+    assert_eq!(env.release.manifest_sha256, original_digest);
+    assert_eq!(env.release.build_id, manifest.build_id);
+    assert_eq!(env.release.sbc_version, manifest.sbc_version);
+    assert_eq!(env.release.sing_box_version, manifest.sing_box_version);
+    assert_eq!(
+        env.release.minimum_sing_box_version,
+        manifest.minimum_sing_box_version
+    );
+    assert_eq!(env.routing.rule_sets, sbm_config::default_rule_sets());
+    for rule in &env.routing.rule_sets {
+        assert_eq!(
+            manifest
+                .find_rule_set_by_path(&rule.path)
+                .unwrap()
+                .tag
+                .as_ref(),
+            Some(&rule.tag)
+        );
+    }
 
     // Mutate traffic usage -> /usage reflects new bytes, while Envelope ETag STILL hits 304!
     {
@@ -324,7 +347,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert!(html.contains("api.anthropic.com"));
 
     // 6. Manifest-allowlisted files + traversal rejection
-    let (code_m, _, _) = http_request(
+    let (code_m, _, v1_manifest) = http_request(
         port,
         "GET",
         &format!("/sub/{token}/files/manifest.json"),
@@ -332,15 +355,55 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     )
     .await;
     assert_eq!(code_m, 200);
-    let (code_srs, _, srs_body) = http_request(
+    let (code_srs, _, srs_body) =
+        http_request(port, "GET", &format!("/sub/{token}/files/{rule_path}"), &[]).await;
+    assert_eq!(code_srs, 200);
+    assert_eq!(srs_body, "DATA");
+
+    // The old v1 client matches the exact bytes to the Envelope. The new
+    // client can verify a later publication independently of that pointer.
+    assert_eq!(
+        sbm_crypto::sha256_hex(v1_manifest.as_bytes()),
+        env.release.manifest_sha256
+    );
+    let v1: sbm_model::ClientManifest = serde_json::from_str(&v1_manifest).unwrap();
+    assert_eq!(v1, manifest);
+    let signature_path = format!("/sub/{token}/files/manifest.json.sig");
+    let (_, _, old_sig) = http_request(port, "GET", &signature_path, &[]).await;
+    assert!(sbm_crypto::verify_manifest_b64(
+        &[&public],
+        v1_manifest.as_bytes(),
+        &old_sig
+    ));
+    manifest.build_id = "another-release".into();
+    manifest.sbc_version = "1.1.0".into();
+    assert_ne!(publish(&manifest), env.release.manifest_sha256);
+    let (_, _, next) = http_request(
         port,
         "GET",
-        &format!("/sub/{token}/files/rules/GeoSite-CN.srs"),
+        &format!("/sub/{token}/files/manifest.json"),
         &[],
     )
     .await;
-    assert_eq!(code_srs, 200);
-    assert_eq!(srs_body, "DATA");
+    let (_, _, signature) = http_request(port, "GET", &signature_path, &[]).await;
+    assert!(!sbm_crypto::verify_manifest_b64(
+        &[&public],
+        next.as_bytes(),
+        &old_sig
+    ));
+    assert!(sbm_crypto::verify_manifest_b64(
+        &[&public],
+        next.as_bytes(),
+        &signature
+    ));
+    let (_, _, next_env) = http_request(port, "GET", &sub_url, &[]).await;
+    let next_env: Envelope = serde_json::from_str(&next_env).unwrap();
+    assert_eq!(
+        next_env.release.manifest_sha256,
+        sbm_crypto::sha256_hex(next.as_bytes())
+    );
+    assert_eq!(next_env.routing, env.routing);
+    assert_eq!(next_env.nodes, env.nodes);
     let (code_unlisted, _, _) = http_request(
         port,
         "GET",

@@ -35,6 +35,38 @@ pub const GEOSITE_CN_TAG: &str = "GeoSite-CN";
 pub const GEOSITE_APPLE_CN_TAG: &str = "GeoSite-Apple-CN";
 pub const GEOIP_CN_TAG: &str = "GeoIP-CN";
 
+/// Logical roles referenced by desktop DNS and routing policy, in config order.
+pub const REQUIRED_CLIENT_RULE_TAGS: [&str; 7] = [
+    ADGUARD_RULE_SET_TAG,
+    AI_ANTHROPIC_RULE_SET_TAG,
+    AI_GEOSITE_RULE_SET_TAG,
+    GFWLIST_TAG,
+    GEOSITE_CN_TAG,
+    GEOSITE_APPLE_CN_TAG,
+    GEOIP_CN_TAG,
+];
+
+pub fn client_rule_sets_from_role_digests(
+    digests: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<RuleSetRef>, ConfigError> {
+    REQUIRED_CLIENT_RULE_TAGS
+        .into_iter()
+        .map(|tag| {
+            let digest = digests.get(tag).ok_or_else(|| {
+                ConfigError(format!("missing rule digest for {tag}; run `sbc refresh`"))
+            })?;
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ConfigError(format!("invalid rule SHA-256 for {tag}")));
+            }
+            Ok(RuleSetRef {
+                tag: tag.into(),
+                url: String::new(),
+                path: format!("rules/{}.srs", digest.to_ascii_lowercase()),
+            })
+        })
+        .collect()
+}
+
 const RESOLVED_STUB_ADDRESS: &str = "127.0.0.53";
 const TUN_ADDRESSES: [&str; 2] = ["172.19.0.1/30", "fdfe:dcba:9876::1/126"];
 const SERVER_BLOCKED_CIDRS: [&str; 6] = [
@@ -198,6 +230,8 @@ pub struct LocalClientOptions {
     pub brutal_override: Option<BrutalBandwidth>,
     /// Root-owned snapshot directory for Linux TUN. Otherwise use rules/ under -D.
     pub tun_rules_dir: Option<String>,
+    /// Verified desktop bindings. None uses bundled logical paths for standalone config generation.
+    pub rule_role_digests: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl LocalClientOptions {
@@ -213,6 +247,7 @@ impl LocalClientOptions {
             active_protocol: None,
             brutal_override: None,
             tun_rules_dir: None,
+            rule_role_digests: None,
         }
     }
 }
@@ -686,9 +721,39 @@ enum ClientProfile {
     MobileTun,
 }
 
-/// Synthesize a desktop mixed-proxy `sing-box` config from `Envelope` + local options.
-pub fn synthesize_desktop_mixed(
-    envelope: &Envelope,
+/// Shared selector and synthesis inputs. No release or artifact metadata.
+#[derive(Clone, Copy)]
+pub struct ClientPolicy<'a> {
+    pub nodes: &'a [NodeSpec],
+    pub default_node: Option<&'a str>,
+    pub node_selection_mode: NodeSelectionMode,
+    pub default_protocol: Protocol,
+    pub default_route: RouteStrategy,
+    pub direct_exceptions: &'a DirectExceptions,
+}
+
+impl<'a> From<&'a Envelope> for ClientPolicy<'a> {
+    fn from(env: &'a Envelope) -> Self {
+        Self {
+            nodes: &env.nodes,
+            default_node: env.routing.default_node.as_deref(),
+            node_selection_mode: env.routing.node_selection_mode,
+            default_protocol: env.routing.default_protocol,
+            default_route: env.routing.default_route,
+            direct_exceptions: &env.routing.direct_exceptions,
+        }
+    }
+}
+
+fn desktop_rules(opts: &LocalClientOptions) -> Result<Vec<RuleSetRef>, ConfigError> {
+    match &opts.rule_role_digests {
+        Some(roles) => client_rule_sets_from_role_digests(roles),
+        None => Ok(default_rule_sets()),
+    }
+}
+
+pub fn synthesize_desktop_mixed<'a>(
+    policy: impl Into<ClientPolicy<'a>>,
     opts: &LocalClientOptions,
 ) -> Result<SingBoxConfig, ConfigError> {
     if opts.listen_port == 0 {
@@ -697,23 +762,37 @@ pub fn synthesize_desktop_mixed(
     if let Some(brutal) = opts.brutal_override {
         brutal.validate()?;
     }
-    synthesize_client(envelope, ClientProfile::DesktopMixed(opts.os), Some(opts))
+    synthesize_client(
+        policy.into(),
+        ClientProfile::DesktopMixed(opts.os),
+        Some(opts),
+        &desktop_rules(opts)?,
+    )
 }
 
-/// Synthesize a Linux desktop TUN `sing-box` config from `Envelope` + local options.
-pub fn synthesize_desktop_tun(
-    envelope: &Envelope,
+pub fn synthesize_desktop_tun<'a>(
+    policy: impl Into<ClientPolicy<'a>>,
     opts: &LocalClientOptions,
 ) -> Result<SingBoxConfig, ConfigError> {
     if let Some(brutal) = opts.brutal_override {
         brutal.validate()?;
     }
-    synthesize_client(envelope, ClientProfile::DesktopTun, Some(opts))
+    synthesize_client(
+        policy.into(),
+        ClientProfile::DesktopTun,
+        Some(opts),
+        &desktop_rules(opts)?,
+    )
 }
 
 /// Synthesize a mobile TUN `sing-box` profile for official iOS/Android `sing-box` apps.
 pub fn synthesize_mobile_tun(envelope: &Envelope) -> Result<SingBoxConfig, ConfigError> {
-    synthesize_client(envelope, ClientProfile::MobileTun, None)
+    synthesize_client(
+        envelope.into(),
+        ClientProfile::MobileTun,
+        None,
+        &client_rule_sets(envelope),
+    )
 }
 
 /// The exact set from which a desktop selector may be built. Consumers must
@@ -724,32 +803,31 @@ pub struct ClientNodes<'a> {
 }
 
 impl<'a> ClientNodes<'a> {
-    pub fn desktop(envelope: &'a Envelope) -> Result<Self, ConfigError> {
+    pub fn desktop(policy: impl Into<ClientPolicy<'a>>) -> Result<Self, ConfigError> {
+        let policy = policy.into();
         Self::new(
-            envelope,
-            envelope.routing.node_selection_mode == NodeSelectionMode::Manual,
+            policy,
+            policy.node_selection_mode == NodeSelectionMode::Manual,
         )
     }
 
-    fn new(envelope: &'a Envelope, manual: bool) -> Result<Self, ConfigError> {
-        let default = envelope
-            .primary_node()
+    fn new(policy: ClientPolicy<'a>, manual: bool) -> Result<Self, ConfigError> {
+        let default = policy
+            .default_node
+            .and_then(|id| policy.nodes.iter().find(|node| node.id == id))
+            .or_else(|| policy.nodes.first())
             .ok_or_else(|| ConfigError("envelope contains no proxy nodes".into()))?;
-        if envelope.routing.node_selection_mode == NodeSelectionMode::Pinned
-            && (envelope
-                .routing
-                .default_node
-                .as_ref()
-                .is_some_and(|id| id != &default.id)
-                || (envelope.routing.default_node.is_none() && envelope.nodes.len() > 1))
+        if policy.node_selection_mode == NodeSelectionMode::Pinned
+            && (policy.default_node.is_some_and(|id| id != default.id)
+                || (policy.default_node.is_none() && policy.nodes.len() > 1))
         {
             return Err(ConfigError("subscription has no valid pinned node".into()));
         }
         let mut nodes = Vec::new();
         let mut ids = std::collections::BTreeSet::new();
-        for node in &envelope.nodes {
+        for node in policy.nodes {
             // Legacy single-node envelopes omitted the ID.
-            if envelope.nodes.len() > 1 || !node.id.is_empty() {
+            if policy.nodes.len() > 1 || !node.id.is_empty() {
                 validate_node_id(&node.id).map_err(ConfigError)?;
                 if !ids.insert(&node.id) {
                     return Err(ConfigError("duplicate subscription node ID".into()));
@@ -762,7 +840,7 @@ impl<'a> ClientNodes<'a> {
         if !default
             .protocols
             .enabled_protocols()
-            .contains(&envelope.routing.default_protocol)
+            .contains(&policy.default_protocol)
         {
             return Err(ConfigError(
                 "subscription default protocol is unavailable on the default node".into(),
@@ -872,14 +950,15 @@ fn build_snell_outbound(tag: String, node: &NodeSpec, ep: &SnellEndpoint) -> Out
 }
 
 fn synthesize_client(
-    envelope: &Envelope,
+    policy: ClientPolicy<'_>,
     profile: ClientProfile,
     opts: Option<&LocalClientOptions>,
+    rule_sets_src: &[RuleSetRef],
 ) -> Result<SingBoxConfig, ConfigError> {
     let nodes = if profile == ClientProfile::MobileTun {
-        ClientNodes::new(envelope, false)?
+        ClientNodes::new(policy, false)?
     } else {
-        ClientNodes::desktop(envelope)?
+        ClientNodes::desktop(policy)?
     };
     let selected = nodes
         .get(opts.and_then(|o| o.active_node.as_deref()))
@@ -888,7 +967,7 @@ fn synthesize_client(
         })?;
     let chosen_protocol = opts
         .and_then(|o| o.active_protocol)
-        .unwrap_or(envelope.routing.default_protocol);
+        .unwrap_or(policy.default_protocol);
     let chosen_tag = nodes.tag(selected, chosen_protocol);
     let brutal_override = opts.and_then(|o| o.brutal_override);
     let mut protocol_outbounds = Vec::new();
@@ -940,7 +1019,7 @@ fn synthesize_client(
     }
     let chosen_route = opts
         .and_then(|o| o.active_route)
-        .unwrap_or(envelope.routing.default_route);
+        .unwrap_or(policy.default_route);
 
     let include_aliases = profile != ClientProfile::MobileTun;
     let is_desktop_tun = profile == ClientProfile::DesktopTun;
@@ -953,7 +1032,7 @@ fn synthesize_client(
     };
 
     let dns = build_client_dns(
-        &envelope.routing.direct_exceptions,
+        policy.direct_exceptions,
         profile,
         include_aliases,
         direct_sys_dns,
@@ -1018,13 +1097,12 @@ fn synthesize_client(
         });
     }
 
-    let rule_sets_src = client_rule_sets(envelope);
     let tun_rules_dir = (profile == ClientProfile::DesktopTun)
         .then(|| opts.and_then(|o| o.tun_rules_dir.as_deref()))
         .flatten();
     let route = build_client_route(
-        &envelope.routing.direct_exceptions,
-        &rule_sets_src,
+        policy.direct_exceptions,
+        rule_sets_src,
         profile,
         include_aliases,
         direct_sys_outbound,
@@ -1263,7 +1341,7 @@ fn hijack_dns_rule() -> RouteRule {
     }
 }
 
-/// Staging and synthesis must use the same snapshots, including older envelopes.
+/// v1 remote references for mobile profiles and legacy state migration only.
 pub fn client_rule_sets(envelope: &Envelope) -> std::borrow::Cow<'_, [RuleSetRef]> {
     if envelope.routing.rule_sets.is_empty() {
         default_rule_sets().into()

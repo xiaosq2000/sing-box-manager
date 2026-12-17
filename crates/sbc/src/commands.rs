@@ -10,8 +10,9 @@ use sbc_core::diagnostic::{
     CheckPreset, CheckTarget, DiagnosticSample, DiagnosticSites, MAX_CHECK_TARGETS,
     measure_download_speed, observe_exit_ip, parse_check_target, parse_ip_details,
 };
+use sbc_core::model::{BinaryChangeDecision, compare_semver};
 use sbc_core::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
-use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient};
+use sbc_core::portal::PortalClient;
 use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
@@ -42,8 +43,8 @@ use crate::cli::{
     validate_brutal_pair,
 };
 use crate::install_ops::{
-    commit_sbc_binary, commit_sing_box_archive, download_sbc_from_manifest,
-    download_sing_box_from_manifest,
+    commit_sbc_binary, commit_sing_box_archive, download_sing_box_from_manifest, sbc_change,
+    verify_fixed_core,
 };
 use crate::platform::{
     PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
@@ -290,7 +291,7 @@ pub(crate) async fn status_for(
             status => status,
         });
     if cfg.capture_mode == CaptureMode::Proxy
-        && !state.rule_digests.is_empty()
+        && state.has_rule_snapshots()
         && proxy_snapshot != Some(ProxySnapshot::Applied)
     {
         live_tag = None;
@@ -1184,54 +1185,41 @@ async fn perform_refresh_locked(
         None => SubscriptionLink::parse(creds.subscription_link.expose_secret())?,
     };
     let portal = PortalClient::default();
-    let etag = state
-        .etag
-        .as_deref()
-        .filter(|_| replacement.is_none() && storage.snapshots_intact(&state));
-    let fetch = portal
-        .fetch_envelope_and_manifest(&link, etag, build_version(), keys)
+    let link_id = link.link_id();
+    let same_link = state.link_id.as_deref() == Some(link_id.as_str()) && replacement.is_none();
+    let fetched = portal
+        .fetch_subscription(&link, same_link.then_some(&state), build_version())
         .await?;
-    let mut updated_rules = 0;
-    let updated = match fetch {
-        EnvelopeAndManifestFetch::NotModified => {
-            if etag.is_none() {
-                return Err("unexpected 304 without a verified local snapshot".into());
-            }
-            false
-        }
-        EnvelopeAndManifestFetch::Updated {
-            envelope,
-            etag,
-            manifest,
-        } => {
-            let rules =
-                StagedRules::fetch(&portal, &link, &manifest, &envelope, &layout.rules_dir())
-                    .await?;
-            let previous = state.proxy_revision()?;
-            state.reconcile_selection(&cfg, &envelope)?;
-            state.envelope = Some(*envelope);
-            state.etag = etag;
-            state.rule_digests.clone_from(&rules.digests);
-            let changed = state.proxy_revision()? != previous;
-            if changed && let Some(tun) = state.active_tun.as_mut() {
-                tun.tun_update_available = true;
-            }
-            let rendered = storage.synthesize_config(
-                Layout::current_os(),
-                &cfg,
-                &creds,
-                &state,
-                false,
-                None,
-            )?;
-            let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
-            rules.validate(layout, None, &json)?;
-            updated_rules = rules.publish(&layout.rules_dir())?;
-            changed || updated_rules > 0
-        }
-    };
-    let usage = portal.fetch_usage(&link).await.ok().flatten();
-    if replacement.is_some() || usage.is_some() {
+    // A subscription 304 says nothing about the signed catalog or local bytes.
+    let catalog = portal.fetch_catalog(&link, keys).await?;
+    let core = state
+        .installed_sing_box_version
+        .as_deref()
+        .ok_or("unknown installed sing-box version; run `sbc upgrade`")?;
+    let rules = StagedRules::fetch(&portal, &link, &catalog, core, &layout.rules_dir()).await?;
+    let previous = state.proxy_revision().ok();
+    state.reconcile_selection(&cfg, &fetched.snapshot)?;
+    state.envelope = Some(fetched.envelope);
+    state.etag = fetched.etag;
+    state.link_id = Some(link_id);
+    state.rule_digests.clear();
+    state.rule_role_digests.clone_from(&rules.digests);
+    let changed = Some(state.proxy_revision()?) != previous;
+    let updated = changed || rules.has_updates();
+    if changed && let Some(tun) = state.active_tun.as_mut() {
+        tun.tun_update_available = true;
+    }
+    if updated || !same_link {
+        let rendered =
+            storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
+        let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
+        rules.validate(layout, None, &json)?;
+    }
+    let updated_rules = rules.publish(&layout.rules_dir())?;
+    if !same_link {
+        state.usage = None;
+    }
+    if let Ok(usage) = portal.fetch_usage(&link).await {
         state.usage = usage;
     }
     state.last_refresh_at = Some(now_utc_rfc3339());
@@ -1326,19 +1314,20 @@ pub async fn perform_upgrade(
 ) -> Result<UpgradeSummary, String> {
     let layout = storage.layout();
     let _lock = FileLock::acquire(&layout.lock_file())?;
-    perform_upgrade_locked(storage, restart_service).await
+    perform_upgrade_locked(storage, restart_service, &trusted_public_keys()).await
 }
 
 async fn perform_upgrade_locked(
     storage: &ClientStorage,
     restart_service: bool,
+    keys: &[&str],
 ) -> Result<UpgradeSummary, String> {
     let layout = storage.layout();
     let cfg = storage.load_config()?;
     let creds = storage
         .load_credentials()?
         .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
-    let mut state = storage.load_state()?;
+    let state = storage.load_state()?;
     let link = SubscriptionLink::parse(creds.subscription_link.expose_secret())?;
 
     let platform_tag = current_platform_tag();
@@ -1347,43 +1336,71 @@ async fn perform_upgrade_locked(
     }
 
     let portal = PortalClient::default();
-    let keys = trusted_public_keys();
-    let manifest = portal.fetch_verified_manifest(&link, &keys).await?;
-
-    let sbc_changed = state.installed_sbc_version.as_deref() != Some(manifest.sbc_version.as_str())
-        || !layout.sbc_binary().is_file();
-    let sb_changed = state.installed_sing_box_version.as_deref()
-        != Some(manifest.sing_box_version.as_str())
-        || !layout.sing_box_binary().is_file();
-
-    // 1. Download & SHA-256 verify EVERY required payload before touching disk.
-    let staged_sb = if sb_changed {
-        Some(download_sing_box_from_manifest(&portal, &link, &manifest, platform_tag).await?)
+    let catalog = portal.fetch_catalog(&link, keys).await?;
+    let sbc = catalog
+        .sbc_binary(platform_tag)
+        .ok_or("missing signed sbc binary for platform")?;
+    let decision = sbc_change(&state, &layout.sbc_binary(), &catalog.sbc_version, sbc)?;
+    let sbc_changed = matches!(
+        decision,
+        BinaryChangeDecision::Upgrade | BinaryChangeDecision::Repair
+    );
+    let installed_core = state
+        .installed_sing_box_version
+        .as_deref()
+        .ok_or("unknown installed sing-box version; reinstall sbc")?;
+    let direction = compare_semver(&catalog.sing_box_version, installed_core)?;
+    let sb_changed = direction.is_gt();
+    let selected_core = if sb_changed {
+        &catalog.sing_box_version
     } else {
+        installed_core
+    };
+
+    let staged_sb = if direction.is_lt() {
+        if !layout.sing_box_binary().is_file() {
+            return Err("missing installed sing-box; refusing downgrade".into());
+        }
         None
+    } else {
+        let archive =
+            download_sing_box_from_manifest(&portal, &link, &catalog, platform_tag).await?;
+        if direction.is_eq() {
+            verify_fixed_core(layout, &archive)?;
+            None
+        } else {
+            Some(archive)
+        }
     };
     let staged_sbc = if sbc_changed {
-        Some(download_sbc_from_manifest(&portal, &link, &manifest, platform_tag).await?)
+        Some(
+            portal
+                .download_verified_artifact(&link, &catalog, &sbc.path)
+                .await?,
+        )
     } else {
         None
     };
-    let staged_rules = if let Some(ref env) = state.envelope {
-        StagedRules::fetch(&portal, &link, &manifest, env, &layout.rules_dir()).await?
+    let staged_rules = if state.envelope.is_some() {
+        StagedRules::fetch(&portal, &link, &catalog, selected_core, &layout.rules_dir()).await?
     } else {
         StagedRules::default()
     };
 
-    // 2. Prepare candidate state & synthesize config before committing any file.
     let mut candidate_state = state.clone();
-    let rules_changed = staged_rules.has_updates() || staged_rules.digests != state.rule_digests;
+    // A previous publish may have left every blob intact but no complete
+    // bindings. Treat that as a change and validate the signed replacement.
+    let rules_changed = state.envelope.is_some()
+        && (staged_rules.has_updates()
+            || state.effective_rule_role_digests().ok().as_ref() != Some(&staged_rules.digests));
+    candidate_state.rule_digests.clear();
     candidate_state
-        .rule_digests
+        .rule_role_digests
         .clone_from(&staged_rules.digests);
-    if sb_changed {
-        candidate_state.installed_sing_box_version = Some(manifest.sing_box_version.clone());
-    }
-    if sbc_changed {
-        candidate_state.installed_sbc_version = Some(manifest.sbc_version.clone());
+    candidate_state.installed_sing_box_version = Some(selected_core.to_owned());
+    if decision != BinaryChangeDecision::SkipDowngrade {
+        candidate_state.installed_sbc_sha256 = Some(sbc.sha256.to_ascii_lowercase());
+        candidate_state.installed_sbc_version = Some(catalog.sbc_version.clone());
     }
     candidate_state.pending_upgrade = None;
     candidate_state.last_upgrade_check_at = Some(now_utc_rfc3339());
@@ -1424,14 +1441,10 @@ async fn perform_upgrade_locked(
     }
 
     let any_changed = sbc_changed || sb_changed || rules_changed;
-    if rules_changed {
-        candidate_state.etag = None;
-    }
     if any_changed && let Some(tun) = candidate_state.active_tun.as_mut() {
         tun.tun_update_available = true;
     }
-    state = candidate_state;
-    storage.save_state(&state)?;
+    storage.save_state(&candidate_state)?;
 
     if restart_service
         && ((any_changed && cfg.capture_mode == CaptureMode::Proxy)
@@ -1448,8 +1461,10 @@ async fn perform_upgrade_locked(
         sbc_updated: sbc_changed,
         sing_box_updated: sb_changed,
         rules_updated,
-        sbc_version: manifest.sbc_version,
-        sing_box_version: manifest.sing_box_version,
+        sbc_version: candidate_state
+            .installed_sbc_version
+            .unwrap_or_else(|| build_version().into()),
+        sing_box_version: selected_core.to_owned(),
         tun_reapply_needed: cfg.capture_mode == CaptureMode::Tun && any_changed,
     })
 }

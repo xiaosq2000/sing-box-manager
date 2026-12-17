@@ -14,136 +14,28 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
-use sbm_model::{ClientManifest, ENVELOPE_VERSION, Envelope, Usage};
+use sbm_model::{ENVELOPE_VERSION, Envelope, Usage};
 use tokio::net::TcpStream;
 
 use crate::diagnostic::tls_connector_with_roots;
+pub use crate::model::check_minimum_sbc_version;
+use crate::model::{ArtifactCatalog, SubscriptionSnapshot};
 use crate::paths::{ensure_private_dir, write_file_atomic};
+use crate::storage::ClientState;
 use crate::trust::{SubscriptionLink, verify_artifact_bytes, verify_client_manifest};
 
 const MAX_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 200 * 1024 * 1024;
 const MAX_EXTRACTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Enforce `local_sbc_version >= minimum_sbc_version` using strict SemVer 2.0 precedence
-/// (including prerelease ordering: `2.0.0-alpha.0 < 2.0.0`). Fails closed on unparsable versions.
-pub fn check_minimum_sbc_version(
-    local_sbc_version: &str,
-    minimum_sbc_version: &str,
-) -> Result<(), String> {
-    let min_ver = ParsedSemVer::parse(minimum_sbc_version).ok_or_else(|| {
-        format!(
-            "subscription declares unparsable minimum_sbc_version {minimum_sbc_version:?}; upgrade sbc"
-        )
-    })?;
-    let local_ver = ParsedSemVer::parse(local_sbc_version).ok_or_else(|| {
-        format!(
-            "local sbc version {local_sbc_version:?} cannot satisfy minimum_sbc_version {minimum_sbc_version}"
-        )
-    })?;
-    if local_ver < min_ver {
-        return Err(format!(
-            "this subscription requires sbc {minimum_sbc_version} or later (installed {local_sbc_version}); run `sbc upgrade`"
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedSemVer {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    prerelease: Option<Vec<String>>,
-}
-
-impl ParsedSemVer {
-    fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        let without_build = trimmed.split('+').next()?;
-        let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p)),
-            Some(_) => return None,
-            None => (without_build, None),
-        };
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        let patch = parts.next()?.parse::<u64>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        let prerelease = match pre {
-            Some(p) => {
-                let ids: Vec<String> = p.split('.').map(str::to_string).collect();
-                if ids.iter().any(|s| s.is_empty()) {
-                    return None;
-                }
-                Some(ids)
-            }
-            None => None,
-        };
-        Some(Self {
-            major,
-            minor,
-            patch,
-            prerelease,
-        })
-    }
-}
-
-impl Ord for ParsedSemVer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (&self.prerelease, &other.prerelease) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(a), Some(b)) => {
-                    for (x, y) in a.iter().zip(b.iter()) {
-                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-                            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
-                            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                            (Err(_), Err(_)) => x.cmp(y),
-                        };
-                        if ord != std::cmp::Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    a.len().cmp(&b.len())
-                }
-            })
-    }
-}
-
-impl PartialOrd for ParsedSemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Result of fetching `GET /sub/<token>?format=sbc`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EnvelopeFetch {
-    NotModified,
-    Updated {
-        envelope: Box<Envelope>,
-        etag: Option<String>,
-    },
-}
-
-/// Result of consistently fetching `Envelope` paired with its matching signed
-/// `ClientManifest` (verifying `sha256(manifest.json) == envelope.release.manifest_sha256`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum EnvelopeAndManifestFetch {
-    NotModified,
-    Updated {
-        envelope: Box<Envelope>,
-        etag: Option<String>,
-        manifest: ClientManifest,
-    },
+/// A validated subscription and its v1 cache representation. A 304 reuses only
+/// the subscription, never a manifest or a local artifact integrity decision.
+#[derive(Debug)]
+pub struct SubscriptionFetch {
+    pub snapshot: SubscriptionSnapshot,
+    pub not_modified: bool,
+    pub envelope: Envelope,
+    pub etag: Option<String>,
 }
 
 /// Portal HTTP/HTTPS client with optional custom `RootCertStore` for isolated tests.
@@ -238,41 +130,62 @@ impl PortalClient {
             .map_err(|_| "portal request timed out".to_string())?
     }
 
-    /// Fetch `Envelope` (`?format=sbc`) with `If-None-Match` 304 support and
-    /// `release.minimum_sbc_version` compatibility floor enforcement.
-    pub async fn fetch_envelope(
+    pub async fn fetch_subscription(
         &self,
         link: &SubscriptionLink,
-        etag: Option<&str>,
-        local_sbc_version: &str,
-    ) -> Result<EnvelopeFetch, String> {
+        committed: Option<&ClientState>,
+        running: &str,
+    ) -> Result<SubscriptionFetch, String> {
+        let cached = committed.and_then(|state| {
+            if state.link_id.as_deref() != Some(&link.link_id()) {
+                return None;
+            }
+            let etag = state.etag.as_deref()?;
+            // Never send a wildcard or a list as the validator for one cached response.
+            let opaque = etag
+                .strip_prefix("W/")
+                .unwrap_or(etag)
+                .strip_prefix('"')?
+                .strip_suffix('"')?;
+            if !opaque.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
+                return None;
+            }
+            let envelope = state.envelope.as_ref()?;
+            let snapshot = SubscriptionSnapshot::from_envelope(envelope, running).ok()?;
+            Some((etag, envelope, snapshot))
+        });
         let resp = self
-            .get_raw(&link.envelope_url(), etag, MAX_ENVELOPE_BYTES)
+            .get_raw(
+                &link.envelope_url(),
+                cached.as_ref().map(|c| c.0),
+                MAX_ENVELOPE_BYTES,
+            )
             .await
             .map_err(|err| link.redact(&err))?;
-
         if resp.status == 304 {
-            return Ok(EnvelopeFetch::NotModified);
+            let (etag, envelope, snapshot) =
+                cached.ok_or("unexpected 304 without a valid subscription for this link")?;
+            return Ok(SubscriptionFetch {
+                snapshot,
+                not_modified: true,
+                envelope: envelope.clone(),
+                etag: Some(etag.to_owned()),
+            });
         }
         if resp.status == 404 {
             return Err("subscription link was rejected or revoked (HTTP 404)".to_string());
         }
-        if !(200..300).contains(&resp.status) {
+        if resp.status != 200 {
             return Err(format!("portal answered HTTP {}", resp.status));
         }
-
-        let envelope: Envelope =
-            serde_json::from_slice(&resp.body).map_err(|err| format!("parse Envelope: {err}"))?;
-        if envelope.version != ENVELOPE_VERSION {
-            return Err(format!(
-                "unsupported envelope version {}; upgrade sbc",
-                envelope.version
-            ));
-        }
-        check_minimum_sbc_version(local_sbc_version, &envelope.release.minimum_sbc_version)?;
-
-        Ok(EnvelopeFetch::Updated {
-            envelope: Box::new(envelope),
+        let envelope: Envelope = serde_json::from_slice(&resp.body)
+            .map_err(|_| "invalid or unsupported subscription; run `sbc upgrade`".to_string())?;
+        link.check_cacheable(&(&envelope, &resp.etag))?;
+        let snapshot = SubscriptionSnapshot::from_envelope(&envelope, running)?;
+        Ok(SubscriptionFetch {
+            snapshot,
+            not_modified: false,
+            envelope,
             etag: resp.etag,
         })
     }
@@ -298,16 +211,16 @@ impl PortalClient {
                 usage.version
             ));
         }
+        link.check_cacheable(&usage)?;
         Ok(Some(usage))
     }
 
-    /// Fetch and Ed25519-verify `ClientManifest` (`files/manifest.json` + `.sig`),
-    /// returning both the parsed manifest and the lowercase SHA-256 hex digest of raw bytes.
-    pub async fn fetch_verified_manifest_with_digest(
+    /// Only the signed bytes authorize artifact identities. A signature does not prove freshness.
+    pub async fn fetch_catalog(
         &self,
         link: &SubscriptionLink,
         trusted_keys: &[&str],
-    ) -> Result<(ClientManifest, String), String> {
+    ) -> Result<ArtifactCatalog, String> {
         let manifest_url = link.file_url("manifest.json")?;
         let sig_url = link.file_url("manifest.json.sig")?;
         let manifest_resp = self
@@ -332,76 +245,19 @@ impl PortalClient {
         }
         let sig_text = String::from_utf8(sig_resp.body)
             .map_err(|_| "manifest signature is not valid UTF-8".to_string())?;
-        let manifest = verify_client_manifest(&manifest_resp.body, &sig_text, trusted_keys)?;
-        let digest = sbm_crypto::sha256_hex(&manifest_resp.body);
-        Ok((manifest, digest))
+        verify_client_manifest(&manifest_resp.body, &sig_text, trusted_keys)
     }
 
-    /// Fetch and Ed25519-verify `ClientManifest` (`files/manifest.json` + `.sig`).
-    pub async fn fetch_verified_manifest(
-        &self,
-        link: &SubscriptionLink,
-        trusted_keys: &[&str],
-    ) -> Result<ClientManifest, String> {
-        self.fetch_verified_manifest_with_digest(link, trusted_keys)
-            .await
-            .map(|(manifest, _)| manifest)
-    }
-
-    /// On every changed envelope, verify the manifest and match its digest to
-    /// `envelope.release.manifest_sha256`. Retries once if a release publication
-    /// raced between the two requests.
-    pub async fn fetch_envelope_and_manifest(
-        &self,
-        link: &SubscriptionLink,
-        if_none_match: Option<&str>,
-        local_sbc_version: &str,
-        trusted_keys: &[&str],
-    ) -> Result<EnvelopeAndManifestFetch, String> {
-        let mut current_etag = if_none_match;
-        for attempt in 0..2 {
-            match self
-                .fetch_envelope(link, current_etag, local_sbc_version)
-                .await?
-            {
-                EnvelopeFetch::NotModified => return Ok(EnvelopeAndManifestFetch::NotModified),
-                EnvelopeFetch::Updated { envelope, etag } => {
-                    let (manifest, digest) = self
-                        .fetch_verified_manifest_with_digest(link, trusted_keys)
-                        .await?;
-                    if digest.eq_ignore_ascii_case(&envelope.release.manifest_sha256) {
-                        return Ok(EnvelopeAndManifestFetch::Updated {
-                            envelope,
-                            etag,
-                            manifest,
-                        });
-                    }
-                    if attempt == 0 {
-                        // A release may have been published between the envelope and manifest GETs; retry once.
-                        current_etag = None;
-                        continue;
-                    }
-                    return Err(
-                        "signed manifest digest does not match subscription envelope".to_string(),
-                    );
-                }
-            }
-        }
-        Err("signed manifest digest does not match subscription envelope".to_string())
-    }
-
-    /// Download an artifact listed in a verified `ClientManifest` and verify exact size + SHA-256.
+    /// Download an artifact selected from the signed catalog and check size and SHA-256.
     pub async fn download_verified_artifact(
         &self,
         link: &SubscriptionLink,
-        manifest: &ClientManifest,
-        rel_path: &str,
+        catalog: &ArtifactCatalog,
+        path: &str,
     ) -> Result<Vec<u8>, String> {
-        let artifact = manifest
-            .artifacts
-            .iter()
-            .find(|a| a.path == rel_path)
-            .ok_or_else(|| format!("{rel_path} is not listed in the signed manifest"))?;
+        let artifact = catalog
+            .artifact(path)
+            .ok_or("artifact is not listed in the signed catalog")?;
         let limit = (artifact.size as usize)
             .saturating_add(1)
             .min(MAX_ARTIFACT_BYTES);
@@ -654,8 +510,9 @@ mod tests {
         use sbm_config::{default_rule_sets, direct_exceptions_from_host};
         use sbm_crypto::{encode_key_b64, public_key_from_seed, sha256_hex, sign_manifest_b64};
         use sbm_model::{
-            AccountSummary, ArtifactKind, ManifestArtifact, NodeProtocols, NodeSpec, NodeTlsSpec,
-            Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
+            AccountSummary, ArtifactKind, ClientManifest, ManifestArtifact, NodeProtocols,
+            NodeSpec, NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
+            TrojanEndpoint,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -766,7 +623,7 @@ mod tests {
 
                     let (status, extra_hdr, body): (&str, &str, Vec<u8>) =
                         if path.ends_with("?format=sbc") {
-                            if has_etag {
+                            if has_etag || path.contains("Xs7Ne0JyRFlItsrdAAky8w") {
                                 ("304 Not Modified", "ETag: \"env-etag\"\r\n", Vec::new())
                             } else {
                                 ("200 OK", "ETag: \"env-etag\"\r\n", eb)
@@ -801,14 +658,14 @@ mod tests {
         // 1. Version floor rejects older sbc, prerelease < final, and unparsable floor.
         assert!(
             client
-                .fetch_envelope(&link, None, "1.9.0")
+                .fetch_subscription(&link, None, "1.9.0")
                 .await
                 .unwrap_err()
                 .contains("requires sbc 2.0.0")
         );
         assert!(
             client
-                .fetch_envelope(&link, None, "2.0.0-alpha.0")
+                .fetch_subscription(&link, None, "2.0.0-alpha.0")
                 .await
                 .unwrap_err()
                 .contains("requires sbc 2.0.0")
@@ -817,167 +674,88 @@ mod tests {
         assert!(check_minimum_sbc_version("2.0.0-alpha.1", "2.0.0-alpha.0").is_ok());
 
         // 2. Fresh fetch + ETag 304 Not Modified.
-        let fetched = client.fetch_envelope(&link, None, "2.0.0").await.unwrap();
-        let etag = match fetched {
-            EnvelopeFetch::Updated { envelope, etag } => {
-                assert_eq!(envelope.account.username, "alice");
-                etag.unwrap()
-            }
-            EnvelopeFetch::NotModified => panic!("expected updated envelope"),
+        let fetched = client
+            .fetch_subscription(&link, None, "2.0.0")
+            .await
+            .unwrap();
+        assert_eq!(fetched.snapshot.account.username, "alice");
+        assert!(!fetched.not_modified);
+        let mut state = ClientState {
+            envelope: Some(fetched.envelope),
+            etag: fetched.etag,
+            link_id: Some(link.link_id()),
+            ..Default::default()
         };
-        assert_eq!(
+        assert!(
             client
-                .fetch_envelope(&link, Some(&etag), "2.0.0")
+                .fetch_subscription(&link, Some(&state), "2.0.0")
                 .await
-                .unwrap(),
-            EnvelopeFetch::NotModified
+                .unwrap()
+                .not_modified
+        );
+        state.link_id = None;
+        assert!(
+            !client
+                .fetch_subscription(&link, Some(&state), "2.0.0")
+                .await
+                .unwrap()
+                .not_modified
+        );
+
+        let other = SubscriptionLink::parse(&format!(
+            "http://127.0.0.1:{port}/sub/Xs7Ne0JyRFlItsrdAAky8w"
+        ))
+        .unwrap();
+        state.link_id = Some(link.link_id());
+        // Even an unconditional GET can receive a spurious 304.
+        assert!(
+            client
+                .fetch_subscription(&other, Some(&state), "2.0.0")
+                .await
+                .is_err()
+        );
+        state.link_id = Some(other.link_id());
+        assert!(
+            client
+                .fetch_subscription(&other, Some(&state), "1.9.0")
+                .await
+                .is_err()
+        );
+        state.envelope.as_mut().unwrap().nodes.clear();
+        assert!(
+            client
+                .fetch_subscription(&other, Some(&state), "2.0.0")
+                .await
+                .is_err()
+        );
+        state.envelope = None;
+        assert!(
+            client
+                .fetch_subscription(&other, Some(&state), "2.0.0")
+                .await
+                .is_err()
         );
 
         // 3. Usage and Ed25519-verified manifest + artifact download.
         let usage = client.fetch_usage(&link).await.unwrap().unwrap();
         assert_eq!(usage.total_bytes, 300);
 
-        let verified_manifest = client
-            .fetch_verified_manifest(&link, &[pub_b64.as_str()])
+        let catalog = client
+            .fetch_catalog(&link, &[pub_b64.as_str()])
             .await
             .unwrap();
+        assert_eq!(catalog.sbc_version, "2.0.0");
+        assert!(
+            client
+                .download_verified_artifact(&link, &catalog, "rules/unlisted.srs")
+                .await
+                .is_err()
+        );
         let downloaded = client
-            .download_verified_artifact(&link, &verified_manifest, "rules/cn.srs")
+            .download_verified_artifact(&link, &catalog, "rules/cn.srs")
             .await
             .unwrap();
         assert_eq!(downloaded, b"verified-srs-payload");
-
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn envelope_and_manifest_verifies_digest_and_retries_publication_race() {
-        use sbm_model::{
-            AccountSummary, DirectExceptions, MANIFEST_VERSION, Protocol, ReleasePointer,
-            RouteStrategy, RoutingSpec,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let seed = [0x33u8; 32];
-        let seed_b64 = sbm_crypto::encode_key_b64(&seed);
-        let pub_b64 = sbm_crypto::encode_key_b64(&sbm_crypto::public_key_from_seed(&seed));
-
-        let manifest = ClientManifest {
-            version: MANIFEST_VERSION,
-            build_id: "b-new".to_string(),
-            sbc_version: "2.0.0".to_string(),
-            sing_box_version: "1.14.3".to_string(),
-            minimum_sing_box_version: "1.14.0".to_string(),
-            artifacts: Vec::new(),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-        let manifest_sig = sbm_crypto::sign_manifest_b64(&seed_b64, &manifest_bytes).unwrap();
-        let manifest_sha = sbm_crypto::sha256_hex(&manifest_bytes);
-
-        let make_env = |digest: String, build_id: &str| {
-            serde_json::to_vec(&Envelope {
-                version: ENVELOPE_VERSION,
-                account: AccountSummary {
-                    username: "alice".to_string(),
-                },
-                release: ReleasePointer {
-                    build_id: build_id.to_string(),
-                    manifest_sha256: digest,
-                    sbc_version: "2.0.0".to_string(),
-                    minimum_sbc_version: "2.0.0".to_string(),
-                    sing_box_version: "1.14.3".to_string(),
-                    minimum_sing_box_version: "1.14.0".to_string(),
-                },
-                routing: RoutingSpec {
-                    default_route: RouteStrategy::ChinaDirect,
-                    default_protocol: Protocol::Trojan,
-                    default_node: None,
-                    node_selection_mode: sbm_model::NodeSelectionMode::Manual,
-                    direct_exceptions: DirectExceptions::default(),
-                    rule_sets: Vec::new(),
-                },
-                nodes: Vec::new(),
-            })
-            .unwrap()
-        };
-
-        let stale_env = make_env("0".repeat(64), "b-old");
-        let fresh_env = make_env(manifest_sha, "b-new");
-        let env_calls = Arc::new(AtomicUsize::new(0));
-        let env_calls_srv = Arc::clone(&env_calls);
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let first = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let path = first.split_whitespace().nth(1).unwrap_or("/");
-                let (status, body): (&str, Vec<u8>) = if path.contains("format=sbc") {
-                    let count = env_calls_srv.fetch_add(1, Ordering::SeqCst);
-                    // First call simulates stale envelope before publication; second serves matching envelope;
-                    // calls >= 2 stay stale to test fail-closed mismatch rejection.
-                    if count == 1 {
-                        ("200 OK", fresh_env.clone())
-                    } else {
-                        ("200 OK", stale_env.clone())
-                    }
-                } else if path.ends_with("/files/manifest.json") {
-                    ("200 OK", manifest_bytes.clone())
-                } else if path.ends_with("/files/manifest.json.sig") {
-                    ("200 OK", manifest_sig.as_bytes().to_vec())
-                } else {
-                    ("404 Not Found", Vec::new())
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-            }
-        });
-
-        let link = SubscriptionLink::parse(&format!(
-            "http://127.0.0.1:{port}/sub/Gs7Ne0JyRFlItsrdAAky8w"
-        ))
-        .unwrap();
-        let client = PortalClient::default();
-
-        // Attempt 1 sees stale envelope -> retries once -> succeeds with matching release.
-        let fetched = client
-            .fetch_envelope_and_manifest(&link, None, "2.0.0", &[pub_b64.as_str()])
-            .await
-            .unwrap();
-        match fetched {
-            EnvelopeAndManifestFetch::Updated {
-                envelope,
-                manifest: m,
-                ..
-            } => {
-                assert_eq!(envelope.release.build_id, "b-new");
-                assert_eq!(m.build_id, "b-new");
-            }
-            other => panic!("expected updated envelope + manifest, got {other:?}"),
-        }
-
-        // Persistent mismatch fails closed after retry.
-        let err = client
-            .fetch_envelope_and_manifest(&link, None, "2.0.0", &[pub_b64.as_str()])
-            .await
-            .unwrap_err();
-        assert!(err.contains("signed manifest digest does not match"));
-
         srv.abort();
     }
 }

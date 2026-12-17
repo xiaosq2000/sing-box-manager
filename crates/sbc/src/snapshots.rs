@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use sbc_core::model::{ArtifactCatalog, check_core_rule_compatibility};
 use sbc_core::paths::{Layout, ensure_private_dir, write_file_atomic};
 use sbc_core::portal::{PortalClient, extract_sing_box_archive};
 use sbc_core::storage::rule_blob;
 use sbc_core::trust::{SubscriptionLink, verify_artifact_bytes};
-use sbm_config::{client_rule_sets, rule_snapshot_leaf};
-use sbm_model::{ArtifactKind, ClientManifest, Envelope};
+use sbm_config::rule_snapshot_leaf;
 
 #[derive(Default)]
 pub(crate) struct StagedRules {
@@ -20,33 +20,18 @@ impl StagedRules {
     pub async fn fetch(
         portal: &PortalClient,
         link: &SubscriptionLink,
-        manifest: &ClientManifest,
-        envelope: &Envelope,
+        catalog: &ArtifactCatalog,
+        core_version: &str,
         rules_dir: &Path,
     ) -> Result<Self, String> {
+        check_core_rule_compatibility(core_version, &catalog.minimum_sing_box_version)?;
         let mut staged = Self::default();
-        for rs in client_rule_sets(envelope).iter() {
-            let leaf = rule_snapshot_leaf(&rs.path).map_err(|e| e.to_string())?;
-            let artifact = manifest
-                .find_rule_set_by_path(&rs.path)
-                .or_else(|| {
-                    manifest.artifacts.iter().find(|a| {
-                        a.kind == ArtifactKind::RuleSet && a.tag.as_deref() == Some(&rs.tag)
-                    })
-                })
-                .ok_or_else(|| format!("rule set {} missing from the signed manifest", rs.tag))?;
-            if artifact.tag.as_ref().is_some_and(|tag| tag != &rs.tag) {
-                return Err(format!(
-                    "rule set {} does not match its manifest tag",
-                    rs.tag
-                ));
-            }
-            if staged.digests.keys().any(|s| s.eq_ignore_ascii_case(leaf)) {
-                return Err(format!("duplicate rule snapshot filename: {leaf}"));
-            }
+        for (tag, artifact) in catalog.resolve_required_rules()? {
+            let artifact = &artifact;
+            let leaf = rule_snapshot_leaf(&artifact.path).map_err(|e| e.to_string())?;
             let digest = artifact.sha256.to_ascii_lowercase();
             let blob = rule_blob(&digest)?;
-            staged.digests.insert(leaf.into(), digest.clone());
+            staged.digests.insert(tag, digest.clone());
             if let Some(bytes) = staged.updates.get(&digest) {
                 verify_artifact_bytes(artifact, bytes)?;
                 continue;
@@ -66,7 +51,7 @@ impl StagedRules {
                 Some(bytes) => bytes,
                 None => {
                     portal
-                        .download_verified_artifact(link, manifest, &artifact.path)
+                        .download_verified_artifact(link, catalog, &artifact.path)
                         .await?
                 }
             };
@@ -244,9 +229,10 @@ mod tests {
         let cfg_json = r#"{"inbounds":[]}"#;
         let mut staged = StagedRules::default();
         let bytes = b"new-bad-rule".to_vec();
-        staged
-            .digests
-            .insert("existing.srs".into(), sbm_crypto::sha256_hex(&bytes));
+        staged.digests.insert(
+            sbm_config::GFWLIST_TAG.into(),
+            sbm_crypto::sha256_hex(&bytes),
+        );
         staged.updates.insert(sbm_crypto::sha256_hex(&bytes), bytes);
         let err = staged.validate(&layout, None, cfg_json).unwrap_err();
         assert!(err.contains("keeping current installation unchanged"));

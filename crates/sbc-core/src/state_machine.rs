@@ -526,7 +526,8 @@ struct TunRules {
 impl TunRules {
     fn stage(storage: &ClientStorage, state: &crate::storage::ClientState) -> Result<Self, String> {
         let source = storage.layout().rules_dir();
-        if state.rule_digests.is_empty() {
+        let roles = state.effective_rule_role_digests()?;
+        if roles.is_empty() {
             return Ok(Self {
                 path: source,
                 temporary: false,
@@ -542,11 +543,7 @@ impl TunRules {
             path,
             temporary: true,
         };
-        for digest in state
-            .rule_digests
-            .values()
-            .collect::<std::collections::BTreeSet<_>>()
-        {
+        for digest in roles.values().collect::<std::collections::BTreeSet<_>>() {
             let leaf = crate::storage::rule_blob(digest)?;
             let bytes = fs::read(source.join(&leaf)).map_err(|e| format!("read TUN rule: {e}"))?;
             if !sbm_crypto::verify_sha256_hex(&bytes, digest) {
@@ -720,6 +717,13 @@ mod tests {
         let storage = ClientStorage::new(Layout::in_dir(dir));
         let mut cfg = ClientConfig::default();
         cfg.proxy_scopes.desktop = true;
+        let digest = sha256_hex(b"current");
+        ensure_private_dir(&storage.layout().rules_dir()).unwrap();
+        fs::write(
+            storage.layout().rules_dir().join(format!("{digest}.srs")),
+            b"current",
+        )
+        .unwrap();
         storage.save_config(&cfg).unwrap();
         storage
             .save_credentials(&CredentialsStore {
@@ -775,6 +779,9 @@ mod tests {
                     }],
                 }),
                 installed_sbc_version: Some("2.0.0".to_string()),
+                rule_role_digests: sbm_config::REQUIRED_CLIENT_RULE_TAGS
+                    .map(|t| (t.into(), digest.clone()))
+                    .into(),
                 ..ClientState::default()
             })
             .unwrap();
@@ -793,8 +800,9 @@ mod tests {
         let leaf = crate::storage::rule_blob(&digest).unwrap();
         fs::write(rules.join(&leaf), b"current").unwrap();
         fs::write(rules.join("orphan.srs"), b"unused").unwrap();
-        state.rule_digests.insert("a.srs".into(), digest.clone());
-        state.rule_digests.insert("b.srs".into(), digest);
+        state.rule_role_digests = sbm_config::REQUIRED_CLIENT_RULE_TAGS
+            .map(|t| (t.into(), digest.clone()))
+            .into();
         let staged = TunRules::stage(&storage, &state).unwrap();
         let path = staged.path.clone();
         assert_eq!(fs::read_dir(&path).unwrap().count(), 1);

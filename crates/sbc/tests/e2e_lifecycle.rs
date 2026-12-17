@@ -906,9 +906,9 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     wait_for_proxy_page(proxy_port, "reached-snell");
 
-    // 6. Refresh subscription (update -> 304 Not Modified).
+    // 6. Release-only 200 and 304 both preserve the running snapshot.
     let ref1 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
-    assert_eq!(ref1["updated"], true);
+    assert_eq!(ref1["updated"], false);
     wait_for_applied_snapshot(&sbc_bin);
     let stable = read_pid(&layout).unwrap();
     let ref2 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
@@ -932,7 +932,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         .unwrap()
         .1 = deny;
     for (etag, rules) in [("deny", &blocked), ("restore", &compiled_rules)] {
-        let (bytes, signature, digest) = build_signed_manifest(
+        let (bytes, signature, _digest) = build_signed_manifest(
             &seed_b64,
             E2E_VER_NEW,
             &sb_version,
@@ -946,8 +946,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             let mut g = portal_state.lock().unwrap();
             g.manifest_bytes = bytes;
             g.manifest_sig = signature;
-            g.envelope = make_envelope(E2E_VER_NEW, &digest);
-            g.etag = format!("\"{etag}\"");
+            // Leave ETag and Envelope unchanged: rules can change on a 304.
             for (rule, bytes) in rules {
                 g.files.insert(rule.path.clone(), bytes.clone());
             }
