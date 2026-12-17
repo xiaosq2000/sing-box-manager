@@ -23,6 +23,67 @@ use sbc_core::service::ServiceManager;
 use sbc_core::update::UpdateExecutor;
 use std::sync::atomic::AtomicBool;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn piped_install_only_animates_when_requested_and_clears_before_errors() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (link, server, _) = serve(Vec::new(), "revoked", false).await;
+    let home = std::env::temp_dir().join(format!("sbc-progress-{}", std::process::id()));
+    for (hint, json) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("1"), true),
+        (Some("1"), false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbc"));
+        cmd.args(["install", "--no-rc"])
+            .env_remove("SBC_PROGRESS")
+            .env_remove("NO_COLOR")
+            .env("LC_ALL", "C")
+            .env("TERM", "xterm")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in ["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            cmd.env(key, &home);
+        }
+        if let Some(value) = hint {
+            cmd.env("SBC_PROGRESS", value);
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        let mut child = cmd.spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{link}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for stream in [&stdout, &stderr] {
+            assert!(!stream.contains('\x1b') && !stream.contains("Gs7Ne0JyRFlItsrdAAky8w"));
+        }
+        assert!(!stdout.contains('\r'));
+        let animated = !json && hint == Some("1");
+        assert_eq!(stderr.contains('\r'), animated);
+        assert_eq!(stderr.contains("Fetching subscription"), animated);
+        if json {
+            assert!(stderr.is_empty());
+            let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert!(value["error"].as_str().unwrap().contains("HTTP 404"));
+        } else {
+            assert!(stdout.is_empty());
+            assert!(stderr.rsplit('\r').next().unwrap().contains("HTTP 404"));
+            if animated {
+                let (frames, _) = stderr.rsplit_once('\r').unwrap();
+                assert!(frames.is_ascii());
+                assert!(frames.rsplit('\r').next().unwrap().trim().is_empty());
+            }
+        }
+    }
+    server.abort();
+}
+
 #[derive(Default)]
 struct Service {
     active: AtomicBool,
@@ -1154,7 +1215,27 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
         .rules_dir()
         .join(format!("{}.srs", sha256_hex(&good)));
     fs::remove_file(&snapshot).unwrap();
-    assert_eq!(refresh().await.unwrap().updated_rules, 1);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = events.clone();
+    let repair = executor
+        .refresh_with_progress(
+            None,
+            Some(Arc::new(move |event| {
+                log.lock().unwrap().push(event);
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repair.updated_rules, 1);
+    {
+        use sbc_core::portal::TransferEvent::*;
+        let events = events.lock().unwrap();
+        assert!(events.starts_with(&[FetchingSubscription, FetchingUsage, FetchingManifest]));
+        assert!(events.iter().any(
+            |event| matches!(event, Started {resource, ..} if resource.starts_with("rules (1/"))
+        ));
+        assert!(events.ends_with(&[Completed, Verifying]));
+    }
     fs::write(&snapshot, b"corrupt").unwrap();
     assert_eq!(refresh().await.unwrap().updated_rules, 1);
     assert_eq!(fs::read(&snapshot).unwrap(), good);

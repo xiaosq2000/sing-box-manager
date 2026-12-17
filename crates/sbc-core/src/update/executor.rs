@@ -11,7 +11,7 @@ use crate::paths::{
     FileLock, Layout, cleanup_retired_binaries, current_platform_tag, now_utc_rfc3339,
     write_file_atomic,
 };
-use crate::portal::PortalClient;
+use crate::portal::{PortalClient, ProgressObserver, TransferEvent};
 use crate::service::ServiceManager;
 use crate::storage::{
     ClientConfig, ClientState, ClientStorage, CredentialsStore, PendingUpgrade, SelectionFallback,
@@ -79,6 +79,14 @@ impl<'a> UpdateExecutor<'a> {
         &self,
         replacement: Option<&SubscriptionLink>,
     ) -> Result<UpdateReport, String> {
+        self.refresh_with_progress(replacement, None).await
+    }
+
+    pub async fn refresh_with_progress(
+        &self,
+        replacement: Option<&SubscriptionLink>,
+        progress: Option<ProgressObserver>,
+    ) -> Result<UpdateReport, String> {
         let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
         let intent = match replacement {
             Some(link) => UpdateIntent::ChangeLink {
@@ -86,12 +94,20 @@ impl<'a> UpdateExecutor<'a> {
             },
             None => UpdateIntent::Refresh,
         };
-        self.execute_locked(intent, replacement).await
+        self.execute_locked(intent, replacement, progress).await
     }
 
     pub async fn upgrade(&self) -> Result<UpdateReport, String> {
+        self.upgrade_with_progress(None).await
+    }
+
+    pub async fn upgrade_with_progress(
+        &self,
+        progress: Option<ProgressObserver>,
+    ) -> Result<UpdateReport, String> {
         let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
-        self.execute_locked(UpdateIntent::Upgrade, None).await
+        self.execute_locked(UpdateIntent::Upgrade, None, progress)
+            .await
     }
 
     pub async fn scheduled(&self, intent: UpdateIntent) -> Result<Tick, String> {
@@ -107,7 +123,7 @@ impl<'a> UpdateExecutor<'a> {
         if !enabled || cfg.capture_mode == CaptureMode::Off {
             return Ok(Tick::Done);
         }
-        let report = self.execute_locked(intent, None).await?;
+        let report = self.execute_locked(intent, None, None).await?;
         if let Some(error) = report.activation_error {
             return Err(format!("saved; activation failed: {error}"));
         }
@@ -131,6 +147,7 @@ impl<'a> UpdateExecutor<'a> {
         &self,
         intent: UpdateIntent,
         replacement: Option<&SubscriptionLink>,
+        progress: Option<ProgressObserver>,
     ) -> Result<UpdateReport, String> {
         let storage = self.storage;
         let layout = storage.layout();
@@ -158,7 +175,10 @@ impl<'a> UpdateExecutor<'a> {
         };
         let link_id = link.link_id();
         let same_link = original.link_id.as_ref() == Some(&link_id);
-        let portal = PortalClient::default();
+        let portal = PortalClient {
+            progress,
+            ..Default::default()
+        };
         let mut next = original.clone();
         let mut usage = None;
         // The software path must never touch the subscription or usage endpoints.
@@ -316,7 +336,9 @@ impl<'a> UpdateExecutor<'a> {
             software || replacement.is_some(),
         )?;
         let now = now_utc_rfc3339();
-        let Inputs { cfg, creds, .. } = input;
+        let Inputs {
+            cfg, creds, portal, ..
+        } = input;
         // Preserve timer progress even when no runtime inputs changed.
         if report.disk_committed
             || matches!(
@@ -349,6 +371,7 @@ impl<'a> UpdateExecutor<'a> {
                 // would kill the writer before it can observe the new owner.
                 report.activation = ActivationStatus::Pending;
             } else {
+                portal.emit(TransferEvent::Activating);
                 self.activate(mode, &cfg, &mut next, &mut report).await;
             }
         } else if cfg.capture_mode == CaptureMode::Proxy && !check_only {
@@ -478,6 +501,7 @@ impl<'a> UpdateExecutor<'a> {
                     let bytes = portal
                         .download_verified_artifact(link, catalog, &artifact.path)
                         .await?;
+                    portal.emit(TransferEvent::Verifying);
                     staged.core = Some(StagedCore::from_archive(layout, artifact, &bytes)?);
                 }
                 next.installed_sing_box_version = Some(catalog.sing_box_version.clone());
@@ -530,6 +554,7 @@ impl<'a> UpdateExecutor<'a> {
             let Action::VerifyCandidate(check) = action else {
                 continue;
             };
+            input.portal.emit(TransferEvent::Verifying);
             let binary = match &staged.core {
                 Some(core) => core.binary(),
                 None => local_core.as_deref().map_err(Clone::clone)?,

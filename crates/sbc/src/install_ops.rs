@@ -9,7 +9,7 @@ use sbc_core::paths::{
     FileLock, Layout, UninstallSentinel, clear_uninstall_sentinels, current_platform_tag,
     ensure_private_dir, now_utc_rfc3339,
 };
-use sbc_core::portal::PortalClient;
+use sbc_core::portal::{PortalClient, TransferEvent};
 use sbc_core::service::ServiceManager;
 #[cfg(not(windows))]
 use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
@@ -103,7 +103,10 @@ pub async fn cmd_install(
         );
     }
 
-    let portal = PortalClient::default();
+    let portal = PortalClient {
+        progress: crate::commands::progress::observer(json_out),
+        ..Default::default()
+    };
     let local_version = build_version().to_string();
 
     // 1. Fetch & verify all remote inputs and binaries BEFORE mutating live disk state.
@@ -262,6 +265,7 @@ pub async fn cmd_install(
             storage.synthesize_config(Layout::current_os(), &cfg, &creds, &state, false, None)?;
 
         let json = rendered.to_json_pretty().map_err(|e| e.to_string())?;
+        portal.emit(TransferEvent::Verifying);
         check_and_publish_core(storage, &mut state, staged_sb, &staged_rules, &json)?;
         if let Some(tun) = &mut state.active_tun
             && (cfg != saved_cfg || !same_link)
@@ -284,6 +288,7 @@ pub async fn cmd_install(
     let mut service_installed = false;
     let mut service_note: Option<String> = None;
     if config_final.capture_mode == CaptureMode::Proxy {
+        portal.emit(TransferEvent::Activating);
         match PlatformService::detect(layout).and_then(|svc| svc.install()) {
             Ok(()) => {
                 service_installed = true;
@@ -302,6 +307,7 @@ pub async fn cmd_install(
             }
         }
     }
+    drop(portal);
     if json_out {
         println!(
             "{}",

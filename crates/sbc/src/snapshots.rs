@@ -1,6 +1,6 @@
 //! Bind the signed platform archive to the immutable object store.
 use sbc_core::model::{ArtifactCatalog, BinaryChangeDecision, compare_semver};
-use sbc_core::portal::PortalClient;
+use sbc_core::portal::{PortalClient, TransferEvent};
 use sbc_core::storage::{ClientState, ClientStorage};
 use sbc_core::store::{StagedCore, StagedRules, verify_core_snapshot};
 use sbc_core::trust::SubscriptionLink;
@@ -53,6 +53,7 @@ pub(crate) async fn stage_core(
     let bytes = portal
         .download_verified_artifact(link, catalog, &artifact.path)
         .await?;
+    portal.emit(TransferEvent::Verifying);
     StagedCore::from_archive(storage.layout(), artifact, &bytes).map(Some)
 }
 
