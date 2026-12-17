@@ -20,8 +20,8 @@ use sbc_core::storage::{
     StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
 use sbc_core::supervisor::{
-    ProxySnapshot, SupervisorOptions, UpdateMaintenance, proxy_snapshot, read_log_tail,
-    run_supervisor,
+    ProxySnapshot, SupervisorOptions, UpdateMaintenance, proxy_pid, proxy_snapshot, read_log_tail,
+    run_supervisor, wait_proxy_applied,
 };
 use sbc_core::trust::{SubscriptionLink, is_shared_host, should_enable_local_auth};
 use sbc_core::tun::TunBackend;
@@ -1824,6 +1824,8 @@ pub async fn cmd_service(
 ) -> Result<(), CliError> {
     let _lock = FileLock::acquire(&storage.layout().lock_file())?;
     let svc = PlatformService::detect(storage.layout())?;
+    let was_active = action == ServiceAction::Start && svc.is_active();
+    let prior_pid = proxy_pid(storage.layout());
     let label = match action {
         ServiceAction::Start => {
             svc.start()?;
@@ -1831,11 +1833,6 @@ pub async fn cmd_service(
         }
         ServiceAction::Stop => {
             svc.stop()?;
-            let mut state = storage.load_state()?;
-            if state.pending_activation_retry {
-                state.pending_activation_retry = false;
-                storage.save_state(&state)?;
-            }
             "stopped"
         }
         ServiceAction::Restart => {
@@ -1843,6 +1840,24 @@ pub async fn cmd_service(
             "restarted"
         }
     };
+    // Starting an already active service cannot acknowledge an earlier
+    // failed upgrade. An explicit stop cancels any pending restart.
+    let mut state = storage.load_state()?;
+    if state.pending_activation_retry && !was_active {
+        let clear = action == ServiceAction::Stop
+            || match storage.load_config()?.capture_mode {
+                CaptureMode::Proxy => {
+                    wait_proxy_applied(storage.layout(), &state, prior_pid).await
+                        == ProxySnapshot::Applied
+                }
+                CaptureMode::Tun => svc.is_active(),
+                CaptureMode::Off => false,
+            };
+        if clear {
+            state.pending_activation_retry = false;
+            storage.save_state(&state)?;
+        }
+    }
     if json_out {
         print_json(&json!({
             "schema_version": JSON_SCHEMA_VERSION,

@@ -474,7 +474,14 @@ async fn run_action(
         E::Refresh => {
             let result = perform_refresh(st).await?;
             return Ok(Some(if result.rules_not_updated {
-                ("订阅已保存，规则未更新", "Saved; kept existing rules")
+                if result.disk_committed {
+                    ("订阅已保存，规则未更新", "Saved; kept existing rules")
+                } else {
+                    (
+                        "订阅未变，规则未更新",
+                        "Subscription unchanged; kept existing rules",
+                    )
+                }
             } else if result.pending_activation_retry || result.activation_error.is_some() {
                 ("已保存，请重试激活", "Saved; retry activation")
             } else if result.updated {

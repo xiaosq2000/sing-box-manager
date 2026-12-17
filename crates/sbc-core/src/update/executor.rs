@@ -2,7 +2,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use serde::Serialize;
 
@@ -19,7 +18,7 @@ use crate::storage::{
     UpgradeMode,
 };
 use crate::store::{StagedCore, StagedRules, Workspace};
-use crate::supervisor::{ProxySnapshot, Tick, proxy_snapshot};
+use crate::supervisor::{ProxySnapshot, Tick, proxy_pid, proxy_snapshot, wait_proxy_applied};
 use crate::trust::{SubscriptionLink, trusted_public_keys};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -236,9 +235,11 @@ impl<'a> UpdateExecutor<'a> {
             local_core,
             roles,
         };
-        let local = self.observe(&input, &original, &intent)?;
+        let mut local = self.observe(&input, &original, &intent)?;
         let mut report = UpdateReport::default();
-        let (actions, staged, mut next) = loop {
+        // Re-planning may change the rule selection, never the signed binaries.
+        let mut staged = Prepared::default();
+        let (actions, mut next) = loop {
             let actions = match plan(&intent, &local, &remote) {
                 PlanOutcome::Reject(reason) => return Err(rejection(reason)),
                 PlanOutcome::NoOp { warnings, .. } => {
@@ -251,17 +252,46 @@ impl<'a> UpdateExecutor<'a> {
                 }
             };
             let mut proposed = next.clone();
-            match self.prepare(&input, &actions, &mut proposed).await {
-                Ok(staged) => break (actions, staged, proposed),
-                // Only refresh may abandon new rules. Re-plan once and check
-                // the changed subscription against the retained trusted bytes.
+            let fetching_rules = actions
+                .iter()
+                .any(|a| matches!(a, Action::FetchArtifacts { rules: true, .. }));
+            let result = match self
+                .stage(&input, &actions, &mut proposed, &mut staged)
+                .await
+            {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    let result = self.verify(&input, &actions, &proposed, &staged).await;
+                    // Integrity is not compatibility. Only a failed offline
+                    // check can justify replacing otherwise intact local rules.
+                    if result.is_err()
+                        && intent == UpdateIntent::Upgrade
+                        && actions.contains(&Action::VerifyCandidate(
+                            VerifyCandidate::CandidateSubprocessCheck {
+                                offline_snapshot: true,
+                            },
+                        ))
+                        && local.rules_intact
+                        && local.rules_compatible
+                        && !fetching_rules
+                        && matches!(&remote.manifest, ManifestFetch::Available(meta)
+                            if !local.rules_hash.eq_ignore_ascii_case(&meta.rules_hash))
+                    {
+                        local.rules_compatible = false;
+                        continue;
+                    }
+                    result
+                }
+            };
+            match result {
+                Ok(()) => break (actions, proposed),
+                // Only refresh may abandon new rules. Re-check the changed
+                // subscription against retained trusted bytes.
                 Err(_)
                     if !software
                         && replacement.is_none()
                         && local.rules_intact
-                        && actions
-                            .iter()
-                            .any(|a| matches!(a, Action::FetchArtifacts { rules: true, .. })) =>
+                        && fetching_rules =>
                 {
                     remote.manifest = ManifestFetch::Unreachable;
                 }
@@ -397,24 +427,21 @@ impl<'a> UpdateExecutor<'a> {
         })
     }
 
-    async fn prepare(
+    async fn stage(
         &self,
         input: &Inputs,
         actions: &[Action],
         next: &mut ClientState,
-    ) -> Result<Prepared, String> {
+        staged: &mut Prepared,
+    ) -> Result<(), String> {
         let Inputs {
-            cfg,
-            creds,
             link,
             portal,
             catalog,
-            local_core,
             roles,
+            ..
         } = input;
-        let storage = self.storage;
-        let layout = storage.layout();
-        let mut staged = Prepared::default();
+        let layout = self.storage.layout();
         let mut rules = StagedRules::default();
         if next.envelope.is_some() {
             rules.digests.clone_from(roles);
@@ -431,13 +458,15 @@ impl<'a> UpdateExecutor<'a> {
                 let artifact = catalog
                     .sbc_binary(current_platform_tag())
                     .ok_or("missing signed sbc")?;
-                let bytes = portal
-                    .download_verified_artifact(link, catalog, &artifact.path)
-                    .await?;
-                let workspace = Workspace::new(layout)?;
-                let path = workspace.0.join(format!("sbc{}", layout.exe_suffix));
-                write_file_atomic(&path, &bytes, 0o700)?;
-                staged.sbc = Some((workspace, path, bytes));
+                if staged.sbc.is_none() {
+                    let bytes = portal
+                        .download_verified_artifact(link, catalog, &artifact.path)
+                        .await?;
+                    let workspace = Workspace::new(layout)?;
+                    let path = workspace.0.join(format!("sbc{}", layout.exe_suffix));
+                    write_file_atomic(&path, &bytes, 0o700)?;
+                    staged.sbc = Some((workspace, path, bytes));
+                }
                 next.installed_sbc_version = Some(catalog.sbc_version.clone());
                 next.installed_sbc_sha256 = Some(artifact.sha256.to_ascii_lowercase());
             }
@@ -445,10 +474,12 @@ impl<'a> UpdateExecutor<'a> {
                 let artifact = catalog
                     .sing_box_archive(current_platform_tag())
                     .ok_or("missing signed sing-box")?;
-                let bytes = portal
-                    .download_verified_artifact(link, catalog, &artifact.path)
-                    .await?;
-                staged.core = Some(StagedCore::from_archive(layout, artifact, &bytes)?);
+                if staged.core.is_none() {
+                    let bytes = portal
+                        .download_verified_artifact(link, catalog, &artifact.path)
+                        .await?;
+                    staged.core = Some(StagedCore::from_archive(layout, artifact, &bytes)?);
+                }
                 next.installed_sing_box_version = Some(catalog.sing_box_version.clone());
             }
             if fetch_rules {
@@ -475,6 +506,26 @@ impl<'a> UpdateExecutor<'a> {
             next.rule_digests.clear();
             next.rule_role_digests.clone_from(&rules.digests);
         }
+        staged.rules = rules;
+        Ok(())
+    }
+
+    async fn verify(
+        &self,
+        input: &Inputs,
+        actions: &[Action],
+        next: &ClientState,
+        staged: &Prepared,
+    ) -> Result<(), String> {
+        let Inputs {
+            cfg,
+            creds,
+            local_core,
+            ..
+        } = input;
+        let storage = self.storage;
+        let layout = storage.layout();
+        let rules = &staged.rules;
         for action in actions {
             let Action::VerifyCandidate(check) = action else {
                 continue;
@@ -504,13 +555,12 @@ impl<'a> UpdateExecutor<'a> {
                         .sbc
                         .as_ref()
                         .map_or(&self.current_exe, |(_, path, _)| path);
-                    candidate::run(layout, exe, binary, &rules, *offline_snapshot).await?;
+                    candidate::run(layout, exe, binary, rules, *offline_snapshot).await?;
                 }
             }
         }
 
-        staged.rules = rules;
-        Ok(staged)
+        Ok(())
     }
 
     async fn activate(
@@ -522,34 +572,21 @@ impl<'a> UpdateExecutor<'a> {
     ) {
         let layout = self.storage.layout();
         let restart = mode != Activation::SupervisorReload;
-        let prior_pid = fs::read(layout.pid_file()).ok();
+        let prior_pid = if restart { proxy_pid(layout) } else { None };
         report.activation = ActivationStatus::Pending;
         if restart && let Err(e) = self.service.restart() {
             report.activation = ActivationStatus::Failed;
             report.activation_error = Some(e);
         } else if cfg.capture_mode == CaptureMode::Proxy {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let snapshot = proxy_snapshot(layout, state);
-                let stale =
-                    restart && prior_pid.is_some() && fs::read(layout.pid_file()).ok() == prior_pid;
-                report.proxy_snapshot = Some(if stale {
-                    ProxySnapshot::Pending
-                } else {
-                    snapshot
-                });
-                if !stale && snapshot == ProxySnapshot::Applied {
-                    report.activation = ActivationStatus::Applied;
-                    break;
+            let snapshot = wait_proxy_applied(layout, state, prior_pid).await;
+            report.proxy_snapshot = Some(snapshot);
+            match snapshot {
+                ProxySnapshot::Applied => report.activation = ActivationStatus::Applied,
+                ProxySnapshot::Failed => {
+                    report.activation = ActivationStatus::Failed;
+                    report.activation_error = Some("proxy failed its readiness check".into());
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    if snapshot == ProxySnapshot::Failed {
-                        report.activation = ActivationStatus::Failed;
-                        report.activation_error = Some("proxy failed its readiness check".into());
-                    }
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                ProxySnapshot::Pending | ProxySnapshot::Unknown => {}
             }
         }
         // In TUN mode only the user maintenance service was restarted.
@@ -705,7 +742,6 @@ fn catalog_meta(catalog: &ArtifactCatalog) -> Result<CatalogMeta, String> {
             .unwrap_or_default(),
         minimum_sing_box_version: catalog.minimum_sing_box_version.clone(),
         rules_complete: complete,
-        rules_compatible_with_target_core: complete,
         rules_hash: hash(&roles)?,
     })
 }

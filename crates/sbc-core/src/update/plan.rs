@@ -302,7 +302,6 @@ impl Candidate {
 
 fn usable_rules(catalog: &CatalogMeta, core: &str) -> bool {
     catalog.rules_complete
-        && catalog.rules_compatible_with_target_core
         && check_core_rule_compatibility(core, &catalog.minimum_sing_box_version).is_ok()
 }
 

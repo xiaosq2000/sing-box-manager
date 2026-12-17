@@ -248,6 +248,57 @@ fn activation_retry_is_visible_even_when_the_old_service_survived() {
     a.status.as_mut().unwrap().pending_activation_retry = true;
     let view = screen(&mut a, 80, 24);
     assert!(view.contains("重试激活"), "{view}");
+    let mut recovered = a.status.clone().unwrap();
+    recovered.pending_activation_retry = false;
+    recovered.proxy_snapshot = Some(sbc_core::supervisor::ProxySnapshot::Applied);
+    a.apply_snapshot(recovered, a.config.clone(), a.state.clone());
+    let view = screen(&mut a, 80, 24);
+    assert!(!view.contains("重试激活"), "{view}");
+    assert!(view.contains("main / hysteria2"), "{view}");
+}
+
+#[test]
+fn diagnostic_actions_require_both_recovery_and_a_live_receipt() {
+    use sbc_core::paths::FileLock;
+    use sbc_core::storage::CredentialsStore;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("sbc-tui-recovery-{}", std::process::id()));
+    let layout = Layout::in_dir(&dir);
+    let storage = ClientStorage::new(layout.clone());
+    storage.save_config(&populated_state().config).unwrap();
+    storage
+        .save_credentials(&CredentialsStore {
+            subscription_link: Secret::from("fixture"),
+            local_proxy_auth: None,
+            clash_api_port: 19091,
+            clash_api_secret: Secret::from("fixture"),
+            tun_api_secret: Secret::from("fixture"),
+        })
+        .unwrap();
+    let mut state = ClientState {
+        pending_activation_retry: true,
+        rule_role_digests: sbm_config::REQUIRED_CLIENT_RULE_TAGS
+            .map(|role| (role.into(), "a".repeat(64)))
+            .into(),
+        ..Default::default()
+    };
+    storage.save_state(&state).unwrap();
+    fs::create_dir_all(layout.runtime_dir()).unwrap();
+    let owner = FileLock::acquire(&layout.proxy_lock()).unwrap();
+    fs::write(layout.pid_file(), "23").unwrap();
+    fs::write(
+        layout.runtime_dir().join("proxy.snapshot"),
+        format!("23 {}", state.proxy_revision().unwrap()),
+    )
+    .unwrap();
+    assert!(resolve_clash(&storage, true).is_err());
+    state.pending_activation_retry = false;
+    storage.save_state(&state).unwrap();
+    assert!(resolve_clash(&storage, true).is_ok());
+    drop(owner);
+    assert!(resolve_clash(&storage, true).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

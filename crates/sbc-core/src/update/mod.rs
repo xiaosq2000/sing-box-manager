@@ -112,7 +112,6 @@ pub struct CatalogMeta {
     pub core_archive_sha256: String,
     pub minimum_sing_box_version: String,
     pub rules_complete: bool,
-    pub rules_compatible_with_target_core: bool,
     pub rules_hash: String,
 }
 

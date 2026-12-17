@@ -47,7 +47,6 @@ fn catalog() -> CatalogMeta {
         core_archive_sha256: "archive".into(),
         minimum_sing_box_version: "1.8.0".into(),
         rules_complete: true,
-        rules_compatible_with_target_core: true,
         rules_hash: "rules".into(),
     }
 }
@@ -165,10 +164,6 @@ fn emergency_refresh_requires_a_complete_trusted_compatible_fallback() {
             ManifestFetch::Invalid,
             ManifestFetch::Available(CatalogMeta {
                 rules_complete: false,
-                ..newer()
-            }),
-            ManifestFetch::Available(CatalogMeta {
-                rules_compatible_with_target_core: false,
                 ..newer()
             }),
             ManifestFetch::Available(CatalogMeta {

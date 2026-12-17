@@ -421,6 +421,72 @@ fn node_cli_respects_auto_and_pinned_even_with_more_nodes_in_the_envelope() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn fixture_service(env: &IsolatedEnv, action: &str, active: bool, pid: u32) -> Output {
+    // Only the CLI under test sees this systemctl. The caller owns the
+    // supervisor lock and supplies the new child's readiness receipt.
+    let layout = env.storage.layout();
+    let revision = env.storage.load_state().unwrap().proxy_revision().unwrap();
+    sbc_core::paths::write_file_atomic(
+        &env.root.join("systemctl"),
+        br#"#!/bin/sh
+case "$2" in
+    is-active) test "$ACTIVE" = true ;;
+    start|restart)
+        if [ "$2" = start ] && [ "$ACTIVE" = true ]; then exit 0; fi
+        test "$PID" != 0 || exit 1
+        printf '%s\n' "$PID" > "$PID_FILE"
+        printf '%s %s' "$PID" "$REVISION" > "$RECEIPT"
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+        0o755,
+    )
+    .unwrap();
+    env.invoke(
+        Command::new(sbc_bin())
+            .args(["service", action, "--json"])
+            .env("PATH", &env.root)
+            .env("ACTIVE", active.to_string())
+            .env("PID", pid.to_string())
+            .env("REVISION", revision)
+            .env("PID_FILE", layout.pid_file())
+            .env("RECEIPT", layout.runtime_dir().join("proxy.snapshot")),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_recovery_requires_a_fresh_start_or_restart_and_live_confirmation() {
+    let env = IsolatedEnv::new("service-retry");
+    env.seed_installed();
+    let layout = env.storage.layout();
+    fs::create_dir_all(layout.runtime_dir()).unwrap();
+    let _owner = sbc_core::paths::FileLock::acquire(&layout.proxy_lock()).unwrap();
+    let mut cfg = env.storage.load_config().unwrap();
+    let mut state = env.storage.load_state().unwrap();
+    state.pending_activation_retry = true;
+    for (mode, action, active, pid, pending) in [
+        (CaptureMode::Proxy, "start", false, 11, false),
+        (CaptureMode::Proxy, "start", true, 11, true),
+        (CaptureMode::Proxy, "restart", true, 0, true),
+        (CaptureMode::Proxy, "restart", true, 12, false),
+        (CaptureMode::Tun, "restart", false, 13, true),
+        (CaptureMode::Tun, "restart", true, 14, false),
+    ] {
+        cfg.capture_mode = mode;
+        env.storage.save_config(&cfg).unwrap();
+        env.storage.save_state(&state).unwrap();
+        let result = fixture_service(&env, action, active, pid);
+        assert_eq!(result.status.success(), pid != 0, "{result:?}");
+        assert_eq!(
+            env.storage.load_state().unwrap().pending_activation_retry,
+            pending
+        );
+    }
+}
+
 /// Exercise a real Clash selector with loopback control only: no service, inbounds,
 /// NTP, remote rules, or external traffic. Endpoint synthesis is tested separately.
 #[tokio::test]
@@ -513,6 +579,33 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
         client.selected(PROXY_SELECTOR).await.unwrap().0,
         "main:trojan"
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut pending = state.clone();
+        pending.pending_activation_retry = true;
+        env.storage.save_state(&pending).unwrap();
+        let before = sbc::commands::collect_status(&env.storage, false)
+            .await
+            .unwrap();
+        assert!(before.pending_activation_retry && before.lines.live_line.is_none());
+        // A different, ready child must restore status and all three hot
+        // switches exercised below, not just clear a display warning.
+        drop(child);
+        child = start(&config);
+        client.wait_ready(Duration::from_secs(5)).await.unwrap();
+        let restart = fixture_service(&env, "restart", true, child.0.id());
+        assert!(restart.status.success(), "{restart:?}");
+        let after = sbc::commands::collect_status(&env.storage, false)
+            .await
+            .unwrap();
+        assert!(!after.pending_activation_retry);
+        assert_eq!(
+            after.proxy_snapshot,
+            Some(sbc_core::supervisor::ProxySnapshot::Applied)
+        );
+        assert_eq!(after.lines.live_line.unwrap().node, "main");
+    }
 
     // Force the preference write to fail after the real controller has switched.
     // stdout is a pipe; the size limit applies only to regular files.

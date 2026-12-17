@@ -580,6 +580,7 @@ pub struct RootApplyOptions {
 
 struct RollbackContext {
     paths: LinuxTunPaths,
+    verify: TunVerifyFn,
     runner: Arc<dyn CommandRunner>,
     identity: Arc<dyn ServiceIdentityOps>,
     service_uid: u32,
@@ -690,6 +691,12 @@ impl RollbackContext {
             };
             if let Err(err) = restart_res {
                 recovery_errors.push(format!("restore prior TUN unit state: {err}"));
+            } else if self.was_active
+                && let Err(err) = (self.verify)(&self.paths, self.runner.as_ref())
+            {
+                // systemd returns before sing-box finishes bringing up the
+                // data path. Verify the restored config, not the candidate.
+                recovery_errors.push(format!("restored TUN service failed verification: {err}"));
             }
         }
 
@@ -838,8 +845,8 @@ impl TxSwapped {
 }
 
 impl TxStarted {
-    fn verify(self, verify: &TunVerifyFn) -> Result<TxVerified, String> {
-        if let Err(err) = verify(&self.ctx.paths, self.ctx.runner.as_ref()) {
+    fn verify(self) -> Result<TxVerified, String> {
+        if let Err(err) = (self.ctx.verify)(&self.ctx.paths, self.ctx.runner.as_ref()) {
             return Err(self
                 .ctx
                 .rollback(format!("TUN service failed verification: {err}")));
@@ -1002,6 +1009,7 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
     let staged = TxStaged {
         ctx: RollbackContext {
             paths: opts.paths,
+            verify: opts.verify,
             runner: Arc::clone(&opts.runner),
             identity: Arc::clone(&opts.identity),
             service_uid: svc_uid,
@@ -1026,7 +1034,7 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
 
     let swapped = staged.swap()?;
     let started = swapped.start()?;
-    let verified = started.verify(&opts.verify)?;
+    let verified = started.verify()?;
     verified.commit();
     Ok(())
 }
@@ -1804,8 +1812,23 @@ mod tests {
                 verify,
             })
         };
-        let err = reapply(Arc::new(|_, _| Err("sbc-tun0 missing".to_string()))).unwrap_err();
-        assert!(err.contains("sbc-tun0 missing"));
+        let checked = Arc::new(Mutex::new(Vec::new()));
+        let calls = checked.clone();
+        let err = reapply(Arc::new(move |paths, _| {
+            let binary = fs::read(&paths.binary).unwrap();
+            calls.lock().unwrap().push(binary.clone());
+            if binary == b"sb-v2" {
+                return Err("sbc-tun0 missing".into());
+            }
+            assert_eq!(
+                fs::read(paths.rules_dir.join("cn.srs")).unwrap(),
+                b"rules-v1"
+            );
+            Ok(())
+        }))
+        .unwrap_err();
+        assert_eq!(err, "TUN service failed verification: sbc-tun0 missing");
+        assert_eq!(*checked.lock().unwrap(), [b"sb-v2", b"sb-v1"]);
         assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
         assert!(*runner.active.lock().unwrap());
 
@@ -1826,6 +1849,15 @@ mod tests {
             b"rules-v2"
         );
         crate::store::verify_core_snapshot(&layout, &core1).unwrap();
+
+        // A successful systemctl start is not a successful recovery.
+        let err = reapply(Arc::new(|_, _| Err("controller unavailable".into()))).unwrap_err();
+        assert!(err.contains("rollback incomplete"), "{err}");
+        assert!(
+            err.contains("restored TUN service failed verification"),
+            "{err}"
+        );
+        assert!(paths.active.exists());
 
         // Stop cleans active marker and owner.
         stop_root_tun(&paths, 0, runner.as_ref()).unwrap();
