@@ -75,7 +75,7 @@ pub(crate) fn current_snapshot(
     state: &ClientState,
 ) -> bool {
     match cfg.capture_mode {
-        CaptureMode::Proxy if !state.rule_digests.is_empty() => {
+        CaptureMode::Proxy if state.has_rule_snapshots() => {
             sbc_core::supervisor::proxy_snapshot(storage.layout(), state)
                 == sbc_core::supervisor::ProxySnapshot::Applied
         }

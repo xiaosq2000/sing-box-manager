@@ -4,11 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use sbc_core::model::{ArtifactCatalog, BinaryChangeDecision, compare_semver};
 use sbc_core::paths::{
     FileLock, Layout, UninstallSentinel, cleanup_retired_binaries, clear_uninstall_sentinels,
     current_platform_tag, ensure_private_dir, now_utc_rfc3339, write_file_atomic,
 };
-use sbc_core::portal::{EnvelopeAndManifestFetch, PortalClient, extract_sing_box_archive};
+use sbc_core::portal::{PortalClient, extract_sing_box_archive};
 use sbc_core::service::ServiceManager;
 #[cfg(not(windows))]
 use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
@@ -18,11 +19,12 @@ use sbc_core::storage::{
 };
 use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
+    verify_artifact_bytes,
 };
 use sbc_core::tun::TunBackend;
 #[cfg(windows)]
 use sbc_core::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
-use sbm_model::{ArtifactKind, ClientManifest, ClientOs, Protocol, RouteStrategy, Secret};
+use sbm_model::{ClientOs, ManifestArtifact, Protocol, RouteStrategy, Secret};
 use sbm_ui::Ui;
 use serde_json::json;
 
@@ -40,16 +42,14 @@ use crate::snapshots::StagedRules;
 pub async fn download_sing_box_from_manifest(
     portal: &PortalClient,
     link: &SubscriptionLink,
-    manifest: &ClientManifest,
+    catalog: &ArtifactCatalog,
     platform_tag: &str,
 ) -> Result<(Vec<u8>, bool), String> {
-    let artifact = manifest
-        .find_binary(ArtifactKind::SingBox, platform_tag)
-        .ok_or_else(|| {
-            format!("signed manifest does not include sing-box for platform {platform_tag}")
-        })?;
+    let artifact = catalog.sing_box_archive(platform_tag).ok_or_else(|| {
+        format!("signed manifest does not include sing-box for platform {platform_tag}")
+    })?;
     let bytes = portal
-        .download_verified_artifact(link, manifest, &artifact.path)
+        .download_verified_artifact(link, catalog, &artifact.path)
         .await?;
     Ok((bytes, artifact.path.ends_with(".zip")))
 }
@@ -65,21 +65,73 @@ pub fn commit_sing_box_archive(
     Ok(extracted)
 }
 
-/// Download and SHA-256 verify the platform `sbc` binary without modifying `sbc_dest`.
-pub async fn download_sbc_from_manifest(
-    portal: &PortalClient,
-    link: &SubscriptionLink,
-    manifest: &ClientManifest,
-    platform_tag: &str,
-) -> Result<Vec<u8>, String> {
-    let artifact = manifest
-        .find_binary(ArtifactKind::Sbc, platform_tag)
-        .ok_or_else(|| {
-            format!("signed manifest does not include sbc for platform {platform_tag}")
-        })?;
-    portal
-        .download_verified_artifact(link, manifest, &artifact.path)
-        .await
+/// v0.4 did not persist the executable digest. In that case only a byte-for-byte
+/// match can establish same-version identity; a mismatch is not permission to repair.
+pub(crate) fn sbc_change(
+    state: &ClientState,
+    path: &Path,
+    version: &str,
+    artifact: &ManifestArtifact,
+) -> Result<BinaryChangeDecision, String> {
+    let installed = state
+        .installed_sbc_version
+        .as_deref()
+        .unwrap_or_else(|| build_version());
+    let local = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|_| fs::read(path).ok());
+    let intact = local
+        .as_ref()
+        .is_some_and(|bytes| verify_artifact_bytes(artifact, bytes).is_ok());
+    let trusted =
+        state
+            .installed_sbc_sha256
+            .as_deref()
+            .unwrap_or(if intact { &artifact.sha256 } else { "" });
+    let decision =
+        BinaryChangeDecision::decide(installed, trusted, version, &artifact.sha256, intact)?;
+    match decision {
+        BinaryChangeDecision::RejectSameVersionDigestMismatch => Err(format!(
+            "sbc {version}: same version but different digest; refusing replacement"
+        )),
+        BinaryChangeDecision::SkipDowngrade
+            if local.as_ref().is_none_or(|bytes| {
+                state
+                    .installed_sbc_sha256
+                    .as_ref()
+                    .is_some_and(|digest| !sbm_crypto::verify_sha256_hex(bytes, digest))
+            }) =>
+        {
+            Err("installed sbc is missing or damaged; refusing downgrade".into())
+        }
+        _ => Ok(decision),
+    }
+}
+
+/// Until the immutable core store is available, v0.4's fixed layout has no
+/// trusted archive receipt. Compare unpacked bytes, never an archive hash to an executable.
+pub(crate) fn verify_fixed_core(layout: &Layout, archive: &(Vec<u8>, bool)) -> Result<(), String> {
+    let nonce = random_hex_secret(12)?;
+    let dir = layout
+        .data
+        .join(format!(".verify-core-{}", nonce.expose_secret()));
+    let result = (|| {
+        extract_sing_box_archive(&archive.0, archive.1, &dir)?;
+        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let current = layout.bin_dir().join(entry.file_name());
+            let expected = fs::read(entry.path()).map_err(|e| e.to_string())?;
+            if !fs::symlink_metadata(&current).is_ok_and(|m| m.is_file())
+                || !fs::read(current).is_ok_and(|bytes| bytes == expected)
+            {
+                return Err("sing-box: same version but different digest or damaged installation; refusing replacement".into());
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(dir);
+    result
 }
 
 /// Atomically install already-verified `sbc` binary bytes into `sbc_dest`.
@@ -131,19 +183,22 @@ pub async fn cmd_install(
 
     // 1. Fetch & verify all remote inputs and binaries BEFORE mutating live disk state.
     let keys = trusted_public_keys();
-    let (envelope, etag, manifest) = match portal
-        .fetch_envelope_and_manifest(&link, None, &local_version, &keys)
-        .await?
-    {
-        EnvelopeAndManifestFetch::Updated {
-            envelope,
-            etag,
-            manifest,
-        } => (*envelope, etag, manifest),
-        EnvelopeAndManifestFetch::NotModified => {
-            return Err("unexpected 304 Not Modified during initial install".to_string());
-        }
-    };
+    let fetched = portal
+        .fetch_subscription(&link, None, &local_version)
+        .await?;
+    let catalog = portal.fetch_catalog(&link, &keys).await?;
+    let sbc = catalog
+        .sbc_binary(platform_tag)
+        .ok_or("missing signed sbc binary for platform")?;
+    if !compare_semver(&catalog.sbc_version, &local_version)?.is_eq() {
+        return Err(
+            "installer version does not match the signed sbc; download the current installer"
+                .into(),
+        );
+    }
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let self_bytes = fs::read(current).map_err(|e| e.to_string())?;
+    verify_artifact_bytes(sbc, &self_bytes)?;
     let usage = portal.fetch_usage(&link).await.ok().flatten();
 
     let route_override = match &args.route {
@@ -153,8 +208,9 @@ pub async fn cmd_install(
     let protocol_override = match &args.protocol {
         Some(raw) => {
             let proto = Protocol::from_str(raw)?;
-            let offered = envelope
-                .primary_node()
+            let offered = sbm_config::ClientNodes::desktop(&fetched.snapshot)
+                .map_err(|e| e.to_string())?
+                .get(None)
                 .is_some_and(|n| n.protocols.enabled_protocols().contains(&proto));
             if !offered {
                 return Err(format!(
@@ -167,10 +223,15 @@ pub async fn cmd_install(
         None => None,
     };
 
-    let staged_sb =
-        download_sing_box_from_manifest(&portal, &link, &manifest, platform_tag).await?;
-    let staged_rules =
-        StagedRules::fetch(&portal, &link, &manifest, &envelope, &layout.rules_dir()).await?;
+    let staged_sb = download_sing_box_from_manifest(&portal, &link, &catalog, platform_tag).await?;
+    let staged_rules = StagedRules::fetch(
+        &portal,
+        &link,
+        &catalog,
+        &catalog.sing_box_version,
+        &layout.rules_dir(),
+    )
+    .await?;
 
     // 2. Validate candidate config synthesis, then commit binaries, rules, config, and shell rc atomically.
     let (shell_rc_note, config_final) = {
@@ -180,6 +241,22 @@ pub async fn cmd_install(
 
         let mut cfg = storage.load_config()?;
         let existing_creds = storage.load_credentials()?;
+        let previous = storage.load_state()?;
+        if previous.installed_sbc_version.is_some()
+            && sbc_change(&previous, &layout.sbc_binary(), &local_version, sbc)?
+                == BinaryChangeDecision::SkipDowngrade
+        {
+            return Err("refusing to downgrade installed sbc".into());
+        }
+        if let Some(installed) = &previous.installed_sing_box_version {
+            match compare_semver(&catalog.sing_box_version, installed)? {
+                std::cmp::Ordering::Less => {
+                    return Err("refusing to downgrade installed sing-box".into());
+                }
+                std::cmp::Ordering::Equal => verify_fixed_core(layout, &staged_sb)?,
+                std::cmp::Ordering::Greater => {}
+            }
+        }
         let shared = is_shared_host();
 
         let auth_mode = args.auth.map(AuthMode::from).unwrap_or(cfg.auth_mode);
@@ -223,18 +300,20 @@ pub async fn cmd_install(
         cfg.listen_port = listen_port;
         cfg.auth_mode = auth_mode;
         cfg.capture_mode = CaptureMode::Proxy;
-        cfg.active_route = route_override.unwrap_or(envelope.routing.default_route);
+        cfg.active_route = route_override.unwrap_or(fetched.snapshot.default_route);
         cfg.active_node = None;
         cfg.selection_revision = 0;
-        cfg.active_protocol = protocol_override.or(Some(envelope.routing.default_protocol));
+        cfg.active_protocol = protocol_override.or(Some(fetched.snapshot.default_protocol));
 
         let state = ClientState {
-            envelope: Some(envelope),
-            etag,
-            rule_digests: staged_rules.digests.clone(),
+            envelope: Some(fetched.envelope),
+            etag: fetched.etag,
+            link_id: Some(link.link_id()),
+            rule_role_digests: staged_rules.digests.clone(),
+            installed_sbc_sha256: Some(sbc.sha256.to_ascii_lowercase()),
             usage,
             installed_sbc_version: Some(local_version.clone()),
-            installed_sing_box_version: Some(manifest.sing_box_version.clone()),
+            installed_sing_box_version: Some(catalog.sing_box_version.clone()),
             pending_upgrade: None,
             active_tun: None,
             last_refresh_at: Some(now_utc_rfc3339()),
@@ -250,7 +329,7 @@ pub async fn cmd_install(
         staged_rules.validate(layout, Some(&staged_sb), &json)?;
         commit_sing_box_archive(&staged_sb.0, staged_sb.1, &layout.bin_dir())?;
         staged_rules.publish(&layout.rules_dir())?;
-        install_self_binary(&layout.sbc_binary())?;
+        install_self_binary(&layout.sbc_binary(), &self_bytes)?;
         storage.save_config(&cfg)?;
         storage.save_credentials(&creds)?;
         storage.save_state(&state)?;
@@ -287,7 +366,7 @@ pub async fn cmd_install(
                 "service_installed": service_installed,
                 "service_note": service_note,
                 "sbc_version": local_version,
-                "sing_box_version": manifest.sing_box_version,
+                "sing_box_version": catalog.sing_box_version,
                 "capture_mode": config_final.capture_mode.as_str(),
                 "listen_port": config_final.listen_port,
                 "route": config_final.active_route.as_str(),
@@ -302,7 +381,7 @@ pub async fn cmd_install(
             "{}",
             ui.ok(&format!(
                 "Installed sbc {local_version} (sing-box {})",
-                manifest.sing_box_version
+                catalog.sing_box_version
             ))
         );
         println!(
@@ -516,6 +595,29 @@ fn spawn_windows_detached_cleanup(_layout: &Layout, _sentinel: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_core_must_match_the_unpacked_signed_candidate() {
+        let root = std::env::temp_dir().join(format!("sbc-fixed-core-{}", std::process::id()));
+        let layout = Layout::in_dir(&root);
+        ensure_private_dir(&layout.bin_dir()).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("bin/sing-box", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, b"verified").unwrap();
+        let archive = (zip.finish().unwrap().into_inner(), true);
+        let binary = layout.bin_dir().join("sing-box");
+        fs::write(&binary, b"verified").unwrap();
+        verify_fixed_core(&layout, &archive).unwrap();
+        fs::write(&binary, b"different").unwrap();
+        assert!(
+            verify_fixed_core(&layout, &archive)
+                .unwrap_err()
+                .contains("different digest")
+        );
+        assert_eq!(fs::read(binary).unwrap(), b"different");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn install_selects_once_and_reinstall_keeps_a_bound_port() {

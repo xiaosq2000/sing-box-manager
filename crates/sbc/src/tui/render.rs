@@ -138,7 +138,7 @@ fn warning(a: &AppState) -> Option<String> {
         t("代理应用失败 · 查看日志", "Apply failed · Check logs")
     } else if s.proxy_snapshot == Some(ProxySnapshot::Pending) {
         t("已保存 · 等待代理应用", "Saved · Apply pending")
-    } else if s.proxy_snapshot == Some(ProxySnapshot::Unknown) && !a.state.rule_digests.is_empty() {
+    } else if s.proxy_snapshot == Some(ProxySnapshot::Unknown) && a.state.has_rule_snapshots() {
         t("代理快照未确认", "Proxy snapshot unconfirmed")
     } else if a.enabled() && a.live().is_none() {
         t("无法确认当前连接", "Live connection unconfirmed")

@@ -17,7 +17,7 @@ use std::process::Command;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::perform_refresh_locked;
+use super::{perform_refresh_locked, perform_upgrade_locked};
 
 const SEED: [u8; 32] = [0x43; 32];
 
@@ -31,7 +31,7 @@ async fn serve(
         "http://{}/sub/Gs7Ne0JyRFlItsrdAAky8w",
         listener.local_addr().unwrap()
     );
-    let manifest = serde_json::to_vec(&ClientManifest {
+    let mut manifest = ClientManifest {
         version: MANIFEST_VERSION,
         build_id: etag.into(),
         sbc_version: "0.3.1".into(),
@@ -48,9 +48,28 @@ async fn serve(
                 sha256: sha256_hex(&rules),
             })
             .collect(),
-    })
+    };
+    if etag == "missing-role" {
+        manifest.artifacts.pop();
+    }
+    let sbc_bytes = b"fixture sbc";
+    manifest.artifacts.push(ManifestArtifact {
+        kind: ArtifactKind::Sbc,
+        platform: Some(sbc_core::paths::current_platform_tag().into()),
+        tag: None,
+        path: "sbc/test/sbc".into(),
+        size: sbc_bytes.len() as u64,
+        sha256: sha256_hex(sbc_bytes),
+    });
+    let signature = sign_manifest_b64(
+        &encode_key_b64(&SEED),
+        &serde_json::to_vec(&manifest).unwrap(),
+    )
     .unwrap();
-    let signature = sign_manifest_b64(&encode_key_b64(&SEED), &manifest).unwrap();
+    if etag == "wrong-signature" {
+        manifest.build_id = "another".into();
+    }
+    let manifest = serde_json::to_vec(&manifest).unwrap();
     let node = |id| {
         json!({
             "id": id, "name": id, "host": "example.invalid", "ip": "192.0.2.12",
@@ -61,14 +80,19 @@ async fn serve(
     if include_edge {
         nodes.push(node("edge"));
     }
+    let floor = if etag == "raised-floor" {
+        "99.0.0"
+    } else {
+        "0.3.0"
+    };
     let envelope = serde_json::to_vec(&json!({
         "version": ENVELOPE_VERSION,
         "account": {"username":"fixture"},
-        "release": {"build_id":etag, "manifest_sha256":sha256_hex(&manifest),
-            "sbc_version":"0.3.1","minimum_sbc_version":"0.3.0",
+        "release": {"build_id":"independent", "manifest_sha256":"0".repeat(64),
+            "sbc_version":"0.3.1","minimum_sbc_version":floor,
             "sing_box_version":"1.14.3","minimum_sing_box_version":"1.14.0"},
         "routing": {"default_route":"china-direct","default_protocol":"trojan",
-            "default_node":"main", "rule_sets":[]},
+            "default_node":"main", "rule_sets":[{"tag":"ignored","path":"rules/../ignored","url":"https://example.invalid/ignored"}]},
         "nodes":nodes,
     }))
     .unwrap();
@@ -99,6 +123,10 @@ async fn serve(
                 ("200 OK", &manifest)
             } else if path.ends_with("/manifest.json.sig") {
                 ("200 OK", signature.as_bytes())
+            } else if path.ends_with("/usage") {
+                ("503 Service Unavailable", &[])
+            } else if path.ends_with("/sbc/test/sbc") {
+                ("200 OK", sbc_bytes)
             } else if path.ends_with(".srs") {
                 ("200 OK", &rules)
             } else {
@@ -173,7 +201,12 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
         ..Default::default()
     };
     storage.save_config(&cfg).unwrap();
-    storage.save_state(&ClientState::default()).unwrap();
+    storage
+        .save_state(&ClientState {
+            installed_sing_box_version: Some("1.14.3".into()),
+            ..Default::default()
+        })
+        .unwrap();
     let original_creds = fs::read(layout.credentials_file()).unwrap();
     let legacy = layout.data.join(&default_rule_sets()[0].path);
     fs::create_dir_all(layout.rules_dir()).unwrap();
@@ -185,12 +218,33 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     // Seven logical rules share one content object in this fixture.
     assert_eq!(summary.updated_rules, 1);
     assert_eq!(
-        storage.load_state().unwrap().rule_digests.len(),
+        storage.load_state().unwrap().rule_role_digests.len(),
         default_rule_sets().len()
     );
     assert!(!refresh().await.unwrap().updated);
 
-    // Never accept a 304 for missing or corrupted local bytes.
+    // A valid 304 and intact cached files still require comparing the role bindings.
+    let mut prior = storage.load_state().unwrap();
+    let old_digest = sha256_hex(b"previous");
+    fs::write(
+        layout.rules_dir().join(format!("{old_digest}.srs")),
+        b"previous",
+    )
+    .unwrap();
+    prior
+        .rule_role_digests
+        .insert(sbm_config::GFWLIST_TAG.into(), old_digest);
+    assert!(storage.snapshots_intact(&prior));
+    storage.save_state(&prior).unwrap();
+    let rebound = refresh().await.unwrap();
+    assert!(rebound.updated);
+    assert_eq!(rebound.updated_rules, 0);
+    assert_eq!(
+        storage.load_state().unwrap().rule_role_digests[sbm_config::GFWLIST_TAG],
+        sha256_hex(&good)
+    );
+
+    // Subscription 304 does not mask missing or corrupt rules.
     let snapshot = layout
         .rules_dir()
         .join(format!("{}.srs", sha256_hex(&good)));
@@ -206,6 +260,10 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     cfg.capture_mode = CaptureMode::Tun;
     storage.save_config(&cfg).unwrap();
     let mut before = storage.load_state().unwrap();
+    before.usage = Some(serde_json::from_value(json!({
+        "version": ENVELOPE_VERSION, "cycle_start":"start", "cycle_end":"end",
+        "timezone":"UTC", "upload_bytes":1, "download_bytes":2, "total_bytes":3, "updated_at":"old"
+    })).unwrap());
     before.active_tun = Some(ActiveTunState {
         interface: "fixture".into(),
         api_port: 19091,
@@ -216,6 +274,22 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     });
     storage.save_state(&before).unwrap();
     let config_bytes = fs::read(layout.config_file()).unwrap();
+
+    for (case, message) in [
+        ("wrong-signature", "not signed"),
+        ("missing-role", "required rule"),
+        ("raised-floor", "sbc upgrade"),
+    ] {
+        let (link, portal) = serve(good.clone(), case, false).await;
+        let mixed = sbc_core::trust::SubscriptionLink::parse(&link).unwrap();
+        let err = perform_refresh_locked(&storage, Some(&mixed), &keys)
+            .await
+            .unwrap_err();
+        assert!(err.contains(message), "{case}: {err}");
+        assert_eq!(storage.load_state().unwrap(), before);
+        assert_eq!(fs::read(layout.credentials_file()).unwrap(), original_creds);
+        portal.abort();
+    }
 
     // Valid signature and matching SHA-256, but invalid .srs. sing-box check
     // must reject this before the ETag, preferences or live files are touched.
@@ -249,6 +323,13 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     assert!(summary.tun_reapply_needed && summary.updated);
     let state = storage.load_state().unwrap();
     assert_eq!(state.etag.as_deref(), Some("\"second\""));
+    assert!(state.usage.is_none());
+    assert_eq!(state.link_id, Some(next.link_id()));
+    assert!(
+        !fs::read_to_string(layout.state_file())
+            .unwrap()
+            .contains("Gs7Ne0JyRFlItsrdAAky8w")
+    );
     assert!(state.active_tun.as_ref().unwrap().tun_update_available);
     assert_eq!(fs::read(layout.config_file()).unwrap(), config_bytes);
     assert_eq!(state.fallback(&cfg), Some(SelectionFallback::NodeRemoved));
@@ -280,6 +361,41 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     let cfg = storage.load_config().unwrap();
     assert_eq!(state.fallback(&cfg), None);
     assert_eq!(state.selection(&cfg).0, Some("edge"));
+
+    // The signed portal rolls back both versions. A check is not an install.
+    let mut state = storage.load_state().unwrap();
+    fs::create_dir_all(layout.cli_dir()).unwrap();
+    fs::write(layout.sbc_binary(), b"newer sbc").unwrap();
+    state.installed_sbc_version = Some("0.5.0".into());
+    state.installed_sbc_sha256 = Some(sha256_hex(b"newer sbc"));
+    state.installed_sing_box_version = Some("1.14.4".into());
+    storage.save_state(&state).unwrap();
+    let upgrade = || perform_upgrade_locked(&storage, false, &keys);
+    let skipped = upgrade().await.unwrap();
+    assert!(!skipped.upgraded);
+    assert_eq!(
+        (
+            skipped.sbc_version.as_str(),
+            skipped.sing_box_version.as_str()
+        ),
+        ("0.5.0", "1.14.4")
+    );
+    assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"newer sbc");
+
+    state.installed_sbc_version = Some("0.3.1".into());
+    storage.save_state(&state).unwrap();
+    assert!(upgrade().await.unwrap_err().contains("different digest"));
+    assert_eq!(storage.load_state().unwrap(), state);
+    assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"newer sbc");
+    state.installed_sbc_sha256 = Some(sha256_hex(b"fixture sbc"));
+    storage.save_state(&state).unwrap();
+    assert!(upgrade().await.unwrap().sbc_updated);
+    assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"fixture sbc");
+    assert!(!upgrade().await.unwrap().upgraded);
+    state.installed_sing_box_version = Some("1.14.0-rc.1".into());
+    storage.save_state(&state).unwrap();
+    assert!(refresh().await.unwrap_err().contains("require sing-box"));
+    assert_eq!(storage.load_state().unwrap(), state);
     portal.abort();
     fs::remove_dir_all(&dir).unwrap();
 }

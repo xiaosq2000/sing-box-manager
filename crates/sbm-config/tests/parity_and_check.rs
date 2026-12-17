@@ -270,6 +270,7 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
             down_mbps: 500,
         }),
         tun_rules_dir: None,
+        rule_role_digests: None,
     };
 
     let mixed = synthesize_desktop_mixed(&env, &opts)
@@ -446,7 +447,7 @@ fn find_sing_box_binary() -> Option<PathBuf> {
 }
 
 #[test]
-fn desktop_snapshots_use_local_defaults_and_reject_untrusted_filenames() {
+fn desktop_ignores_remote_paths_and_requires_complete_valid_bindings() {
     let mut env = sample_envelope(false);
     env.routing.rule_sets.clear();
     let opts = LocalClientOptions::defaults_for(ClientOs::Linux);
@@ -457,6 +458,20 @@ fn desktop_snapshots_use_local_defaults_and_reject_untrusted_filenames() {
         assert!(rule.url.is_none());
     }
     env.routing.rule_sets = default_rule_sets();
+    env.routing.rule_sets[0].path = "rules/../x.srs".into();
+    let mut opts = opts;
+    let mut roles = std::collections::BTreeMap::new();
+    for tag in sbm_config::REQUIRED_CLIENT_RULE_TAGS {
+        opts.rule_role_digests = Some(roles.clone());
+        assert!(synthesize_desktop_mixed(&env, &opts).is_err());
+        roles.insert(tag.to_owned(), "ab".repeat(32));
+    }
+    opts.rule_role_digests = Some(roles.clone());
+    let rendered = synthesize_desktop_mixed(&env, &opts).unwrap();
+    assert_eq!(rendered.route.rule_set.len(), 7);
+    for rule in rendered.route.rule_set {
+        assert_eq!(rule.path, Some(format!("rules/{}.srs", "ab".repeat(32))));
+    }
     for path in [
         "rules/../x.srs",
         "rules/..\\x.srs",
@@ -464,7 +479,8 @@ fn desktop_snapshots_use_local_defaults_and_reject_untrusted_filenames() {
         "/tmp/x.srs",
         "rules/x",
     ] {
-        env.routing.rule_sets[0].path = path.into();
+        roles.insert(sbm_config::GFWLIST_TAG.into(), path.into());
+        opts.rule_role_digests = Some(roles.clone());
         assert!(synthesize_desktop_mixed(&env, &opts).is_err());
         assert!(synthesize_desktop_tun(&env, &opts).is_err());
     }

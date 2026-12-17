@@ -197,19 +197,20 @@ pub fn check_for_upgrades(storage: &ClientStorage) -> Result<Tick, String> {
         .enable_all()
         .build()
         .map_err(|err| format!("build maintenance runtime: {err}"))?;
-    let manifest =
-        rt.block_on(PortalClient::default().fetch_verified_manifest(&link, &key_refs))?;
-
-    let new_sbc = state
-        .installed_sbc_version
-        .as_deref()
-        .is_some_and(|v| v != manifest.sbc_version)
-        .then(|| manifest.sbc_version.clone());
-    let new_sb = state
-        .installed_sing_box_version
-        .as_deref()
-        .is_some_and(|v| v != manifest.sing_box_version)
-        .then(|| manifest.sing_box_version.clone());
+    let catalog = rt.block_on(PortalClient::default().fetch_catalog(&link, &key_refs))?;
+    let newer = |installed: Option<&str>, candidate: &str| -> Result<Option<String>, String> {
+        if let Some(version) = installed
+            && crate::model::compare_semver(candidate, version)?.is_gt()
+        {
+            return Ok(Some(candidate.to_owned()));
+        }
+        Ok(None)
+    };
+    let new_sbc = newer(state.installed_sbc_version.as_deref(), &catalog.sbc_version)?;
+    let new_sb = newer(
+        state.installed_sing_box_version.as_deref(),
+        &catalog.sing_box_version,
+    )?;
 
     let checked_at = now_utc_rfc3339();
     state.last_upgrade_check_at = Some(checked_at.clone());
@@ -770,9 +771,11 @@ mod tests {
         let lock = FileLock::acquire(&layout.proxy_lock()).unwrap();
         state.etag = Some("new-etag".into());
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Applied);
-        state.rule_digests.insert("rule.srs".into(), "a".repeat(64));
+        state.rule_role_digests = sbm_config::REQUIRED_CLIENT_RULE_TAGS
+            .map(|tag| (tag.into(), "a".repeat(64)))
+            .into();
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Pending);
-        state.rule_digests.clear();
+        state.rule_role_digests.clear();
         fs::write(layout.pid_file(), "8\n").unwrap();
         assert_eq!(proxy_snapshot(&layout, &state), ProxySnapshot::Unknown);
         launch.record(&layout, "failed", &log);

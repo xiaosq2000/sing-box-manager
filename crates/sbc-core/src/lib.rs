@@ -10,6 +10,7 @@
 
 pub mod clash;
 pub mod diagnostic;
+pub mod model;
 pub mod paths;
 pub mod portal;
 pub mod scopes;

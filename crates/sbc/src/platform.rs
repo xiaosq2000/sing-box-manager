@@ -595,8 +595,8 @@ pub fn pick_loopback_port(exclude: &[u16]) -> Result<u16, String> {
     Err("could not allocate a distinct loopback port".into())
 }
 
-/// Ensure the currently running binary is copied into `dest` atomically with executable permissions.
-pub fn install_self_binary(dest: &Path) -> Result<(), String> {
+/// Copy exactly the verified installer bytes, unless already running from the destination.
+pub fn install_self_binary(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let current = env::current_exe().map_err(|err| format!("locate current sbc binary: {err}"))?;
     if let (Ok(src_canon), Ok(dst_canon)) =
         (std::fs::canonicalize(&current), std::fs::canonicalize(dest))
@@ -604,13 +604,11 @@ pub fn install_self_binary(dest: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    let bytes = std::fs::read(&current)
-        .map_err(|err| format!("read current sbc binary {}: {err}", current.display()))?;
     sbc_core::paths::ensure_private_dir(
         dest.parent()
             .ok_or_else(|| "sbc binary path has no parent".to_string())?,
     )?;
-    sbc_core::paths::write_file_atomic(dest, &bytes, 0o755)
+    sbc_core::paths::write_file_atomic(dest, bytes, 0o755)
 }
 
 #[cfg(test)]

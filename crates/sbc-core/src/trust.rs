@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use sbm_crypto::{verify_manifest_b64, verify_sha256_hex};
 use sbm_model::{
@@ -11,6 +11,7 @@ use sbm_model::{
     mask_subscription_url, redact_subscription_tokens,
 };
 
+use crate::model::ArtifactCatalog;
 use crate::storage::AuthMode;
 
 /// Embedded Base64-encoded Ed25519 public keys trusted to sign `ClientManifest`.
@@ -44,7 +45,7 @@ pub fn verify_client_manifest(
     manifest_bytes: &[u8],
     signature_b64: &str,
     trusted_keys: &[&str],
-) -> Result<ClientManifest, String> {
+) -> Result<ArtifactCatalog, String> {
     if !verify_manifest_b64(trusted_keys, manifest_bytes, signature_b64) {
         return Err("the download manifest is not signed by a trusted key".to_string());
     }
@@ -56,12 +57,19 @@ pub fn verify_client_manifest(
             manifest.version
         ));
     }
+    let mut paths = std::collections::BTreeSet::new();
     for art in &manifest.artifacts {
+        if !paths.insert(art.path.to_ascii_lowercase()) {
+            return Err(format!("duplicate signed artifact path: {}", art.path));
+        }
         if !is_safe_manifest_path(&art.path) {
             return Err(format!(
                 "signed manifest contains unsafe artifact path: {:?}",
                 art.path
             ));
+        }
+        if art.size == 0 {
+            return Err(format!("signed manifest artifact {} is empty", art.path));
         }
         if art.sha256.len() != 64 || !art.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!(
@@ -70,7 +78,7 @@ pub fn verify_client_manifest(
             ));
         }
     }
-    Ok(manifest)
+    ArtifactCatalog::from_verified(manifest)
 }
 
 /// Verify downloaded bytes strictly against a verified [`ManifestArtifact`].
@@ -86,11 +94,14 @@ pub fn verify_artifact_bytes(artifact: &ManifestArtifact, data: &[u8]) -> Result
 
 /// Validate a relative forward-slash path inside a signed manifest or archive.
 pub fn is_safe_manifest_path(path: &str) -> bool {
-    if path.is_empty() || path.contains('\\') || path.contains('\0') {
-        return false;
-    }
-    let p = Path::new(path);
-    !p.is_absolute() && p.components().all(|c| matches!(c, Component::Normal(_)))
+    path.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+    })
 }
 
 /// Parsed subscriber link (`https://<host>/sub/<22-char-token>`).
@@ -150,6 +161,11 @@ impl SubscriptionLink {
         format!("{}/sub/{}", self.origin, self.token)
     }
 
+    /// Non-bearer identity used to bind cached responses to one credential.
+    pub fn link_id(&self) -> String {
+        sbm_crypto::sha256_hex(self.base_url().as_bytes())
+    }
+
     /// Masked subscription URL safe for terminal/UI output.
     pub fn masked(&self) -> String {
         mask_subscription_url(&self.base_url())
@@ -171,6 +187,22 @@ impl SubscriptionLink {
             return Err(format!("unsafe file path: {rel_path:?}"));
         }
         Ok(format!("{}/files/{rel_path}", self.base_url()))
+    }
+
+    /// A portal must not reflect the bearer credential into state (even via an ETag
+    /// or an escaped JSON string). Check the representation that would be persisted.
+    pub(crate) fn check_cacheable(&self, payload: &impl serde::Serialize) -> Result<(), String> {
+        let text =
+            serde_json::to_string(payload).map_err(|e| format!("serialize portal data: {e}"))?;
+        if text.contains(&self.token)
+            || text.split("/sub/").skip(1).any(|s| {
+                s.get(..sbm_model::SUBSCRIPTION_TOKEN_LEN)
+                    .is_some_and(is_valid_subscription_token)
+            })
+        {
+            return Err("refusing to cache a subscription credential".into());
+        }
+        Ok(())
     }
 
     /// Scrub the bearer token from any error or log string.
@@ -318,12 +350,92 @@ mod tests {
         let sig = sign_manifest_b64(&seed_b64, &raw).unwrap();
 
         let verified = verify_client_manifest(&raw, &sig, &[pub_b64.as_str()]).unwrap();
-        assert_eq!(verified, manifest);
-        assert!(verify_artifact_bytes(&verified.artifacts[0], payload_bytes).is_ok());
-        assert!(verify_artifact_bytes(&verified.artifacts[0], b"tampered").is_err());
+        let artifact = verified.sbc_binary("linux-amd64").unwrap();
+        assert_eq!(artifact, &manifest.artifacts[0]);
+        assert!(verified.sbc_binary("linux-arm64").is_none());
+        assert!(verify_artifact_bytes(artifact, payload_bytes).is_ok());
+        assert!(verify_artifact_bytes(artifact, b"tampered").is_err());
+        let mut other = manifest;
+        other.build_id = "b2".into();
+        let different = serde_json::to_vec(&other).unwrap();
+        assert!(verify_client_manifest(&different, &sig, &[&pub_b64]).is_err());
+
+        let mut duplicate = other.artifacts[0].clone();
+        duplicate.path = "sbc/other/sbc".into();
+        other.artifacts.push(duplicate);
+        let bytes = serde_json::to_vec(&other).unwrap();
+        let duplicate_sig = sign_manifest_b64(&seed_b64, &bytes).unwrap();
+        assert!(
+            verify_client_manifest(&bytes, &duplicate_sig, &[&pub_b64])
+                .unwrap_err()
+                .contains("duplicate")
+        );
 
         // Wrong key must fail.
         assert!(verify_client_manifest(&raw, &sig, TRUSTED_PUBLIC_KEYS).is_err());
+    }
+
+    #[test]
+    fn only_unambiguous_signed_rule_roles_are_usable() {
+        let seed = [0x42; 32];
+        let public = encode_key_b64(&public_key_from_seed(&seed));
+        let manifest = ClientManifest {
+            version: MANIFEST_VERSION,
+            build_id: "fixture".into(),
+            sbc_version: "0.5.0".into(),
+            sing_box_version: "1.14.3".into(),
+            minimum_sing_box_version: "1.14.0".into(),
+            artifacts: sbm_config::REQUIRED_CLIENT_RULE_TAGS
+                .into_iter()
+                .enumerate()
+                .map(|(i, tag)| ManifestArtifact {
+                    kind: ArtifactKind::RuleSet,
+                    platform: None,
+                    tag: Some(tag.into()),
+                    path: format!("rules/role{i}.srs"),
+                    size: 1,
+                    sha256: sha256_hex(&[i as u8]),
+                })
+                .collect(),
+        };
+        let resolve = |m: &ClientManifest| {
+            let bytes = serde_json::to_vec(m).unwrap();
+            let sig = sign_manifest_b64(&encode_key_b64(&seed), &bytes).unwrap();
+            verify_client_manifest(&bytes, &sig, &[&public])?.resolve_required_rules()
+        };
+        let roles = resolve(&manifest).unwrap();
+        assert_eq!(roles.len(), 7);
+        assert_eq!(roles[sbm_config::GFWLIST_TAG].path, "rules/role3.srs");
+        for i in 0..7 {
+            let mut bad = manifest.clone();
+            bad.artifacts.remove(i);
+            assert!(resolve(&bad).is_err());
+        }
+        let mut bad = manifest.clone();
+        let mut extra = bad.artifacts[0].clone();
+        extra.path = "rules/other.srs".into();
+        bad.artifacts.push(extra);
+        assert!(resolve(&bad).is_err());
+        bad.artifacts[7].tag = Some("adguard-dns-filter".into());
+        assert!(resolve(&bad).is_err());
+        bad.artifacts[7].tag = Some("other".into());
+        for path in [
+            "rules/ROLE0.srs",
+            "rules/../x.srs",
+            "rules//x.srs",
+            "rules/a%2Fb.srs",
+            "rules/x.srs?foo",
+            "C:/x.srs",
+        ] {
+            bad.artifacts[7].path = path.into();
+            assert!(resolve(&bad).is_err(), "{path}");
+        }
+        let mut bad = manifest;
+        bad.artifacts[0].sha256 = "g".repeat(64);
+        assert!(resolve(&bad).is_err());
+        bad.artifacts[0].sha256 = sha256_hex(b"x");
+        bad.artifacts[0].tag = None;
+        assert!(resolve(&bad).is_err());
     }
 
     #[test]
@@ -356,6 +468,8 @@ mod tests {
         );
         assert!(SubscriptionLink::parse("https://vpn.example.com/sub/short").is_err());
         assert!(link.file_url("../etc/passwd").is_err());
+        assert!(link.check_cacheable(&link.base_url()).is_err());
+        assert!(link.check_cacheable(&"Gs7Ne0JyRFlItsrdAAky8w").is_err());
     }
 
     #[test]

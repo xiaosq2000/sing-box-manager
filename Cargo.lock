@@ -1546,6 +1546,7 @@ dependencies = [
  "sbm-config",
  "sbm-crypto",
  "sbm-model",
+ "semver",
  "serde",
  "serde_json",
  "tar",

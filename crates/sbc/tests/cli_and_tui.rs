@@ -140,6 +140,9 @@ impl IsolatedEnv {
                     }],
                 }),
                 installed_sbc_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                rule_role_digests: sbm_config::REQUIRED_CLIENT_RULE_TAGS
+                    .map(|t| (t.into(), "a".repeat(64)))
+                    .into(),
                 installed_sing_box_version: Some("1.14.3".to_string()),
                 ..ClientState::default()
             })
@@ -457,7 +460,20 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
         )
     };
     drop(socket);
+    // The controller fixture owns a verified snapshot just like the supervisor.
+    let layout = env.storage.layout();
+    fs::create_dir_all(layout.runtime_dir()).unwrap();
+    let _owner = sbc_core::paths::FileLock::acquire(&layout.proxy_lock()).unwrap();
+    let record = |pid: u32, state: &ClientState| {
+        fs::write(layout.pid_file(), pid.to_string()).unwrap();
+        fs::write(
+            layout.runtime_dir().join("proxy.snapshot"),
+            format!("{pid} {}", state.proxy_revision().unwrap()),
+        )
+        .unwrap();
+    };
     let mut child = start(&config);
+    record(child.0.id(), &state);
     client.wait_ready(Duration::from_secs(5)).await.unwrap();
     assert_eq!(
         client.selected(PROXY_SELECTOR).await.unwrap().0,
@@ -547,6 +563,7 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
     cfg.capture_mode = CaptureMode::Proxy;
     env.storage.save_config(&cfg).unwrap();
     let mut child = start(&saved);
+    record(child.0.id(), &state);
     client.wait_ready(Duration::from_secs(5)).await.unwrap();
     assert_eq!(
         client.selected(PROXY_SELECTOR).await.unwrap().0,
@@ -562,6 +579,8 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
     fresh.id = "fresh".into();
     nodes.push(fresh);
     env.storage.save_state(&state).unwrap();
+    // Even a current receipt must not bypass the real selector's choice list.
+    record(child.0.id(), &state);
     let missing = env.run(&["node", "fresh", "--json"]);
     assert!(!missing.status.success());
     assert_eq!(

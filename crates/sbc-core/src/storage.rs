@@ -1,6 +1,7 @@
 //! Consolidated 3-file typed client storage (`config.toml`, `credentials.json`, `state.json`)
 //! plus deterministic `sing-box` config synthesis via `sbm-config` (zero JSON patching).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -14,8 +15,8 @@ use sbm_model::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::model::{SubscriptionSnapshot, build_version};
 use crate::paths::{Layout, ensure_private_dir, write_file_atomic};
-use crate::portal::check_minimum_sbc_version;
 use crate::trust::{is_shared_host, should_enable_local_auth};
 
 /// Default local mixed HTTP/SOCKS5 listen port.
@@ -338,6 +339,12 @@ pub struct ClientState {
     /// Signed logical filename -> SHA-256. Blobs live at rules/<digest>.srs.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub rule_digests: std::collections::BTreeMap<String, String>,
+    /// Client-defined rule role tag -> verified SHA-256 hex digest.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rule_role_digests: std::collections::BTreeMap<String, String>,
+    /// Verified SHA-256 hex digest of the installed `sbc` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_sbc_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,18 +389,18 @@ impl ClientState {
     pub fn reconcile_selection(
         &mut self,
         cfg: &ClientConfig,
-        env: &Envelope,
+        subscription: &SubscriptionSnapshot,
     ) -> Result<(), String> {
-        let nodes = ClientNodes::desktop(env).map_err(|e| e.to_string())?;
+        let nodes = ClientNodes::desktop(subscription).map_err(|e| e.to_string())?;
         if self.fallback(cfg).is_some() {
             return Ok(());
         }
         let reason = if cfg.active_node.is_some()
-            && env.routing.node_selection_mode != sbm_model::NodeSelectionMode::Manual
+            && subscription.node_selection_mode != sbm_model::NodeSelectionMode::Manual
         {
             Some(SelectionFallback::PolicyChanged)
         } else if let Some(node) = nodes.get(cfg.active_node.as_deref()) {
-            let protocol = cfg.active_protocol.unwrap_or(env.routing.default_protocol);
+            let protocol = cfg.active_protocol.unwrap_or(subscription.default_protocol);
             (!node.protocols.enabled_protocols().contains(&protocol))
                 .then_some(SelectionFallback::ProtocolRemoved)
         } else {
@@ -403,33 +410,66 @@ impl ClientState {
         Ok(())
     }
 
-    /// Exclude usage, ETag, schedules and live selector changes from the restart decision.
-    pub fn proxy_revision(&self) -> Result<String, String> {
-        let bytes = serde_json::to_vec(&(&self.envelope, &self.rule_digests))
-            .map_err(|e| format!("fingerprint subscription: {e}"))?;
-        Ok(sbm_crypto::sha256_hex(&bytes))
+    pub fn has_rule_snapshots(&self) -> bool {
+        !self.rule_role_digests.is_empty() || !self.rule_digests.is_empty()
     }
 
-    /// Retain signed logical paths in the envelope; translate only the local view.
-    fn local_envelope(&self) -> Result<std::borrow::Cow<'_, Envelope>, String> {
+    /// Only v0.4 migration consults the envelope's old logical filenames.
+    pub fn effective_rule_role_digests(&self) -> Result<BTreeMap<String, String>, String> {
+        let mut roles = self.rule_role_digests.clone();
+        if roles.is_empty() && !self.rule_digests.is_empty() {
+            let env = self
+                .envelope
+                .as_ref()
+                .ok_or("missing legacy subscription")?;
+            let mut leaves = BTreeSet::new();
+            for rule in sbm_config::client_rule_sets(env).iter() {
+                let leaf = sbm_config::rule_snapshot_leaf(&rule.path).map_err(|e| e.to_string())?;
+                let digest = self
+                    .rule_digests
+                    .get(leaf)
+                    .ok_or("missing legacy rule digest; run `sbc refresh`")?;
+                if !leaves.insert(leaf.to_ascii_lowercase())
+                    || roles.insert(rule.tag.clone(), digest.clone()).is_some()
+                {
+                    return Err("duplicate legacy rule mapping".into());
+                }
+            }
+        }
+        if roles.is_empty() && self.envelope.is_none() && self.rule_digests.is_empty() {
+            return Ok(roles);
+        }
+        if roles.len() != sbm_config::REQUIRED_CLIENT_RULE_TAGS.len() {
+            return Err("incomplete or ambiguous rule bindings; run `sbc refresh`".into());
+        }
+        sbm_config::client_rule_sets_from_role_digests(&roles).map_err(|e| e.to_string())?;
+        for digest in roles.values_mut() {
+            digest.make_ascii_lowercase();
+        }
+        Ok(roles)
+    }
+
+    pub fn subscription(&self, running: &str) -> Result<SubscriptionSnapshot, String> {
         let env = self
             .envelope
             .as_ref()
             .ok_or("no cached subscription envelope in state.json")?;
-        if self.rule_digests.is_empty() {
-            return Ok(std::borrow::Cow::Borrowed(env)); // pre-v0.4, until first refresh
-        }
-        let mut local = env.clone();
-        local.routing.rule_sets = sbm_config::client_rule_sets(env).into_owned();
-        for rule in &mut local.routing.rule_sets {
-            let leaf = sbm_config::rule_snapshot_leaf(&rule.path).map_err(|e| e.to_string())?;
-            let digest = self
-                .rule_digests
-                .get(leaf)
-                .ok_or("missing rule digest; run `sbc refresh`")?;
-            rule.path = format!("rules/{}", rule_blob(digest)?);
-        }
-        Ok(std::borrow::Cow::Owned(local))
+        SubscriptionSnapshot::from_envelope(env, running)
+    }
+
+    /// Neither cache metadata nor the release that transported a subscription affects the proxy.
+    pub fn proxy_revision(&self) -> Result<String, String> {
+        let subscription = self
+            .envelope
+            .as_ref()
+            .map(|_| self.subscription(build_version()))
+            .transpose()?;
+        let fields = subscription
+            .as_ref()
+            .map(SubscriptionSnapshot::runtime_fingerprint_fields);
+        let bytes = serde_json::to_vec(&(fields, self.effective_rule_role_digests()?))
+            .map_err(|e| format!("fingerprint subscription: {e}"))?;
+        Ok(sbm_crypto::sha256_hex(&bytes))
     }
 }
 
@@ -595,7 +635,12 @@ impl ClientStorage {
         })
         .map_err(|e| format!("serialize subscription credentials: {e}"))?;
         write_file_atomic(&self.layout.credentials_file(), &data, 0o600)?;
-        state.link_id = Some(sbm_crypto::sha256_hex(link.as_bytes()));
+        let id = sbm_crypto::sha256_hex(link.as_bytes());
+        if state.link_id.as_ref() != Some(&id) {
+            state.etag = None;
+            state.usage = None;
+            state.link_id = Some(id);
+        }
         let result = self.save_state(state);
         if result.is_ok() {
             creds.subscription_link = Secret::from(link);
@@ -608,17 +653,20 @@ impl ClientStorage {
     /// Load `state.json`, returning [`ClientState::default`] if absent.
     pub fn load_state(&self) -> Result<ClientState, String> {
         let path = self.layout.state_file();
-        if !path.is_file() {
-            return Ok(ClientState::default());
-        }
-        let data = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ClientState::default());
+            }
+            Err(err) => return Err(format!("read {}: {err}", path.display())),
+        };
         let state: ClientState = serde_json::from_slice(&data)
             .map_err(|err| format!("parse {}: {err}", path.display()))?;
         if let Some(env) = &state.envelope
             && env.version != ENVELOPE_VERSION
         {
             return Err(format!(
-                "unsupported cached envelope version {} in {} (expected {ENVELOPE_VERSION})",
+                "unsupported cached envelope version {} in {} (expected {ENVELOPE_VERSION}); run `sbc upgrade`",
                 env.version,
                 path.display()
             ));
@@ -653,12 +701,8 @@ impl ClientStorage {
         state: &ClientState,
         params: &SynthesisParams,
     ) -> Result<SingBoxConfig, String> {
-        let envelope = state.local_envelope()?;
+        let subscription = state.subscription(&params.local_sbc_version)?;
         let (active_node, active_protocol) = state.selection(config);
-        check_minimum_sbc_version(
-            &params.local_sbc_version,
-            &envelope.release.minimum_sbc_version,
-        )?;
         let local_auth = if params.for_tun {
             None
         } else {
@@ -692,28 +736,27 @@ impl ClientStorage {
                 .brutal_override
                 .map(BrutalOverride::to_config_bandwidth),
             tun_rules_dir: params.tun_rules_dir.clone(),
+            rule_role_digests: Some(state.effective_rule_role_digests()?),
         };
 
         if params.for_tun {
-            synthesize_desktop_tun(&envelope, &opts).map_err(|err| err.to_string())
+            synthesize_desktop_tun(&subscription, &opts).map_err(|err| err.to_string())
         } else {
-            synthesize_desktop_mixed(&envelope, &opts).map_err(|err| err.to_string())
+            synthesize_desktop_mixed(&subscription, &opts).map_err(|err| err.to_string())
         }
     }
 
-    /// Only send a conditional request when all signed local snapshots are intact.
-    /// Old state files have no digests and get a full validation on the next refresh.
+    /// Subscription freshness and rule integrity are independent.
     pub fn snapshots_intact(&self, state: &ClientState) -> bool {
-        let Some(envelope) = state.envelope.as_ref() else {
+        let Ok(roles) = state.effective_rule_role_digests() else {
             return false;
         };
-        let rules = sbm_config::client_rule_sets(envelope);
-        rules.len() == state.rule_digests.len()
-            && rules.iter().all(|rs| {
-                let Ok(leaf) = sbm_config::rule_snapshot_leaf(&rs.path) else {
-                    return false;
-                };
-                state.rule_digests.get(leaf).is_some_and(|digest| {
+        !roles.is_empty()
+            && roles
+                .values()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .all(|digest| {
                     let Ok(blob) = rule_blob(digest) else {
                         return false;
                     };
@@ -722,18 +765,16 @@ impl ClientStorage {
                         && fs::read(path)
                             .is_ok_and(|bytes| sbm_crypto::verify_sha256_hex(&bytes, digest))
                 })
-            })
     }
 
-    /// Legacy state is migrated at the next verified refresh.
     pub fn check_local_rules(&self, state: &ClientState) -> Result<(), String> {
-        if !state.rule_digests.is_empty() && !self.snapshots_intact(state) {
+        if !self.snapshots_intact(state) {
             return Err("local rule snapshots are missing or damaged; run `sbc refresh`".into());
         }
         Ok(())
     }
 
-    /// Convenience wrapper using host shared-host detection and installed/crate `sbc` version.
+    /// Convenience wrapper using host shared-host detection and the running `sbc` version.
     pub fn synthesize_config(
         &self,
         os: ClientOs,
@@ -743,16 +784,12 @@ impl ClientStorage {
         for_tun: bool,
         clash_port: Option<u16>,
     ) -> Result<SingBoxConfig, String> {
-        let local_ver = state
-            .installed_sbc_version
-            .clone()
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         let params = SynthesisParams {
             os,
             for_tun,
             clash_port,
             shared_host: is_shared_host(),
-            local_sbc_version: local_ver,
+            local_sbc_version: build_version().to_owned(),
             tun_rules_dir: None,
         };
         self.synthesize_config_with(config, creds, state, &params)
@@ -805,7 +842,7 @@ mod tests {
                 build_id: "build-1".to_string(),
                 manifest_sha256: "a".repeat(64),
                 sbc_version: "2.0.0".to_string(),
-                minimum_sbc_version: "2.0.0".to_string(),
+                minimum_sbc_version: "0.2.0".to_string(),
                 sing_box_version: "1.14.3".to_string(),
                 minimum_sing_box_version: "1.14.0".to_string(),
             },
@@ -874,6 +911,9 @@ mod tests {
 
         let state = ClientState {
             envelope: Some(sample_envelope()),
+            rule_role_digests: sbm_config::REQUIRED_CLIENT_RULE_TAGS
+                .map(|t| (t.into(), "a".repeat(64)))
+                .into(),
             etag: Some("\"etag-1\"".to_string()),
             installed_sbc_version: Some("2.0.0".to_string()),
             installed_sing_box_version: Some("1.14.3".to_string()),
@@ -881,6 +921,22 @@ mod tests {
         };
         storage.save_state(&state).unwrap();
         assert_eq!(storage.load_state().unwrap(), state);
+
+        let mut blocked = state.clone();
+        blocked.installed_sbc_version = Some("99.0.0".into());
+        blocked
+            .envelope
+            .as_mut()
+            .unwrap()
+            .release
+            .minimum_sbc_version = "99.0.0".into();
+        assert!(
+            storage
+                .materialize_runtime_config(ClientOs::Linux, &cfg, &creds, &blocked)
+                .unwrap_err()
+                .contains("sbc upgrade")
+        );
+        assert!(!storage.layout().runtime_config().exists());
 
         let runtime = storage
             .materialize_runtime_config(ClientOs::Linux, &cfg, &creds, &state)
@@ -898,6 +954,86 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_committed_state_is_not_a_first_install() {
+        let root = env::temp_dir().join(format!("sbc-broken-state-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        assert_eq!(storage.load_state().unwrap(), ClientState::default());
+        ensure_private_dir(&storage.layout().config).unwrap();
+        let path = storage.layout().state_file();
+        fs::write(&path, b"{").unwrap();
+        assert!(storage.load_state().is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v04_bindings_migrate_without_changing_the_runtime_revision() {
+        let mut env = sample_envelope();
+        env.routing.rule_sets[0].path = "rules/legacy.srs".into();
+        let legacy: BTreeMap<_, _> = env
+            .routing
+            .rule_sets
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    sbm_config::rule_snapshot_leaf(&r.path).unwrap(),
+                    sbm_crypto::sha256_hex(&[i as u8]),
+                )
+            })
+            .collect();
+        let mut state: ClientState = serde_json::from_value(serde_json::json!({
+            "envelope": env, "rule_digests": legacy, "installed_sbc_version": "99.0.0"
+        }))
+        .unwrap();
+        let old = serde_json::to_value(&state).unwrap();
+        assert!(
+            old.get("installed_sbc_sha256").is_none() && old.get("rule_role_digests").is_none()
+        );
+        let rev = state.proxy_revision().unwrap();
+        state.rule_role_digests = state.effective_rule_role_digests().unwrap();
+        assert_eq!(
+            state.rule_role_digests[sbm_config::ADGUARD_RULE_SET_TAG],
+            legacy["legacy.srs"]
+        );
+        state.rule_digests.clear();
+        state.etag = Some("next".into());
+        let env = state.envelope.as_mut().unwrap();
+        env.release.build_id = "next".into();
+        env.release.sbc_version = "99.0.0".into();
+        env.release.minimum_sbc_version = "0.1.0".into();
+        env.release.manifest_sha256 = "b".repeat(64);
+        env.routing.rule_sets.clear();
+        assert_eq!(rev, state.proxy_revision().unwrap());
+        state.envelope.as_mut().unwrap().nodes[0].ip = "192.0.2.1".into();
+        assert_ne!(rev, state.proxy_revision().unwrap());
+        state.rule_role_digests.remove(sbm_config::GFWLIST_TAG);
+        assert!(state.proxy_revision().is_err());
+    }
+
+    #[test]
+    fn subscription_rejects_unknown_version_and_unusable_nodes() {
+        let mut env = sample_envelope();
+        let rejected = |env: &Envelope| {
+            assert!(
+                SubscriptionSnapshot::from_envelope(env, build_version())
+                    .unwrap_err()
+                    .contains("sbc upgrade")
+            )
+        };
+        env.version += 1;
+        rejected(&env);
+        env.version = ENVELOPE_VERSION;
+        let mut other = env.nodes[0].clone();
+        other.id = "unknown".into();
+        other.protocols = NodeProtocols::default();
+        env.nodes.push(other);
+        rejected(&env);
+        env.nodes.clear();
+        rejected(&env);
     }
 
     #[test]
@@ -967,7 +1103,8 @@ mod tests {
 
     #[test]
     fn refresh_reconciles_pairs_by_id_and_retains_the_fallback_reason() {
-        let mut env = sample_envelope();
+        let mut env =
+            SubscriptionSnapshot::from_envelope(&sample_envelope(), build_version()).unwrap();
         let mut other = env.nodes[0].clone();
         other.id = "edge".into();
         other.ip = "192.0.2.8".into();
@@ -982,14 +1119,14 @@ mod tests {
         env.nodes.reverse();
         state.reconcile_selection(&selected, &env).unwrap();
         assert_eq!(state.fallback(&selected), None);
-        env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Auto;
+        env.node_selection_mode = sbm_model::NodeSelectionMode::Auto;
         state.reconcile_selection(&selected, &env).unwrap();
         assert_eq!(
             state.fallback(&selected),
             Some(SelectionFallback::PolicyChanged)
         );
 
-        env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Manual;
+        env.node_selection_mode = sbm_model::NodeSelectionMode::Manual;
         let mut cfg = selected;
         cfg.selection_revision += 1;
         cfg.active_protocol = Some(Protocol::Snell);
