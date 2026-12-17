@@ -1,78 +1,105 @@
-# v0.5.0 架构路线图与规格
+# v0.5.0 架构与验收规格
 
-> 日期：2026-12-17（基准版本：`v0.4.0`）。本文描述 `v0.5.0` 目标架构、分阶段 PR 规划与 `sbm` 运维端 TUI 规格，不是已发布功能清单。交互原型见[原型走查](tui-preview.md)。
+> 2026-12-17 · 基线 `v0.4.0`。本文约束后续六个实现 PR，不是已发布功能清单。交互原型见[原型走查](tui-preview.md)。
 
-## 1. 目标与核心架构决策
+## 1. 目标与边界
 
-`v0.5.0` 分两条顺序主线推进：**Track 1（同步与发布架构瘦身）** → **Track 2（`sbm` 管理机运维 TUI）**。
+**软件升级不要求旧程序理解新订阅；保存成功不代表变更已经生效。** 客户端区分本地已提交快照与实际运行快照，管理端区分门户授权与各节点已应用的策略。CLI、TUI 和定时任务复用业务逻辑，但不共用一个无条件执行所有步骤的事务。
 
-| 维度                   | 目标方案                                                                               | 边界                                                                                                                                                            |
-| ---------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 二进制分发             | 保留 VPS 门户中转 + 离线 Ed25519 签名 `ClientManifest`                                 | 保障国内无代理新机一键安装，同时维持防 VPS 篡改边界                                                                                                             |
-| 规则集与协议边界       | 保留桌面端本地签名规则快照与 `sing-box check`，彻底松绑 `ClientManifest` 与 `Envelope` | `ClientManifest` 独占二进制与 7 个 `.srs` 规则制品；`Envelope` 回归纯用户订阅（账户、节点/凭据、默认路由/选线策略、`direct_exceptions`、`minimum_sbc_version`） |
-| 升级与刷新模型         | 极简纯进程内单遍同步引擎（`crates/sbc/src/sync.rs`）                                   | `refresh` 与 `upgrade` 共享同一条单锁、单次 `sing-box check`、单次 `state.json` 原子提交管道；不做子进程自举、不引入 `refresh_error` 半成功态                   |
-| `v0.4.0 → v0.5.0` 兼容 | 渐进零中断兼容                                                                         | `v0.5.0` 服务端继续输出兼容 `v1` 字段；`v0.5.0` 客户端率先解耦、不再依赖 `release.manifest_sha256` 与 `routing.rule_sets`；`v0.6.0` 再清理冗余兼容字段          |
-| `sbm` 运维端 TUI       | 复用现有 SSH JSON 远端调用与 `deploy` / `rollback` / `sync` 模块                       | 不改 VPS 服务端协议；部署与回滚严格限定 `portal.node`                                                                                                           |
+- `sbc-core` 决定需要什么变更、如何验证和提交。`sbc` 提供命令、交互与平台适配，不在命令分支中重复制定更新策略。
+- `sbm` 的 CLI 和 TUI 调用同一运维层。允许向后兼容地扩展 SSH JSON；不扩大部署权限，部署与回滚仍只针对 `portal.node`。
+- 不引入独立启动器、整套软件 A/B 代次、通用事务日志、独立规则发布服务、完整 TUF、常驻集群控制器或节点 agent。极端中断允许通过重装恢复，不承诺跨文件、进程和系统服务的全局原子性。
 
----
+## 2. 客户端：独立更新，共享校验与提交
 
-## 2. 分阶段 PR 路线图
+### PR 1 · 协议边界与兼容性
 
-### Track 1：同步与发布架构瘦身
+[线格式](../crates/sbm-model/src/lib.rs)只在协议边界出现。[门户](../crates/sbm/src/server.rs)继续为 `v0.4.0` 客户端生成完整 v1 响应；[客户端](../crates/sbc-core/src/portal.rs)将其转换为独立的订阅和制品模型。不要把兼容字段带回核心更新逻辑。
 
-#### PR 1：协议松绑与客户端状态模型清理
+- **订阅**由 HTTPS 门户提供：账户、节点及凭据、默认路由与选线、`direct_exceptions` 和最低客户端要求。v1 的 `minimum_sbc_version` 仍从 `release` 中读取；不能因忽略发布信息而丢掉版本门槛。由实际解释订阅的进程按自身版本校验，不借用磁盘上的目标版本。未知必要协议或不满足门槛时拒绝新订阅，提示升级。
+- **制品**仍经 VPS 分发。离线 Ed25519 签名的 `ClientManifest` 是二进制和规则制品摘要的唯一权威；先验签，再按平台、逻辑名称、大小与摘要校验。软件与规则可独立选择，暂共用一个清单。客户端定义所需的规则角色（当前七项），不依赖 `Envelope.routing.rule_sets` 或 `release.manifest_sha256` 选取制品。缺必要角色、重复映射或不兼容的组合不得激活。
+- **兼容性**不要求两份响应来自同一发布。分别检查订阅与解释器、内核与规则的兼容性，再用候选内核检查实际配置。订阅 `304` 只允许复用同一链接的有效订阅快照，不证明规则未变或本地文件完好。`usage` 失败不阻断主要操作，也不能把旧账户用量带到新链接。
+- **降级**：门户回滚不自动降低客户端软件版本。版本决定升级方向，摘要决定制品身份；同版本异摘要不能静默替换，也不能把本地损坏当作无变化。允许按已知可信摘要修复。签名不证明新鲜度，不声称防止首次安装时的旧清单重放或冻结。
 
-- [sbm-model](../crates/sbm-model/src/lib.rs)：保持 `Envelope` `v1` 线格式向后兼容（`release` 与 `routing.rule_sets` 允许缺省/忽略）。
-- [storage.rs](../crates/sbc-core/src/storage.rs)：
-  - `ClientState::proxy_revision()` 仅覆盖影响 `sing-box.json` 的订阅与规则字段（排除 `Envelope.release` 元数据，发新版 `sbc` 不再误触发 `sing-box` 重启）。
-  - `synthesize_config()` 使用当前进程编译期版本校验 `minimum_sbc_version`，不再读取磁盘 `state.installed_sbc_version`。
-- [portal.rs](../crates/sbc-core/src/portal.rs)：支持客户端独立拉取并验签 `ClientManifest` 与 `Envelope`，不再强制校验 `sha256(manifest.json) == envelope.release.manifest_sha256`。
-- 桌面端规则快照清单以签名 `ClientManifest` 中的规则制品为真相源，不再依赖 `Envelope.routing.rule_sets`。
+保留可供候选新版离线读取的订阅快照，兼容现有 `state.json`，不把订阅链接写入状态。旧客户端仍需要完整 v1 字段；移除前须另行证明兼容窗口已结束，不按版本号自动删除。
 
-#### PR 2：单遍进程内统一同步引擎（`crates/sbc/src/sync.rs`）
+**验收**：用新旧门户与客户端交叉测试；覆盖仅发布信息变化、最低版本提高、门户回滚、清单与签名跨发布不匹配、同版本异摘要、规则角色缺失及损坏缓存。错误组合不得替换可用快照。
 
-- 将 [snapshots.rs](../crates/sbc/src/snapshots.rs)、[install_ops.rs](../crates/sbc/src/install_ops.rs) 中的制品下载/提交函数，以及 [commands.rs](../crates/sbc/src/commands.rs) 中的 `refresh` / `upgrade` / `link set` / `CliMaintenanceRunner` 收敛至 `crates/sbc/src/sync.rs`。
-- 暴露统一进程内事务：`SyncMode::Subscription`（`sbc refresh`、`sbc config link set`、定时维护）与 `SyncMode::WithBinaries`（`sbc upgrade`）：
-  - 单把 `sbc.lock` 内拉取 `Envelope`（支持 `ETag`/`304`）+ 签名 `ClientManifest` + `usage` → `reconcile_selection` → 合成配置 → 隔离目录单次 `sing-box check` → 落盘二进制与新增 `rules/<sha256>.srs` → 单次原子替换 `state.json`。
-  - 仅当二进制实际变更（`sbc` 变于 Proxy/Tun，或 `sing-box` 变于 Proxy）且用户服务活跃时重启一次 OS 服务；纯订阅或规则变更交由 `supervisor` 热切换；Linux TUN 仅标记 `tun_update_available`。
-- 删除死参数 `restart_service: bool`（全局恒为 `true`）；保持 `UpgradeSummary` 为干净的 all-or-nothing 结果。
-- [install_ops.rs](../crates/sbc/src/install_ops.rs) 专注首次安装流程（端口、认证、shell 集成、服务注册），复用 `sync.rs` 制品与校验原语。
-- 复用 [refresh_tests.rs](../crates/sbc/src/commands/refresh_tests.rs) 既有 `serve()` fixture 参数化测试 `refresh` 与 `upgrade`，同步更新 [e2e_lifecycle.rs](../crates/sbc/tests/e2e_lifecycle.rs)。
+### PR 2 · 不可变内核与规则快照
 
-### Track 2：`sbm` 管理机运维 TUI
+沿用[稳定入口](../crates/sbc-core/src/paths.rs)和[内容寻址规则](../crates/sbc/src/snapshots.rs)。将 `sing-box` 从覆盖固定文件改为按内容保存；[状态文件](../crates/sbc-core/src/storage.rs)选择内核和规则。示意路径：
 
-遵循 [sbm-ui](../crates/sbm-ui/src/lib.rs) 与 [共享布局](../crates/sbm-ui/src/tui.rs) 的共同交互规范（透明背景、无外框、仅焦点指针强调色、左栏列表焦点/右栏预览、窄屏两行摘要、绘制不做 I/O、显式任务结果按代次绑定、秘密不进入列表/历史/错误/快照/日志）。
+```text
+bin/sbc                       稳定入口，沿用平台自替换
+store/<sha256>/sing-box       不可变内核（Windows 使用 .exe）
+rules/<sha256>.srs            不可变规则
+state.json                    已提交的订阅、内核和规则引用
+```
 
-#### PR 3：运维数据层抽离与节点/账户管理 TUI
+- 明确区分签名清单中的归档摘要和解包后的可执行文件摘要。先验证归档，再安全解包、计算内容身份并验证候选文件。对象已存在也要检查完整性；不以文件名或版本号代替校验。
+- 首次从 `v0.4.0` 迁移时能识别旧固定路径和缓存，确认新快照可用前保留旧文件。不得把未经核实的旧文件直接提升为可信制品。保留端口、用户偏好、凭据和选线回退语义。
+- 运行实例使用明确选定的内核和规则。Linux TUN 继续使用上次显式应用的特权快照；有待应用变化时标记 `tun_update_available`，只有 `sbc mode tun` 成功后才更新已应用记录。不得让特权服务直接执行用户可改写的路径。
+- 不自动回收可能被已提交状态、运行实例或 TUN 引用的对象。安全回收策略另议。
 
-- 从 [crates/sbm/src/main.rs](../crates/sbm/src/main.rs) 抽离 CLI 与 TUI 共享的 SSH JSON 运维编排层（复用现有远端命令转发与 [operator.rs](../crates/sbm/src/operator.rs) / [sync.rs](../crates/sbm/src/sync.rs)）。
-- 落地节点与账户交互（基准见 [operator.rs 原型](../crates/sbm-ui/examples/tui-preview/operator.rs)）：
-  - 总览默认只标异常与未知，`v` 展开健康、版本和同步列；预览所选节点的角色、状态、版本、同步与授权账户数；区分 SSH 超时与远端停服。
-  - `→`/`l`、`Space` 或 `Enter` 从节点进入授权账户列表，再进入所选账户全局详情；`a` 从总览直接查看全部账户；明确标注全局用量、连接与变更范围。
-  - `e` 原地编辑授权，优先定位来路节点，`Space` 切换、`Enter` 一次保存；至少保留一个有效授权节点（禁止将清空勾选序列化为“授权全部”）；未保存返回默认继续编辑。
-  - 按稳定账户标识保存，撤销来路节点授权后返回列表选中下一行（无下一行选上一行），空列表不自动打开其他账户；分开报告“保存成功”与“每台节点同步结果”。
-  - 支持账户创建、启停、选线策略、订阅链接与二维码按需展示、用量/连接查看与同步排查。
+**验收**：覆盖三端旧布局迁移、重复同步、归档与解包文件损坏、提交前中断、旧进程仍使用旧对象，以及 TUN 重新应用前后快照不同的情况。
 
-#### PR 4：门户发布、部署与回滚交互流
+### PR 3 · `sbc-core` 更新计划与执行
 
-- 为 [deploy.rs](../crates/sbm/src/deploy.rs) 和 [rollback.rs](../crates/sbm/src/rollback.rs) 提供结构化步骤进度回调（保持 CLI 输出兼容）。
-- 仅允许对 `portal.node` 部署和回滚；普通节点保留菜单项并注明限制，不做批量部署。
-- 先展示目标节点、当前和目标版本，默认选择取消；明确确认后进入独立进度详情，按 `Esc` 返回总览不取消任务并可再次查看。
-- SSH 断线后先通过 `list_remote_generations` 只读核实远端代次与状态，不盲目重放写操作。
+从[命令](../crates/sbc/src/commands.rs)、[安装](../crates/sbc/src/install_ops.rs)和规则下载逻辑中抽取可独立测试的更新决策。输入是用户意图、本地观测和可用候选，输出是下载、验证、提交和激活动作。计划计算不做 I/O；执行器复用网络、存储和平台操作。首次安装仍单独处理端口、认证、shell 集成和服务注册。
 
-依据：[账户存储](../crates/sbm/src/store.rs) · [订阅生成](../crates/sbm/src/server.rs) · [SSH](../crates/sbm/src/ssh.rs) · [管理命令](../crates/sbm/src/main.rs) · [部署](../crates/sbm/src/deploy.rs) · [回滚](../crates/sbm/src/rollback.rs)
+| 入口                    | 主要承诺                                 | 不做什么                          |
+| ----------------------- | ---------------------------------------- | --------------------------------- |
+| `sbc refresh`、定时刷新 | 同步订阅，尝试更新与当前内核兼容的规则   | 不换二进制                        |
+| `sbc config link set`   | 验证新链接的订阅与完整运行组合后切换账户 | 不复用旧链接的 ETag、用量或授权   |
+| `sbc upgrade`           | 升级软件及必要规则，用本地已提交订阅验证 | 不请求新 Envelope，不隐式刷新订阅 |
+| 定时升级检查            | 报告可用软件更新                         | 不安装软件                        |
 
----
+**刷新。** 新规则不可用或不兼容时，若本地可信规则完整且与新订阅兼容，允许更新订阅并明确报告规则未更新；否则不提交。不能把拒绝、撤权或链接失效当成 `304`。撤销选线后按默认策略回退，重新授权不自动切回。换链接时先保留新旧凭据，通过状态中的链接标识切换，失败时不能串用两个账户。
 
-## 3. 验收与发版门禁
+**升级。** 仍需有权访问签名制品，但不需要旧进程解析门户的新订阅。候选 `sbc` 必须先通过制品验证，再以普通用户子进程只读加载已有快照、在内存中迁移和合成配置，用候选内核及规则执行 `sing-box check`。子进程不取新订阅、不递归升级、不争抢父进程的写锁、不写正式状态或控制服务。已有快照不可读或不兼容时保留旧安装，说明需要兼容过渡版本或重新安装；不能把损坏缓存当成首次安装。无订阅时只做软件自检，不声称订阅已验证。
 
-- 每个 PR 均须通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml` 与三端 `sbc.yml`（涉及发布二进制改动时加跑 `pixi run check-cross-rust`）。
-- PR 1–4 合并后：
-  1. 手动触发 `sbc.yml` 的 `e2e-tun` Linux TUN QEMU VM 验收。
-  2. 发布 `v0.5.0-rc.1`（不推生产门户），隔离实测 `v0.4.0 → v0.5.0-rc.1` 原地升级/回退，并验证 `v0.4.0` 客户端访问 `v0.5.0` 门户时 `refresh` 与 `upgrade` 零中断。
-  3. 切 `v0.5.0` 正式 Release 并执行生产门户 `--dry-run` → `sbm deploy --from-release v0.5.0`（保留 `v0.4.0` 代次随时可 `sbm rollback`）。
+**提交和激活。** 用 `sbc.lock` 串行化变更，先准备并验证候选，再发布不可变对象、按需自替换 `sbc`、原子替换 `state.json`，最后激活。相同候选组合不重复检查；无运行输入变化不触发检查或重启。订阅缓存标识、制品摘要和运行配置身份各自独立。比较实际配置及其资源，不把发布元信息或用量计入运行变化。
 
-## 4. Open Tensions & 后续规划
+- 活跃 Proxy 的纯配置或规则变更交给 [supervisor](../crates/sbc-core/src/supervisor.rs) 切换；用户服务实际使用的二进制变化时只重启一次。不启动原本未运行的服务。TUN 的特权快照不随用户服务重启而切换。
+- 准备或验证失败：不得改变已提交快照。提交中断：下次启动核对实际文件和状态，不得仅凭记录宣称成功。Windows 自替换移走旧入口后若中断，可能需要外部重装；不为此新增启动器。
+- 已提交但激活失败：分别报告磁盘结果和运行结果，允许重试激活，即使文件已经没有变化。未观测到生效就报告待确认，不把排队、服务重启请求或 TUN 待应用当成已生效。
 
-- `sbm` TUI 的 SSH 刷新频率及断线后只读核对细节需在 PR 3 / PR 4 结合后端验证。
-- `v0.6.0`：在客户端全量升至 `v0.5.0+` 后，从 `Envelope` 与 `sbm/server.rs` 正式移除已废弃的 `release.manifest_sha256` / `routing.rule_sets` 兼容字段，并评估安全回收不再被任何运行实例引用的旧 `rules/<sha256>.srs` 对象。
+**验收**：计划表驱动测试加 [HTTP fixture](../crates/sbc/src/commands/refresh_tests.rs) 和[生命周期测试](../crates/sbc/tests/e2e_lifecycle.rs)。覆盖旧客户端遇到新最低版本后仍能升级、升级零 Envelope 请求、`304` 加规则变化、规则源不可达时紧急换节点、换链接失败、只变用量、重复执行、候选进程失败、提交各边界中断及重启失败后重试。
+
+## 3. 管理端：保存、同步、核实分别报告
+
+### PR 4 · 共享运维层与向后兼容的 SSH JSON
+
+从 [main.rs](../crates/sbm/src/main.rs) 抽离 CLI / TUI 共用的查询、变更和核实操作，复用 [SSH](../crates/sbm/src/ssh.rs)、[账户存储](../crates/sbm/src/store.rs)和[节点同步](../crates/sbm/src/sync.rs)。UI 负责交互，不直接拼接远端命令或解析人类可读输出。
+
+- **条件写入**：编辑开始时记录稳定账户身份和原策略。提交时在同一个 SQLite `IMMEDIATE` 事务内核对身份、原策略和目标约束，再写入。账户被删后同名重建或策略已变时拒绝覆盖，保留草稿供重新比较。保存前单独读取不能代替事务检查。
+- **可核实的生效状态**：分别报告门户保存结果、各节点同步结果和最后确认生效的策略。节点只有在应用并验证服务后才能确认对应版本。超时是未知，不是停服或成功。撤权未确认时明确提示访问可能仍有效；重开 TUI 后仍能通过持久化记录或重新比对发现差异，并可主动核实、补同步。
+- **兼容与保密**：保留旧调用和 CLI 输出；新调用先确认能力。旧端不支持条件写入时禁用依赖该保证的保存，不静默退化为覆盖；无法证明生效时显示未知。核实标识不得暴露凭据。秘密不进入列表、历史、错误、快照或日志。
+
+**验收**：隔离测试并发编辑、删除重建、旧端能力不足、保存成功但部分节点离线、撤权后重开 TUI、失序响应、恢复后补同步及脱敏。不要用真实 VPS 验证。
+
+### PR 5 · 节点与账户 TUI
+
+遵循 [sbm-ui](../crates/sbm-ui/src/lib.rs)、[共享布局](../crates/sbm-ui/src/tui.rs)和[运维原型](../crates/sbm-ui/examples/tui-preview/operator.rs)：透明背景、无外框、仅焦点指针强调色、左栏列表右栏预览、窄屏两行摘要。绘制不做 I/O；异步结果绑定目标和请求代次，不接受旧任务覆盖新结果。
+
+- 总览默认只标异常与未知，`v` 展开健康、版本和同步列。预览节点角色、状态、版本、同步与授权账户数。限制并发 SSH，慢节点不阻塞全表；保留最后成功观测及时间，标明过期和当前错误。
+- `→`/`l`、`Space` 或 `Enter` 从节点进入授权账户列表，再进入账户全局详情；`a` 直接查看全部账户。明确标注全局用量、连接与变更范围。
+- `e` 原地编辑授权，优先定位来路节点，`Space` 切换、`Enter` 一次保存。至少保留一个有效授权节点，禁止把空勾选序列化为“授权全部”。未保存返回默认继续编辑。
+- 按稳定账户身份保存。撤销来路节点授权后返回列表选下一行，无下一行选上一行，空列表不自动打开其他账户。支持创建、启停、选线策略、订阅链接和二维码按需展示、用量与连接查看、同步排查。
+
+**验收**：中英文、宽窄屏、无色、键盘回退、草稿冲突、空列表、过期观测、秘密按需展示与脱敏。
+
+### PR 6 · 门户部署与回滚 TUI
+
+为 [deploy.rs](../crates/sbm/src/deploy.rs) 和 [rollback.rs](../crates/sbm/src/rollback.rs) 提供结构化步骤进度，保持 CLI 输出兼容。普通节点保留菜单项并注明限制，执行层同样拒绝非 `portal.node` 目标，不做批量部署。
+
+- 展示目标节点、当前和目标代次及版本，默认取消。明确确认后进入进度详情；`Esc` 返回总览不取消任务，可再次查看。
+- SSH 断线后先用 `list_remote_generations` 只读核实目标代次及当前指向，再核实服务健康和实际运行版本。代次存在不等于部署成功。证据不足或已被其他部署替代时如实显示，不盲目重放写操作。
+
+**验收**：覆盖误选普通节点、默认取消、离开后重进、切换前后断线、指针已切但服务不健康，以及并发部署改变当前代次。
+
+## 4. 合并与发版门禁
+
+- 每个实现 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml` 和三端 `sbc.yml`；涉及 Rust 发布二进制时加跑 `pixi run check-cross-rust`。
+- 六个 PR 合并后，手动触发 `sbc.yml` 的 `e2e-tun` Linux TUN QEMU VM 验收。用隔离环境验证 `v0.4.0 → v0.5.0-rc.1` 原地升级与回退、旧客户端访问新门户的刷新和升级，以及门户回滚后新客户端不自动降级。RC 不推生产门户。
+- 正式发布与生产部署单独授权。正式版先执行门户 `--dry-run`，确认后再执行 `sbm deploy --from-release v0.5.0`，保留 `v0.4.0` 代次供 `sbm rollback`。门户回滚不替代客户端恢复。
