@@ -57,7 +57,8 @@ sbc refresh --json                          # manual, even with scheduling off
 While capture is enabled, `sbc` refreshes the subscription and its rule snapshots
 every six hours by default. `sbc off` stops background checks. Overdue checks run
 when capture resumes. The daily upgrade check is informational: only an explicit
-`sbc upgrade` updates binaries.
+`sbc upgrade` updates binaries, and it automatically runs a subscription refresh
+(using the newly installed `sbc` binary when `sbc` itself changed).
 
 Desktop profiles use local rules, not independent downloads by the core. Before
 saving an update, `sbc` checks the signed manifest, snapshot digests and candidate

@@ -1304,7 +1304,7 @@ pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), 
     Ok(())
 }
 
-/// Result of verified binary/rule upgrade (no stdout output).
+/// Result of verified binary/rule upgrade and post-upgrade subscription refresh (no stdout output).
 #[derive(Debug, Clone, Serialize)]
 pub struct UpgradeSummary {
     pub upgraded: bool,
@@ -1314,24 +1314,42 @@ pub struct UpgradeSummary {
     pub sbc_version: String,
     pub sing_box_version: String,
     pub tun_reapply_needed: bool,
+    pub refreshed: bool,
+    pub refresh_updated: bool,
+    pub proxy_snapshot: Option<ProxySnapshot>,
+    pub refresh_error: Option<String>,
 }
 
-/// Core all-or-nothing verified upgrade routine shared by CLI, TUI, and supervisor.
+/// Core all-or-nothing verified upgrade routine shared by CLI and TUI.
 ///
 /// Downloads and verifies ALL needed binaries and rule sets in memory FIRST before
-/// replacing any live files or updating installed version metadata.
+/// replacing any live files or updating installed version metadata, then runs a
+/// post-upgrade subscription refresh (via the newly installed `sbc` binary when `sbc`
+/// itself was replaced, or in-process otherwise).
 pub async fn perform_upgrade(
     storage: &ClientStorage,
     restart_service: bool,
 ) -> Result<UpgradeSummary, String> {
-    let layout = storage.layout();
-    let _lock = FileLock::acquire(&layout.lock_file())?;
-    perform_upgrade_locked(storage, restart_service).await
+    perform_upgrade_with_keys(storage, restart_service, &trusted_public_keys()).await
+}
+
+async fn perform_upgrade_with_keys(
+    storage: &ClientStorage,
+    restart_service: bool,
+    keys: &[&str],
+) -> Result<UpgradeSummary, String> {
+    let mut summary = {
+        let _lock = FileLock::acquire(&storage.layout().lock_file())?;
+        perform_upgrade_locked(storage, restart_service, keys).await?
+    };
+    run_post_upgrade_refresh(storage, &mut summary, keys).await;
+    Ok(summary)
 }
 
 async fn perform_upgrade_locked(
     storage: &ClientStorage,
     restart_service: bool,
+    keys: &[&str],
 ) -> Result<UpgradeSummary, String> {
     let layout = storage.layout();
     let cfg = storage.load_config()?;
@@ -1347,8 +1365,7 @@ async fn perform_upgrade_locked(
     }
 
     let portal = PortalClient::default();
-    let keys = trusted_public_keys();
-    let manifest = portal.fetch_verified_manifest(&link, &keys).await?;
+    let manifest = portal.fetch_verified_manifest(&link, keys).await?;
 
     let sbc_changed = state.installed_sbc_version.as_deref() != Some(manifest.sbc_version.as_str())
         || !layout.sbc_binary().is_file();
@@ -1451,6 +1468,88 @@ async fn perform_upgrade_locked(
         sbc_version: manifest.sbc_version,
         sing_box_version: manifest.sing_box_version,
         tun_reapply_needed: cfg.capture_mode == CaptureMode::Tun && any_changed,
+        refreshed: false,
+        refresh_updated: false,
+        proxy_snapshot: (cfg.capture_mode == CaptureMode::Proxy)
+            .then(|| proxy_snapshot(layout, &state)),
+        refresh_error: None,
+    })
+}
+
+const POST_UPGRADE_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn run_post_upgrade_refresh(
+    storage: &ClientStorage,
+    summary: &mut UpgradeSummary,
+    keys: &[&str],
+) {
+    let outcome = if summary.sbc_updated {
+        run_installed_binary_refresh(storage.layout()).await
+    } else {
+        match FileLock::acquire(&storage.layout().lock_file()) {
+            Ok(_lock) => perform_refresh_locked(storage, None, keys).await,
+            Err(err) => Err(err),
+        }
+    };
+    match outcome {
+        Ok(refresh) => {
+            summary.refreshed = true;
+            summary.refresh_updated = refresh.updated;
+            summary.rules_updated = summary.rules_updated.saturating_add(refresh.updated_rules);
+            summary.proxy_snapshot = refresh.proxy_snapshot;
+            summary.tun_reapply_needed |= refresh.tun_reapply_needed;
+        }
+        Err(err) => {
+            summary.refreshed = false;
+            summary.refresh_error = Some(redact_subscription_tokens(&safe_text(&err)));
+        }
+    }
+}
+
+async fn run_installed_binary_refresh(layout: &Layout) -> Result<RefreshSummary, String> {
+    let bin = layout.sbc_binary();
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["refresh", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(POST_UPGRADE_REFRESH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| "post-upgrade `sbc refresh` timed out".to_string())?
+        .map_err(|err| format!("spawn {}: {err}", bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("exited with {}", output.status)
+        };
+        return Err(msg);
+    }
+    #[derive(serde::Deserialize)]
+    struct RefreshJson {
+        updated: bool,
+        #[serde(default)]
+        updated_rules: usize,
+        #[serde(default)]
+        proxy_snapshot: Option<ProxySnapshot>,
+        #[serde(default)]
+        tun_reapply_needed: bool,
+        #[serde(default)]
+        last_refresh_at: Option<String>,
+    }
+    let parsed: RefreshJson = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("parse post-upgrade refresh output: {err}"))?;
+    Ok(RefreshSummary {
+        updated: parsed.updated,
+        updated_rules: parsed.updated_rules,
+        proxy_snapshot: parsed.proxy_snapshot,
+        tun_reapply_needed: parsed.tun_reapply_needed,
+        last_refresh_at: parsed.last_refresh_at,
     })
 }
 
@@ -1468,6 +1567,10 @@ pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), 
             "sbc_version": summary.sbc_version,
             "sing_box_version": summary.sing_box_version,
             "tun_reapply_needed": summary.tun_reapply_needed,
+            "refreshed": summary.refreshed,
+            "refresh_updated": summary.refresh_updated,
+            "proxy_snapshot": summary.proxy_snapshot,
+            "refresh_error": summary.refresh_error,
         }))?;
         return Ok(());
     }
@@ -1481,12 +1584,6 @@ pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), 
                 summary.sbc_version, summary.sing_box_version, summary.rules_updated
             ))
         );
-        if summary.tun_reapply_needed {
-            println!(
-                "{}",
-                ui.warn("Run `sbc mode tun` to apply the upgraded sing-box binary to Linux TUN")
-            );
-        }
     } else {
         println!(
             "{}",
@@ -1495,6 +1592,27 @@ pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), 
                 summary.sbc_version, summary.sing_box_version
             ))
         );
+    }
+    if let Some(ref err) = summary.refresh_error {
+        println!(
+            "{}",
+            ui.warn(&format!(
+                "Post-upgrade subscription refresh failed: {err}; run `sbc refresh`"
+            ))
+        );
+    } else if summary.refresh_updated {
+        println!("{}", ui.ok("Subscription refreshed"));
+    } else if summary.refreshed {
+        println!("{}", ui.ok("Subscription is already up to date"));
+    }
+    if summary.tun_reapply_needed {
+        println!(
+            "{}",
+            ui.warn("Run `sbc mode tun` to apply updated binaries/rules to Linux TUN")
+        );
+    }
+    if let Some(status) = summary.proxy_snapshot {
+        println!("{}", ui.kv("Snapshot", status.label(), 12));
     }
     Ok(())
 }

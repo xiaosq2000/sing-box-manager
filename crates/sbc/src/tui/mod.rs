@@ -481,10 +481,32 @@ async fn run_action(
         }
         E::Upgrade => {
             let result = perform_upgrade(st, true).await?;
-            return Ok(Some(if result.upgraded {
-                ("升级完成，请重新打开 sbc", "Updated; reopen sbc")
+            return Ok(Some(if result.refresh_error.is_some() {
+                if result.upgraded {
+                    (
+                        "升级完成，但订阅刷新失败，请手动刷新",
+                        "Updated, but refresh failed; run refresh",
+                    )
+                } else {
+                    (
+                        "已是最新版本，但订阅刷新失败",
+                        "Up to date, but refresh failed",
+                    )
+                }
+            } else if result.sbc_updated {
+                (
+                    "升级并刷新完成，请重新打开 sbc",
+                    "Updated & refreshed; reopen sbc",
+                )
+            } else if result.upgraded {
+                ("升级并刷新完成", "Updated & refreshed")
+            } else if result.refresh_updated {
+                (
+                    "已是最新版本，订阅已刷新",
+                    "Up to date; subscription refreshed",
+                )
             } else {
-                ("已是最新版本", "Already up to date")
+                ("已是最新版本与最新订阅", "Already up to date")
             }));
         }
         E::Close(id) => resolve_clash(st, false)?

@@ -129,7 +129,7 @@ pub enum Command {
     /// Refresh subscription envelope, usage, and rule snapshots
     Refresh,
 
-    /// Verify signed manifest and apply binary/rule upgrades
+    /// Verify signed manifest, apply binary/rule upgrades, and refresh the subscription
     Upgrade,
 
     /// Print POSIX or PowerShell proxy environment commands

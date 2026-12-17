@@ -898,6 +898,9 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(upg_res["upgraded"], true);
     assert_eq!(upg_res["sbc_updated"], true);
     assert_eq!(upg_res["sbc_version"], E2E_VER_NEW);
+    assert_eq!(upg_res["refreshed"], true);
+    assert_eq!(upg_res["refresh_updated"], true);
+    assert!(upg_res["refresh_error"].is_null(), "{upg_res}");
 
     let ver_new = run_sbc(&sbc_bin, &["version"]);
     assert_eq!(
@@ -906,9 +909,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     );
     wait_for_proxy_page(proxy_port, "reached-snell");
 
-    // 6. Refresh subscription (update -> 304 Not Modified).
-    let ref1 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
-    assert_eq!(ref1["updated"], true);
+    // 6. Post-upgrade refresh already applied etag-2, so an immediate refresh hits 304 Not Modified.
     wait_for_applied_snapshot(&sbc_bin);
     let stable = read_pid(&layout).unwrap();
     let ref2 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);

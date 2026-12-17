@@ -267,7 +267,7 @@ impl Default for SupervisorOptions {
 
 /// A receipt is about the supervised child, never about an HTTP download.
 /// Callers additionally check the live controller before reporting success.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxySnapshot {
     Applied,
