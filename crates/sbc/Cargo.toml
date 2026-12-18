@@ -30,6 +30,7 @@ clap_complete.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 sbc-core.workspace = true
+sbc-platform.workspace = true
 sbm-config.workspace = true
 sbm-crypto.workspace = true
 sbm-model.workspace = true

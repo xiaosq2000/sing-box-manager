@@ -192,7 +192,7 @@ jobs:
           Move-Item -Force $bin.FullName (Join-Path $destDir 'sing-box')
           & chmod +x (Join-Path $destDir 'sing-box')
       - name: Run native Rust sbc-core & sbc unit tests on macOS
-        run: cargo test -p sbc-core -p sbc --lib --locked
+        run: cargo test -p sbc-core -p sbc-platform -p sbc --lib --locked
       - name: Run macOS Rust sbc E2E lifecycle
         run: cargo test -p sbc --test e2e_lifecycle --locked -- --nocapture
 

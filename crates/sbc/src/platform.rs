@@ -3,7 +3,7 @@
 
 use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,324 +11,31 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use sbc_core::clash::ClashClient;
 use sbc_core::diagnostic::{BeforeDialHook, DiagnosticRequester, ProxyEndpoint};
-use sbc_core::paths::{Layout, current_uid};
-#[cfg(windows)]
-use sbc_core::scopes::WindowsDesktopProxy;
-use sbc_core::scopes::{
-    CommandRunner, DesktopProxy, GnomeDesktopProxy, MacOsDesktopProxy, RealCommandRunner,
-    ScopeState, is_gnome_session,
-};
-use sbc_core::service::{
-    LaunchdUserService, ServiceManager, SystemdUserService, WindowsTaskService,
-};
-#[cfg(windows)]
-use sbc_core::state_machine::WindowsShellEnv;
-use sbc_core::state_machine::{
-    CaptureController, PosixShellEnv, ReadinessCheckFn, ShellEnvAdapter,
-};
+use sbc_core::paths::Layout;
+use sbc_core::state_machine::{CaptureController, ReadinessCheckFn};
 use sbc_core::storage::{
     CaptureMode, ClientConfig, ClientState, ClientStorage, CredentialsStore, resolve_local_auth,
 };
 use sbc_core::trust::is_shared_host;
-use sbc_core::tun::{
-    LinuxTunPaths, SystemdTunBackend, TunApplyRequest, TunApplyResult, TunBackend,
-    UnsupportedTunBackend,
+use sbc_core::tun::TunBackend;
+use sbc_platform::{
+    HostDesktop, HostService, HostShellEnv, HostTun, detect_desktop, detect_service,
+    detect_shell_env, detect_tun, linux_tun_interface_present,
 };
-#[cfg(windows)]
-use sbc_core::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
-use sbm_config::LocalProxyAuth;
-use sbm_model::{ClientOs, Secret};
+use sbm_model::Secret;
 
 use crate::build_version;
 
-/// Concrete platform user service manager.
-pub enum PlatformService {
-    Linux(SystemdUserService<RealCommandRunner>),
-    Darwin(LaunchdUserService<RealCommandRunner>),
-    Windows(WindowsTaskService<RealCommandRunner>),
-}
-
-impl PlatformService {
-    pub fn detect(layout: &Layout) -> Result<Self, String> {
-        match Layout::current_os() {
-            ClientOs::Linux => {
-                let home = user_home_dir()?;
-                let cfg_root = env::var("XDG_CONFIG_HOME")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".config"));
-                Ok(Self::Linux(SystemdUserService {
-                    unit_dir: cfg_root.join("systemd").join("user"),
-                    sbc_bin: layout.sbc_binary(),
-                    runner: RealCommandRunner,
-                }))
-            }
-            ClientOs::Darwin => {
-                let home = user_home_dir()?;
-                Ok(Self::Darwin(LaunchdUserService {
-                    agents_dir: home.join("Library").join("LaunchAgents"),
-                    sbc_bin: layout.sbc_binary(),
-                    log_path: layout.log_file(),
-                    uid: current_uid(),
-                    runner: RealCommandRunner,
-                }))
-            }
-            ClientOs::Windows => {
-                let user_id = detect_windows_user_id(&RealCommandRunner)?;
-                Ok(Self::Windows(WindowsTaskService {
-                    layout: layout.clone(),
-                    user_id,
-                    runner: RealCommandRunner,
-                }))
-            }
-        }
-    }
-}
-
-impl ServiceManager for PlatformService {
-    fn install(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(s) => s.install(),
-            Self::Darwin(s) => s.install(),
-            Self::Windows(s) => s.install(),
-        }
-    }
-
-    fn start(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(s) => s.start(),
-            Self::Darwin(s) => s.start(),
-            Self::Windows(s) => s.start(),
-        }
-    }
-
-    fn stop(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(s) => s.stop(),
-            Self::Darwin(s) => s.stop(),
-            Self::Windows(s) => s.stop(),
-        }
-    }
-
-    fn restart(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(s) => s.restart(),
-            Self::Darwin(s) => s.restart(),
-            Self::Windows(s) => s.restart(),
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        match self {
-            Self::Linux(s) => s.is_active(),
-            Self::Darwin(s) => s.is_active(),
-            Self::Windows(s) => s.is_active(),
-        }
-    }
-
-    fn remove(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(s) => s.remove(),
-            Self::Darwin(s) => s.remove(),
-            Self::Windows(s) => s.remove(),
-        }
-    }
-}
-
-/// Concrete platform shell environment adapter.
-pub enum PlatformShellEnv {
-    Posix(PosixShellEnv),
-    #[cfg(windows)]
-    Windows(WindowsShellEnv<NativeWindowsRegistry>),
-}
-
-impl PlatformShellEnv {
-    pub fn detect(layout: &Layout) -> Self {
-        #[cfg(windows)]
-        {
-            let _ = layout;
-            Self::Windows(WindowsShellEnv {
-                env: WindowsEnvironment::new(NativeWindowsRegistry),
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            Self::Posix(PosixShellEnv {
-                layout: layout.clone(),
-            })
-        }
-    }
-}
-
-impl ShellEnvAdapter for PlatformShellEnv {
-    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
-        match self {
-            Self::Posix(p) => p.enable(port, auth),
-            #[cfg(windows)]
-            Self::Windows(w) => w.enable(port, auth),
-        }
-    }
-
-    fn disable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
-        match self {
-            Self::Posix(p) => p.disable(port, auth),
-            #[cfg(windows)]
-            Self::Windows(w) => w.disable(port, auth),
-        }
-    }
-}
-
-/// Concrete platform desktop system-proxy adapter.
-pub enum PlatformDesktop {
-    Gnome(GnomeDesktopProxy<RealCommandRunner>),
-    MacOs(MacOsDesktopProxy<RealCommandRunner>),
-    #[cfg(windows)]
-    Windows(WindowsDesktopProxy<NativeWindowsRegistry>),
-}
-
-impl PlatformDesktop {
-    pub fn detect() -> Option<Self> {
-        match Layout::current_os() {
-            ClientOs::Linux => {
-                if is_gnome_session(|k| env::var(k).ok()) {
-                    Some(Self::Gnome(GnomeDesktopProxy {
-                        runner: RealCommandRunner,
-                    }))
-                } else {
-                    None
-                }
-            }
-            ClientOs::Darwin => MacOsDesktopProxy::detect(RealCommandRunner)
-                .ok()
-                .map(Self::MacOs),
-            ClientOs::Windows => {
-                #[cfg(windows)]
-                {
-                    Some(Self::Windows(WindowsDesktopProxy::new(
-                        NativeWindowsRegistry,
-                    )))
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
-            }
-        }
-    }
-}
-
-impl DesktopProxy for PlatformDesktop {
-    fn name(&self) -> &str {
-        match self {
-            Self::Gnome(g) => g.name(),
-            Self::MacOs(m) => m.name(),
-            #[cfg(windows)]
-            Self::Windows(w) => w.name(),
-        }
-    }
-
-    fn state(&self, port: u16) -> Result<ScopeState, String> {
-        match self {
-            Self::Gnome(g) => g.state(port),
-            Self::MacOs(m) => m.state(port),
-            #[cfg(windows)]
-            Self::Windows(w) => w.state(port),
-        }
-    }
-
-    fn enable(&self, port: u16) -> Result<(), String> {
-        match self {
-            Self::Gnome(g) => g.enable(port),
-            Self::MacOs(m) => m.enable(port),
-            #[cfg(windows)]
-            Self::Windows(w) => w.enable(port),
-        }
-    }
-
-    fn disable(&self) -> Result<(), String> {
-        match self {
-            Self::Gnome(g) => g.disable(),
-            Self::MacOs(m) => m.disable(),
-            #[cfg(windows)]
-            Self::Windows(w) => w.disable(),
-        }
-    }
-}
-
-/// Concrete platform TUN backend (`SystemdTunBackend` on Linux, `UnsupportedTunBackend` elsewhere).
-pub enum PlatformTun {
-    Linux(Box<SystemdTunBackend<RealCommandRunner>>),
-    Unsupported(UnsupportedTunBackend),
-}
-
-impl PlatformTun {
-    pub fn detect(layout: &Layout) -> Self {
-        if Layout::current_os() == ClientOs::Linux {
-            let sbc_bin = if layout.sbc_binary().is_file() {
-                layout.sbc_binary()
-            } else {
-                env::current_exe().unwrap_or_else(|_| layout.sbc_binary())
-            };
-            Self::Linux(Box::new(SystemdTunBackend {
-                sbc_bin,
-                paths: LinuxTunPaths::default(),
-                runner: RealCommandRunner,
-            }))
-        } else {
-            Self::Unsupported(UnsupportedTunBackend)
-        }
-    }
-}
-
-impl TunBackend for PlatformTun {
-    fn preflight(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(t) => t.preflight(),
-            Self::Unsupported(t) => t.preflight(),
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        match self {
-            Self::Linux(t) => t.is_active(),
-            Self::Unsupported(t) => t.is_active(),
-        }
-    }
-
-    fn tun_paths(&self) -> LinuxTunPaths {
-        match self {
-            Self::Linux(t) => t.tun_paths(),
-            Self::Unsupported(t) => t.tun_paths(),
-        }
-    }
-
-    fn apply(&self, req: &TunApplyRequest) -> Result<TunApplyResult, String> {
-        match self {
-            Self::Linux(t) => t.apply(req),
-            Self::Unsupported(t) => t.apply(req),
-        }
-    }
-
-    fn teardown(&self) -> Result<(), String> {
-        match self {
-            Self::Linux(t) => t.teardown(),
-            Self::Unsupported(t) => t.teardown(),
-        }
-    }
-}
-
 /// Concrete [`CaptureController`] type for the current host.
-pub type HostCaptureController =
-    CaptureController<PlatformService, PlatformShellEnv, PlatformDesktop, PlatformTun>;
+pub type HostCaptureController = CaptureController<HostService, HostShellEnv, HostDesktop, HostTun>;
 
 /// Build a production [`HostCaptureController`] backed by OS adapters and Clash API readiness check.
 pub fn build_controller(storage: &ClientStorage) -> Result<HostCaptureController, String> {
     let layout = storage.layout();
-    let service = PlatformService::detect(layout)?;
-    let shell_env = PlatformShellEnv::detect(layout);
-    let desktop = PlatformDesktop::detect();
-    let tun = PlatformTun::detect(layout);
+    let service = detect_service(layout)?;
+    let shell_env = detect_shell_env(layout);
+    let desktop = detect_desktop();
+    let tun = detect_tun(layout);
 
     let readiness_check: ReadinessCheckFn = Arc::new(|port, secret| {
         if port == 0 {
@@ -402,19 +109,6 @@ pub fn clash_client_for_state(
     }
 }
 
-fn linux_tun_interface_present() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/sys/class/net")
-            .join(sbc_core::tun::TUN_INTERFACE)
-            .exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
 /// Build a [`DiagnosticRequester`] matching the currently active capture mode.
 ///
 /// Refuses when `CaptureMode::Off` or when Linux TUN is not verified ready (requiring
@@ -440,7 +134,7 @@ pub async fn build_diagnostic_requester(
             });
         }
         CaptureMode::Tun => {
-            let tun = PlatformTun::detect(layout);
+            let tun = detect_tun(layout);
             if state.active_tun.is_none() || !tun.is_active() || !linux_tun_interface_present() {
                 return Err("Linux TUN is not active; run `sbc mode tun` first".to_string());
             }
@@ -453,7 +147,7 @@ pub async fn build_diagnostic_requester(
 
             let layout_owned = layout.clone();
             let hook: BeforeDialHook = Arc::new(move || {
-                if PlatformTun::detect(&layout_owned).is_active() && linux_tun_interface_present() {
+                if detect_tun(&layout_owned).is_active() && linux_tun_interface_present() {
                     Ok(())
                 } else {
                     Err("TUN capture became inactive during diagnostic probe".to_string())
@@ -463,46 +157,6 @@ pub async fn build_diagnostic_requester(
         }
     }
     Ok(req)
-}
-
-/// Resolve the current user's home directory across Unix and Windows.
-pub fn user_home_dir() -> Result<PathBuf, String> {
-    env::var("HOME")
-        .or_else(|_| env::var("USERPROFILE"))
-        .map(PathBuf::from)
-        .map_err(|_| "cannot find the home directory".to_string())
-}
-
-/// Resolve the Windows user SID or domain\account for Task Scheduler XML.
-fn detect_windows_user_id(runner: &dyn CommandRunner) -> Result<String, String> {
-    if let Ok(out) = runner.run(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-        ],
-        None,
-    ) && let Some(sid) = parse_windows_sid(&out)
-    {
-        return Ok(sid);
-    }
-    let user =
-        env::var("USERNAME").map_err(|_| "cannot determine Windows user name".to_string())?;
-    if let Ok(domain) = env::var("USERDOMAIN")
-        && !domain.is_empty()
-    {
-        return Ok(format!("{domain}\\{user}"));
-    }
-    Ok(user)
-}
-
-fn parse_windows_sid(output: &str) -> Option<String> {
-    let line = output.lines().find(|l| !l.trim().is_empty())?.trim();
-    (line.starts_with("S-1-") && line.len() > 8).then(|| line.to_string())
 }
 
 /// Read a subscription link from piped stdin, or prompt without terminal echo on interactive TTY.
@@ -614,15 +268,6 @@ pub fn install_self_binary(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_windows_sid_output() {
-        assert_eq!(
-            parse_windows_sid("S-1-5-21-1234567890-1001\r\n"),
-            Some("S-1-5-21-1234567890-1001".to_string())
-        );
-        assert_eq!(parse_windows_sid("garbage"), None);
-    }
 
     #[test]
     fn allocates_distinct_loopback_ports() {

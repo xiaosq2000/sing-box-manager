@@ -6,6 +6,7 @@ members = [
   "crates/sbm-ui",
   "crates/sbm-web",
   "crates/sbc-core",
+  "crates/sbc-platform",
   "crates/sbc",
   "crates/sbm",
   "xtask",
@@ -109,14 +110,17 @@ webpki-roots = "1.0"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Networking_WinInet",
+  "Win32_Security",
   "Win32_System_JobObjects",
   "Win32_System_Registry",
+  "Win32_System_StationsAndDesktops",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 sbc-core = { path = "crates/sbc-core" }
+sbc-platform = { path = "crates/sbc-platform" }
 sbm-config = { path = "crates/sbm-config" }
 sbm-crypto = { path = "crates/sbm-crypto" }
 sbm-model = { path = "crates/sbm-model" }

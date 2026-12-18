@@ -118,6 +118,7 @@ impl StagedRules {
     /// The candidate process never writes config or credentials to disk.
     pub(crate) fn check(tmp_root: &Path, check_bin: &Path, cfg_json: &str) -> Result<(), String> {
         let mut check = std::process::Command::new(check_bin);
+        crate::paths::hide_background_window(&mut check);
         #[cfg(target_os = "linux")]
         check.env("LD_LIBRARY_PATH", check_bin.parent().unwrap());
         #[cfg(target_os = "macos")]

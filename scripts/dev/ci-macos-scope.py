@@ -46,6 +46,7 @@ MACOS_EXACT_PATHS = frozenset(
 
 MACOS_PREFIXES = (
     ".cargo/",
+    "crates/sbc-platform/",
     "crates/sbc-core/src/store/",
     "crates/sbc-core/src/update/",
     "xtask/",
@@ -71,6 +72,7 @@ SBC_E2E_EXACT_PATHS = frozenset(
 SBC_E2E_PREFIXES = (
     ".cargo/",
     "crates/sbc/",
+    "crates/sbc-platform/",
     "crates/sbc-core/",
     "crates/sbm-config/",
     "crates/sbm-crypto/",

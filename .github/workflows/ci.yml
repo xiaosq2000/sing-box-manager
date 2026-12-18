@@ -237,7 +237,7 @@ jobs:
           shared-key: sbc-windows
           save-if: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - name: Run native Windows sbc-core and sbc tests (disposable HKCU Registry & JobObject)
-        run: cargo test -p sbc-core -p sbc --locked
+        run: cargo test -p sbc-core -p sbc-platform -p sbc --locked
 
   rust-cross-verify-macos:
     needs: [scope, rust-cross]
