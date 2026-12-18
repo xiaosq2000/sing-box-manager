@@ -216,8 +216,22 @@ impl MaintenanceRunner for NoopMaintenance {
     }
 }
 
+/// Platform child-process lifecycle guard (e.g. Linux PR_SET_PDEATHSIG, Windows Job Object).
+pub trait ChildLifecycle: Send + Sync {
+    /// Configure platform spawn hooks before spawn.
+    fn configure_command(&self, _cmd: &mut Command) {}
+    /// The supervisor holds the returned guard until the child exits.
+    fn attach_child(&self, _child: &tokio::process::Child) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(()))
+    }
+}
+
+struct NoopChildLifecycle;
+impl ChildLifecycle for NoopChildLifecycle {}
+
 /// Runtime options for [`run_supervisor`].
 pub struct SupervisorOptions {
+    pub child_lifecycle: Arc<dyn ChildLifecycle>,
     /// Override binary for child-process tests with custom arguments.
     pub binary_override: Option<PathBuf>,
     /// Replace normal synthesis and supervision inputs for child-process tests.
@@ -230,15 +244,26 @@ pub struct SupervisorOptions {
     pub jitter_pct: u8,
 }
 
-impl Default for SupervisorOptions {
-    fn default() -> Self {
+impl SupervisorOptions {
+    /// Require both production hooks rather than inheriting no-op test defaults.
+    pub fn production(
+        maintenance: Arc<dyn MaintenanceRunner>,
+        child_lifecycle: Arc<dyn ChildLifecycle>,
+    ) -> Self {
         Self {
+            child_lifecycle,
             binary_override: None,
             args_override: None,
             log: None,
-            maintenance: Arc::new(NoopMaintenance),
+            maintenance,
             jitter_pct: 10,
         }
+    }
+}
+
+impl Default for SupervisorOptions {
+    fn default() -> Self {
+        Self::production(Arc::new(NoopMaintenance), Arc::new(NoopChildLifecycle))
     }
 }
 
@@ -501,25 +526,8 @@ pub async fn run_supervisor(
         #[cfg(target_os = "macos")]
         cmd.env("DYLD_LIBRARY_PATH", binary.parent().unwrap());
 
-        #[cfg(target_os = "linux")]
-        #[allow(unsafe_code)]
-        unsafe {
-            let parent_pid = libc::getpid();
-            // SAFETY: prctl(PR_SET_PDEATHSIG, SIGKILL) and getppid() are async-signal-safe;
-            // checking getppid() != parent_pid closes the race if the supervisor exited before prctl.
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent_pid {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "supervisor exited before PR_SET_PDEATHSIG registration",
-                    ));
-                }
-                Ok(())
-            });
-        }
+        crate::paths::hide_background_window(cmd.as_std_mut());
+        opts.child_lifecycle.configure_command(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -537,12 +545,11 @@ pub async fn run_supervisor(
             }
         };
 
-        #[cfg(windows)]
-        let _win_job = match attach_windows_job(&child) {
-            Ok(job) => job,
+        let _child_guard = match opts.child_lifecycle.attach_child(&child) {
+            Ok(guard) => guard,
             Err(err) => {
                 log.write_event(&format!(
-                    "failed to bind child to Win32 Job Object (terminating child): {err}"
+                    "failed to attach child lifecycle guard (terminating child): {err}"
                 ));
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -607,6 +614,8 @@ pub async fn run_supervisor(
             }
         };
 
+        // On Windows, close the job before draining pipes inherited by descendants.
+        drop(_child_guard);
         if let Some(t) = stdout_task {
             let _ = t.await;
         }
@@ -767,18 +776,6 @@ where
             .to_string();
         let _ = log.write_line(&line);
     }
-}
-
-#[cfg(windows)]
-fn attach_windows_job(
-    child: &tokio::process::Child,
-) -> Result<crate::win32::native::WindowsJobObject, String> {
-    let job = crate::win32::native::WindowsJobObject::new_kill_on_close()?;
-    let raw = child
-        .raw_handle()
-        .ok_or_else(|| "spawned child has no Win32 process handle".to_string())?;
-    job.assign_process_handle(raw)?;
-    Ok(job)
 }
 
 #[cfg(test)]
@@ -1056,6 +1053,118 @@ exec sleep 30
         );
         crate::store::verify_core_snapshot(layout, &old).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    mod lifecycle {
+        use super::*;
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+
+        // /proc retains a dead process until its parent actually reaps it.
+        fn present(pid: u32) -> bool {
+            PathBuf::from(format!("/proc/{pid}")).exists()
+        }
+
+        struct Guard(u32, mpsc::UnboundedSender<u32>);
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                assert!(!present(self.0), "guard dropped before child was reaped");
+                self.1.send(self.0).unwrap();
+            }
+        }
+
+        struct Hooks {
+            attached: mpsc::UnboundedSender<(u32, Instant)>,
+            dropped: mpsc::UnboundedSender<u32>,
+            fail: bool,
+        }
+
+        impl ChildLifecycle for Hooks {
+            fn configure_command(&self, cmd: &mut Command) {
+                cmd.arg("30");
+            }
+
+            fn attach_child(&self, child: &tokio::process::Child) -> Result<Box<dyn Send>, String> {
+                let pid = child.id().unwrap();
+                self.attached.send((pid, Instant::now())).unwrap();
+                if self.fail {
+                    return Err("simulated attachment error".into());
+                }
+                Ok(Box::new(Guard(pid, self.dropped.clone())))
+            }
+        }
+
+        async fn exercise(fail: bool) {
+            let dir =
+                std::env::temp_dir().join(format!("sbc-lifecycle-{}-{fail}", std::process::id()));
+            let storage = ClientStorage::new(Layout::in_dir(&dir));
+            storage
+                .save_config(&ClientConfig {
+                    capture_mode: CaptureMode::Proxy,
+                    ..ClientConfig::default()
+                })
+                .unwrap();
+            let (attached, mut attempts) = mpsc::unbounded_channel();
+            let (dropped, mut drops) = mpsc::unbounded_channel();
+            let opts = SupervisorOptions {
+                binary_override: Some("/bin/sleep".into()),
+                args_override: Some(vec![]),
+                child_lifecycle: Arc::new(Hooks {
+                    attached,
+                    dropped,
+                    fail,
+                }),
+                ..SupervisorOptions::default()
+            };
+            let (tx, rx) = watch::channel(false);
+            let st = storage.clone();
+            let task = tokio::spawn(async move { run_supervisor(&st, opts, rx).await });
+            let (pid, started) = attempts.recv().await.unwrap();
+            let file = storage.layout().pid_file();
+            let last_pid = if fail {
+                assert!(!file.exists());
+                let (retry, when) = attempts.recv().await.unwrap();
+                assert!(when.duration_since(started) >= crash_backoff(0));
+                assert!(!present(pid));
+                assert!(!file.exists());
+                assert!(
+                    !read_log_tail(storage.layout(), 20)
+                        .unwrap()
+                        .iter()
+                        .any(|line| line.contains("started child pid="))
+                );
+                retry
+            } else {
+                assert_eq!(proxy_pid(storage.layout()), Some(pid));
+                assert!(present(pid));
+                assert!(drops.try_recv().is_err());
+                pid
+            };
+            tx.send(true).unwrap();
+            task.await.unwrap().unwrap();
+            assert!(!present(last_pid));
+            assert!(!file.exists());
+            if !fail {
+                assert_eq!(drops.recv().await, Some(pid));
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn failed_attachment_reaps_and_backs_off_without_publishing_pid() {
+            timeout(Duration::from_secs(10), exercise(true))
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn guard_survives_until_child_is_stopped() {
+            timeout(Duration::from_secs(10), exercise(false))
+                .await
+                .unwrap();
+        }
     }
 
     #[cfg(unix)]

@@ -112,6 +112,10 @@ fn workspace_crate_dag_matches_architecture_plan() {
             BTreeSet::from(["sbm-model", "sbm-crypto", "sbm-config"]),
         ),
         (
+            "sbc-platform",
+            BTreeSet::from(["sbm-model", "sbm-config", "sbc-core"]),
+        ),
+        (
             "sbc",
             BTreeSet::from([
                 "sbm-model",
@@ -119,6 +123,7 @@ fn workspace_crate_dag_matches_architecture_plan() {
                 "sbm-config",
                 "sbm-ui",
                 "sbc-core",
+                "sbc-platform",
             ]),
         ),
         (
@@ -134,7 +139,7 @@ fn workspace_crate_dag_matches_architecture_plan() {
         .collect();
     assert_eq!(
         workspace_names, expected_names,
-        "workspace crate topology drifted from expected 9-crate DAG"
+        "workspace crate topology drifted from expected 10-crate DAG"
     );
 
     for pkg in packages {
@@ -145,6 +150,11 @@ fn workspace_crate_dag_matches_architecture_plan() {
         let deps = pkg["dependencies"].as_array().expect("dependencies");
         for dep in deps {
             let dep_name = dep["name"].as_str().expect("dep name");
+            // Inspect declared dependencies across all targets and kinds, not transitive ones.
+            assert!(
+                name != "sbc-core" || !matches!(dep_name, "windows-sys" | "rustix"),
+                "sbc-core must not depend directly on {dep_name}"
+            );
             if workspace_names.contains(dep_name) {
                 assert!(
                     allowed.contains(dep_name),
@@ -207,6 +217,10 @@ fn forbidden_external_dependencies_are_absent() {
         ),
         (
             "sbc-core",
+            &["clap", "ratatui", "axum", "rusqlite", "core-foundation-sys"],
+        ),
+        (
+            "sbc-platform",
             &["clap", "ratatui", "axum", "rusqlite", "core-foundation-sys"],
         ),
         ("sbc", &["axum", "rusqlite", "core-foundation-sys"]),

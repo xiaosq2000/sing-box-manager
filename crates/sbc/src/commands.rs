@@ -20,17 +20,17 @@ use sbc_core::storage::{
     StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
 use sbc_core::supervisor::{
-    ProxySnapshot, SupervisorOptions, UpdateMaintenance, proxy_pid, proxy_snapshot, read_log_tail,
-    run_supervisor, wait_proxy_applied,
+    ProxySnapshot, proxy_pid, proxy_snapshot, read_log_tail, wait_proxy_applied,
 };
 use sbc_core::trust::{SubscriptionLink, is_shared_host, should_enable_local_auth};
 use sbc_core::tun::TunBackend;
 use sbc_core::update::{ActivationStatus, PlanWarning, UpdateExecutor, UpdateReport};
+use sbc_platform::{detect_desktop, detect_service, detect_tun};
 use sbm_model::{ClientOs, ROUTE_STRATEGIES, RouteStrategy, Usage, redact_subscription_tokens};
 use sbm_ui::{Ui, format_bytes, safe_text};
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
 
 use crate::build_version;
 use crate::cli::{
@@ -41,8 +41,8 @@ use crate::cli::{
     validate_brutal_pair,
 };
 use crate::platform::{
-    PlatformDesktop, PlatformService, PlatformTun, build_controller, build_diagnostic_requester,
-    clash_client_for_state, pick_loopback_port, read_subscription_link_from_stdin,
+    build_controller, build_diagnostic_requester, clash_client_for_state, pick_loopback_port,
+    read_subscription_link_from_stdin,
 };
 pub(crate) mod progress;
 pub(crate) mod selection;
@@ -132,7 +132,7 @@ pub async fn cmd_mode(
         None => {
             let cfg = storage.load_config()?;
             let state = storage.load_state().unwrap_or_default();
-            let tun_active = PlatformTun::detect(storage.layout()).is_active();
+            let tun_active = detect_tun(storage.layout()).is_active();
             if json_out {
                 print_json(&json!({
                     "schema_version": JSON_SCHEMA_VERSION,
@@ -253,10 +253,10 @@ pub(crate) async fn status_for(
     let creds = storage.load_credentials().ok().flatten();
     let installed = creds.is_some();
 
-    let service_active = PlatformService::detect(layout)
+    let service_active = detect_service(layout)
         .map(|s| s.is_active())
         .unwrap_or(false);
-    let tun_active = PlatformTun::detect(layout).is_active();
+    let tun_active = detect_tun(layout).is_active();
 
     let mut core_ready = false;
     let mut live_route = None;
@@ -331,7 +331,7 @@ pub(crate) async fn status_for(
         layout.env_file().is_file()
     };
 
-    let desktop_scope_state = PlatformDesktop::detect()
+    let desktop_scope_state = detect_desktop()
         .and_then(|d| d.state(cfg.listen_port).ok())
         .map(|s| s.as_str().to_string())
         .unwrap_or_else(|| "unavailable".to_string());
@@ -1162,7 +1162,7 @@ async fn refresh(
     link: Option<&SubscriptionLink>,
     progress: Option<ProgressObserver>,
 ) -> Result<UpdateReport, String> {
-    let service = PlatformService::detect(storage.layout())?;
+    let service = detect_service(storage.layout())?;
     UpdateExecutor::new(storage, &service)?
         .refresh_with_progress(link, progress)
         .await
@@ -1176,7 +1176,7 @@ async fn upgrade(
     storage: &ClientStorage,
     progress: Option<ProgressObserver>,
 ) -> Result<UpdateReport, String> {
-    let service = PlatformService::detect(storage.layout())?;
+    let service = detect_service(storage.layout())?;
     UpdateExecutor::new(storage, &service)?
         .upgrade_with_progress(progress)
         .await
@@ -1278,7 +1278,7 @@ pub async fn cmd_scope(
     match action {
         ScopeCommand::Desktop { state: None } => {
             let cfg = storage.load_config()?;
-            let live = PlatformDesktop::detect()
+            let live = detect_desktop()
                 .and_then(|d| d.state(cfg.listen_port).ok())
                 .map(|s| s.as_str().to_string())
                 .unwrap_or_else(|| "unavailable".to_string());
@@ -1380,7 +1380,7 @@ pub async fn cmd_config(
                     return Err(format!("Port {port} is reserved for the Clash API").into());
                 }
                 let was_proxy = cfg.capture_mode == CaptureMode::Proxy;
-                if was_proxy && !PlatformService::detect(storage.layout())?.is_active() {
+                if was_proxy && !detect_service(storage.layout())?.is_active() {
                     return Err("Cannot confirm an active proxy service. If you used `sbc service stop`, run `sbc off` before changing the port.".into());
                 }
 
@@ -1390,7 +1390,7 @@ pub async fn cmd_config(
                 if was_proxy
                     && cfg.proxy_scopes.desktop
                     && prev != port
-                    && let Some(desktop) = PlatformDesktop::detect()
+                    && let Some(desktop) = detect_desktop()
                 {
                     match desktop.state(prev)? {
                         ScopeState::Other => {
@@ -1424,7 +1424,7 @@ pub async fn cmd_config(
                         let _ = storage.save_config(&cfg);
                     }
                     let _ = ctl.enable_proxy();
-                    if desktop_moved && let Some(desktop) = PlatformDesktop::detect() {
+                    if desktop_moved && let Some(desktop) = detect_desktop() {
                         let _ = desktop.enable(prev_port);
                     }
                     return Err(err.into());
@@ -1672,7 +1672,7 @@ async fn cmd_config_brutal(
     };
 
     if capture_mode == CaptureMode::Proxy {
-        let svc = PlatformService::detect(storage.layout())?;
+        let svc = detect_service(storage.layout())?;
         if svc.is_active() {
             svc.restart()?;
         }
@@ -1773,7 +1773,7 @@ async fn cmd_config_schedule(
     };
 
     if should_restart {
-        let svc = PlatformService::detect(storage.layout())?;
+        let svc = detect_service(storage.layout())?;
         if svc.is_active() {
             svc.restart()?;
         }
@@ -1792,45 +1792,8 @@ async fn cmd_config_schedule(
 
 /// Execute `sbc run` thin user-space supervisor.
 pub async fn cmd_run(storage: &ClientStorage) -> Result<(), CliError> {
-    let (tx, rx) = watch::channel(false);
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        let _ = tx.send(true);
-    });
-
-    let opts = SupervisorOptions {
-        maintenance: Arc::new(UpdateMaintenance {
-            storage: storage.clone(),
-            service: PlatformService::detect(storage.layout())?,
-        }),
-        ..SupervisorOptions::default()
-    };
-    run_supervisor(storage, opts, rx).await?;
+    sbc_platform::run_production_supervisor(storage).await?;
     Ok(())
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        match term.as_mut() {
-            Some(sigterm) => {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// Execute `sbc service <start|stop|restart>`.
@@ -1840,7 +1803,7 @@ pub async fn cmd_service(
     json_out: bool,
 ) -> Result<(), CliError> {
     let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-    let svc = PlatformService::detect(storage.layout())?;
+    let svc = detect_service(storage.layout())?;
     let was_active = action == ServiceAction::Start && svc.is_active();
     let prior_pid = proxy_pid(storage.layout());
     let label = match action {
@@ -1891,8 +1854,8 @@ pub async fn cmd_service(
 #[cfg(target_os = "linux")]
 pub fn cmd_internal_tun_apply(args: &InternalTunApplyArgs) -> Result<(), String> {
     use sbc_core::paths::current_euid;
-    use sbc_core::scopes::RealCommandRunner;
-    use sbc_core::tun::{
+    use sbc_platform::command::RealCommandRunner;
+    use sbc_platform::linux::tun::{
         LinuxTunPaths, RealServiceIdentityOps, RootApplyOptions, TunOwner, apply_root_tun,
         default_linux_tun_verifier, run_unprivileged_sing_box_check,
     };
@@ -1989,8 +1952,8 @@ pub fn cmd_internal_tun_apply(_args: &InternalTunApplyArgs) -> Result<(), String
 #[cfg(target_os = "linux")]
 pub fn cmd_internal_tun_off() -> Result<(), String> {
     use sbc_core::paths::current_euid;
-    use sbc_core::scopes::RealCommandRunner;
-    use sbc_core::tun::{LinuxTunPaths, stop_root_tun};
+    use sbc_platform::command::RealCommandRunner;
+    use sbc_platform::linux::tun::{LinuxTunPaths, stop_root_tun};
 
     stop_root_tun(
         &LinuxTunPaths::default(),

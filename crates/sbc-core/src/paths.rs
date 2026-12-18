@@ -10,6 +10,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sbm_model::ClientOs;
 
+/// Configure a background child process to never open a Windows console window.
+pub fn hide_background_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// Format a UTC `SystemTime` as ISO-8601 / RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) without
 /// pulling in `chrono`/`iana-time-zone` (which link `-framework CoreFoundation` on macOS).
 pub fn format_utc_rfc3339(ts: SystemTime) -> String {

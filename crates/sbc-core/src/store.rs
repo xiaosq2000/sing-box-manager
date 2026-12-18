@@ -119,7 +119,7 @@ fn content_id(files: &BTreeMap<String, String>) -> String {
 }
 
 /// Check the root-owned copy, not a second lookup of the user-controlled source.
-pub(crate) fn verify_tun_core_copy(dir: &Path, expected_id: &str) -> Result<(), String> {
+pub fn verify_tun_core_copy(dir: &Path, expected_id: &str) -> Result<(), String> {
     if content_id(&core_files(dir, "sing-box")?) != expected_id {
         return Err("sing-box changed while staging Linux TUN".into());
     }

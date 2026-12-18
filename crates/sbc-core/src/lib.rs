@@ -6,7 +6,7 @@
 //! - Loopback Clash API REST + RFC 6455 WebSocket client
 //! - Pure-Rust `tokio` + `hyper` + `tokio-rustls` diagnostic engine
 //! - Portal client & immutable core and rule store
-//! - Cross-platform OS adapters (shell, GNOME/macOS/Windows desktop, Win32 native, Linux TUN)
+//! - Ports for platform services, shell, desktop proxy and TUN
 
 pub mod clash;
 pub mod diagnostic;
@@ -23,4 +23,3 @@ pub mod supervisor;
 pub mod trust;
 pub mod tun;
 pub mod update;
-pub mod win32;

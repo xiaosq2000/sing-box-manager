@@ -12,13 +12,11 @@ use sbm_model::ClientOs;
 use crate::paths::{FileLock, ensure_private_dir, remove_if_present, write_file_atomic};
 use crate::scopes::{DesktopProxy, ScopeState};
 use crate::service::ServiceManager;
-use crate::shell::{remove_env_file, write_env_file};
 use crate::storage::{
     ActiveTunState, CaptureMode, ClientConfig, ClientStorage, CredentialsStore, SynthesisParams,
     resolve_local_auth,
 };
 use crate::tun::{TunApplyRequest, TunBackend};
-use crate::win32::{WindowsEnvironment, WindowsRegistry, windows_env_proxy_values};
 
 /// Outcome returned when toggling a `Proxy` scope (`desktop` or `shell`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,38 +33,6 @@ pub enum ScopeToggleOutcome {
 pub trait ShellEnvAdapter: Send + Sync {
     fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String>;
     fn disable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String>;
-}
-
-/// Unix shell environment adapter managing `<config>/env.sh`.
-#[derive(Debug, Clone)]
-pub struct PosixShellEnv {
-    pub layout: crate::paths::Layout,
-}
-
-impl ShellEnvAdapter for PosixShellEnv {
-    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
-        write_env_file(&self.layout, port, auth)
-    }
-
-    fn disable(&self, _port: u16, _auth: Option<&LocalProxyAuth>) -> Result<(), String> {
-        remove_env_file(&self.layout)
-    }
-}
-
-/// Windows shell environment adapter managing `HKCU\Environment` proxy variables.
-pub struct WindowsShellEnv<R: WindowsRegistry> {
-    pub env: WindowsEnvironment<R>,
-}
-
-impl<R: WindowsRegistry> ShellEnvAdapter for WindowsShellEnv<R> {
-    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
-        let wanted = windows_env_proxy_values(port, auth);
-        self.env.enable(&wanted, None)
-    }
-
-    fn disable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
-        self.env.move_or_clear(port, 0, auth)
-    }
 }
 
 /// Optional bounded readiness gate invoked after starting `Proxy` mode (e.g. `ClashClient::wait_ready`).
@@ -196,7 +162,7 @@ where
         } else {
             19091
         };
-        let tun_paths = self.tun.tun_paths();
+        let rules_dir = self.tun.rules_dir();
 
         let tun_params = SynthesisParams {
             os: ClientOs::Linux,
@@ -204,7 +170,7 @@ where
             clash_port: Some(tun_api_port),
             shared_host: self.shared_host,
             local_sbc_version: self.local_sbc_version.clone(),
-            tun_rules_dir: Some(tun_paths.rules_dir.to_string_lossy().to_string()),
+            tun_rules_dir: Some(rules_dir.to_string_lossy().to_string()),
         };
         let tun_cfg = self
             .storage
@@ -621,6 +587,22 @@ pub(crate) mod tests {
     use crate::storage::{ClientState, StoredProxyAuth};
     use crate::tun::TunApplyResult;
 
+    #[derive(Default)]
+    struct MockShellEnv(Mutex<Option<u16>>);
+
+    impl ShellEnvAdapter for MockShellEnv {
+        fn enable(&self, port: u16, _: Option<&LocalProxyAuth>) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(port);
+            Ok(())
+        }
+        fn disable(&self, port: u16, _: Option<&LocalProxyAuth>) -> Result<(), String> {
+            if let Some(old) = self.0.lock().unwrap().take() {
+                assert_eq!(old, port);
+            }
+            Ok(())
+        }
+    }
+
     #[derive(Clone, Default)]
     struct FakeService {
         active: Arc<Mutex<bool>>,
@@ -700,6 +682,9 @@ pub(crate) mod tests {
     }
 
     impl TunBackend for FakeTun {
+        fn rules_dir(&self) -> std::path::PathBuf {
+            "/etc/sbc/tun/rules".into()
+        }
         fn preflight(&self) -> Result<(), String> {
             Ok(())
         }
@@ -847,9 +832,7 @@ pub(crate) mod tests {
             local_sbc_version: "2.0.0".to_string(),
             storage: storage.clone(),
             service: service.clone(),
-            shell_env: PosixShellEnv {
-                layout: storage.layout().clone(),
-            },
+            shell_env: MockShellEnv::default(),
             desktop: Some(desktop.clone()),
             tun: tun.clone(),
             readiness_check: Some(Arc::new(|port, secret| {
@@ -869,6 +852,7 @@ pub(crate) mod tests {
             .readiness_check
             .replace(Arc::new(|_, _| Err("not ready".into())));
         assert_eq!(ctl.enable_proxy().unwrap_err(), "not ready");
+        assert_eq!(*ctl.shell_env.0.lock().unwrap(), None);
         assert!(storage.load_state().unwrap().pending_activation_retry);
         ctl.readiness_check = ready;
 
@@ -880,12 +864,13 @@ pub(crate) mod tests {
             CaptureMode::Proxy
         );
         assert!(service.is_active());
-        assert!(storage.layout().env_file().is_file());
+        assert_eq!(*ctl.shell_env.0.lock().unwrap(), Some(1080));
         assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080));
 
         // 2. Foreign desktop proxy (`Other`) is never disabled on `sbc off`.
         *desktop.state_override.lock().unwrap() = Some(ScopeState::Other);
         ctl.disable().unwrap();
+        assert_eq!(*ctl.shell_env.0.lock().unwrap(), None);
         assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080)); // untouched!
         *desktop.state_override.lock().unwrap() = None;
         *desktop.enabled_port.lock().unwrap() = None;
@@ -901,7 +886,7 @@ pub(crate) mod tests {
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Proxy
         );
-        assert!(storage.layout().env_file().is_file());
+        assert_eq!(*ctl.shell_env.0.lock().unwrap(), Some(1080));
         assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080));
 
         // 4. Successful Proxy -> Tun derives ipv4-only policy and rule-sensitive source hash!
@@ -914,7 +899,7 @@ pub(crate) mod tests {
             storage.load_config().unwrap().capture_mode,
             CaptureMode::Tun
         );
-        assert!(!storage.layout().env_file().exists());
+        assert_eq!(*ctl.shell_env.0.lock().unwrap(), None);
         assert_eq!(*desktop.enabled_port.lock().unwrap(), None);
 
         assert_eq!(*tun.applied_dir.lock().unwrap(), storage.layout().bin_dir());

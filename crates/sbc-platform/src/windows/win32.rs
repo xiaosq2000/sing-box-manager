@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use sbm_config::LocalProxyAuth;
 use sbm_model::percent_encode_component;
 
-use crate::shell::NO_PROXY;
+use sbc_core::scopes::{DesktopProxy, ScopeState};
+use sbc_core::shell::NO_PROXY;
+use sbc_core::state_machine::ShellEnvAdapter;
 
 /// WinInet per-user proxy registry subkey under `HKCU`.
 pub const INTERNET_SETTINGS_KEY: &str =
@@ -60,14 +62,9 @@ pub trait WindowsRegistry: Send + Sync {
         changes: &BTreeMap<String, Option<RegValue>>,
         notify: NotifyKind,
     ) -> Result<(), String>;
-}
 
-/// Detected state of Windows system proxy or user environment proxy variables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WinProxyState {
-    Off,
-    On,
-    Other,
+    /// Delete a single leaf key; absence is success.
+    fn delete_subkey(&self, subkey: &str) -> Result<(), String>;
 }
 
 /// Per-user Windows WinInet system proxy controller (`HKCU\...\Internet Settings`).
@@ -83,8 +80,12 @@ impl<R: WindowsRegistry> WindowsInternetProxy<R> {
             key: INTERNET_SETTINGS_KEY.to_string(),
         }
     }
-
-    pub fn state(&self, port: u16) -> Result<WinProxyState, String> {
+}
+impl<R: WindowsRegistry> DesktopProxy for WindowsInternetProxy<R> {
+    fn name(&self) -> &str {
+        "Windows"
+    }
+    fn state(&self, port: u16) -> Result<ScopeState, String> {
         let vals = self
             .registry
             .read_values(&self.key, &["ProxyEnable", "ProxyServer", "AutoConfigURL"])?;
@@ -92,20 +93,20 @@ impl<R: WindowsRegistry> WindowsInternetProxy<R> {
             .get("AutoConfigURL")
             .is_some_and(|v| !v.text.trim().is_empty())
         {
-            return Ok(WinProxyState::Other);
+            return Ok(ScopeState::Other);
         }
         if vals.get("ProxyEnable").map(|v| v.text.as_str()) != Some("1") {
-            return Ok(WinProxyState::Off);
+            return Ok(ScopeState::Off);
         }
         let expected = format!("127.0.0.1:{port}");
         if vals.get("ProxyServer").map(|v| v.text.as_str()) == Some(expected.as_str()) {
-            Ok(WinProxyState::On)
+            Ok(ScopeState::On)
         } else {
-            Ok(WinProxyState::Other)
+            Ok(ScopeState::Other)
         }
     }
 
-    pub fn enable(&self, port: u16) -> Result<(), String> {
+    fn enable(&self, port: u16) -> Result<(), String> {
         let mut changes = BTreeMap::new();
         changes.insert(
             "ProxyServer".to_string(),
@@ -132,7 +133,7 @@ impl<R: WindowsRegistry> WindowsInternetProxy<R> {
             .apply_values(&self.key, &changes, NotifyKind::DesktopWinInet)
     }
 
-    pub fn disable(&self) -> Result<(), String> {
+    fn disable(&self) -> Result<(), String> {
         let mut changes = BTreeMap::new();
         changes.insert(
             "ProxyEnable".to_string(),
@@ -143,6 +144,22 @@ impl<R: WindowsRegistry> WindowsInternetProxy<R> {
         );
         self.registry
             .apply_values(&self.key, &changes, NotifyKind::DesktopWinInet)
+    }
+}
+
+/// Windows shell environment adapter managing `HKCU\Environment` proxy variables.
+pub struct WindowsShellEnv<R: WindowsRegistry> {
+    pub env: WindowsEnvironment<R>,
+}
+
+impl<R: WindowsRegistry> ShellEnvAdapter for WindowsShellEnv<R> {
+    fn enable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
+        let wanted = windows_env_proxy_values(port, auth);
+        self.env.enable(&wanted, None)
+    }
+
+    fn disable(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<(), String> {
+        self.env.move_or_clear(port, 0, auth)
     }
 }
 
@@ -322,7 +339,7 @@ impl<R: WindowsRegistry> WindowsEnvironment<R> {
             .apply_values(&self.key, &changes, NotifyKind::Environment)
     }
 
-    pub fn state(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<WinProxyState, String> {
+    pub fn state(&self, port: u16, auth: Option<&LocalProxyAuth>) -> Result<ScopeState, String> {
         let current = self.registry.read_values(&self.key, &WIN_ENV_NAMES)?;
         let wanted = windows_env_proxy_values(port, auth);
         let mut found = false;
@@ -331,15 +348,15 @@ impl<R: WindowsRegistry> WindowsEnvironment<R> {
                 && !cur.text.is_empty()
             {
                 if wanted.get(*name).is_none_or(|w| w.text != cur.text) {
-                    return Ok(WinProxyState::Other);
+                    return Ok(ScopeState::Other);
                 }
                 found = true;
             }
         }
         Ok(if found {
-            WinProxyState::On
+            ScopeState::On
         } else {
-            WinProxyState::Off
+            ScopeState::Off
         })
     }
 }
@@ -394,8 +411,8 @@ pub mod native {
     };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
-        REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
@@ -415,6 +432,20 @@ pub mod native {
     pub struct NativeWindowsRegistry;
 
     impl WindowsRegistry for NativeWindowsRegistry {
+        fn delete_subkey(&self, subkey: &str) -> Result<(), String> {
+            let key = wide_null(subkey);
+            // SAFETY: HKCU is predefined and key lives through the call, terminated by NUL.
+            #[allow(unsafe_code)]
+            let status = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
+            match status {
+                ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+                code => Err(format!(
+                    "RegDeleteKeyW: {}",
+                    std::io::Error::from_raw_os_error(code as i32)
+                )),
+            }
+        }
+
         #[allow(unsafe_code)]
         fn read_values(
             &self,
@@ -456,6 +487,7 @@ pub mod native {
                     continue;
                 }
                 if rc != ERROR_SUCCESS {
+                    // SAFETY: release the handle opened above before returning the error.
                     unsafe { RegCloseKey(hkey) };
                     return Err(format!("RegQueryValueExW({name}) failed with code {rc}"));
                 }
@@ -473,6 +505,7 @@ pub mod native {
                     )
                 };
                 if rc != ERROR_SUCCESS {
+                    // SAFETY: release the handle opened above before returning the error.
                     unsafe { RegCloseKey(hkey) };
                     return Err(format!(
                         "RegQueryValueExW({name}) read failed with code {rc}"
@@ -716,6 +749,7 @@ pub mod native {
                 )
             };
             if ok == 0 {
+                // SAFETY: we own this job handle and have not returned it.
                 unsafe { CloseHandle(handle) };
                 return Err("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed".to_string());
             }
@@ -748,18 +782,23 @@ pub mod native {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
 
     #[derive(Clone, Default)]
-    struct MemRegistry {
+    pub(crate) struct MemRegistry {
         data: Arc<Mutex<BTreeMap<String, BTreeMap<String, RegValue>>>>,
-        notifications: Arc<Mutex<Vec<NotifyKind>>>,
+        pub(crate) notifications: Arc<Mutex<Vec<NotifyKind>>>,
     }
 
     impl WindowsRegistry for MemRegistry {
+        fn delete_subkey(&self, subkey: &str) -> Result<(), String> {
+            self.data.lock().unwrap().remove(subkey);
+            Ok(())
+        }
+
         fn read_values(
             &self,
             subkey: &str,
@@ -805,10 +844,10 @@ mod tests {
         let reg = MemRegistry::default();
         let inet = WindowsInternetProxy::new(reg.clone());
 
-        assert_eq!(inet.state(1080).unwrap(), WinProxyState::Off);
+        assert_eq!(inet.state(1080).unwrap(), ScopeState::Off);
         inet.enable(1080).unwrap();
-        assert_eq!(inet.state(1080).unwrap(), WinProxyState::On);
-        assert_eq!(inet.state(2080).unwrap(), WinProxyState::Other);
+        assert_eq!(inet.state(1080).unwrap(), ScopeState::On);
+        assert_eq!(inet.state(2080).unwrap(), ScopeState::Other);
         assert_eq!(
             *reg.notifications.lock().unwrap(),
             vec![NotifyKind::DesktopWinInet]
@@ -825,7 +864,7 @@ mod tests {
         );
         reg.apply_values(INTERNET_SETTINGS_KEY, &pac, NotifyKind::None)
             .unwrap();
-        assert_eq!(inet.state(1080).unwrap(), WinProxyState::Other);
+        assert_eq!(inet.state(1080).unwrap(), ScopeState::Other);
 
         let mut map = BTreeMap::new();
         map.insert("ProxyEnable".to_string(), None);
@@ -846,15 +885,15 @@ mod tests {
 
         let wanted = windows_env_proxy_values(1080, None);
         env_ctl.enable(&wanted, None).unwrap();
-        assert_eq!(env_ctl.state(1080, None).unwrap(), WinProxyState::On);
+        assert_eq!(env_ctl.state(1080, None).unwrap(), ScopeState::On);
 
         // Moving port updates only owned variables.
         env_ctl.move_or_clear(1080, 10808, None).unwrap();
-        assert_eq!(env_ctl.state(10808, None).unwrap(), WinProxyState::On);
+        assert_eq!(env_ctl.state(10808, None).unwrap(), ScopeState::On);
 
         // Clearing removes owned variables cleanly.
         env_ctl.move_or_clear(10808, 0, None).unwrap();
-        assert_eq!(env_ctl.state(10808, None).unwrap(), WinProxyState::Off);
+        assert_eq!(env_ctl.state(10808, None).unwrap(), ScopeState::Off);
 
         // Case-insensitive PATH deduplication preserving ExpandString.
         let mut init = BTreeMap::new();
@@ -890,52 +929,40 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn native_windows_disposable_registry_and_job_object_work() {
+    fn native_windows_disposable_registry_works() {
         let subkey = format!(r"Software\sbc-test-disposable-{}", std::process::id());
         let reg = native::NativeWindowsRegistry;
         let mut inet = WindowsInternetProxy::new(reg);
         inet.key = subkey.clone();
 
         inet.enable(1080).unwrap();
-        assert_eq!(inet.state(1080).unwrap(), WinProxyState::On);
+        assert_eq!(inet.state(1080).unwrap(), ScopeState::On);
         inet.disable().unwrap();
-        assert_eq!(inet.state(1080).unwrap(), WinProxyState::Off);
+        assert_eq!(inet.state(1080).unwrap(), ScopeState::Off);
 
-        // Clean up the disposable HKCU test subkey.
-        #[allow(unsafe_code)]
-        unsafe {
-            use std::ffi::OsStr;
-            use std::os::windows::ffi::OsStrExt;
-            let key_w: Vec<u16> = OsStr::new(&subkey)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let _ = windows_sys::Win32::System::Registry::RegDeleteKeyW(
-                windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
-                key_w.as_ptr(),
-            );
-        }
+        reg.delete_subkey(&subkey).unwrap();
+    }
 
-        // Exercise real Win32 Job Object assignment against a live child process.
-        {
-            use std::os::windows::io::AsRawHandle;
-            use std::time::{Duration, Instant};
-            let job = native::WindowsJobObject::new_kill_on_close().unwrap();
-            let mut child = std::process::Command::new("cmd.exe")
-                .args(["/C", "ping -n 15 127.0.0.1 >NUL"])
-                .spawn()
-                .expect("spawn child for job object test");
-            job.assign_process_handle(child.as_raw_handle()).unwrap();
-            // Dropping `job` must terminate the 14s child immediately via
-            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (Windows terminates job processes with exit 0).
-            let dropped_at = Instant::now();
-            drop(job);
-            let _status = child.wait().expect("wait terminated child");
-            assert!(
-                dropped_at.elapsed() < Duration::from_secs(5),
-                "expected Win32 Job Object close to terminate child promptly, took {:?}",
-                dropped_at.elapsed()
-            );
-        }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_host_lifecycle_guard_terminates_windows_child() {
+        use crate::HostChildLifecycle;
+        use sbc_core::supervisor::ChildLifecycle;
+        use std::time::Duration;
+
+        // Ping loopback for about 14 seconds unless the job closes first.
+        let mut child = tokio::process::Command::new("ping.exe")
+            .args(["-n", "15", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn child for job object test");
+        let guard = HostChildLifecycle.attach_child(&child).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("closing the job should promptly terminate the child")
+            .expect("wait for terminated child");
     }
 }

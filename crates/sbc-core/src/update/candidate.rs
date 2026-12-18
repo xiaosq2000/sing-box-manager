@@ -44,6 +44,7 @@ pub(super) async fn run(
         .map_err(|e| e.to_string())?;
     write_file_atomic(&workspace.0.join("roles.json"), &roles, 0o600)?;
     let mut command = tokio::process::Command::new(executable);
+    crate::paths::hide_background_window(command.as_std_mut());
     command
         .arg("_verify-candidate")
         .arg("--config-dir")

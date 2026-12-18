@@ -24,20 +24,21 @@ use sbc_core::trust::{
 };
 use sbc_core::tun::TunBackend;
 #[cfg(windows)]
-use sbc_core::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
+use sbc_platform::windows::win32::{WindowsEnvironment, native::NativeWindowsRegistry};
 use sbm_model::{ClientOs, Protocol, RouteStrategy, Secret};
 use sbm_ui::Ui;
 use serde_json::json;
 
 use crate::build_version;
 use crate::cli::{InstallArgs, JSON_SCHEMA_VERSION, UninstallArgs, theme_choice_from_setting};
-#[cfg(not(windows))]
-use crate::platform::user_home_dir;
 use crate::platform::{
-    PlatformService, PlatformTun, build_controller, confirm_interactive, install_self_binary,
-    pick_loopback_port, read_subscription_link_from_stdin,
+    build_controller, confirm_interactive, install_self_binary, pick_loopback_port,
+    read_subscription_link_from_stdin,
 };
 use crate::snapshots::{check_and_publish_core, stage_core};
+#[cfg(not(windows))]
+use sbc_platform::user_home_dir;
+use sbc_platform::{detect_service, detect_tun};
 
 /// Explicit reinstall already verified the installer. Enforce known
 /// version and digest pins, but do not require the files being repaired to work.
@@ -289,7 +290,7 @@ pub async fn cmd_install(
     let mut service_note: Option<String> = None;
     if config_final.capture_mode == CaptureMode::Proxy {
         portal.emit(TransferEvent::Activating);
-        match PlatformService::detect(layout).and_then(|svc| svc.install()) {
+        match detect_service(layout).and_then(|svc| svc.install()) {
             Ok(()) => {
                 service_installed = true;
                 let ctl = build_controller(storage)?;
@@ -408,7 +409,7 @@ pub async fn cmd_uninstall(
     }
 
     let cfg = storage.load_config().unwrap_or_default();
-    let tun_active = PlatformTun::detect(layout).is_active();
+    let tun_active = detect_tun(layout).is_active();
     let needs_teardown = cfg.capture_mode != CaptureMode::Off
         || tun_active
         || layout.env_file().is_file()
@@ -421,7 +422,7 @@ pub async fn cmd_uninstall(
         })?;
     }
 
-    if let Ok(svc) = PlatformService::detect(layout) {
+    if let Ok(svc) = detect_service(layout) {
         if svc.is_active() {
             svc.remove().map_err(|err| {
                 format!("refusing to delete sbc files because service removal failed: {err}")
@@ -526,7 +527,9 @@ fn spawn_windows_detached_cleanup(layout: &Layout, sentinel: &Path) {
            Start-Sleep -Milliseconds 300 \
          }}"
     );
-    let _ = Command::new("powershell.exe")
+    let mut cmd = Command::new("powershell.exe");
+    sbc_core::paths::hide_background_window(&mut cmd);
+    let _ = cmd
         .args([
             "-NoProfile",
             "-NonInteractive",

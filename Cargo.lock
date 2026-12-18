@@ -1517,6 +1517,7 @@ dependencies = [
  "flate2",
  "ratatui",
  "sbc-core",
+ "sbc-platform",
  "sbm-config",
  "sbm-crypto",
  "sbm-model",
@@ -1541,7 +1542,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "rustix 1.1.6",
  "rustls",
  "sbm-config",
  "sbm-crypto",
@@ -1555,8 +1555,22 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "webpki-roots",
- "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "sbc-platform"
+version = "0.5.1"
+dependencies = [
+ "libc",
+ "rustix 1.1.6",
+ "sbc-core",
+ "sbm-config",
+ "sbm-model",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

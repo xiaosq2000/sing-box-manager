@@ -1040,6 +1040,9 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
     let (m, e, _) = run_scope("pull_request", true, &["crates/sbc/src/tui/app.rs"]);
     assert_eq!((m.as_str(), e.as_str()), ("true", "true"));
 
+    let (m, e, _) = run_scope("pull_request", false, &["crates/sbc-platform/src/host.rs"]);
+    assert_eq!((m.as_str(), e.as_str()), ("true", "true"));
+
     // 4. macOS-scoped runtime, cross-toolchain, dependency, and workflow files trigger macOS.
     for path in [
         "Cargo.toml",
@@ -1141,7 +1144,7 @@ with tempfile.TemporaryDirectory(prefix="sbm-ci-scope-") as td:
         String::from_utf8_lossy(&git_fixture.stderr)
     );
 
-    // 7. Every exact path exists, and every macOS/Darwin runtime file under sbc/sbc-core/sbm-config is covered.
+    // 7. Every exact path exists, and every macOS/Darwin runtime file under sbc/sbc-core/sbc-platform/sbm-config is covered.
     let probe = Command::new("python3")
         .current_dir(&root)
         .args([
@@ -1161,7 +1164,7 @@ missing = [
 assert not missing, f"stale exact paths in ci-macos-scope.py: {missing}"
 
 uncovered = []
-for base in ("crates/sbc/src", "crates/sbc-core/src", "crates/sbm-config/src"):
+for base in ("crates/sbc/src", "crates/sbc-core/src", "crates/sbc-platform/src", "crates/sbm-config/src"):
     for f in pathlib.Path(base).rglob("*.rs"):
         text = f.read_text(encoding="utf-8")
         if ('target_os = "macos"' in text or "ClientOs::Darwin" in text) and not mod.matches_macos_path(
