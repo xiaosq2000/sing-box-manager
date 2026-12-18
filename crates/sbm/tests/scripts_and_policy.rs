@@ -1242,209 +1242,279 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
         );
     }
 
-    // Exact 6-row cross-build matrix mappings for CI and Release (no duplicates or drift).
-    let expected_ci_rows: Vec<(&str, &str, &str, &str, bool, bool)> = vec![
-        (
-            "sbc",
-            "linux-amd64",
-            "x86_64-unknown-linux-musl",
-            "sbc",
-            true,
-            false,
-        ),
-        (
-            "sbc",
-            "linux-arm64",
-            "aarch64-unknown-linux-musl",
-            "sbc",
-            false,
-            false,
-        ),
-        (
-            "sbc",
-            "darwin-amd64",
-            "x86_64-apple-darwin",
-            "sbc",
-            false,
-            false,
-        ),
-        (
-            "sbc",
-            "darwin-arm64",
-            "aarch64-apple-darwin",
-            "sbc",
-            false,
-            true,
-        ),
-        (
-            "sbc",
-            "windows-amd64",
-            "x86_64-pc-windows-gnu",
-            "sbc.exe",
-            false,
-            true,
-        ),
-        (
-            "sbm",
-            "linux-amd64",
-            "x86_64-unknown-linux-musl",
-            "sbm",
-            true,
-            false,
-        ),
-    ];
-    let ci_doc = load_wf("ci.yml");
-    let ci_include = ci_doc["jobs"]["rust-cross"]["strategy"]["matrix"]["include"]
-        .as_sequence()
-        .expect("ci.yml rust-cross matrix include");
-    assert_eq!(ci_include.len(), expected_ci_rows.len());
-    let actual_ci_rows: Vec<(&str, &str, &str, &str, bool, bool)> = ci_include
-        .iter()
-        .map(|entry| {
-            (
-                entry["package"].as_str().unwrap(),
-                entry["platform"].as_str().unwrap(),
-                entry["target"].as_str().unwrap(),
-                entry["binary"].as_str().unwrap(),
-                entry["verify_linux"].as_bool().unwrap(),
-                entry["upload_artifact"].as_bool().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(actual_ci_rows, expected_ci_rows);
+    fn steps(job: &YamlValue) -> &[YamlValue] {
+        job["steps"].as_sequence().expect("job steps")
+    }
 
-    let expected_rel_rows: Vec<(&str, &str, &str, &str, &str, bool)> = vec![
-        (
-            "sbc",
-            "linux-amd64",
-            "x86_64-unknown-linux-musl",
-            "sbc",
-            "sbc-linux-amd64",
-            true,
-        ),
-        (
-            "sbc",
-            "linux-arm64",
-            "aarch64-unknown-linux-musl",
-            "sbc",
-            "sbc-linux-arm64",
-            false,
-        ),
-        (
-            "sbc",
-            "darwin-amd64",
-            "x86_64-apple-darwin",
-            "sbc",
-            "sbc-darwin-amd64",
-            false,
-        ),
-        (
-            "sbc",
-            "darwin-arm64",
-            "aarch64-apple-darwin",
-            "sbc",
-            "sbc-darwin-arm64",
-            false,
-        ),
-        (
-            "sbc",
-            "windows-amd64",
-            "x86_64-pc-windows-gnu",
-            "sbc.exe",
-            "sbc-windows-amd64.exe",
-            false,
-        ),
-        (
-            "sbm",
-            "linux-amd64",
-            "x86_64-unknown-linux-musl",
-            "sbm",
-            "sbm-linux-amd64",
-            true,
-        ),
-    ];
-    let rel_doc = load_wf("release.yml");
-    let rel_include = rel_doc["jobs"]["build"]["strategy"]["matrix"]["include"]
-        .as_sequence()
-        .expect("release.yml build matrix include");
-    assert_eq!(rel_include.len(), expected_rel_rows.len());
-    let actual_rel_rows: Vec<(&str, &str, &str, &str, &str, bool)> = rel_include
-        .iter()
-        .map(|entry| {
-            (
-                entry["package"].as_str().unwrap(),
-                entry["platform"].as_str().unwrap(),
-                entry["target"].as_str().unwrap(),
-                entry["binary"].as_str().unwrap(),
-                entry["asset"].as_str().unwrap(),
-                entry["verify_linux"].as_bool().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(actual_rel_rows, expected_rel_rows);
+    fn scripts(job: &YamlValue) -> String {
+        steps(job)
+            .iter()
+            .filter_map(|s| s["run"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
-    // Release reproducibility & CI main-push reproducibility invariants (checked on actual build steps).
-    let rel_build_run = rel_doc["jobs"]["build"]["steps"]
-        .as_sequence()
-        .expect("release.yml build steps")
-        .iter()
-        .find_map(|step| {
-            let name = step["name"].as_str()?;
-            name.starts_with("Build deterministic")
-                .then(|| step["run"].as_str().expect("release build run script"))
-        })
-        .expect("release.yml deterministic build step");
-    assert!(
-        rel_build_run.contains("cargo xtask \"build-${{ matrix.package }}\"")
-            && rel_build_run.contains("--repro-check"),
-        "release.yml build step must run xtask with --repro-check"
-    );
-
-    let ci_cross_run = ci_doc["jobs"]["rust-cross"]["steps"]
-        .as_sequence()
-        .expect("ci.yml rust-cross steps")
-        .iter()
-        .find_map(|step| {
-            let name = step["name"].as_str()?;
-            name.starts_with("Cross-build")
-                .then(|| step["run"].as_str().expect("ci cross-build run script"))
-        })
-        .expect("ci.yml cross-build step");
-    assert!(
-        ci_cross_run.contains("GITHUB_EVENT_NAME")
-            && ci_cross_run.contains("GITHUB_REF_NAME")
-            && ci_cross_run.contains("--repro-check"),
-        "ci.yml rust-cross step must run --repro-check on main pushes"
-    );
-    fn needs_list(job: &YamlValue) -> Vec<&str> {
-        if let Some(s) = job["needs"].as_str() {
-            vec![s]
-        } else {
-            job["needs"]
-                .as_sequence()
-                .expect("needs sequence")
-                .iter()
-                .map(|v| v.as_str().expect("need str"))
-                .collect()
+    fn require(script: &str, checks: &[&str]) {
+        for check in checks {
+            assert!(script.contains(check), "missing workflow check: {check}");
         }
     }
-    assert_eq!(
-        needs_list(&rel_doc["jobs"]["assemble"]),
-        vec!["verify", "build"]
+
+    let verifier = fs::read_to_string(root.join("scripts/dev/verify-windows-package.ps1")).unwrap();
+    assert!(verifier.is_ascii());
+    require(
+        &verifier,
+        &[
+            "version",
+            "--help",
+            "ZipFile]::OpenRead",
+            "FullName -cne 'sbc-host.exe'",
+            "FullName -cne 'sbc.exe'",
+            "Get-FileHash",
+            "PEReader",
+            "Machine]::Amd64",
+            "Subsystem]::WindowsGui",
+            "Subsystem]::WindowsCui",
+            "ProcessStartInfo",
+            "UseShellExecute = $false",
+            "LOCALAPPDATA",
+            "WaitForExit(30000)",
+            "Kill($true)",
+            "capture mode is off",
+            "config.toml",
+            "Invoke-IsolatedHost) -eq 0",
+        ],
     );
-    assert_eq!(
-        needs_list(&rel_doc["jobs"]["verify-native"]),
-        vec!["assemble"]
+
+    let ci = load_wf("ci.yml");
+    let release = load_wf("release.yml");
+    for doc in [&ci, &release] {
+        let jobs = &doc["jobs"];
+        let linux = &jobs["build-linux"];
+        let mac = &jobs["build-macos"];
+        let win = &jobs["build-windows"];
+        assert_eq!(linux["runs-on"], "ubuntu-latest");
+        assert_eq!(mac["runs-on"], "macos-latest");
+        assert_eq!(win["runs-on"], "windows-latest");
+        assert!(mac.get("strategy").is_none());
+        let rows = linux["strategy"]["matrix"]["include"]
+            .as_sequence()
+            .unwrap();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["package"].as_str().unwrap(),
+                    row["platform"].as_str().unwrap(),
+                    row["target"].as_str().unwrap(),
+                    row["asset"].as_str().unwrap(),
+                    row["verify_linux"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (
+                    "sbc",
+                    "linux-amd64",
+                    "x86_64-unknown-linux-musl",
+                    "sbc-linux-amd64.tar.gz",
+                    true
+                ),
+                (
+                    "sbc",
+                    "linux-arm64",
+                    "aarch64-unknown-linux-musl",
+                    "sbc-linux-arm64.tar.gz",
+                    false
+                ),
+                (
+                    "sbm",
+                    "linux-amd64",
+                    "x86_64-unknown-linux-musl",
+                    "sbm-linux-amd64",
+                    true
+                ),
+            ]
+        );
+
+        let linux_run = scripts(linux);
+        let mac_run = scripts(mac);
+        let win_run = scripts(win);
+        require(
+            &linux_run,
+            &[
+                "cargo xtask \"build-${{ matrix.package }}\"",
+                "--repro-check",
+                "sha256sum -c",
+                "readelf -h",
+                "readelf -l",
+                "readelf -d",
+                "mktemp -d",
+                "INTERP",
+                "NEEDED",
+                "matrix.verify_linux",
+            ],
+        );
+        require(
+            &mac_run,
+            &[
+                "arches=(arm64 amd64)",
+                "shasum -a 256 -c",
+                "lipo -archs",
+                "codesign --verify --strict",
+                "otool -L",
+                "NR < 2",
+                r"^\/(usr\/lib|System\/Library)\/",
+            ],
+        );
+        assert!(!mac_run.contains("--deep"));
+        require(
+            &win_run,
+            &[
+                "x86_64-pc-windows-msvc",
+                "--dist",
+                "scripts/dev/verify-windows-package.ps1",
+                "-ZipPath",
+                "-CompiledDir",
+                "-Version $ver",
+            ],
+        );
+        for (job, key) in [
+            (
+                linux,
+                "linux-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}",
+            ),
+            (mac, "macos"),
+            (win, "windows"),
+        ] {
+            assert!(
+                steps(job)
+                    .iter()
+                    .any(|step| step["with"]["shared-key"] == key)
+            );
+        }
+        let targets = steps(mac)
+            .iter()
+            .find_map(|s| s["with"]["targets"].as_str())
+            .unwrap();
+        assert!(targets.contains("aarch64-apple-darwin,x86_64-apple-darwin"));
+        for run in [&linux_run, &mac_run] {
+            require(run, &["--dist", "version", "--help"]);
+        }
+    }
+
+    let jobs = &ci["jobs"];
+    let mac = &jobs["build-macos"];
+    assert_eq!(mac["needs"], "scope");
+    assert_eq!(mac["if"], "needs.scope.outputs.run_macos != 'false'");
+    require(
+        &scripts(mac),
+        &[
+            "pull_request",
+            "arches=(arm64)",
+            "--target aarch64-apple-darwin --fast",
+        ],
     );
-    assert_eq!(
-        needs_list(&rel_doc["jobs"]["publish"]),
-        vec!["assemble", "verify-native"]
+    require(
+        &scripts(&jobs["build-linux"]),
+        &[
+            "pull_request",
+            "tier=--fast",
+            "== main",
+            "tier=--repro-check",
+        ],
     );
-    let native_oses: Vec<&str> = rel_doc["jobs"]["verify-native"]["strategy"]["matrix"]["os"]
-        .as_sequence()
-        .expect("verify-native matrix.os")
+    let win = &jobs["build-windows"];
+    let defender = steps(win)
         .iter()
-        .map(|v| v.as_str().expect("os str"))
+        .find(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|s| s.contains("Add-MpPreference"))
+        })
+        .unwrap();
+    assert_eq!(
+        defender["if"],
+        "github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository"
+    );
+    assert!(
+        steps(win)
+            .iter()
+            .any(|s| s["run"] == "cargo test -p sbc-core -p sbc-platform -p sbc --locked")
+    );
+    require(&scripts(win), &["pull_request", "--fast"]);
+
+    let jobs = &release["jobs"];
+    assert_eq!(jobs.as_mapping().unwrap().len(), 6);
+    require(
+        &scripts(&jobs["verify"]),
+        &[
+            "check-version --tag",
+            "cargo fmt",
+            "cargo clippy",
+            "cargo test --workspace --locked",
+        ],
+    );
+    require(
+        &scripts(&jobs["build-linux"]),
+        &["--repro-check", "repro=PASS"],
+    );
+    for (job, artifact) in [
+        ("build-linux", "release-asset-${{ matrix.asset }}"),
+        ("build-macos", "release-assets-macos"),
+        ("build-windows", "release-assets-windows"),
+        ("assemble", "release-assets"),
+    ] {
+        let producer = &jobs[job];
+        if job != "assemble" {
+            let run = scripts(producer);
+            assert!(!run.contains("--fast"));
+            assert!(run.contains("--version \"$ver\""));
+        }
+        assert!(steps(producer).iter().any(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/upload-artifact@"))
+                && s["with"]["name"] == artifact
+        }));
+    }
+    let assemble = &jobs["assemble"];
+    let publish = &jobs["publish"];
+    assert_eq!(
+        assemble["needs"].as_sequence().unwrap(),
+        &["verify", "build-linux", "build-macos", "build-windows"]
+    );
+    assert_eq!(publish["needs"].as_sequence().unwrap(), &["assemble"]);
+    assert_eq!(publish["permissions"]["contents"], "write");
+    assert!(
+        steps(assemble)
+            .iter()
+            .all(|s| s["with"]["merge-multiple"] != true)
+    );
+    let assembled = scripts(assemble);
+    let published = scripts(publish);
+    require(&assembled, &["cmp -", "sha256sum -c SHA256SUMS"]);
+    require(
+        &published,
+        &["--verify-tag", "--prerelease", "sha256sum -c SHA256SUMS"],
+    );
+    let expected = [
+        "sbc-darwin-amd64.tar.gz",
+        "sbc-darwin-arm64.tar.gz",
+        "sbc-linux-amd64.tar.gz",
+        "sbc-linux-arm64.tar.gz",
+        "sbc-windows-amd64.zip",
+        "sbm-linux-amd64",
+    ];
+    let assets: Vec<_> = assembled
+        .lines()
+        .filter(|line| line.starts_with("collect "))
+        .flat_map(|line| line.split_whitespace().skip(2))
         .collect();
-    assert_eq!(native_oses, vec!["macos-latest", "windows-latest"]);
+    assert_eq!(assets, expected);
+    for asset in expected {
+        assert!(published.split_whitespace().any(|arg| arg == asset));
+    }
 }

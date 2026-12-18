@@ -1,4 +1,5 @@
 [package]
+default-run = "sbc"
 edition.workspace = true
 license.workspace = true
 name = "sbc"
@@ -19,6 +20,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "sbc"
 path = "src/main.rs"
+
+[[bin]]
+name = "sbc-host"
+path = "src/bin/sbc_host.rs"
 
 [[test]]
 name = "refresh_tests"

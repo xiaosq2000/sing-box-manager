@@ -43,9 +43,9 @@ jobs:
         env:
           SBM_REQUIRE_SING_BOX: "1"
 
-  build:
+  build-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -53,37 +53,16 @@ jobs:
           - package: sbc
             platform: linux-amd64
             target: x86_64-unknown-linux-musl
-            binary: sbc
-            asset: sbc-linux-amd64
+            asset: sbc-linux-amd64.tar.gz
             verify_linux: true
           - package: sbc
             platform: linux-arm64
             target: aarch64-unknown-linux-musl
-            binary: sbc
-            asset: sbc-linux-arm64
-            verify_linux: false
-          - package: sbc
-            platform: darwin-amd64
-            target: x86_64-apple-darwin
-            binary: sbc
-            asset: sbc-darwin-amd64
-            verify_linux: false
-          - package: sbc
-            platform: darwin-arm64
-            target: aarch64-apple-darwin
-            binary: sbc
-            asset: sbc-darwin-arm64
-            verify_linux: false
-          - package: sbc
-            platform: windows-amd64
-            target: x86_64-pc-windows-gnu
-            binary: sbc.exe
-            asset: sbc-windows-amd64.exe
+            asset: sbc-linux-arm64.tar.gz
             verify_linux: false
           - package: sbm
             platform: linux-amd64
             target: x86_64-unknown-linux-musl
-            binary: sbm
             asset: sbm-linux-amd64
             verify_linux: true
     steps:
@@ -102,114 +81,187 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: rust-cross-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}
+          shared-key: linux-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}
           save-if: false
-      - name: Build deterministic ${{ matrix.asset }} with reproducibility check
+      - name: Build Linux release asset
+        shell: bash
         run: |
           set -euo pipefail
           ver="${GITHUB_REF_NAME#v}"
           log="$RUNNER_TEMP/xtask-build.log"
-          pixi run -e rust-cross cargo xtask "build-${{ matrix.package }}" \
-            --target "${{ matrix.target }}" \
-            --version "$ver" \
-            --repro-check \
-            --out-dir "$RUNNER_TEMP/out" | tee "$log"
-          ok_line=$(grep -E "^OK package=${{ matrix.package }} target=${{ matrix.target }} size=[0-9]+ sha256=[0-9a-f]{64} repro=PASS$" "$log" | tail -n 1)
-          test -n "$ok_line" || { echo "missing xtask repro=PASS output" >&2; exit 1; }
-          built_sha=$(printf '%s\n' "$ok_line" | sed -n 's/.* sha256=\([0-9a-f]\{64\}\) .*/\1/p')
-          test "${#built_sha}" -eq 64 || { echo "invalid build sha256" >&2; exit 1; }
-          mkdir -p "$RUNNER_TEMP/asset"
-          src="$RUNNER_TEMP/out/${{ matrix.package }}/${{ matrix.target }}/${{ matrix.binary }}"
-          dest="$RUNNER_TEMP/asset/${{ matrix.asset }}"
-          cp "$src" "$dest"
-          if [[ ! -f "$dest" || -L "$dest" || ! -s "$dest" ]]; then
-            echo "invalid built release asset: $dest" >&2
-            exit 1
-          fi
-          printf '%s  %s\n' "$built_sha" "${{ matrix.asset }}" > "$RUNNER_TEMP/asset/${{ matrix.asset }}.sha256"
-          (cd "$RUNNER_TEMP/asset" && sha256sum -c "${{ matrix.asset }}.sha256")
-      - name: Verify Linux musl binary
-        if: matrix.verify_linux
+          pixi run -e rust-cross cargo xtask "build-${{ matrix.package }}" --target "${{ matrix.target }}" --version "$ver" --repro-check --dist "$RUNNER_TEMP/dist" | tee "$log"
+          asset="${{ matrix.asset }}"
+          hash=$(sha256sum "$RUNNER_TEMP/dist/$asset" | cut -d' ' -f1)
+          size=$(stat -c %s "$RUNNER_TEMP/dist/$asset")
+          grep -Fx "OK package=${{ matrix.package }} platform=${{ matrix.platform }} target=${{ matrix.target }} asset=$asset size=$size sha256=$hash repro=PASS" "$log"
+      - name: Verify Linux checksum, static ELF and native CLI
+        shell: bash
         run: |
+          set -euo pipefail
           ver="${GITHUB_REF_NAME#v}"
-          bin="$RUNNER_TEMP/asset/${{ matrix.asset }}"
-          chmod +x "$bin"
-          test "$("$bin" version)" = "${{ matrix.package }} $ver"
-          "$bin" --help >/dev/null
-      - name: Upload built release asset and build-time checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          cd "$RUNNER_TEMP/dist"
+          asset="${{ matrix.asset }}"
+          sha256sum -c "$asset.sha256"
+          bin="$RUNNER_TEMP/dist/$asset"
+          if [[ "${{ matrix.package }}" == sbc ]]; then
+            test "$(tar -tzf "$asset")" = sbc
+            unpack=$(mktemp -d)
+            tar -xzf "$asset" -C "$unpack"
+            [[ -f "$unpack/sbc" && ! -L "$unpack/sbc" ]]
+            bin="$unpack/sbc"
+          fi
+          case "${{ matrix.platform }}" in
+            linux-amd64) machine='Advanced Micro Devices X86-64' ;;
+            linux-arm64) machine='AArch64' ;;
+            *) exit 1 ;;
+          esac
+          readelf -h "$bin" | grep -E "Machine: +$machine$"
+          programs=$(readelf -l "$bin")
+          dynamic=$(readelf -d "$bin")
+          [[ "$programs" != *INTERP* && "$dynamic" != *NEEDED* ]]
+          if [[ "${{ matrix.verify_linux }}" == true ]]; then
+            version=$("$bin" version)
+            test "$version" = "${{ matrix.package }} $ver"
+            "$bin" --help >/dev/null
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-asset-${{ matrix.asset }}
-          path: ${{ runner.temp }}/asset/*
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.97.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos
+          save-if: false
+      - name: Build and verify signed macOS archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          arches=(arm64 amd64)
+          cargo xtask build-sbc --version "$ver" --dist "$RUNNER_TEMP/dist"
+          for arch in "${arches[@]}"; do
+            asset="sbc-darwin-$arch.tar.gz"
+            (cd "$RUNNER_TEMP/dist" && shasum -a 256 -c "$asset.sha256")
+            archive="$RUNNER_TEMP/dist/$asset"
+            test "$(tar -tzf "$archive")" = sbc
+            cd "$(mktemp -d)"
+            tar -xzf "$archive"
+            [[ -f sbc && ! -L sbc && "$(stat -f '%Lp' sbc)" == 755 ]]
+            cpu=arm64
+            if [[ "$arch" == amd64 ]]; then cpu=x86_64; fi
+            test "$(lipo -archs ./sbc)" = "$cpu"
+            codesign --verify --strict ./sbc
+            otool -L ./sbc | awk '
+              NR == 1 { next }
+              $1 !~ /^\/(usr\/lib|System\/Library)\// { print "unexpected dylib:", $0; exit 1 }
+              END { if (NR < 2) exit 1 }
+            '
+            if [[ "$arch" == arm64 ]]; then
+              version=$(./sbc version)
+              test "$version" = "sbc $ver"
+              ./sbc --help >/dev/null
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-macos
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Exclude only the Cargo target directory from Defender if permitted
+        shell: pwsh
+        run: |
+          try { Add-MpPreference -ExclusionPath (Join-Path $PWD 'target') -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped: $_" }
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+          save-if: false
+      - name: Build Windows client and host
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          cargo xtask build-sbc --target x86_64-pc-windows-msvc --version "$ver" --out-dir "$env:RUNNER_TEMP\out" --dist "$env:RUNNER_TEMP\dist"
+      - name: Verify Windows package and smoke-test isolated host
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          ./scripts/dev/verify-windows-package.ps1 -ZipPath "$env:RUNNER_TEMP\dist\sbc-windows-amd64.zip" -CompiledDir "$env:RUNNER_TEMP\out\sbc\x86_64-pc-windows-msvc" -Version $ver
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-windows
+          path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           retention-days: 1
 
   assemble:
-    needs: [verify, build]
+    needs: [verify, build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Download built release binaries and checksum sidecars
+      - name: Download each producer into its own directory
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-asset-*
-          merge-multiple: true
-          path: release-assets
-      - name: Assemble SHA256SUMS from build-time checksums and verify binaries
+          pattern: release-asset*
+          path: producers
+      - name: Check exact producer contents and assemble SHA256SUMS
+        shell: bash
         run: |
           set -euo pipefail
+          shopt -s dotglob nullglob
+          mkdir release-assets
+          producers=(producers/*)
+          test "${#producers[@]}" -eq 5
+          collect() {
+            local dir="producers/$1" asset
+            shift
+            [[ -d "$dir" && ! -L "$dir" ]]
+            local files=("$dir"/*)
+            test "${#files[@]}" -eq "$((2 * $#))"
+            for asset in "$@"; do
+              for file in "$dir/$asset" "$dir/$asset.sha256"; do
+                [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+              done
+              (cd "$dir" && sha256sum "$asset") | cmp - "$dir/$asset.sha256"
+              mv "$dir/$asset" "$dir/$asset.sha256" release-assets/
+            done
+          }
+          collect release-assets-macos sbc-darwin-amd64.tar.gz sbc-darwin-arm64.tar.gz
+          collect release-asset-sbc-linux-amd64.tar.gz sbc-linux-amd64.tar.gz
+          collect release-asset-sbc-linux-arm64.tar.gz sbc-linux-arm64.tar.gz
+          collect release-assets-windows sbc-windows-amd64.zip
+          collect release-asset-sbm-linux-amd64 sbm-linux-amd64
           cd release-assets
-          expected=(
-            sbc-darwin-amd64
-            sbc-darwin-arm64
-            sbc-linux-amd64
-            sbc-linux-arm64
-            sbc-windows-amd64.exe
-            sbm-linux-amd64
-          )
-          allowed=()
-          for asset in "${expected[@]}"; do
-            allowed+=("$asset" "${asset}.sha256")
-          done
-          mapfile -t actual < <(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
-          mapfile -t expected_sorted < <(printf '%s\n' "${allowed[@]}" | LC_ALL=C sort)
-          if [ "${#actual[@]}" -ne "${#expected_sorted[@]}" ]; then
-            echo "unexpected artifact file count: got ${#actual[@]}, expected ${#expected_sorted[@]}" >&2
-            printf '  %s\n' "${actual[@]}" >&2
-            exit 1
-          fi
-          for i in "${!expected_sorted[@]}"; do
-            if [ "${actual[$i]}" != "${expected_sorted[$i]}" ]; then
-              echo "unexpected artifact entry at $i: got '${actual[$i]}', expected '${expected_sorted[$i]}'" >&2
-              exit 1
-            fi
-          done
-          : > SHA256SUMS
-          for asset in "${expected[@]}"; do
-            if [[ ! -f "$asset" || -L "$asset" || ! -s "$asset" ]]; then
-              echo "invalid release asset: $asset" >&2
-              exit 1
-            fi
-            sidecar="${asset}.sha256"
-            if [[ ! -f "$sidecar" || -L "$sidecar" || ! -s "$sidecar" ]]; then
-              echo "invalid checksum sidecar: $sidecar" >&2
-              exit 1
-            fi
-            line=$(cat "$sidecar")
-            hash_part=${line%%  *}
-            if [[ ! "$hash_part" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "malformed checksum digest in $sidecar" >&2
-              exit 1
-            fi
-            if ! cmp -s <(printf '%s  %s\n' "$hash_part" "$asset") "$sidecar"; then
-              echo "non-canonical checksum sidecar: $sidecar" >&2
-              exit 1
-            fi
-            printf '%s  %s\n' "$hash_part" "$asset" >> SHA256SUMS
-          done
+          export LC_ALL=C
+          sums=(*.sha256)
+          test "${#sums[@]}" -eq 6
+          cat "${sums[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
-          rm -f -- ./*.sha256
-          cat SHA256SUMS
+          rm -- "${sums[@]}"
       - name: Upload verified release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -218,46 +270,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  verify-native:
-    needs: assemble
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - name: Download release assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-assets
-          path: release-assets
-      - name: Verify macOS arm64 binary, SHA256SUMS, and ad-hoc code signature
-        if: runner.os == 'macOS'
-        run: |
-          cd release-assets
-          shasum -a 256 -c SHA256SUMS
-          ver="${GITHUB_REF_NAME#v}"
-          chmod +x sbc-darwin-arm64
-          codesign --verify --deep --strict sbc-darwin-arm64
-          test "$(./sbc-darwin-arm64 version)" = "sbc $ver"
-          ./sbc-darwin-arm64 --help >/dev/null
-      - name: Verify Windows amd64 binary and SHA256SUMS
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Set-Location release-assets
-          $ver = $env:GITHUB_REF_NAME.Substring(1)
-          $expected = (Select-String -Path SHA256SUMS -Pattern '  sbc-windows-amd64\.exe$').Line.Split(' ')[0]
-          $actual = (Get-FileHash -Algorithm SHA256 sbc-windows-amd64.exe).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
-          $out = & .\sbc-windows-amd64.exe version
-          if ($LASTEXITCODE -ne 0 -or $out -ne "sbc $ver") { throw "unexpected version: $out (expected sbc $ver, exit $LASTEXITCODE)" }
-          & .\sbc-windows-amd64.exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
   publish:
-    needs: [assemble, verify-native]
+    needs: [assemble]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -280,11 +294,11 @@ jobs:
           fi
           gh release create "${GITHUB_REF_NAME}" \
             sbm-linux-amd64 \
-            sbc-linux-amd64 \
-            sbc-linux-arm64 \
-            sbc-darwin-amd64 \
-            sbc-darwin-arm64 \
-            sbc-windows-amd64.exe \
+            sbc-linux-amd64.tar.gz \
+            sbc-linux-arm64.tar.gz \
+            sbc-darwin-amd64.tar.gz \
+            sbc-darwin-arm64.tar.gz \
+            sbc-windows-amd64.zip \
             SHA256SUMS \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
