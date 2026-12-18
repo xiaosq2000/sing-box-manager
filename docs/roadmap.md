@@ -56,7 +56,7 @@
   - 删除手写 Mach-O 签名补丁与非 Linux 跨平台 zigbuild 路径；在 PR 3 正式切换前保持现行单文件分发路径不断裂。
 - **新的 `sbm release` 发行契约**：明确全五端完整发行消费原生 CI 产出的归档与 `SHA256SUMS`（`sbm release --from-release <tag>` 或本地预构建归档输入），不再假定单台 Linux 主机本地交叉编译全部五端；本地无参数构建收敛为明确支持的宿主/Linux 目标并同步调整 `pixi` 任务与验证规则。
 
-**验收**：三端原生 CI 覆盖归档结构、macOS 原生 `codesign --verify --strict`、Windows MSVC 签名清单下双成员摘要校验与启动、Linux `--repro-check`，以及更新后的 `scripts_and_policy.rs` 与发行集成测试。
+**验收**：三端原生 CI 覆盖归档结构、macOS 原生 `codesign --verify --strict` 与 `otool -L`（零非系统动态库依赖，无需 Xcode CLT）、Windows MSVC 签名清单下双成员摘要校验与启动、Linux `--repro-check`，以及更新后的 `scripts_and_policy.rs` 与发行集成测试。
 
 ### PR 3 · 归档分发清单、安装升级与 Windows 无窗宿主端到端切换
 
@@ -75,7 +75,9 @@
 
 - 每个实现 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml`（三端原生分层 CI）和三端 `sbc.yml`（按需加 `ci:macos`）。Windows E2E 需先确认任务账户是否存在交互式桌面会话，无会话时单独验证降级行为，不把回退 `S4U` 记作桌面宿主验收通过。
 - **真实旧版迁移与双向兼容验收**：使用真实 `v0.5.1` 源码（配合 `e2e-test-hooks`）构建旧客户端，在隔离环境验证 `v0.5.1 → v0.6.0-rc.1` 重跑安装脚本迁移（含 `Off`/换链场景）、`v0.6.0-rc.1 → 更高签名测试版` 归档自升级，以及门户回滚至旧清单时新旧客户端的预期行为。不向生产门户发布测试版本。
-- **三端原生桌面宿主演收**：在真实已登录的 Linux、macOS（无 Xcode CLT，覆盖首次启动与自升级）和 Windows（干净用户账户）桌面上验证：后台服务运行在桌面交互会话、Windows 无控制台闪窗、CLI/TUI 与卸载零残留；同时在 Windows 上完成一次最小真机链路验证（「注册身份 → 发送原生测试 Toast → 宿主升级为新归档 → 再次发送」），确认 Windows 桌面通知身份底座成立。无头 CI 不能替代该项。
+- **三端原生宿主演收**：
+  - **Linux 与 Windows 真机桌面验收**：在真实已登录的 Linux 与 Windows（干净用户账户）桌面上验证后台服务运行在桌面交互会话、Windows 无控制台闪窗、CLI/TUI 与卸载零残留；同时在 Windows 上完成一次最小真机链路验证（「注册身份 → 发送原生测试 Toast → 宿主升级为新归档 → 再次发送」），确认 Windows 桌面通知身份底座成立。无头 CI 不能替代该项。
+  - **macOS 原生 CI 强化验收**：鉴于本版不含 `.app` bundle 与桌面弹窗，macOS 门禁由 `macos-latest` 原生 CI 覆盖 `codesign --verify --strict`、`otool -L` 系统动态库校验、`LaunchAgent` 生命周期、归档安装自升级与真实 `v0.5.1` 迁移测试；实体 Mac 桌面留作有条件时抽检（待 `v0.7.0` 落地 macOS 通知中心时再纳入强实机门禁）。
 - 合并后手动触发 `sbc.yml` 的 `e2e-tun`，在更新后的 Linux TUN QEMU VM 验证归档升级与 `tun_update_available`（并明确区分其与安装器 E2E 的覆盖范围）。正式发版与生产部署需单独授权；先执行门户 `--dry-run`，保留 `v0.5.1` 代次供 `sbm rollback`（生产门户可待 `v0.7.0` 就绪后再统一通知 `v0.5.x` 用户一次性迁移）。
 
 ---
