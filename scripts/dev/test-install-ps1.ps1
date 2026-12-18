@@ -194,6 +194,62 @@ $policies = Get-ExecutionPolicy -List | Out-String
 & ([scriptblock]::Create([IO.File]::ReadAllText($installer))) -Help
 Assert-Test ((Get-ExecutionPolicy -List | Out-String) -eq $policies) 'Help changed execution policy'
 
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Write-FixtureZip {
+    param([string] $Path, [string[]] $Names)
+    $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in $Names) {
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry($name).Open())
+            try { $writer.Write($name) } finally { $writer.Dispose() }
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('sbc fixtures ' + [Guid]::NewGuid().ToString('N'))
+try {
+    $creds = Join-Path $fixture 'credentials.json'
+    $state = Join-Path $fixture 'state.json'
+    $pending = 'https://vpn.example.com/sub/zyxwvutsrqponmlkjihgfe/'
+    $values = @{ subscription_link = " $script:fixtureLink " }
+    Write-Fixture $creds (ConvertTo-Json $values)
+    Assert-Test ((Get-SbcStoredLink $fixture) -ceq $script:fixtureLink) 'Stored link not trimmed'
+    $values.pending_link = $pending
+    Write-Fixture $creds (ConvertTo-Json $values)
+    Assert-Test ((Get-SbcStoredLink $fixture) -ceq '') 'Guessed without state'
+    Write-Fixture $state '{'
+    Assert-Test ((Get-SbcStoredLink $fixture) -ceq '') 'Guessed with corrupt state'
+    Write-Fixture $state '{"link_id":"different"}'
+    Assert-Test ((Get-SbcStoredLink $fixture) -ceq $script:fixtureLink) 'Used uncommitted link'
+    Write-Fixture $state '{"link_id":"F44CA25F8414300C575A29DF12B9CC0ACEF40824841814E5E394A8B84B5B7E49"}'
+    Assert-Test ((Get-SbcStoredLink $fixture) -ceq $pending) 'Lost committed raw link'
+
+    $binary = Join-Path $fixture 'sbc.exe'
+    $archive = Join-Path $fixture 'sbc.zip'
+    Write-FixtureZip $archive @('sbc-host.exe', 'sbc.exe')
+    Expand-SbcCli $archive $binary
+    Assert-Test ([IO.File]::ReadAllText($binary) -ceq 'sbc.exe') 'Wrong ZIP member'
+    Assert-Test (-not (Test-Path (Join-Path $fixture 'sbc-host.exe'))) 'Extracted the host'
+    foreach ($names in @(@('SBC.EXE', 'dir/sbc.exe'), @('sbc.exe', 'sbc.exe'))) {
+        [IO.File]::Delete($archive)
+        Write-FixtureZip $archive $names
+        Assert-Throws { Expand-SbcCli $archive $binary } 'exactly one'
+    }
+
+    [IO.File]::Delete($archive)
+    $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
+    try { [void]$zip.CreateEntry('sbc.exe') } finally { $zip.Dispose() }
+    Assert-Throws { Expand-SbcCli $archive $binary } 'Invalid sbc.exe size'
+
+    $probe = Join-Path $fixture 'argv probe.ps1'
+    Write-Fixture $probe '[Console]::WriteLine(([Environment]::GetCommandLineArgs()[-2..-1] -join "|"))'
+    $result = Invoke-SbcProgram $engine @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probe, '--archive', 'C:\spaced path\sbc.zip')
+    Assert-Test ($result.Code -eq 0 -and $result.Output -ceq '--archive|C:\spaced path\sbc.zip') 'Split archive argument'
+}
+finally { Remove-Item -LiteralPath $fixture -Recurse -Force }
+
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     Write-Host 'Passed portable bootstrapper fixtures; Windows-only scenarios skipped.'
     return
@@ -223,16 +279,18 @@ $env:SBC_ALLOW_ADMIN = '1'
 function Read-SbcLink { $script:events.Add('prompt'); return $script:fixtureLink }
 function Invoke-SbcRequest {
     param([Uri] $Uri, [string] $Destination = '')
-    Assert-Test ($Uri.AbsoluteUri -eq ($script:fixtureLink + '/files/sbc/windows-amd64/sbc')) 'Wrong binary URL'
+    Assert-Test ($Uri.AbsoluteUri -eq ($script:fixtureLink + '/files/sbc/windows-amd64/sbc.zip')) 'Wrong binary URL'
     $script:downloads.Add($Destination)
     if ($script:downloadFailure) { throw 'fixture download failure' }
-    Write-Fixture $Destination 'fixture executable'
+    Write-FixtureZip $Destination @('sbc.exe', 'sbc-host.exe')
 }
 function Invoke-SbcProgram {
     param([string] $Binary, [string[]] $Arguments, [string] $InputText = '', [switch] $Stream)
     Assert-Test (-not (($Arguments -join ' ').Contains('abcdefghijklmnopqrstuv'))) 'Credential in command arguments'
     if ($Arguments[0] -eq 'install') { Assert-Test ($InputText -eq $script:fixtureLink) 'Install did not receive link on stdin' }
     else { Assert-Test (-not $InputText) 'Unexpected credential on another command' }
+    Assert-Test ($Arguments[1] -eq '--archive' -and $Arguments[2] -ceq $script:downloads[0]) 'Missing downloaded archive'
+    Assert-Test ([IO.File]::Exists($Arguments[2]) -and [IO.File]::Exists($Binary)) 'Missing install files'
     $command = $Arguments -join ' '
     $script:events.Add($command)
     $code = 0
@@ -258,19 +316,19 @@ try {
     $env:SBC_LANG = 'en'
     Reset-Fixture
     Install-Sbc
-    Assert-Test (($script:events -join ',') -eq 'prompt,install') 'Fresh install failed'
+    Assert-Test (($script:events -join ',') -eq ("prompt,install --archive " + $script:downloads[0])) 'Fresh install failed'
     Assert-CleanDownload
 
     Reset-Fixture
     Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\credentials.json') ('{"subscription_link":"' + $script:fixtureLink + '"}')
     Install-Sbc -Protocol trojan
-    Assert-Test (($script:events -join ',') -eq 'install --protocol trojan') 'Reinstall did not reuse credentials.json link'
+    Assert-Test (($script:events -join ',') -eq ("install --archive " + $script:downloads[0] + " --protocol trojan")) 'Reinstall did not reuse credentials.json link'
     Assert-CleanDownload
 
     Reset-Fixture
     Write-Fixture (Join-Path $env:LOCALAPPDATA 'sbc\credentials.json') ('{"subscription_link":"' + $script:fixtureLink + '"}')
     Install-Sbc -Auth on -Route ai-only -Protocol snell
-    Assert-Test (($script:events -join ',') -eq 'install --auth on --route ai-only --protocol snell') 'Installer flags forwarding failed'
+    Assert-Test (($script:events -join ',') -eq ("install --archive " + $script:downloads[0] + " --auth on --route ai-only --protocol snell")) 'Installer flags forwarding failed'
     Assert-CleanDownload
 
     Reset-Fixture

@@ -61,7 +61,7 @@ fn run_install_sh_fixture(
     fs::create_dir_all(&bin_dir).unwrap();
 
     for tool in [
-        "cat", "chmod", "cp", "grep", "mktemp", "rm", "sed", "sh", "tr",
+        "cat", "chmod", "cp", "grep", "mktemp", "rm", "sed", "sh", "tar", "gzip", "tr",
     ] {
         let which = Command::new("sh")
             .args(["-c", &format!("command -v {tool}")])
@@ -125,6 +125,7 @@ esac
     const FAKE_SBC: &str = r#"#!/bin/sh
 printf 'sbc %s\n' "$*" >> "$FAKE_LOG"
 if [ "$1" = install ]; then
+    [ "$2" = --archive ] && [ "$3" = "${0%/*}/sbc.tar.gz" ] && [ -r "$3" ] && [ -s "$3" ] || exit 9
     IFS= read -r link || true
     printf 'sbc stdin: %s\n' "$link" >> "$FAKE_LOG"
 fi
@@ -141,7 +142,15 @@ fi
         &format!("#!/bin/sh\ncase \"$1\" in -s) echo {system} ;; -m) echo {machine} ;; esac\n"),
     );
     write_executable(&bin_dir.join("stty"), "#!/bin/sh\nexit 0\n");
-    write_executable(&work.join("fake-sbc"), FAKE_SBC);
+    write_executable(&work.join("sbc"), FAKE_SBC);
+    assert!(
+        Command::new("tar")
+            .current_dir(work)
+            .args(["-czf", "sbc.tar.gz", "sbc"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let tty = work.join("tty");
     fs::write(&tty, format!("{answer}\n")).unwrap();
@@ -159,7 +168,7 @@ fi
         .env("HOME", &home)
         .env("SBC_INSTALL_TTY", &tty)
         .env("FAKE_LOG", &log)
-        .env("FAKE_SBC", work.join("fake-sbc"))
+        .env("FAKE_SBC", work.join("sbc.tar.gz"))
         .stdin(Stdio::null());
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -237,15 +246,16 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
         b"Subscription link: \nDownloading sbc for linux-amd64...\n"
     );
     assert!(log.contains("curl args: -sS "));
+    assert!(log.contains("sbc install --archive "));
     assert!(!log.contains("--progress-bar"));
     assert!(log.contains("--noproxy *"));
     assert!(log.contains("--proto =https"));
     assert!(log.contains("--max-redirs 0"));
-    assert!(log.contains(&format!("curl url: {link}/files/sbc/linux-amd64/sbc")));
+    assert!(log.contains(&format!(
+        "curl url: {link}/files/sbc/linux-amd64/sbc.tar.gz\n"
+    )));
     assert!(
-        log.contains(
-            "sbc install --shell zsh --no-rc --auth on --route ai-only --protocol snell\n"
-        )
+        log.contains("sbc.tar.gz --shell zsh --no-rc --auth on --route ai-only --protocol snell\n")
     );
     assert!(log.contains(&format!("sbc stdin: {link}")));
     assert_no_token_in_argv(&log, tok);
@@ -262,7 +272,9 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
     assert!(!log.contains("--show-progress"));
     assert!(log.contains("--no-proxy"));
     assert!(log.contains("--max-redirect=0"));
-    assert!(log.contains(&format!("wget url: {link}/files/sbc/darwin-arm64/sbc")));
+    assert!(log.contains(&format!(
+        "wget url: {link}/files/sbc/darwin-arm64/sbc.tar.gz\n"
+    )));
     assert!(log.contains(&format!("sbc stdin: {link}")));
     assert_no_token_in_argv(&log, tok);
 
@@ -336,7 +348,7 @@ fn install_sh_contract_keeps_credentials_off_command_lines_and_validates_inputs(
         run_install_sh_fixture(&work, &[], &loop_link, "Linux", "aarch64", true, false, &[]);
     assert!(out.status.success());
     assert!(!log.contains("--proto =https"));
-    assert!(log.contains("/files/sbc/linux-arm64/sbc"));
+    assert!(log.contains("/files/sbc/linux-arm64/sbc.tar.gz\n"));
 
     let (help_out, _) = run_install_sh_fixture(
         &work,

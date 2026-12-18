@@ -295,6 +295,9 @@ snapshot() {
 }
 
 step "signed maintenance: reject tampering, migrate legacy core without switching TUN"
+maintenance_pid() { systemctl --user show -p MainPID --value sbc.service; }
+before_pid=$(maintenance_pid)
+[ "$before_pid" -gt 0 ]
 legacy_hash=$(snapshot legacy)
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/tampered"
 absent sbc upgrade --json
@@ -302,8 +305,11 @@ absent sbc upgrade --json
 [ "$(snapshot legacy)" = "$legacy_hash" ]
 
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/valid"
-sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sing_box_updated"] and d["sbc_version"]=="1.0.0-tun.2" and d["tun_reapply_needed"], d'
+sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sbc_updated"] and d["sing_box_updated"] and d["sbc_version"]=="1.0.0-tun.2" and d["tun_reapply_needed"], d'
 [ "$(sbc version)" = 'sbc 1.0.0-tun.2' ]
+after_pid=$(maintenance_pid)
+[ "$after_pid" -gt 0 ]
+[ "$after_pid" != "$before_pid" ]
 [ "$(tun_pid)" = "$switch_pid" ]
 [ "$(snapshot migration-pending)" = "$legacy_hash" ]
 assert_path gfw.fixture.test proxy-alt

@@ -59,7 +59,7 @@ ask_link() {
 }
 
 download_sbc() {
-	url="$link/files/sbc/$os-$arch/sbc"
+	url="$link/files/sbc/$os-$arch/sbc.tar.gz"
 	say 'Downloading sbc for %s...' "$os-$arch"
 	if command -v curl >/dev/null 2>&1; then
 		set -- -sS
@@ -69,7 +69,7 @@ download_sbc() {
 		if [ "${link#https://}" != "$link" ]; then
 			set -- "$@" --proto '=https'
 		fi
-		status=$(printf 'url = "%s"\n' "$url" | curl "$@" --max-redirs 0 --noproxy '*' -w '%{http_code}' -K - -o "$sbc") ||
+		status=$(printf 'url = "%s"\n' "$url" | curl "$@" --max-redirs 0 --noproxy '*' -w '%{http_code}' -K - -o "$archive") ||
 			fail 'the download failed; check the link'
 		[ "$status" = "200" ] || fail 'the download failed; check the link'
 	elif command -v wget >/dev/null 2>&1; then
@@ -77,11 +77,12 @@ download_sbc() {
 		if [ -t 2 ] && wget --help 2>&1 | grep -q -- --show-progress; then
 			set -- -q --show-progress
 		fi
-		printf '%s\n' "$url" | wget "$@" --max-redirect=0 --no-proxy -O "$sbc" -i - ||
+		printf '%s\n' "$url" | wget "$@" --max-redirect=0 --no-proxy -O "$archive" -i - ||
 			fail 'the download failed; check the link'
 	else
 		fail 'curl or wget is needed'
 	fi
+	tar -xOzf "$archive" sbc >"$sbc" || fail 'the download failed; check the link'
 	[ -s "$sbc" ] || fail 'the download failed; check the link'
 	chmod +x "$sbc"
 }
@@ -181,6 +182,8 @@ main() {
 
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"' EXIT HUP INT TERM
+	command -v tar >/dev/null 2>&1 || fail 'tar is needed'
+	archive="$work/sbc.tar.gz"
 	sbc="$work/sbc"
 	download_sbc
 
@@ -200,7 +203,7 @@ main() {
 	if [ -n "$protocol" ]; then
 		set -- "$@" --protocol "$protocol"
 	fi
-	printf '%s\n' "$link" | "$sbc" install "$@"
+	printf '%s\n' "$link" | "$sbc" install --archive "$archive" "$@"
 }
 
 main "$@"
