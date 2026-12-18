@@ -4,12 +4,12 @@
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本     | 单一主题                                         | TL;DR                                                                                 | 排期依据                                                                      |
-| ------ | -------- | ------------------------------------------------ | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| P0     | `v0.6.0` | 现代更新提醒与安全自动更新                       | `sbc` 后台静默预检并在空闲时自动升级；持续活跃时以桌面、终端和 TUI 现代提醒一键秒切。 | 存量用户停在 `<= v0.5.1`，此版先行后全员只需最后手动升一次，后续自动收敛。    |
-| P1     | `v0.7.0` | 全端设备、版本与来源 IP 可观测                   | 管理员可按账户或全局查询设备类型/名、安装版本、运行模式及来源 IP/地区。               | 借 `v0.6.0` 自动更新迅速收齐精准版本与共享排查数据，为 `sbm` TUI 备好数据源。 |
-| P2     | `v0.8.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。   | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.9.0` `sbm` TUI 返工。        |
-| P3     | `v0.9.0` | `sbm` 共享运维层与运维 TUI                       | 管理员可在现代 `sbm` TUI 中安全管理账户、查看设备分布，并执行门户部署与回滚。         | 直接复用 `v0.8.0` `sbm-ui` 与 `v0.7.0` 设备可观测数据，一次成形。             |
+| 优先级 | 版本     | 单一主题                                         | TL;DR                                                                               | 排期依据                                                               |
+| ------ | -------- | ------------------------------------------------ | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| P0     | `v0.6.0` | 新版提醒与手动升级                               | 不打开终端也能收到桌面提醒，用户确认后才下载并升级。                                | 管理员先通知旧用户手动升级，此后由客户端提醒。                         |
+| P1     | `v0.7.0` | 全端设备、版本与来源 IP 可观测                   | 管理员可按账户或全局查询设备类型/名、安装版本、运行模式及来源 IP/地区。             | 兼容仍在使用的旧客户端，为 `sbm` TUI 提供设备与版本观测数据。          |
+| P2     | `v0.8.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。 | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.9.0` `sbm` TUI 返工。 |
+| P3     | `v0.9.0` | `sbm` 共享运维层与运维 TUI                       | 管理员可在现代 `sbm` TUI 中安全管理账户、查看设备分布，并执行门户部署与回滚。       | 直接复用 `v0.8.0` `sbm-ui` 与 `v0.7.0` 设备可观测数据，一次成形。      |
 
 ## 2. 敏感配置与凭据分层边界
 
@@ -25,44 +25,43 @@
 
 ---
 
-## 3. v0.6.0 · 现代更新提醒与安全自动更新（当前推进）
+## 3. v0.6.0 · 新版提醒与手动升级（当前推进）
 
-**TL;DR：** `sbc` 在后台完成验签预检并在空闲时自动升级；若设备持续活跃，则通过桌面、终端和 TUI 现代提醒让用户一键秒切。
+**TL;DR：** 即使从不打开终端，桌面用户也能收到新版提醒；只有执行 `sbc upgrade` 或在 TUI 确认后才下载并安装，升级可能短暂断网。
 
-### 目标与边界
+### 用户可依赖的行为
 
-- 复用 `v0.5.0` 已落地的 Ed25519 签名清单、不可变 `store/<sha256>/sing-box`、`rules/<sha256>.srs` 与候选子进程离线 `sing-box check`，不引入独立启动器或外部自动更新守护进程。
-- **永不强断活跃连接**：自动切换只发生在低活跃空闲窗口或下次服务启动；连续 24h 未等到空闲时转为高可见度提醒，由用户一键立刻应用已预检的快照。
-- Linux TUN 保持特权隔离：后台自动更新只更新用户态 `sbc` 与内核并标记 `tun_update_available`，绝不静默调用 `sudo`。Windows 沿用既有自替换边界，不为此新增启动器。
+- 沿用 `sbc config schedule upgrade off|check`，默认 `check`，保留已有设置和检查间隔（默认 24h）。`off` 关闭定时版本检查和主动提醒，不禁止手动升级。`sbc off` 期间不做后台检查，恢复时补做已到期的检查。订阅与规则刷新策略不变。
+- 后台版本检查只获取并验证签名清单，沿用 `pending_upgrade` 记录待升级组件和目标版本。不扩展清单、不下载二进制、不预检候选、不切换服务。提醒不授权安装，也不保证该版本仍可用。
+- 用户确认后复用现有升级流程：重新获取并验证清单，按需下载、校验、离线预检，通过后直接切换，不等空闲。已有连接可能需要重连。Linux TUN 仍需用户显式应用特权快照，保留 `tun_update_available`，不静默提权。
+- **首次迁移**：管理员另行通知 `v0.5.x` 用户手动升级。桌面提醒从安装新版后生效，不能靠它通知旧客户端安装本版。
 
-### PR 1 · 清单摘要与两阶段自动更新引擎
+### PR 1 · 后台桌面提醒
 
-在 [sbm-model](../crates/sbm-model/src/lib.rs)、[release.rs](../crates/sbm/src/release.rs)、[storage.rs](../crates/sbc-core/src/storage.rs)、[update/plan.rs](../crates/sbc-core/src/update/plan.rs)、[update/executor.rs](../crates/sbc-core/src/update/executor.rs) 和 [supervisor.rs](../crates/sbc-core/src/supervisor.rs) 中完成协议微扩展、预检落盘与空闲切换决策。
+复用 [supervisor.rs](../crates/sbc-core/src/supervisor.rs) 的检查任务与 [update/plan.rs](../crates/sbc-core/src/update/plan.rs) 的版本判断，不另设轮询任务。通知示例：
 
-- **清单摘要**：`ClientManifest` 新增可选向后兼容字段 `release_summary`（限单行短文本，`#[serde(default, skip_serializing_if = "Option::is_none")]`），由 `sbm release` 可选注入。旧客户端自动忽略；摘要不参与信任或版本比较，展示前经 `safe_text` 清洗。
-- **调度模式**：`UpgradeMode` 扩展为 `off | check | auto`（CLI `sbc config schedule upgrade <off|check|auto>`）。新安装默认 `auto`；从 `v0.5.x` 迁移时，显式 `off` 保持 `off`，未显式关闭的默认 `check` 一次迁移至 `auto`（用户再次设置 `check` 时持久化锁定，不再重复迁移）。
-- **第一阶段（后台静默预检）**：`sbc run` 在 `auto` 模式下检测到新版后，获取签名清单与缺失制品，完成 Ed25519 验签、归档/可执行文件 SHA-256 校验，以及候选 `sbc` 只读离线配置合成与 `sing-box check`。预检通过后将 `staged_upgrade`（目标版本、摘要、候选摘要、预检时间与失败退避状态）原子写入 `state.json`，不触碰运行中服务。
-- **第二阶段（空闲安全切换）**：`supervisor` 结合 [clash.rs](../crates/sbc-core/src/clash.rs) 的活跃连接与吞吐采样判断空闲窗口（零活跃连接或持续低于阈值若干分钟），或在下次服务启动/`sbc on` 时持 `sbc.lock` 提交并切换。切换成功后清除 `staged_upgrade` 并记录待展示的“已完成更新”通知标记；若连续 24h 始终未等到空闲，则标记 `escalated_at` 升级为高可见度提醒。
-- **失败隔离与退避**：下载、验签、候选检查或切换失败均保留当前运行快照，按版本记录指数退避避免热循环，并退回提醒状态供手动 `sbc upgrade` 排查。
+> sbc 有新版：sbc 0.6.1、sing-box 1.13.1。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。
 
-**验收**：计划表驱动测试 + [refresh_tests.rs](../crates/sbc/src/commands/refresh_tests.rs) + [e2e_lifecycle.rs](../crates/sbc/tests/e2e_lifecycle.rs)，覆盖 `off`/`check`/`auto` 迁移、后台预检零中断、空闲自动切换、持续活跃 24h 转提醒（零强断）、损坏候选回退、重复启动幂等、Linux TUN 仅更用户态及旧客户端解析含 `release_summary` 清单。
+- **投递**：只列有更新的组件。使用 macOS 通知中心、Windows Toast、Linux D-Bus / `notify-send`，纯文本，不设按钮或点击回调。版本文本清洗、限长，不拼接进可执行脚本；不显示账户、节点或订阅信息。
+- **频率**：每次检查成功后，按待升级的 `(sbc_version, sing_box_version)` 组合判断。首次发现或目标组合变化立即提醒；同一组合自上次成功投递满 7 × 24h 后，在下一次仍有该更新的成功检查时再提醒。检查失败不使用旧缓存弹窗，已无更新则停止提醒。
+- **失败与并发**：系统通知接口接受请求才记录投递时间，不推断用户已读。无桌面会话、权限不足、工具缺失或超时均静默跳过，下次正常检查再试。投递有超时，不持有 `sbc.lock` 等待系统通知，不阻塞代理。提醒记录跨重启保留、兼容旧状态；写回前核对目标，不能用旧快照覆盖并发升级或配置变更。
 
-### PR 2 · 三端现代更新提醒与一键秒升
+**验收**：在 [refresh_tests.rs](../crates/sbc/src/commands/refresh_tests.rs) 等隔离测试中使用可控时钟和模拟投递，覆盖单组件与双组件、首次通知、重启、未满及刚满 7 天、目标变化、撤回、升级完成、失败重试、验签失败、关闭检查与并发升级。断言版本检查不下载制品、不启动候选、不重启服务。
 
-在 [storage.rs](../crates/sbc-core/src/storage.rs)、[shell.rs](../crates/sbc-core/src/shell.rs)、[fast_path.rs](../crates/sbc/src/fast_path.rs)、[commands.rs](../crates/sbc/src/commands.rs) 与 [tui/render.rs](../crates/sbc/src/tui/render.rs)、[tui/app.rs](../crates/sbc/src/tui/app.rs) 中落地统一提醒状态与三端触达。
+### PR 2 · 终端提示与 TUI 首页升级入口
 
-- **统一频控与去重**：在 `state.json` 记录提醒游标（已通知版本、上次终端提示时间、已完成自动更新提示标记），确保同版本系统通知只弹一次、终端卡片 24h 内最多展示一次，不刷屏。
-- **TUI 首页醒目提示 + 一键升级**：当存在 `staged_upgrade` 或 `pending_upgrade` 时，在 `sbc` TUI 首页显眼位置展示版本变化（如 `v0.5.1 → v0.6.0`）、可选 `release_summary` 与就绪状态，提供一键快捷键直接触发升级并复用 [progress.rs](../crates/sbm-ui/src/progress.rs) 显示平滑进度（已预检时秒级提交切换）。
-- **终端 CLI 美化卡片**：在 bash、zsh 和 Windows PowerShell 的交互式终端调用（含 `sbc init` 与常用交互命令）输出紧凑美化提示卡片（含版本对比、摘要与 `sbc upgrade` 指令）。非 TTY、`--json`、管道输出和 `sbc init` 的 stdout 保持纯净，遵守 `NO_COLOR`。
-- **系统原生桌面通知**：三端原生尽力投递（macOS 通知中心、Windows Toast、Linux D-Bus/`notify-send`），覆盖三种场景：自动更新完成通知、24h 未空闲的就绪一键升级提醒、`check` 模式新版本提醒。无桌面会话、SSH 或通知服务不可用时静默降级，绝不阻断或拖慢代理主路径。
+- **终端**：沿用 [shell.rs](../crates/sbc-core/src/shell.rs) 和 [fast_path.rs](../crates/sbc/src/fast_path.rs) 的 bash/zsh 初始化路径，生成的脚本只在交互式会话执行时提示；PowerShell 通过普通交互式 CLI 命令提示。主动提示走 `stderr`，共用独立于桌面的 24h 限频。只读本地更新信息，不联网，不在每次绘制提示符时检查。
+- **脚本兼容**：`sbc init` 的 stdout 只输出脚本，生成脚本不消耗提示次数。非交互、管道、`--json`、补全和 `sbc env` 不附加提示。遵守 `NO_COLOR`。主动提示限频不隐藏用户主动查询的 `sbc status` 结果。
+- **TUI**：在 [首页](../crates/sbc/src/tui/render.rs) 持续显示可更新组件和版本变化，快捷键直达[现有确认框](../crates/sbc/src/tui/app.rs)，默认取消并提示可能短暂断网。确认后展示下载与校验进度，区分已生效、待应用和失败。桌面或终端已提醒不隐藏首页入口。
 
-**验收**：覆盖中英文、宽窄屏、无色、`--json`/非 TTY 静默、24h 终端限频、单版本桌面通知去重、已预检一键秒升与未预检完整下载进度、以及无头 Linux 静默降级。
+**验收**：覆盖中英文、窄屏、无色、并发打开多个终端、24h 边界、脚本与管道输出不变，以及 TUI 取消零下载、确认后升级、失败重试和升级后提示消失。
 
 ### 合并与发版门禁
 
-- 每个 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml` 与三端 `sbc.yml`；涉及发布二进制时加跑 `pixi run check-cross-rust`。
-- 两个 PR 合并后触发 `sbc.yml` 的 `e2e-tun` Linux TUN QEMU VM 验收，隔离验证 `v0.5.1 → v0.6.0-rc.1` 升级、空闲自动切换与 Linux TUN `tun_update_available` 行为。RC 不推生产门户。
-- 正式发版与生产部署需单独授权；先对门户执行 `--dry-run`，保留 `v0.5.1` 代次供 `sbm rollback`。
+- 每个实现 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml` 和三端 `sbc.yml`，必要时用 `ci:macos` 触发 macOS；涉及 Rust 发布二进制时加跑 `pixi run check-cross-rust`。
+- **两段升级验收**：在隔离环境验证 `v0.5.1 → v0.6.0-rc.1` 手动升级及设置保留。再让 RC 的后台服务发现更高版本的签名测试清单，验证未确认时版本不变、显式升级后提示消失。复用 [生命周期测试](../crates/sbc/tests/e2e_lifecycle.rs) 的测试签名与制品，不向生产门户发布测试版本。
+- **真实桌面验收**：在 Linux、macOS、Windows 已登录且允许通知的桌面上，从实际用户服务触发检查，不打开终端或 TUI 也能看到版本和命令；记录三端结果。模拟投递或无头 CI 不能替代该项。无头环境另验静默降级。
+- 合并后手动触发 `sbc.yml` 的 `e2e-tun`，在 Linux TUN QEMU VM 验证手动升级与 `tun_update_available`。正式发版和生产部署需单独授权；先执行门户 `--dry-run`，保留 `v0.5.1` 代次供 `sbm rollback`。
 
 ---
 
