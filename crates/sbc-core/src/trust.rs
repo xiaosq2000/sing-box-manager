@@ -342,7 +342,7 @@ mod tests {
                 kind: ArtifactKind::Sbc,
                 platform: Some("linux-amd64".to_string()),
                 tag: None,
-                path: "sbc/linux-amd64/sbc".to_string(),
+                path: "sbc/linux-amd64/sbc.tar.gz".to_string(),
                 size: payload_bytes.len() as u64,
                 sha256: sha256_hex(payload_bytes),
             }],
@@ -351,12 +351,21 @@ mod tests {
         let sig = sign_manifest_b64(&seed_b64, &raw).unwrap();
 
         let verified = verify_client_manifest(&raw, &sig, &[pub_b64.as_str()]).unwrap();
-        let artifact = verified.sbc_binary("linux-amd64").unwrap();
+        let artifact = verified.sbc_archive("linux-amd64").unwrap();
         assert_eq!(artifact, &manifest.artifacts[0]);
-        assert!(verified.sbc_binary("linux-arm64").is_none());
+        assert!(verified.sbc_archive("linux-arm64").is_none());
         assert!(verify_artifact_bytes(artifact, payload_bytes).is_ok());
         assert!(verify_artifact_bytes(artifact, b"tampered").is_err());
         let mut other = manifest;
+        other.version = 1;
+        let old = serde_json::to_vec(&other).unwrap();
+        let signature = sign_manifest_b64(&seed_b64, &old).unwrap();
+        assert!(
+            verify_client_manifest(&old, &signature, &[&pub_b64])
+                .unwrap_err()
+                .contains("download manifest version 1 is not supported")
+        );
+        other.version = MANIFEST_VERSION;
         other.build_id = "b2".into();
         let different = serde_json::to_vec(&other).unwrap();
         assert!(verify_client_manifest(&different, &sig, &[&pub_b64]).is_err());

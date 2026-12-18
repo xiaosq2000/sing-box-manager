@@ -1,23 +1,19 @@
 //! One writer and one ordered publication path for interactive and scheduled updates.
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 
 use serde::Serialize;
 
 use super::*;
 use crate::model::{ArtifactCatalog, SubscriptionSnapshot, build_version};
-use crate::paths::{
-    FileLock, Layout, cleanup_retired_binaries, current_platform_tag, now_utc_rfc3339,
-    write_file_atomic,
-};
+use crate::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
 use crate::portal::{PortalClient, ProgressObserver, TransferEvent};
 use crate::service::ServiceManager;
 use crate::storage::{
     ClientConfig, ClientState, ClientStorage, CredentialsStore, PendingUpgrade, SelectionFallback,
     UpgradeMode,
 };
-use crate::store::{StagedCore, StagedRules, Workspace};
+use crate::store::{HostSwapGuard, StagedCore, StagedHost, StagedRules, verify_host_installed};
 use crate::supervisor::{ProxySnapshot, Tick, proxy_pid, proxy_snapshot, wait_proxy_applied};
 use crate::trust::{SubscriptionLink, trusted_public_keys};
 
@@ -328,7 +324,7 @@ impl<'a> UpdateExecutor<'a> {
         report.subscription_verified = verified && next.envelope.is_some();
         report.updated = !software && verified;
         report.upgraded = intent == UpdateIntent::Upgrade && verified;
-        let activation = staged.publish(
+        let (activation, host) = staged.publish(
             layout,
             actions,
             &mut next,
@@ -339,6 +335,10 @@ impl<'a> UpdateExecutor<'a> {
         let Inputs {
             cfg, creds, portal, ..
         } = input;
+        let pre_stop = host.is_some() && cfg!(windows);
+        let was_active = local.service_active;
+        let restart = activation.is_some_and(|mode| mode != Activation::SupervisorReload);
+        let prior_pid = if restart { proxy_pid(layout) } else { None };
         // Preserve timer progress even when no runtime inputs changed.
         if report.disk_committed
             || matches!(
@@ -353,7 +353,19 @@ impl<'a> UpdateExecutor<'a> {
             }
             next.pending_activation_retry |= activation.is_some();
             report.disk_committed = true;
-            if let Some(link) = replacement {
+            if let Some(host) = host {
+                if pre_stop {
+                    self.service.stop()?;
+                }
+                if let Err(e) = HostSwapGuard::commit_after_promotion(layout, &host, || {
+                    storage.save_state(&next)
+                }) {
+                    if pre_stop && was_active && cfg.capture_mode != CaptureMode::Off {
+                        let _ = self.service.start();
+                    }
+                    return Err(e);
+                }
+            } else if let Some(link) = replacement {
                 storage.change_link(creds, link.base_url(), &mut next)?;
             } else {
                 storage.save_state(&next)?;
@@ -372,7 +384,8 @@ impl<'a> UpdateExecutor<'a> {
                 report.activation = ActivationStatus::Pending;
             } else {
                 portal.emit(TransferEvent::Activating);
-                self.activate(mode, &cfg, &mut next, &mut report).await;
+                self.activate(mode, &cfg, &mut next, &mut report, pre_stop, prior_pid)
+                    .await;
             }
         } else if cfg.capture_mode == CaptureMode::Proxy && !check_only {
             report.proxy_snapshot = Some(proxy_snapshot(layout, &next));
@@ -412,14 +425,20 @@ impl<'a> UpdateExecutor<'a> {
         Ok(LocalObservation {
             running_sbc_version: build_version().into(),
             sbc_version: original.installed_sbc_version.clone(),
-            sbc_sha256: original.installed_sbc_sha256.clone(),
+            sbc_sha256: original
+                .active_host
+                .as_ref()
+                .map(|h| h.archive_sha256.clone()),
             sing_box_version: original.installed_sing_box_version.clone(),
             core_content_id: original.active_core.as_ref().map(|c| c.content_id.clone()),
             core_archive_sha256: original
                 .active_core
                 .as_ref()
                 .map(|c| c.archive_sha256.clone()),
-            sbc_intact: *intent != UpdateIntent::Upgrade || intact_sbc(layout, original),
+            sbc_intact: *intent != UpdateIntent::Upgrade
+                || original.active_host.as_ref().is_some_and(|host| {
+                    verify_host_installed(layout, Layout::current_os(), host).is_ok()
+                }),
             core_intact: core.is_ok(),
             rules_hash: hash(roles)?,
             rules_intact: storage.snapshots_intact(original),
@@ -479,19 +498,22 @@ impl<'a> UpdateExecutor<'a> {
         if let Some(catalog) = catalog {
             if sbc {
                 let artifact = catalog
-                    .sbc_binary(current_platform_tag())
+                    .sbc_archive(current_platform_tag())
                     .ok_or("missing signed sbc")?;
                 if staged.sbc.is_none() {
                     let bytes = portal
                         .download_verified_artifact(link, catalog, &artifact.path)
                         .await?;
-                    let workspace = Workspace::new(layout)?;
-                    let path = workspace.0.join(format!("sbc{}", layout.exe_suffix));
-                    write_file_atomic(&path, &bytes, 0o700)?;
-                    staged.sbc = Some((workspace, path, bytes));
+                    staged.sbc = Some(StagedHost::from_archive(
+                        layout,
+                        Layout::current_os(),
+                        artifact,
+                        &bytes,
+                    )?);
                 }
                 next.installed_sbc_version = Some(catalog.sbc_version.clone());
-                next.installed_sbc_sha256 = Some(artifact.sha256.to_ascii_lowercase());
+                next.active_host = staged.sbc.as_ref().map(|host| host.snapshot().clone());
+                next.installed_sbc_sha256 = None;
             }
             if core {
                 let artifact = catalog
@@ -579,8 +601,8 @@ impl<'a> UpdateExecutor<'a> {
                     let exe = staged
                         .sbc
                         .as_ref()
-                        .map_or(&self.current_exe, |(_, path, _)| path);
-                    candidate::run(layout, exe, binary, rules, *offline_snapshot).await?;
+                        .map_or(self.current_exe.as_path(), StagedHost::cli_binary);
+                    candidate::run(layout, exe, binary, rules, *offline_snapshot, None).await?;
                 }
             }
         }
@@ -594,12 +616,20 @@ impl<'a> UpdateExecutor<'a> {
         cfg: &ClientConfig,
         state: &mut ClientState,
         report: &mut UpdateReport,
+        pre_stop: bool,
+        prior_pid: Option<u32>,
     ) {
         let layout = self.storage.layout();
         let restart = mode != Activation::SupervisorReload;
-        let prior_pid = if restart { proxy_pid(layout) } else { None };
+        let start = || {
+            if pre_stop {
+                self.service.start()
+            } else {
+                self.service.restart()
+            }
+        };
         report.activation = ActivationStatus::Pending;
-        if restart && let Err(e) = self.service.restart() {
+        if restart && let Err(e) = start() {
             report.activation = ActivationStatus::Failed;
             report.activation_error = Some(e);
         } else if cfg.capture_mode == CaptureMode::Proxy {
@@ -651,7 +681,8 @@ impl Prepared {
         next: &mut ClientState,
         report: &mut UpdateReport,
         update_notice: bool,
-    ) -> Result<Option<Activation>, String> {
+    ) -> Result<(Option<Activation>, Option<StagedHost>), String> {
+        let mut host = None;
         let mut activation = None;
         let now = now_utc_rfc3339();
         for action in actions {
@@ -672,10 +703,7 @@ impl Prepared {
                     }
                 }
                 Action::ReplaceSbcBinary => {
-                    let (_, _, bytes) = self.sbc.take().ok_or("missing staged sbc")?;
-                    crate::paths::ensure_private_dir(&layout.cli_dir())?;
-                    write_file_atomic(&layout.sbc_binary(), &bytes, 0o755)?;
-                    cleanup_retired_binaries(&layout.cli_dir());
+                    host = Some(self.sbc.take().ok_or("missing staged sbc")?);
                     report.sbc_updated = true;
                 }
                 Action::CommitState(change) => {
@@ -700,35 +728,15 @@ impl Prepared {
             }
         }
 
-        Ok(activation)
+        Ok((activation, host))
     }
 }
 
 #[derive(Default)]
 struct Prepared {
-    sbc: Option<(Workspace, PathBuf, Vec<u8>)>,
+    sbc: Option<StagedHost>,
     core: Option<StagedCore>,
     rules: StagedRules,
-}
-
-fn intact_sbc(layout: &Layout, state: &ClientState) -> bool {
-    let path = layout.sbc_binary();
-    let Ok(metadata) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o100 == 0 {
-            return false;
-        }
-    }
-    state.installed_sbc_sha256.as_ref().is_none_or(|digest| {
-        fs::read(path).is_ok_and(|bytes| sbm_crypto::verify_sha256_hex(&bytes, digest))
-    })
 }
 
 fn hash(value: &impl Serialize) -> Result<String, String> {
@@ -757,7 +765,7 @@ fn catalog_meta(catalog: &ArtifactCatalog) -> Result<CatalogMeta, String> {
     Ok(CatalogMeta {
         sbc_version: catalog.sbc_version.clone(),
         sbc_sha256: catalog
-            .sbc_binary(platform)
+            .sbc_archive(platform)
             .map(|a| a.sha256.clone())
             .unwrap_or_default(),
         sing_box_version: catalog.sing_box_version.clone(),
@@ -783,7 +791,7 @@ fn rejection(reason: PlanRejection) -> String {
             "missing signed software artifacts for this platform".into()
         }
         PlanRejection::SameVersionDigestMismatch => {
-            "same version but different digest (sbc binary or sing-box archive); refusing replacement"
+            "same version but different digest (sbc or sing-box archive); refusing replacement"
                 .into()
         }
         PlanRejection::IncompleteOrIncompatibleRulesWithoutFallback => {

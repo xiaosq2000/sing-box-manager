@@ -17,10 +17,9 @@ use sbc_core::storage::{
     AuthMode, CaptureMode, ClientState, ClientStorage, CredentialsStore,
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret,
 };
-use sbc_core::store::StagedRules;
+use sbc_core::store::{HostSwapGuard, StagedHost, StagedRules};
 use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
-    verify_artifact_bytes,
 };
 use sbc_core::tun::TunBackend;
 #[cfg(windows)]
@@ -32,8 +31,7 @@ use serde_json::json;
 use crate::build_version;
 use crate::cli::{InstallArgs, JSON_SCHEMA_VERSION, UninstallArgs, theme_choice_from_setting};
 use crate::platform::{
-    build_controller, confirm_interactive, install_self_binary, pick_loopback_port,
-    read_subscription_link_from_stdin,
+    build_controller, confirm_interactive, pick_loopback_port, read_subscription_link_from_stdin,
 };
 use crate::snapshots::{check_and_publish_core, stage_core};
 #[cfg(not(windows))]
@@ -56,8 +54,8 @@ fn check_reinstall(
             return Err("refusing to downgrade installed sbc".into());
         }
         if direction.is_eq()
-            && let Some(digest) = &previous.installed_sbc_sha256
-            && !digest.eq_ignore_ascii_case(sbc_sha256)
+            && let Some(host) = &previous.active_host
+            && !host.archive_sha256.eq_ignore_ascii_case(sbc_sha256)
         {
             return Err(format!(
                 "sbc {sbc_version}: same version but different digest; refusing replacement"
@@ -85,6 +83,36 @@ fn install_ports(saved: Option<u16>, api: Option<u16>) -> Result<(u16, u16), Str
     Ok((proxy, api))
 }
 
+/// Roll back the two mutable settings files if the state rename fails. During
+/// a link switch, change_link also keeps both links usable across process death.
+fn save_install_files(
+    layout: &Layout,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut backups = Vec::new();
+    for path in [layout.config_file(), layout.credentials_file()] {
+        let original = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("back up {}: {e}", path.display())),
+        };
+        backups.push((path, original));
+    }
+    if let Err(mut error) = save() {
+        for (path, original) in backups.into_iter().rev() {
+            let restore = match original {
+                Some(bytes) => sbc_core::paths::write_file_atomic(&path, &bytes, 0o600),
+                None => sbc_core::paths::remove_if_present(&path).map(|_| ()),
+            };
+            if let Err(e) = restore {
+                error.push_str(&format!("; restoring {} failed: {e}", path.display()));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Execute `sbc install` from a subscription link read on stdin (or hidden TTY prompt).
 pub async fn cmd_install(
     storage: &ClientStorage,
@@ -94,8 +122,6 @@ pub async fn cmd_install(
     let raw_link = read_subscription_link_from_stdin("Subscription link: ")?;
     let link = SubscriptionLink::parse(&raw_link)?;
     let layout = storage.layout();
-
-    clear_uninstall_sentinels(layout)?;
 
     let platform_tag = current_platform_tag();
     if platform_tag == "unsupported" {
@@ -117,8 +143,8 @@ pub async fn cmd_install(
         .await?;
     let catalog = portal.fetch_catalog(&link, &keys).await?;
     let sbc = catalog
-        .sbc_binary(platform_tag)
-        .ok_or("missing signed sbc binary for platform")?;
+        .sbc_archive(platform_tag)
+        .ok_or("missing signed sbc archive for platform")?;
     if !compare_semver(&catalog.sbc_version, &local_version)?.is_eq() {
         return Err(
             "installer version does not match the signed sbc; download the current installer"
@@ -126,8 +152,30 @@ pub async fn cmd_install(
         );
     }
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let archive = if let Some(path) = &args.archive {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(200 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("read host archive: {e}"))?;
+        bytes
+    } else {
+        portal
+            .download_verified_artifact(&link, &catalog, &sbc.path)
+            .await?
+    };
+    let host = StagedHost::from_archive(layout, Layout::current_os(), sbc, &archive)?;
+    drop(archive);
+    let cli = host
+        .cli_binary()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("missing staged CLI")?;
     let self_bytes = fs::read(current).map_err(|e| e.to_string())?;
-    verify_artifact_bytes(sbc, &self_bytes)?;
+    if !sbm_crypto::verify_sha256_hex(&self_bytes, &host.snapshot().files[cli]) {
+        return Err("running installer does not match signed archive".into());
+    }
+    drop(self_bytes);
     let usage = portal.fetch_usage(&link).await.ok().flatten();
 
     let route_override = match &args.route {
@@ -175,16 +223,20 @@ pub async fn cmd_install(
         .await?;
         let saved_cfg = storage.load_config()?;
         let mut cfg = saved_cfg.clone();
-        let existing_creds = storage.load_credentials_for_install()?;
+        let (committed, recovered) = match storage.load_credentials() {
+            Ok(creds) => (creds, None),
+            Err(_) if storage.load_state().is_err() => {
+                (None, storage.load_credentials_for_install()?)
+            }
+            Err(e) => return Err(e),
+        };
+        let existing_creds = committed.as_ref().or(recovered.as_ref());
         let shared = is_shared_host();
 
         let auth_mode = args.auth.map(AuthMode::from).unwrap_or(cfg.auth_mode);
         let need_auth = should_enable_local_auth(auth_mode, shared);
 
-        let local_proxy_auth = match existing_creds
-            .as_ref()
-            .and_then(|c| c.local_proxy_auth.clone())
-        {
+        let local_proxy_auth = match existing_creds.and_then(|c| c.local_proxy_auth.clone()) {
             Some(existing) => Some(existing),
             None if need_auth => Some(StoredProxyAuth {
                 username: DEFAULT_LOCAL_PROXY_USERNAME.to_string(),
@@ -193,17 +245,14 @@ pub async fn cmd_install(
             None => None,
         };
 
-        let saved =
-            (existing_creds.is_some() && layout.config_file().is_file()).then_some(cfg.listen_port);
+        let saved = layout.config_file().is_file().then_some(cfg.listen_port);
         let (listen_port, clash_api_port) =
-            install_ports(saved, existing_creds.as_ref().map(|c| c.clash_api_port))?;
+            install_ports(saved, existing_creds.map(|c| c.clash_api_port))?;
         let clash_api_secret = existing_creds
-            .as_ref()
             .map(|c| c.clash_api_secret.clone())
             .filter(|s| !s.expose_secret().is_empty())
             .unwrap_or(random_hex_secret(16)?);
         let tun_api_secret = existing_creds
-            .as_ref()
             .map(|c| c.tun_api_secret.clone())
             .filter(|s| !s.expose_secret().is_empty())
             .unwrap_or(random_hex_secret(16)?);
@@ -218,10 +267,11 @@ pub async fn cmd_install(
 
         cfg.listen_port = listen_port;
         cfg.auth_mode = auth_mode;
-        let same_link = existing_creds
-            .as_ref()
-            .is_some_and(|c| c.subscription_link == creds.subscription_link);
-        if existing_creds.is_none() {
+        let same_link = committed.as_ref().map_or_else(
+            || previous.link_id.as_ref() == Some(&link.link_id()),
+            |c| c.subscription_link == creds.subscription_link,
+        );
+        if !layout.config_file().is_file() {
             cfg.capture_mode = CaptureMode::Proxy;
         }
         if !same_link {
@@ -249,7 +299,7 @@ pub async fn cmd_install(
             etag: fetched.etag,
             link_id: Some(link.link_id()),
             rule_role_digests: staged_rules.digests.clone(),
-            installed_sbc_sha256: Some(sbc.sha256.to_ascii_lowercase()),
+            active_host: Some(host.snapshot().clone()),
             usage,
             installed_sbc_version: Some(local_version.clone()),
             installed_sing_box_version: Some(catalog.sing_box_version.clone()),
@@ -275,39 +325,82 @@ pub async fn cmd_install(
         }
         state.mark_runtime_change(previous.proxy_revision().ok().as_deref())?;
         staged_rules.publish(&layout.rules_dir())?;
-        install_self_binary(&layout.sbc_binary(), &self_bytes)?;
-        storage.save_config(&cfg)?;
-        storage.save_credentials(&creds)?;
-        storage.save_state(&state)?;
-
+        clear_uninstall_sentinels(layout)?;
+        let service = detect_service(layout);
+        let active = service.as_ref().is_ok_and(|svc| svc.is_active());
+        let pre_stop = cfg!(windows) || (active && cfg.capture_mode == CaptureMode::Off);
+        if pre_stop {
+            service.as_ref().map_err(Clone::clone)?.stop()?;
+        }
+        let commit = HostSwapGuard::commit_after_promotion(layout, &host, || {
+            save_install_files(layout, || {
+                storage.save_config(&cfg)?;
+                if let Some(old) = committed
+                    && !same_link
+                {
+                    let pending = CredentialsStore {
+                        subscription_link: old.subscription_link,
+                        ..creds
+                    };
+                    storage.change_link(pending, link.base_url(), &mut state)
+                } else {
+                    storage.save_credentials(&creds)?;
+                    storage.save_state(&state)
+                }
+            })
+        });
+        if let Err(e) = commit {
+            if pre_stop
+                && active
+                && cfg.capture_mode != CaptureMode::Off
+                && let Ok(svc) = service
+            {
+                let _ = svc.start();
+            }
+            return Err(e);
+        }
+        #[cfg(windows)]
+        crate::platform::register_toast()?;
         let rc_note = configure_shell_integration(layout, args)?;
         (rc_note, cfg)
     };
 
-    // 3. Register OS user service and activate Proxy capture; fall back cleanly to foreground `sbc run`
-    //    on headless containers/clusters that lack a user service manager (e.g. no `systemd --user`).
-    let mut service_installed = false;
-    let mut service_note: Option<String> = None;
-    if config_final.capture_mode == CaptureMode::Proxy {
-        portal.emit(TransferEvent::Activating);
-        match detect_service(layout).and_then(|svc| svc.install()) {
-            Ok(()) => {
-                service_installed = true;
-                let ctl = build_controller(storage)?;
-                ctl.enable_proxy().map_err(|err| {
+    portal.emit(TransferEvent::Activating);
+    let mut service_note = None;
+    // Install only writes the definition on launchd. Activation is mode-specific.
+    let service_installed = match detect_service(layout).and_then(|svc| {
+        #[cfg(windows)]
+        if svc.install_with_logon()? == sbc_platform::windows::service::WindowsTaskLogon::S4u {
+            service_note = Some(
+                "Windows task registered with S4U; interactive desktop access is unavailable"
+                    .to_owned(),
+            );
+        }
+        #[cfg(not(windows))]
+        svc.install()?;
+        Ok(svc)
+    }) {
+        Ok(svc) => {
+            match config_final.capture_mode {
+                CaptureMode::Off => {},
+                CaptureMode::Tun => svc.restart()?,
+                CaptureMode::Proxy => build_controller(storage)?.enable_proxy().map_err(|err| {
                     format!(
                         "{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`",
                         config_final.listen_port
                     )
-                })?;
+                })?,
             }
-            Err(err) => {
-                service_note = Some(format!(
-                    "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
-                ));
-            }
+            true
         }
-    }
+        Err(err) if !cfg!(windows) && config_final.capture_mode == CaptureMode::Proxy => {
+            service_note = Some(format!(
+                "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
+            ));
+            false
+        }
+        Err(err) => return Err(err),
+    };
     drop(portal);
     if json_out {
         println!(
@@ -422,8 +515,12 @@ pub async fn cmd_uninstall(
         })?;
     }
 
-    if let Ok(svc) = detect_service(layout) {
-        if svc.is_active() {
+    let service = detect_service(layout);
+    if cfg!(windows) {
+        service.as_ref().map_err(Clone::clone)?;
+    }
+    if let Ok(svc) = service {
+        if cfg!(windows) || svc.is_active() {
             svc.remove().map_err(|err| {
                 format!("refusing to delete sbc files because service removal failed: {err}")
             })?;
@@ -436,6 +533,9 @@ pub async fn cmd_uninstall(
     #[cfg(windows)]
     {
         let win_env = WindowsEnvironment::new(NativeWindowsRegistry);
+        let _ =
+            sbc_platform::windows::toast_identity::WindowsToastIdentity::new(NativeWindowsRegistry)
+                .unregister();
         let _ = win_env.update_path(&layout.cli_dir().to_string_lossy(), false);
     }
     #[cfg(not(windows))]
@@ -590,7 +690,7 @@ mod tests {
             let core =
                 sbc_core::store::StagedCore::from_archive(layout, &artifact, &archive).unwrap();
             state.active_core = Some(core.publish(layout).unwrap());
-            install_self_binary(&layout.sbc_binary(), b"installer").unwrap();
+            sbc_core::paths::write_file_atomic(&layout.sbc_binary(), b"installer", 0o755).unwrap();
             let binary = storage.resolve_active_core_binary(&state).unwrap();
             assert_eq!(fs::read(&binary).unwrap(), b"verified");
             assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"installer");
@@ -602,7 +702,10 @@ mod tests {
         fs::write(&binary, b"truncated").unwrap();
         fs::write(layout.sbc_binary(), b"damaged").unwrap();
         repair();
-        previous.installed_sbc_sha256 = Some(digest.clone());
+        previous.active_host = Some(sbc_core::storage::HostSnapshot {
+            archive_sha256: digest.clone(),
+            files: Default::default(),
+        });
         storage.save_state(&previous).unwrap();
         fs::remove_file(layout.sbc_binary()).unwrap();
         fs::remove_file(binary).unwrap();
@@ -658,6 +761,47 @@ mod tests {
             assert_eq!(creds.clash_api_secret.expose_secret(), "fixture");
             assert_eq!(fs::read_to_string(layout.state_file()).unwrap(), broken);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_reinstall_restores_committed_pending_link_and_config() {
+        let root =
+            std::env::temp_dir().join(format!("sbc-install-rollback-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let layout = storage.layout();
+        let cfg = sbc_core::storage::ClientConfig {
+            capture_mode: CaptureMode::Off,
+            ..Default::default()
+        };
+        storage.save_config(&cfg).unwrap();
+        let pending=json!({"subscription_link":"old","pending_link":"committed","clash_api_port":19091,"clash_api_secret":"fixture","tun_api_secret":"tun"}).to_string();
+        fs::write(layout.credentials_file(), &pending).unwrap();
+        storage
+            .save_state(&ClientState {
+                link_id: Some(sbm_crypto::sha256_hex(b"committed")),
+                ..Default::default()
+            })
+            .unwrap();
+        let creds = storage.load_credentials().unwrap().unwrap();
+        assert_eq!(creds.subscription_link.expose_secret(), "committed");
+        assert!(
+            save_install_files(layout, || {
+                storage.save_config(&sbc_core::storage::ClientConfig {
+                    capture_mode: CaptureMode::Proxy,
+                    ..cfg.clone()
+                })?;
+                storage.save_credentials(&creds)?;
+                Err("injected state error".into())
+            })
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(layout.credentials_file()).unwrap(),
+            pending
+        );
+        assert_eq!(storage.load_credentials().unwrap(), Some(creds));
+        assert_eq!(storage.load_config().unwrap(), cfg);
         fs::remove_dir_all(root).unwrap();
     }
 

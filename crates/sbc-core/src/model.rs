@@ -1,4 +1,4 @@
-//! Independent subscription and signed artifact views. Only the v1 boundary needs both.
+//! Independent subscription and signed artifact views.
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,7 +192,7 @@ impl ArtifactCatalog {
             .find(|a| a.kind == kind && a.platform.as_deref() == Some(platform))
     }
 
-    pub fn sbc_binary(&self, platform: &str) -> Option<&ManifestArtifact> {
+    pub fn sbc_archive(&self, platform: &str) -> Option<&ManifestArtifact> {
         self.binary(ArtifactKind::Sbc, platform)
     }
 

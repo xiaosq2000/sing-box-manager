@@ -164,6 +164,145 @@ fn candidate_bytes() -> Vec<u8> {
 
 const SEED: [u8; 32] = [0x43; 32];
 
+fn host_archive(cli: &[u8]) -> Vec<u8> {
+    if cfg!(windows) {
+        return host_zip(&[("sbc-host.exe", b"host"), ("sbc.exe", cli)]);
+    }
+    host_tar(&[(b"sbc", tar::EntryType::Regular, cli)])
+}
+
+fn host_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        zip.start_file(
+            *name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn host_tar(entries: &[(&[u8], tar::EntryType, &[u8])]) -> Vec<u8> {
+    use flate2::{Compression, write::GzEncoder};
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, kind, bytes) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.as_mut_bytes()[..path.len()].copy_from_slice(path);
+        h.set_size(bytes.len() as u64);
+        h.set_mode(0o755);
+        h.set_entry_type(*kind);
+        h.set_cksum();
+        tar.append(&h, *bytes).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn host_snapshot(cli: &[u8]) -> sbc_core::storage::HostSnapshot {
+    let os = Layout::current_os();
+    let files = os
+        .host_members()
+        .iter()
+        .map(|&name| {
+            (
+                name.into(),
+                sha256_hex(if name == "sbc-host.exe" { b"host" } else { cli }),
+            )
+        })
+        .collect();
+    sbc_core::storage::HostSnapshot {
+        archive_sha256: sha256_hex(&host_archive(cli)),
+        files,
+    }
+}
+
+#[test]
+fn malicious_signed_hosts_leave_installation_untouched() {
+    use sbm_model::ClientOs;
+    use tar::EntryType::{Link, Regular, Symlink};
+    let root = std::env::temp_dir().join(format!("sbc-invalid-host-{}", std::process::id()));
+    let layout = Layout::in_dir(&root);
+    let storage = ClientStorage::new(layout.clone());
+    storage.save_state(&ClientState::default()).unwrap();
+    sbc_core::paths::write_file_atomic(&layout.sbc_binary(), b"original", 0o755).unwrap();
+    let state = fs::read(layout.state_file()).unwrap();
+    let reject = |os: ClientOs, bytes: Vec<u8>| {
+        let artifact = ManifestArtifact {
+            kind: ArtifactKind::Sbc,
+            platform: None,
+            tag: None,
+            path: os.host_archive_portal_path("fixture"),
+            sha256: sha256_hex(&bytes),
+            size: bytes.len() as u64,
+        };
+        assert!(sbc_core::store::StagedHost::from_archive(&layout, os, &artifact, &bytes).is_err());
+        assert_eq!(fs::read(layout.state_file()).unwrap(), state);
+        assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"original");
+        assert_eq!(fs::read_dir(layout.cli_dir()).unwrap().count(), 1);
+        assert!(
+            !fs::read_dir(&layout.data)
+                .unwrap()
+                .flatten()
+                .any(|p| p.file_name().to_string_lossy().starts_with(".stage-"))
+        );
+    };
+    let unix = if cfg!(unix) {
+        Layout::current_os()
+    } else {
+        ClientOs::Linux
+    };
+    for (name, kind) in [
+        ("../sbc", Regular),
+        ("./sbc", Regular),
+        ("sbc", Symlink),
+        ("sbc", Link),
+    ] {
+        reject(unix, host_tar(&[(name.as_bytes(), kind, b"bad")]));
+    }
+    reject(
+        unix,
+        host_tar(&[(b"sbc", Regular, b"x"), (b"extra", Regular, b"x")]),
+    );
+    let mut junk = host_tar(&[(b"sbc", Regular, b"x")]);
+    junk.push(1);
+    reject(unix, junk);
+    let windows = ClientOs::Windows;
+    reject(windows, host_zip(&[("sbc.exe", b"x")]));
+    let zip = host_zip(&[("sbc.exe", b"x"), ("sbc-host.exe", b"y")]);
+    let cd = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let mut duplicate = zip.clone();
+    let record = duplicate[cd..cd + 53].to_vec();
+    let end = duplicate.len() - 22;
+    let size = (end - cd + record.len()) as u32;
+    duplicate[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+    duplicate.splice(end..end, record);
+    reject(windows, duplicate);
+    for local in [true, false] {
+        let mut unicode = zip.clone();
+        let end = unicode.len() - 22;
+        let (pos, offset) = if local {
+            let second = cd + 53 + 42;
+            let next = u32::from_le_bytes(unicode[second..second + 4].try_into().unwrap()) + 4;
+            unicode[second..second + 4].copy_from_slice(&next.to_le_bytes());
+            unicode[end + 16..end + 20].copy_from_slice(&((cd + 4) as u32).to_le_bytes());
+            (28, 37)
+        } else {
+            unicode[end + 12..end + 16].copy_from_slice(&((end - cd + 4) as u32).to_le_bytes());
+            (cd + 30, cd + 53)
+        };
+        unicode[pos..pos + 2].copy_from_slice(&4u16.to_le_bytes());
+        unicode.splice(offset..offset, [0x75, 0x70, 0, 0]);
+        reject(windows, unicode);
+    }
+    let mut corrupt = zip;
+    corrupt[37] ^= 1;
+    reject(windows, corrupt);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn fixture_envelope(floor: &str, include_edge: bool) -> sbm_model::Envelope {
     let node = |id| {
         json!({
@@ -227,7 +366,11 @@ async fn serve_with_archive(
         listener.local_addr().unwrap()
     );
     let mut manifest = ClientManifest {
-        version: MANIFEST_VERSION,
+        version: if etag == "old-manifest" {
+            1
+        } else {
+            MANIFEST_VERSION
+        },
         build_id: etag.into(),
         sbc_version: "0.3.1".into(),
         sing_box_version: "1.14.3".into(),
@@ -272,16 +415,20 @@ async fn serve_with_archive(
     if etag == "incompatible" {
         manifest.minimum_sing_box_version = "9.0.0".into();
     }
-    let sbc_bytes = match etag {
+    let cli = match etag {
         "candidate-fails" => b"#!/bin/sh\nexit 42\n".to_vec(),
         "no-receipt" => b"#!/bin/sh\nexit 0\n".to_vec(),
         _ => candidate_bytes(),
     };
+    let sbc_bytes = host_archive(&cli);
+    let host_path =
+        Layout::current_os().host_archive_portal_path(sbc_core::paths::current_platform_tag());
+    let host_suffix = format!("/{host_path}");
     manifest.artifacts.push(ManifestArtifact {
         kind: ArtifactKind::Sbc,
         platform: Some(sbc_core::paths::current_platform_tag().into()),
         tag: None,
-        path: "sbc/test/sbc".into(),
+        path: host_path,
         size: sbc_bytes.len() as u64,
         sha256: sha256_hex(&sbc_bytes),
     });
@@ -319,7 +466,7 @@ async fn serve_with_archive(
             for (suffix, counter) in [
                 ("?format=sbc", &counts.envelopes),
                 ("/usage", &counts.usage),
-                ("/sbc/test/sbc", &counts.sbc),
+                (host_suffix.as_str(), &counts.sbc),
                 ("/fixture.tar.gz", &counts.core),
                 (".srs", &counts.rules),
             ] {
@@ -349,9 +496,9 @@ async fn serve_with_archive(
                 ("200 OK", br#"{"version":1,"cycle_start":"start","cycle_end":"end","timezone":"UTC","upload_bytes":1,"download_bytes":2,"total_bytes":3,"updated_at":"new"}"#)
             } else if path.ends_with("/usage") {
                 ("503 Service Unavailable", &[])
-            } else if path.ends_with("/sbc/test/sbc") && etag == "tampered-sbc" {
+            } else if path.ends_with(&host_suffix) && etag == "tampered-sbc" {
                 ("200 OK", b"unverified")
-            } else if path.ends_with("/sbc/test/sbc") {
+            } else if path.ends_with(&host_suffix) {
                 ("200 OK", &sbc_bytes)
             } else if path.ends_with("/fixture.tar.gz") {
                 ("200 OK", archive.as_ref().unwrap())
@@ -610,7 +757,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             let mut state = ClientState {
                 link_id: Some(id),
                 installed_sbc_version: Some("0.3.0".into()),
-                installed_sbc_sha256: Some(sha256_hex(b"old sbc")),
+                active_host: Some(host_snapshot(b"old sbc")),
                 installed_sing_box_version: Some("1.14.3".into()),
                 ..Default::default()
             };
@@ -669,6 +816,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
     #[tokio::test]
     async fn emergency_refresh_keeps_only_verified_rules_and_never_turns_revocation_into_304() {
         for case in [
+            "old-manifest",
             "catalog-down",
             "rules-down",
             "incompatible",
@@ -680,6 +828,17 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             let update = executor(&f.storage, &svc, &f.key);
             let before = f.committed();
             let old = f.storage.load_state().unwrap();
+            if case == "old-manifest" {
+                assert!(
+                    update
+                        .upgrade()
+                        .await
+                        .unwrap_err()
+                        .contains("download manifest version 1 is not supported")
+                );
+                assert_eq!(f.committed(), before);
+                assert_eq!(f.requests.sbc.load(Ordering::Relaxed), 0);
+            }
             if matches!(case, "revoked" | "unexpected-304") {
                 assert!(update.refresh(None).await.is_err());
                 assert_eq!(f.committed(), before);
@@ -936,10 +1095,8 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         let state = f.storage.load_state().unwrap();
         assert!(f.storage.snapshots_intact(&state));
         f.storage.resolve_active_core_binary(&state).unwrap();
-        assert_eq!(
-            state.installed_sbc_sha256,
-            Some(sha256_hex(&candidate_bytes()))
-        );
+        assert_eq!(state.installed_sbc_sha256, None);
+        assert_eq!(state.active_host, Some(host_snapshot(&candidate_bytes())));
         assert!(!update.upgrade().await.unwrap().upgraded);
         assert_eq!(f.requests.envelopes.load(Ordering::Relaxed), 0);
     }
@@ -1344,7 +1501,11 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     fs::create_dir_all(layout.cli_dir()).unwrap();
     sbc_core::paths::write_file_atomic(&layout.sbc_binary(), b"newer sbc", 0o755).unwrap();
     state.installed_sbc_version = Some("0.5.0".into());
-    state.installed_sbc_sha256 = Some(sha256_hex(b"newer sbc"));
+    state.active_host = Some(host_snapshot(b"newer sbc"));
+    if cfg!(windows) {
+        sbc_core::paths::write_file_atomic(&layout.cli_dir().join("sbc-host.exe"), b"host", 0o755)
+            .unwrap();
+    }
     state.installed_sing_box_version = Some("1.14.4".into());
     storage.save_state(&state).unwrap();
     let upgrade = || executor.upgrade();
@@ -1364,7 +1525,7 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     assert!(upgrade().await.unwrap_err().contains("different digest"));
     assert_eq!(storage.load_state().unwrap(), state);
     assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"newer sbc");
-    state.installed_sbc_sha256 = Some(sha256_hex(&candidate_bytes()));
+    state.active_host = Some(host_snapshot(&candidate_bytes()));
     storage.save_state(&state).unwrap();
     assert!(upgrade().await.unwrap().sbc_updated);
     assert_eq!(fs::read(layout.sbc_binary()).unwrap(), candidate_bytes());

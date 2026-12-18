@@ -1,4 +1,4 @@
-//! Archive member contract. The installed service still uses the CLI in this release.
+//! Archive member contract.
 use sbc_core::paths::Layout;
 use sbm_model::ClientOs;
 use std::path::PathBuf;
