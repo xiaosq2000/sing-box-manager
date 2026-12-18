@@ -250,11 +250,21 @@ impl ClientOs {
     pub fn host_archive_portal_path(self, platform: &str) -> String {
         format!("sbc/{platform}/sbc{}", self.host_archive_ext())
     }
+    /// Promotion order: service entry first, CLI last (the same file on Unix).
     pub const fn host_members(self) -> &'static [&'static str] {
         match self {
             Self::Windows => &["sbc-host.exe", "sbc.exe"],
             _ => &["sbc"],
         }
+    }
+
+    pub const fn host_cli(self) -> &'static str {
+        let members = self.host_members();
+        members[members.len() - 1]
+    }
+
+    pub const fn host_service_entry(self) -> &'static str {
+        self.host_members()[0]
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -274,7 +284,15 @@ pub fn check_windows_headers<R: std::io::Read + std::io::Seek>(
     use std::io::{ErrorKind::InvalidData, SeekFrom};
     let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
     let dword = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
-    let invalid = || std::io::Error::new(InvalidData, "expected exactly sbc.exe and sbc-host.exe");
+    let invalid = || {
+        std::io::Error::new(
+            InvalidData,
+            format!(
+                "expected exactly {}",
+                ClientOs::Windows.host_members().join(" and ")
+            ),
+        )
+    };
     let read_name = |file: &mut R, lengths: &[u8]| -> std::io::Result<Vec<u8>> {
         let n = word(lengths);
         let mut fields = vec![0; n + word(&lengths[2..])];
@@ -282,6 +300,9 @@ pub fn check_windows_headers<R: std::io::Read + std::io::Seek>(
         let mut extra = &fields[n..];
         while !extra.is_empty() {
             let (header, rest) = extra.split_at_checked(4).ok_or_else(invalid)?;
+            if word(header) == 0x0001 {
+                return Err(std::io::Error::new(InvalidData, "ZIP64 extra field"));
+            }
             if word(header) == 0x7075 {
                 return Err(std::io::Error::new(
                     InvalidData,
@@ -300,18 +321,32 @@ pub fn check_windows_headers<R: std::io::Read + std::io::Seek>(
     let mut pos = dword(&eocd[16..]);
     if &eocd[..12] != b"PK\x05\x06\0\0\0\0\x02\0\x02\0"
         || word(&eocd[20..]) != 0
+        || pos == u64::from(u32::MAX)
+        || dword(&eocd[12..]) == u64::from(u32::MAX)
         || pos + dword(&eocd[12..]) != end
     {
         return Err(invalid());
     }
     let start = pos;
     let mut ranges = Vec::new();
-    let mut names =
-        std::collections::BTreeSet::from([b"sbc.exe".as_slice(), b"sbc-host.exe".as_slice()]);
+    let mut names: std::collections::BTreeSet<_> = ClientOs::Windows
+        .host_members()
+        .iter()
+        .map(|s| s.as_bytes())
+        .collect();
     for _ in 0..2 {
         file.seek(SeekFrom::Start(pos))?;
         let mut central = [0; 46];
         file.read_exact(&mut central)?;
+        // The EOCD fixes both counts to two. Require literal single-disk
+        // offsets and sizes too; local headers must match these bytes below.
+        if word(&central[34..]) != 0
+            || [20, 24, 42]
+                .into_iter()
+                .any(|i| dword(&central[i..]) == u64::from(u32::MAX))
+        {
+            return Err(invalid());
+        }
         let name = read_name(file, &central[28..])?;
         pos = file.stream_position()? + word(&central[32..]) as u64;
         let mut local = [0; 30];

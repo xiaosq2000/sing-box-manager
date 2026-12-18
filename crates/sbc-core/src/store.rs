@@ -17,7 +17,9 @@ mod archive;
 mod host_archive;
 mod rules;
 
-pub use host_archive::{HostSnapshot, HostSwapGuard, StagedHost, verify_host_installed};
+pub use host_archive::{
+    HostSnapshot, HostSwapGuard, StagedHost, probe_windows_host, verify_host_installed,
+};
 pub use rules::StagedRules;
 
 /// Verified immutable `sing-box` core snapshot stored at `<data>/store/<content_id>/`.

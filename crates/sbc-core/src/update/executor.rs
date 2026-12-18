@@ -13,7 +13,9 @@ use crate::storage::{
     ClientConfig, ClientState, ClientStorage, CredentialsStore, PendingUpgrade, SelectionFallback,
     UpgradeMode,
 };
-use crate::store::{HostSwapGuard, StagedCore, StagedHost, StagedRules, verify_host_installed};
+use crate::store::{
+    HostSwapGuard, StagedCore, StagedHost, StagedRules, probe_windows_host, verify_host_installed,
+};
 use crate::supervisor::{ProxySnapshot, Tick, proxy_pid, proxy_snapshot, wait_proxy_applied};
 use crate::trust::{SubscriptionLink, trusted_public_keys};
 
@@ -324,7 +326,7 @@ impl<'a> UpdateExecutor<'a> {
         report.subscription_verified = verified && next.envelope.is_some();
         report.updated = !software && verified;
         report.upgraded = intent == UpdateIntent::Upgrade && verified;
-        let (activation, host) = staged.publish(
+        let (mut activation, host) = staged.publish(
             layout,
             actions,
             &mut next,
@@ -335,8 +337,16 @@ impl<'a> UpdateExecutor<'a> {
         let Inputs {
             cfg, creds, portal, ..
         } = input;
-        let pre_stop = host.is_some() && cfg!(windows);
+        let stop_for_swap = host.is_some() && cfg!(windows);
+        let mut pre_stopped = false;
         let was_active = local.service_active;
+        // Queued tasks need not have been observed as Running. Proxy still
+        // requires a live owner after the task is stopped for replacement.
+        let resume = cfg.capture_mode != CaptureMode::Off
+            && (was_active || cfg.capture_mode == CaptureMode::Proxy);
+        if stop_for_swap && resume {
+            activation = Some(Activation::RestartUserServiceOnce);
+        }
         let restart = activation.is_some_and(|mode| mode != Activation::SupervisorReload);
         let prior_pid = if restart { proxy_pid(layout) } else { None };
         // Preserve timer progress even when no runtime inputs changed.
@@ -354,13 +364,14 @@ impl<'a> UpdateExecutor<'a> {
             next.pending_activation_retry |= activation.is_some();
             report.disk_committed = true;
             if let Some(host) = host {
-                if pre_stop {
+                if stop_for_swap {
                     self.service.stop()?;
+                    pre_stopped = cfg.capture_mode != CaptureMode::Off;
                 }
                 if let Err(e) = HostSwapGuard::commit_after_promotion(layout, &host, || {
                     storage.save_state(&next)
                 }) {
-                    if pre_stop && was_active && cfg.capture_mode != CaptureMode::Off {
+                    if pre_stopped && resume {
                         let _ = self.service.start();
                     }
                     return Err(e);
@@ -384,7 +395,7 @@ impl<'a> UpdateExecutor<'a> {
                 report.activation = ActivationStatus::Pending;
             } else {
                 portal.emit(TransferEvent::Activating);
-                self.activate(mode, &cfg, &mut next, &mut report, pre_stop, prior_pid)
+                self.activate(mode, &cfg, &mut next, &mut report, pre_stopped, prior_pid)
                     .await;
             }
         } else if cfg.capture_mode == CaptureMode::Proxy && !check_only {
@@ -572,6 +583,14 @@ impl<'a> UpdateExecutor<'a> {
         let storage = self.storage;
         let layout = storage.layout();
         let rules = &staged.rules;
+        if let Some(host) = &staged.sbc {
+            probe_windows_host(
+                &host.member_path(Layout::current_os().host_service_entry()),
+                next.installed_sbc_version
+                    .as_deref()
+                    .ok_or("missing staged host version")?,
+            )?;
+        }
         for action in actions {
             let Action::VerifyCandidate(check) = action else {
                 continue;
@@ -602,7 +621,7 @@ impl<'a> UpdateExecutor<'a> {
                         .sbc
                         .as_ref()
                         .map_or(self.current_exe.as_path(), StagedHost::cli_binary);
-                    candidate::run(layout, exe, binary, rules, *offline_snapshot, None).await?;
+                    candidate::run(layout, exe, binary, rules, *offline_snapshot).await?;
                 }
             }
         }
@@ -616,13 +635,13 @@ impl<'a> UpdateExecutor<'a> {
         cfg: &ClientConfig,
         state: &mut ClientState,
         report: &mut UpdateReport,
-        pre_stop: bool,
+        pre_stopped: bool,
         prior_pid: Option<u32>,
     ) {
         let layout = self.storage.layout();
         let restart = mode != Activation::SupervisorReload;
         let start = || {
-            if pre_stop {
+            if pre_stopped {
                 self.service.start()
             } else {
                 self.service.restart()

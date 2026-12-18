@@ -120,7 +120,7 @@ $t.State.ToString()
             None,
         )?;
         match out.trim() {
-            "NotFound" => Ok(TaskState::Absent),
+            "NotFound" | "ObjectNotFound" => Ok(TaskState::Absent),
             "Ready" => Ok(TaskState::Ready),
             "Running" => Ok(TaskState::Running),
             "Queued" => Ok(TaskState::Queued),
@@ -151,14 +151,32 @@ $t.State.ToString()
         self.install_for_session(session)
     }
 
+    /// Check both ownership and the account session before stopping a legacy task.
+    #[cfg(windows)]
+    pub fn preflight_install(&self) -> Result<WindowsTaskLogon, String> {
+        self.owned_state()?;
+        Self::preferred_logon(super::session::task_session())
+    }
+
     fn install_for_session(&self, session: DesktopSession) -> Result<WindowsTaskLogon, String> {
-        let preferred = match session {
+        self.install_preflighted(Self::preferred_logon(session)?)
+    }
+
+    fn preferred_logon(session: DesktopSession) -> Result<WindowsTaskLogon, String> {
+        Ok(match session {
             DesktopSession::Interactive => WindowsTaskLogon::InteractiveToken,
             DesktopSession::Headless => WindowsTaskLogon::S4u,
             DesktopSession::Unknown(e) => {
                 return Err(format!("cannot determine interactive session: {e}"));
             }
-        };
+        })
+    }
+
+    pub fn install_preflighted(
+        &self,
+        preferred: WindowsTaskLogon,
+    ) -> Result<WindowsTaskLogon, String> {
+        // Check ownership again immediately before /Create /F.
         let replace = self.owned_state()? != TaskState::Absent;
         match self.register_with_logon(preferred, replace) {
             Ok(()) => Ok(preferred),
@@ -202,7 +220,7 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
         loop {
             let status = self.owned_state();
             match &status {
-                Ok(TaskState::Absent | TaskState::Ready)
+                Ok(TaskState::Absent | TaskState::Ready | TaskState::Disabled)
                     if FileLock::try_acquire(&self.layout.proxy_lock())?.is_some() =>
                 {
                     return Ok(());
@@ -211,7 +229,10 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
                     if let Err(e) =
                         self.runner
                             .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None)
-                        && !matches!(self.owned_state(), Ok(TaskState::Absent | TaskState::Ready))
+                        && !matches!(
+                            self.owned_state(),
+                            Ok(TaskState::Absent | TaskState::Ready | TaskState::Disabled)
+                        )
                     {
                         return Err(e);
                     }
@@ -331,6 +352,33 @@ mod tests {
         );
         assert!(svc.remove().is_err());
         assert!(svc.start().is_err());
+    }
+
+    #[test]
+    fn disabled_task_is_idle_and_removable() {
+        struct Disabled;
+        impl CommandRunner for Disabled {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _: Option<&[u8]>,
+            ) -> Result<String, String> {
+                if program == "powershell.exe" {
+                    return Ok("Disabled".into());
+                }
+                assert_eq!(args.first(), Some(&"/Delete"));
+                Ok(String::new())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("sbc-disabled-{}", std::process::id()));
+        let svc = WindowsTaskService {
+            layout: Layout::in_dir(&root),
+            user_id: "fixture".into(),
+            runner: Disabled,
+        };
+        svc.remove().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

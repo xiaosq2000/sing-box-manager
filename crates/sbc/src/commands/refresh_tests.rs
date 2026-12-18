@@ -87,6 +87,8 @@ async fn piped_install_only_animates_when_requested_and_clears_before_errors() {
 #[derive(Default)]
 struct Service {
     active: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
     restarts: AtomicUsize,
     fail: AtomicBool,
     storage: Option<ClientStorage>,
@@ -98,10 +100,14 @@ impl ServiceManager for Service {
         panic!("unexpected install")
     }
     fn start(&self) -> Result<(), String> {
-        panic!("unexpected start")
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.activate()
     }
     fn stop(&self) -> Result<(), String> {
-        panic!("unexpected stop")
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+        self.owner.lock().unwrap().take();
+        Ok(())
     }
     fn remove(&self) -> Result<(), String> {
         panic!("unexpected remove")
@@ -111,6 +117,15 @@ impl ServiceManager for Service {
     }
     fn restart(&self) -> Result<(), String> {
         self.restarts.fetch_add(1, Ordering::SeqCst);
+        self.activate()
+    }
+}
+impl Service {
+    fn assert_not_started(&self) {
+        assert_eq!(self.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(self.restarts.load(Ordering::SeqCst), 0);
+    }
+    fn activate(&self) -> Result<(), String> {
         let fail = self.fail.load(Ordering::SeqCst);
         self.active.store(!fail, Ordering::SeqCst);
         if fail {
@@ -164,9 +179,26 @@ fn candidate_bytes() -> Vec<u8> {
 
 const SEED: [u8; 32] = [0x43; 32];
 
+fn fixture_version() -> &'static str {
+    if cfg!(windows) {
+        sbc_core::model::build_version()
+    } else {
+        "0.3.1"
+    }
+}
+
+fn service_bytes() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| fs::read(env!("CARGO_BIN_EXE_sbc-host")).unwrap())
+}
+
 fn host_archive(cli: &[u8]) -> Vec<u8> {
     if cfg!(windows) {
-        return host_zip(&[("sbc-host.exe", b"host"), ("sbc.exe", cli)]);
+        let os = Layout::current_os();
+        return host_zip(&[
+            (os.host_service_entry(), service_bytes()),
+            (os.host_cli(), cli),
+        ]);
     }
     host_tar(&[(b"sbc", tar::EntryType::Regular, cli)])
 }
@@ -209,7 +241,11 @@ fn host_snapshot(cli: &[u8]) -> sbc_core::storage::HostSnapshot {
         .map(|&name| {
             (
                 name.into(),
-                sha256_hex(if name == "sbc-host.exe" { b"host" } else { cli }),
+                sha256_hex(if name == os.host_cli() {
+                    cli
+                } else {
+                    service_bytes()
+                }),
             )
         })
         .collect();
@@ -303,6 +339,59 @@ fn malicious_signed_hosts_leave_installation_untouched() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn staged_windows_host_reports_the_signed_version_in_an_isolated_profile() {
+    let path = Path::new(env!("CARGO_BIN_EXE_sbc-host"));
+    sbc_core::store::probe_windows_host(path, fixture_version()).unwrap();
+    assert!(sbc_core::store::probe_windows_host(path, "wrong-version").is_err());
+}
+
+#[test]
+fn windows_headers_reject_zip64_offset_aliases_and_sentinels() {
+    use std::io::Cursor;
+    let os = sbm_model::ClientOs::Windows;
+    let zip = host_zip(&[(os.host_cli(), b"x"), (os.host_service_entry(), b"y")]);
+    let check = |bytes: &[u8]| sbm_model::check_windows_headers(&mut Cursor::new(bytes));
+    check(&zip).unwrap();
+    let end = zip.len() - 22;
+    let cd = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap()) as usize;
+    let second = cd + 46 + os.host_cli().len();
+    // A ZIP64 offset of zero aliases the first local record even though the
+    // second central record still has its original literal offset.
+    for local in [false, true] {
+        let mut alias = zip.clone();
+        let (length, at) = if local {
+            alias[end + 16..end + 20].copy_from_slice(&((cd + 12) as u32).to_le_bytes());
+            let offset =
+                u32::from_le_bytes(alias[second + 42..second + 46].try_into().unwrap()) as usize;
+            (offset + 28, offset + 30 + os.host_service_entry().len())
+        } else {
+            alias[end + 12..end + 16].copy_from_slice(&((end - cd + 12) as u32).to_le_bytes());
+            (second + 30, end)
+        };
+        alias[length..length + 2].copy_from_slice(&12u16.to_le_bytes());
+        alias.splice(at..at, [1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(check(&alias).unwrap_err().to_string().contains("ZIP64"));
+    }
+    for (offset, width) in [
+        (18, 4),
+        (22, 4),
+        (cd + 20, 4),
+        (cd + 24, 4),
+        (cd + 34, 2),
+        (cd + 42, 4),
+        (end + 8, 2),
+        (end + 10, 2),
+        (end + 12, 4),
+        (end + 16, 4),
+    ] {
+        let mut invalid = zip.clone();
+        invalid[offset..offset + width].fill(0xff);
+        assert!(check(&invalid).is_err());
+    }
+}
+
 fn fixture_envelope(floor: &str, include_edge: bool) -> sbm_model::Envelope {
     let node = |id| {
         json!({
@@ -372,7 +461,7 @@ async fn serve_with_archive(
             MANIFEST_VERSION
         },
         build_id: etag.into(),
-        sbc_version: "0.3.1".into(),
+        sbc_version: fixture_version().into(),
         sing_box_version: "1.14.3".into(),
         minimum_sing_box_version: "1.14.0".into(),
         artifacts: default_rule_sets()
@@ -1301,6 +1390,11 @@ async fn upgrade_heals_cached_bindings_without_requesting_the_raised_floor_subsc
     storage.save_state(&healed).unwrap();
     assert!(!upgrade().await.unwrap().upgraded);
     assert_eq!(requests.envelopes.load(Ordering::Relaxed), 0);
+    service.assert_not_started();
+    assert_eq!(
+        service.stops.load(Ordering::SeqCst),
+        usize::from(cfg!(windows))
+    );
     portal.abort();
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1500,11 +1594,17 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     let mut state = storage.load_state().unwrap();
     fs::create_dir_all(layout.cli_dir()).unwrap();
     sbc_core::paths::write_file_atomic(&layout.sbc_binary(), b"newer sbc", 0o755).unwrap();
-    state.installed_sbc_version = Some("0.5.0".into());
+    state.installed_sbc_version = Some("99.0.0".into());
     state.active_host = Some(host_snapshot(b"newer sbc"));
     if cfg!(windows) {
-        sbc_core::paths::write_file_atomic(&layout.cli_dir().join("sbc-host.exe"), b"host", 0o755)
-            .unwrap();
+        sbc_core::paths::write_file_atomic(
+            &layout
+                .cli_dir()
+                .join(Layout::current_os().host_service_entry()),
+            service_bytes(),
+            0o755,
+        )
+        .unwrap();
     }
     state.installed_sing_box_version = Some("1.14.4".into());
     storage.save_state(&state).unwrap();
@@ -1516,11 +1616,11 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
             skipped.sbc_version.as_str(),
             skipped.sing_box_version.as_str()
         ),
-        ("0.5.0", "1.14.4")
+        ("99.0.0", "1.14.4")
     );
     assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"newer sbc");
 
-    state.installed_sbc_version = Some("0.3.1".into());
+    state.installed_sbc_version = Some(fixture_version().into());
     storage.save_state(&state).unwrap();
     assert!(upgrade().await.unwrap_err().contains("different digest"));
     assert_eq!(storage.load_state().unwrap(), state);
@@ -1533,6 +1633,7 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     state.installed_sing_box_version = Some("1.14.0-rc.1".into());
     storage.save_state(&state).unwrap();
     assert!(refresh().await.unwrap().rules_not_updated);
+    service.assert_not_started();
     portal.abort();
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -65,18 +65,28 @@ fn unix_host_commit_failure_restores_presence_and_contents() {
     let mut signed = artifact(&bytes, false);
     signed.kind = ArtifactKind::Sbc;
     signed.path = ClientOs::Linux.host_archive_portal_path("linux-amd64");
-    let host = StagedHost::from_archive(&layout, ClientOs::Linux, &signed, &bytes).unwrap();
     let live = layout.cli_dir().join("sbc");
     for old in [None, Some(b"previous")] {
+        let host = StagedHost::from_archive(&layout, ClientOs::Linux, &signed, &bytes).unwrap();
         if let Some(old) = old {
             crate::paths::write_file_atomic(&live, old, 0o755).unwrap();
         }
+        #[cfg(unix)]
+        let inode = || {
+            fs::metadata(&live)
+                .ok()
+                .map(|m| std::os::unix::fs::MetadataExt::ino(&m))
+        };
+        #[cfg(unix)]
+        let original = inode();
         let error = HostSwapGuard::commit_after_promotion(&layout, &host, || {
             assert_eq!(fs::read(&live).unwrap(), b"new");
             Err("state failed".into())
         })
         .unwrap_err();
         assert_eq!(error, "state failed");
+        #[cfg(unix)]
+        assert_eq!(inode(), original);
         assert_eq!(fs::read(&live).ok(), old.map(|b| b.to_vec()));
     }
 }

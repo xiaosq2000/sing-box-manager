@@ -17,7 +17,7 @@ use sbc_core::storage::{
     AuthMode, CaptureMode, ClientState, ClientStorage, CredentialsStore,
     DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret,
 };
-use sbc_core::store::{HostSwapGuard, StagedHost, StagedRules};
+use sbc_core::store::{HostSwapGuard, StagedHost, StagedRules, probe_windows_host};
 use sbc_core::trust::{
     SubscriptionLink, is_shared_host, should_enable_local_auth, trusted_public_keys,
 };
@@ -83,14 +83,18 @@ fn install_ports(saved: Option<u16>, api: Option<u16>) -> Result<(u16, u16), Str
     Ok((proxy, api))
 }
 
-/// Roll back the two mutable settings files if the state rename fails. During
+/// Restore settings and the selected state if saving or service migration fails. During
 /// a link switch, change_link also keeps both links usable across process death.
 fn save_install_files(
     layout: &Layout,
     save: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let mut backups = Vec::new();
-    for path in [layout.config_file(), layout.credentials_file()] {
+    for path in [
+        layout.config_file(),
+        layout.credentials_file(),
+        layout.state_file(),
+    ] {
         let original = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -111,6 +115,12 @@ fn save_install_files(
         return Err(error);
     }
     Ok(())
+}
+
+fn foreground_guidance(error: &str) -> String {
+    format!(
+        "user service manager unavailable ({error}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
+    )
 }
 
 /// Execute `sbc install` from a subscription link read on stdin (or hidden TTY prompt).
@@ -176,6 +186,10 @@ pub async fn cmd_install(
         return Err("running installer does not match signed archive".into());
     }
     drop(self_bytes);
+    probe_windows_host(
+        &host.member_path(Layout::current_os().host_service_entry()),
+        &catalog.sbc_version,
+    )?;
     let usage = portal.fetch_usage(&link).await.ok().flatten();
 
     let route_override = match &args.route {
@@ -201,7 +215,8 @@ pub async fn cmd_install(
     };
 
     // Select and validate against one locked view, including on a v0.4 reinstall.
-    let (shell_rc_note, config_final) = {
+    let mut service_note = None;
+    let (shell_rc_note, config_final, service) = {
         let _lock = FileLock::acquire(&layout.lock_file())?;
         ensure_private_dir(&layout.config)?;
         ensure_private_dir(&layout.data)?;
@@ -325,12 +340,26 @@ pub async fn cmd_install(
         }
         state.mark_runtime_change(previous.proxy_revision().ok().as_deref())?;
         staged_rules.publish(&layout.rules_dir())?;
+        let service = match detect_service(layout) {
+            Ok(svc) => Some(svc),
+            Err(e) if !cfg!(windows) && cfg.capture_mode == CaptureMode::Proxy => {
+                service_note = Some(foreground_guidance(&e));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        #[cfg(not(windows))]
+        let mut service = service;
+        #[cfg(windows)]
+        let logon = service
+            .as_ref()
+            .ok_or("missing Windows task manager")?
+            .preflight_install()?;
         clear_uninstall_sentinels(layout)?;
-        let service = detect_service(layout);
-        let active = service.as_ref().is_ok_and(|svc| svc.is_active());
+        let active = service.as_ref().is_some_and(|svc| svc.is_active());
         let pre_stop = cfg!(windows) || (active && cfg.capture_mode == CaptureMode::Off);
         if pre_stop {
-            service.as_ref().map_err(Clone::clone)?.stop()?;
+            service.as_ref().ok_or("missing service manager")?.stop()?;
         }
         let commit = HostSwapGuard::commit_after_promotion(layout, &host, || {
             save_install_files(layout, || {
@@ -342,65 +371,64 @@ pub async fn cmd_install(
                         subscription_link: old.subscription_link,
                         ..creds
                     };
-                    storage.change_link(pending, link.base_url(), &mut state)
+                    storage.change_link(pending, link.base_url(), &mut state)?;
                 } else {
                     storage.save_credentials(&creds)?;
-                    storage.save_state(&state)
+                    storage.save_state(&state)?;
                 }
+                if let Some(svc) = &service {
+                    #[cfg(windows)]
+                    {
+                        crate::platform::register_toast()?;
+                        if svc.install_preflighted(logon)?
+                            == sbc_platform::windows::service::WindowsTaskLogon::S4u
+                        {
+                            service_note = Some(
+                                "Windows task registered with S4U; interactive desktop access is unavailable".to_owned()
+                            );
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    if let Err(e) = svc.install() {
+                        if active || cfg.capture_mode != CaptureMode::Proxy {
+                            return Err(e);
+                        }
+                        service_note = Some(foreground_guidance(&e));
+                        service = None;
+                    }
+                }
+                Ok(())
             })
         });
         if let Err(e) = commit {
             if pre_stop
                 && active
                 && cfg.capture_mode != CaptureMode::Off
-                && let Ok(svc) = service
+                && let Some(svc) = service
             {
                 let _ = svc.start();
             }
             return Err(e);
         }
-        #[cfg(windows)]
-        crate::platform::register_toast()?;
         let rc_note = configure_shell_integration(layout, args)?;
-        (rc_note, cfg)
+        (rc_note, cfg, service)
     };
 
-    portal.emit(TransferEvent::Activating);
-    let mut service_note = None;
-    // Install only writes the definition on launchd. Activation is mode-specific.
-    let service_installed = match detect_service(layout).and_then(|svc| {
-        #[cfg(windows)]
-        if svc.install_with_logon()? == sbc_platform::windows::service::WindowsTaskLogon::S4u {
-            service_note = Some(
-                "Windows task registered with S4U; interactive desktop access is unavailable"
-                    .to_owned(),
-            );
+    // Activation takes its own lock after the install transaction commits.
+    let service_installed = service.is_some();
+    if let Some(svc) = service {
+        portal.emit(TransferEvent::Activating);
+        match config_final.capture_mode {
+            CaptureMode::Off => {},
+            CaptureMode::Tun => svc.restart()?,
+            CaptureMode::Proxy => build_controller(storage)?.enable_proxy().map_err(|err| {
+                format!(
+                    "{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`",
+                    config_final.listen_port
+                )
+            })?,
         }
-        #[cfg(not(windows))]
-        svc.install()?;
-        Ok(svc)
-    }) {
-        Ok(svc) => {
-            match config_final.capture_mode {
-                CaptureMode::Off => {},
-                CaptureMode::Tun => svc.restart()?,
-                CaptureMode::Proxy => build_controller(storage)?.enable_proxy().map_err(|err| {
-                    format!(
-                        "{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`",
-                        config_final.listen_port
-                    )
-                })?,
-            }
-            true
-        }
-        Err(err) if !cfg!(windows) && config_final.capture_mode == CaptureMode::Proxy => {
-            service_note = Some(format!(
-                "user service manager unavailable ({err}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
-            ));
-            false
-        }
-        Err(err) => return Err(err),
-    };
+    }
     drop(portal);
     if json_out {
         println!(
@@ -792,13 +820,18 @@ mod tests {
                     ..cfg.clone()
                 })?;
                 storage.save_credentials(&creds)?;
-                Err("injected state error".into())
+                storage.save_state(&ClientState::default())?;
+                Err("injected task migration error".into())
             })
             .is_err()
         );
         assert_eq!(
             fs::read_to_string(layout.credentials_file()).unwrap(),
             pending
+        );
+        assert_eq!(
+            storage.load_state().unwrap().link_id,
+            Some(sbm_crypto::sha256_hex(b"committed"))
         );
         assert_eq!(storage.load_credentials().unwrap(), Some(creds));
         assert_eq!(storage.load_config().unwrap(), cfg);

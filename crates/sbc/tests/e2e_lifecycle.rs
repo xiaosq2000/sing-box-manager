@@ -757,14 +757,23 @@ fn check_service(_layout: &Layout, legacy: bool) {
     );
     let mut lines = task.lines();
     assert_eq!(lines.next(), Some(if legacy { "legacy" } else { "host" }));
-    let session = sbc_platform::detect_desktop_session();
+    let logon = lines.next();
+    if legacy {
+        assert!(
+            matches!(logon, Some("S4U" | "InteractiveToken")),
+            "unexpected legacy principal {logon:?}"
+        );
+        eprintln!("Legacy {LEGACY} CLI task: {logon:?}; no desktop host coverage");
+        return;
+    }
+    let session = sbc_platform::windows::session::task_session();
     eprintln!("Windows runner desktop: {session:?}");
-    match lines.next() {
+    match logon {
         Some("S4U") => {
             eprintln!("S4U headless task; no interactive desktop coverage");
-            assert!(legacy || !matches!(session, sbc_platform::DesktopSession::Interactive));
+            assert_eq!(session, sbc_platform::DesktopSession::Headless);
         }
-        Some("InteractiveToken") if !legacy => {
+        Some("InteractiveToken") => {
             assert!(matches!(session, sbc_platform::DesktopSession::Interactive));
             eprintln!("InteractiveToken desktop task");
         }

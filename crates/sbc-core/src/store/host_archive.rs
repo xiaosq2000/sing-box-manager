@@ -1,10 +1,63 @@
 //! A signed host archive selects one indivisible set of executables.
 use super::*;
-use crate::paths::{cleanup_retired_binaries, remove_if_present, write_file_atomic};
+use crate::paths::{cleanup_retired_binaries, remove_if_present};
 use sbm_model::ClientOs;
 use std::io::{self, Cursor, Read};
 
 const MEMBER_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// Exercise the staged task entry with an empty profile, never the user's capture state.
+#[cfg(windows)]
+pub fn probe_windows_host(host_exe: &Path, expected_version: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let nonce = random_hex_secret(16)?;
+    let root = std::env::temp_dir().join(format!("sbc-probe-{}", nonce.expose_secret()));
+    fs::create_dir(&root).map_err(|e| format!("create host probe profile: {e}"))?;
+    let profile = Workspace(root);
+    let mut command = Command::new(host_exe);
+    crate::paths::hide_background_window(&mut command);
+    let mut child = command
+        .env("LOCALAPPDATA", &profile.0)
+        .current_dir(&profile.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("launch staged sbc-host: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let error = match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => return Err(format!("staged sbc-host failed: {status}")),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Ok(None) => "staged sbc-host timed out after 15s".to_string(),
+            Err(e) => format!("wait for staged sbc-host: {e}"),
+        };
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        return Err(error);
+    }
+    let mut log = String::new();
+    fs::File::open(profile.0.join("sbc/sing-box.log"))
+        .and_then(|file| file.take(1024 * 1024).read_to_string(&mut log))
+        .map_err(|e| format!("read staged sbc-host log: {e}"))?;
+    if !log.contains(&format!("sbc-host {expected_version} starting"))
+        || !log.contains("capture mode is off")
+    {
+        return Err("staged sbc-host did not confirm version and inactive capture".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn probe_windows_host(_host_exe: &Path, _expected_version: &str) -> Result<(), String> {
+    Ok(())
+}
 
 /// Verified host client binaries installed under `<data>/cli/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,11 +157,7 @@ impl StagedHost {
                 return Err("invalid sbc tar archive".into());
             }
         }
-        let cli = workspace.0.join(if os == ClientOs::Windows {
-            "sbc.exe"
-        } else {
-            "sbc"
-        });
+        let cli = workspace.0.join(os.host_cli());
         Ok(Self {
             workspace,
             os,
@@ -176,6 +225,7 @@ struct Member {
     live: PathBuf,
     temp: PathBuf,
     retired: Option<PathBuf>,
+    linked: bool,
     promoted: bool,
 }
 
@@ -183,8 +233,8 @@ struct Member {
 #[must_use]
 pub struct HostSwapGuard {
     dir: PathBuf,
-    paired: Vec<Member>,
-    unix_previous: Option<Option<Vec<u8>>>,
+    members: Vec<Member>,
+    windows: bool,
     finished: bool,
 }
 
@@ -226,25 +276,10 @@ impl HostSwapGuard {
         ensure_store(&dir)?;
         let mut guard = Self {
             dir,
-            paired: Vec::new(),
-            unix_previous: None,
+            members: Vec::new(),
+            windows: host.os == ClientOs::Windows,
             finished: false,
         };
-        if host.os != ClientOs::Windows {
-            let live = guard.dir.join("sbc");
-            let old = if exists(&live)? {
-                Some(fs::read(&live).map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
-            let bytes = fs::read(host.cli_binary()).map_err(|e| e.to_string())?;
-            if sha256_hex(&bytes) != host.snapshot.files["sbc"] {
-                return Err("staged sbc changed".into());
-            }
-            write_file_atomic(&live, &bytes, 0o755)?;
-            guard.unix_previous = Some(old);
-            return Ok(guard);
-        }
         let nonce = random_hex_secret(16)?;
         let nonce = nonce.expose_secret();
         let swap = (|| -> Result<(), String> {
@@ -254,24 +289,35 @@ impl HostSwapGuard {
                 let live = guard.dir.join(name);
                 fs::rename(host.member_path(name), &temp)
                     .map_err(|e| format!("stage {name}: {e}"))?;
-                guard.paired.push(Member {
+                guard.members.push(Member {
                     live,
                     temp,
                     retired: None,
+                    linked: false,
                     promoted: false,
                 });
             }
-            for (i, m) in guard.paired.iter_mut().enumerate() {
+            for (i, m) in guard.members.iter_mut().enumerate() {
                 before("retire", i)?;
                 if exists(&m.live)? {
                     let backup = guard
                         .dir
                         .join(format!("{}.old-{nonce}", host.os.host_members()[i]));
-                    fs::rename(&m.live, &backup).map_err(|e| format!("retire host: {e}"))?;
+                    // Unix keeps the live name until the atomic replacement. A
+                    // hard link retains the exact inode even on a full volume.
+                    if !guard.windows {
+                        match fs::hard_link(&m.live, &backup) {
+                            Ok(()) => m.linked = true,
+                            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                            Err(e) => return Err(format!("back up host: {e}")),
+                        }
+                    }
+                    if !m.linked {
+                        fs::rename(&m.live, &backup).map_err(|e| format!("retire host: {e}"))?;
+                    }
                     m.retired = Some(backup);
                 }
-            }
-            for (i, m) in guard.paired.iter_mut().enumerate() {
+                // Finish each promotion before retiring the next entry point.
                 before("promote", i)?;
                 fs::rename(&m.temp, &m.live).map_err(|e| format!("promote host: {e}"))?;
                 m.promoted = true;
@@ -285,7 +331,11 @@ impl HostSwapGuard {
     }
     pub fn commit(mut self) {
         self.finished = true;
-        cleanup_retired_binaries(&self.dir);
+        if self.windows {
+            cleanup_retired_binaries(&self.dir);
+        } else if let Some(backup) = &self.members[0].retired {
+            let _ = remove_if_present(backup);
+        }
     }
     pub fn abort(mut self, error: String) -> String {
         match self.rollback() {
@@ -295,25 +345,29 @@ impl HostSwapGuard {
     }
     fn rollback(&mut self) -> Result<(), String> {
         self.finished = true;
-        if let Some(previous) = self.unix_previous.take() {
-            let live = self.dir.join("sbc");
-            return match previous {
-                Some(bytes) => write_file_atomic(&live, &bytes, 0o755),
-                None => remove_if_present(&live).map(|_| ()),
-            };
-        }
         let mut errors = Vec::new();
-        for m in self.paired.iter().rev() {
-            if m.promoted
+        for m in self.members.iter().rev() {
+            if self.windows
+                && m.promoted
                 && let Err(e) = fs::rename(&m.live, &m.temp)
             {
                 errors.push(format!("move aside {}: {e}", m.live.display()));
                 continue;
             }
-            if let Some(old) = &m.retired
-                && let Err(e) = fs::rename(old, &m.live)
+            if let Some(old) = &m.retired {
+                if m.linked && !m.promoted {
+                    // Both names still point to the old inode.
+                    if let Err(e) = remove_if_present(old) {
+                        errors.push(e)
+                    }
+                } else if let Err(e) = fs::rename(old, &m.live) {
+                    errors.push(format!("restore {}: {e}", old.display()));
+                }
+            } else if !self.windows
+                && m.promoted
+                && let Err(e) = remove_if_present(&m.live)
             {
-                errors.push(format!("restore {}: {e}", old.display()));
+                errors.push(e)
             }
             if let Err(e) = remove_if_present(&m.temp) {
                 errors.push(e)
@@ -339,6 +393,7 @@ impl Drop for HostSwapGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::write_file_atomic;
     use std::io::Write;
 
     fn paired(layout: &Layout) -> StagedHost {
@@ -379,6 +434,12 @@ mod tests {
                 fs::write(&retired, b"retired").unwrap();
                 let host = paired(&layout);
                 let result = HostSwapGuard::promote_with(&layout, &host, |phase, i| {
+                    if phase == "retire" && i == 1 {
+                        assert_eq!(
+                            fs::read(dir.join(ClientOs::Windows.host_service_entry())).unwrap(),
+                            b"new"
+                        );
+                    }
                     if phase == step && i == 1 {
                         Err("injected".into())
                     } else {

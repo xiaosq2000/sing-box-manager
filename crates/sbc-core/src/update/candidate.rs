@@ -37,7 +37,6 @@ pub(super) async fn run(
     core: &Path,
     rules: &StagedRules,
     offline_snapshot: bool,
-    config_dir: Option<&Path>,
 ) -> Result<(), String> {
     require_user()?;
     let workspace = rules.prepare_check(layout)?;
@@ -49,7 +48,7 @@ pub(super) async fn run(
     command
         .arg("_verify-candidate")
         .arg("--config-dir")
-        .arg(config_dir.unwrap_or(&layout.config))
+        .arg(&layout.config)
         .arg("--data-dir")
         .arg(&layout.data)
         .arg("--core")
