@@ -63,10 +63,10 @@ cargo-zigbuild = ">=0.24,<1"
 zig = ">=0.17,<1"
 
 [feature.rust-cross.tasks]
-build-sbc-rust = "cargo xtask build-sbc --all"
+build-sbc-rust = "cargo xtask build-sbc"
 build-sbm-rust = "cargo xtask build-sbm"
 check-cross-rust = "cargo xtask check-cross --repro-check"
-setup-rust-cross = "rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu"
+setup-rust-cross = "rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 
 [environments]
 default = { features = ["dev"], solve-group = "runtime" }

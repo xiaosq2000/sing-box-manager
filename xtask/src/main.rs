@@ -1,33 +1,93 @@
-//! Workspace build automation and deterministic cross-compilation entrypoint.
+//! Native release builds, deterministic packaging and workspace version checks.
 
 use std::env;
 use std::fs;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// Release target triples for the `sbc` client binary (all built via `cargo-zigbuild` on Linux).
-const CLIENT_TARGETS: &[(&str, &str)] = &[
-    ("linux-amd64", "x86_64-unknown-linux-musl"),
-    ("linux-arm64", "aarch64-unknown-linux-musl"),
-    ("darwin-amd64", "x86_64-apple-darwin"),
-    ("darwin-arm64", "aarch64-apple-darwin"),
-    ("windows-amd64", "x86_64-pc-windows-gnu"),
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    platform: &'static str,
+    triple: &'static str,
+    host: &'static str,
+}
+
+const TARGETS: &[Target] = &[
+    Target {
+        platform: "linux-amd64",
+        triple: "x86_64-unknown-linux-musl",
+        host: "linux",
+    },
+    Target {
+        platform: "linux-arm64",
+        triple: "aarch64-unknown-linux-musl",
+        host: "linux",
+    },
+    Target {
+        platform: "darwin-arm64",
+        triple: "aarch64-apple-darwin",
+        host: "macos",
+    },
+    Target {
+        platform: "darwin-amd64",
+        triple: "x86_64-apple-darwin",
+        host: "macos",
+    },
+    Target {
+        platform: "windows-amd64",
+        triple: "x86_64-pc-windows-msvc",
+        host: "windows",
+    },
 ];
 
-const SERVER_DEFAULT_TARGET: &str = "x86_64-unknown-linux-musl";
+impl Target {
+    fn asset(self, package: &str) -> String {
+        let suffix = match (package, self.host) {
+            ("sbm", _) => "",
+            (_, "windows") => ".zip",
+            _ => ".tar.gz",
+        };
+        format!("{package}-{}{suffix}", self.platform)
+    }
 
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const LC_UUID: u32 = 0x1b;
-const LC_CODE_SIGNATURE: u32 = 0x1d;
-const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
-const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
-const CS_ADHOC_FLAG: u32 = 0x2;
-const CS_HASHTYPE_SHA256: u8 = 2;
+    fn binaries(self, package: &str) -> &'static [&'static str] {
+        match (package, self.host) {
+            ("sbm", _) => &["sbm"],
+            (_, "windows") => &["sbc-host.exe", "sbc.exe"],
+            _ => &["sbc"],
+        }
+    }
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Builder {
-    Native,
-    Zigbuild,
+fn select_targets(host: &str, package: &str, specs: &[String]) -> Result<Vec<Target>, String> {
+    let supported = TARGETS
+        .iter()
+        .copied()
+        .filter(|t| package == "sbc" || t.platform == "linux-amd64");
+    if specs.is_empty() {
+        let defaults: Vec<_> = supported.filter(|t| t.host == host).collect();
+        if defaults.is_empty() {
+            return Err(format!("no supported {package} targets on {host}"));
+        }
+        return Ok(defaults);
+    }
+    specs
+        .iter()
+        .map(|spec| {
+            let target = supported
+                .clone()
+                .find(|t| spec == t.platform || spec == t.triple)
+                .ok_or_else(|| format!("unknown {package} target: {spec}"))?;
+            if target.host != host {
+                return Err(format!(
+                    "{spec} requires a {} host, not {host}",
+                    target.host
+                ));
+            }
+            Ok(target)
+        })
+        .collect()
 }
 
 fn workspace_root() -> Result<PathBuf, String> {
@@ -36,32 +96,6 @@ fn workspace_root() -> Result<PathBuf, String> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "cannot locate workspace root".to_string())
-}
-
-fn select_builder(target: &str) -> Builder {
-    let host_os = env::consts::OS;
-    let host_arch = env::consts::ARCH;
-
-    let is_native_windows = host_os == "windows" && target.contains("windows");
-    let is_native_macos = host_os == "macos" && target.contains("apple-darwin");
-    let is_native_gnu_linux = host_os == "linux"
-        && target.contains("unknown-linux-gnu")
-        && ((host_arch == "x86_64" && target.starts_with("x86_64-"))
-            || (host_arch == "aarch64" && target.starts_with("aarch64-")));
-
-    if is_native_windows || is_native_macos || is_native_gnu_linux {
-        Builder::Native
-    } else {
-        Builder::Zigbuild
-    }
-}
-
-fn binary_name(package: &str, target: &str) -> String {
-    if target.contains("windows") {
-        format!("{package}.exe")
-    } else {
-        package.to_string()
-    }
 }
 
 fn deterministic_encoded_rustflags(root: &Path, target: &str) -> String {
@@ -110,284 +144,189 @@ fn deterministic_encoded_rustflags(root: &Path, target: &str) -> String {
     flags.join("\x1f")
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .ok_or_else(|| format!("Mach-O truncated at offset {offset}"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+#[derive(Default)]
+struct Options {
+    fast: bool,
+    repro_check: bool,
+    version: Option<String>,
+    out_dir: Option<PathBuf>,
+    dist: Option<PathBuf>,
 }
 
-fn read_u32_be(bytes: &[u8], offset: usize) -> Result<u32, String> {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .ok_or_else(|| format!("CodeSignature truncated at offset {offset}"))?;
-    Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+fn build_command(
+    root: &Path,
+    package: &str,
+    target: Target,
+    target_dir: &Path,
+    options: &Options,
+) -> Command {
+    let mut cmd = Command::new("cargo");
+    let linux = target.host == "linux";
+    cmd.current_dir(root)
+        .arg(if linux { "zigbuild" } else { "build" })
+        .args(["--release", "--locked", "-p", package, "--bin", package]);
+    if target.host == "windows" {
+        cmd.args(["--bin", "sbc-host"]);
+    }
+    cmd.args(["--target", target.triple, "--target-dir"])
+        .arg(target_dir)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("SOURCE_DATE_EPOCH", "0")
+        .env_remove("RUSTFLAGS")
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            deterministic_encoded_rustflags(root, target.triple),
+        );
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("SBC_E2E_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    if linux {
+        cmd.env("CFLAGS", "-g0");
+    }
+    if options.fast {
+        cmd.env("CARGO_PROFILE_RELEASE_LTO", "off")
+            .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16");
+    }
+    if let Some(ver) = &options.version {
+        cmd.env(
+            if package == "sbm" {
+                "SBM_VERSION"
+            } else {
+                "SBC_VERSION"
+            },
+            ver,
+        );
+    }
+    cmd
 }
 
-/// Replace Zig's random 16-byte Mach-O `LC_UUID` with a deterministic content-derived
-/// UUID and refresh the affected SHA-256 page hash(es) in an ad-hoc `LC_CODE_SIGNATURE`.
-fn normalize_macho_determinism(bytes: &mut [u8]) -> Result<(), String> {
-    if bytes.len() < 32 || read_u32_le(bytes, 0)? != MH_MAGIC_64 {
-        return Err("expected 64-bit little-endian Mach-O executable".to_string());
-    }
-
-    let ncmds = read_u32_le(bytes, 16)? as usize;
-    let mut off = 32usize;
-    let mut uuid_offset: Option<usize> = None;
-    let mut sig_range: Option<(usize, usize)> = None;
-
-    for _ in 0..ncmds {
-        let cmd = read_u32_le(bytes, off)?;
-        let cmdsize = read_u32_le(bytes, off + 4)? as usize;
-        if cmdsize < 8 || off + cmdsize > bytes.len() {
-            return Err(format!(
-                "invalid Mach-O load command size {cmdsize} at {off}"
-            ));
-        }
-        if cmd == LC_UUID {
-            if cmdsize < 24 {
-                return Err("LC_UUID load command shorter than 24 bytes".to_string());
-            }
-            uuid_offset = Some(off + 8);
-        } else if cmd == LC_CODE_SIGNATURE {
-            if cmdsize < 16 {
-                return Err("LC_CODE_SIGNATURE load command shorter than 16 bytes".to_string());
-            }
-            let dataoff = read_u32_le(bytes, off + 8)? as usize;
-            let datasize = read_u32_le(bytes, off + 12)? as usize;
-            if dataoff + datasize > bytes.len() {
-                return Err("LC_CODE_SIGNATURE range exceeds file length".to_string());
-            }
-            sig_range = Some((dataoff, datasize));
-        }
-        off += cmdsize;
-    }
-
-    let Some(uuid_off) = uuid_offset else {
-        return Ok(());
-    };
-
-    // Derive deterministic RFC 4122 v5-shaped UUID from the entire image excluding
-    // LC_UUID and any trailing LC_CODE_SIGNATURE blob.
-    bytes[uuid_off..uuid_off + 16].fill(0);
-    let hash_end = sig_range.map_or(bytes.len(), |(dataoff, _)| dataoff);
-    let content_digest = sbm_crypto::sha256_bytes(&bytes[..hash_end]);
-    let mut uuid = [0u8; 16];
-    uuid.copy_from_slice(&content_digest[..16]);
-    uuid[6] = (uuid[6] & 0x0f) | 0x50;
-    uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    bytes[uuid_off..uuid_off + 16].copy_from_slice(&uuid);
-
-    let Some((cs_off, cs_len)) = sig_range else {
-        return Ok(());
-    };
-
-    // Refresh SHA-256 page hashes inside an ad-hoc CodeDirectory blob.
-    if cs_len < 12 || read_u32_be(bytes, cs_off)? != CSMAGIC_EMBEDDED_SIGNATURE {
-        return Err("unexpected Mach-O code signature superblob magic".to_string());
-    }
-    let blob_count = read_u32_be(bytes, cs_off + 8)? as usize;
-    for idx in 0..blob_count {
-        let entry = cs_off + 12 + idx * 8;
-        let blob_type = read_u32_be(bytes, entry)?;
-        let rel_off = read_u32_be(bytes, entry + 4)? as usize;
-        if blob_type != 0 {
-            continue;
-        }
-        let cd = cs_off + rel_off;
-        if read_u32_be(bytes, cd)? != CSMAGIC_CODEDIRECTORY {
-            return Err("unexpected CodeDirectory magic".to_string());
-        }
-        let flags = read_u32_be(bytes, cd + 12)?;
-        if flags & CS_ADHOC_FLAG == 0 {
-            return Err("refusing to modify non-ad-hoc Mach-O code signature".to_string());
-        }
-        let hash_offset = read_u32_be(bytes, cd + 16)? as usize;
-        let n_code_slots = read_u32_be(bytes, cd + 28)? as usize;
-        let code_limit = read_u32_be(bytes, cd + 32)? as usize;
-        let hash_size = *bytes
-            .get(cd + 36)
-            .ok_or_else(|| "CodeDirectory truncated at hashSize".to_string())?
-            as usize;
-        let hash_type = *bytes
-            .get(cd + 37)
-            .ok_or_else(|| "CodeDirectory truncated at hashType".to_string())?;
-        let page_size_log2 = *bytes
-            .get(cd + 39)
-            .ok_or_else(|| "CodeDirectory truncated at pageSize".to_string())?;
-
-        if hash_type != CS_HASHTYPE_SHA256 || hash_size != 32 {
-            return Err(format!(
-                "unsupported CodeDirectory hash type={hash_type} size={hash_size}"
-            ));
-        }
-        if page_size_log2 == 0 || page_size_log2 >= 24 {
-            return Err(format!(
-                "unexpected CodeDirectory pageSize log2={page_size_log2}"
-            ));
-        }
-        let page_size = 1usize << page_size_log2;
-        let first_page = uuid_off / page_size;
-        let last_page = (uuid_off + 15) / page_size;
-        for page in first_page..=last_page {
-            if page >= n_code_slots {
-                return Err(format!(
-                    "LC_UUID page {page} exceeds nCodeSlots {n_code_slots}"
-                ));
-            }
-            let page_start = page * page_size;
-            let page_end = (page_start + page_size).min(code_limit);
-            let digest = sbm_crypto::sha256_bytes(&bytes[page_start..page_end]);
-            let slot_off = cd + hash_offset + page * hash_size;
-            let slot = bytes
-                .get_mut(slot_off..slot_off + hash_size)
-                .ok_or_else(|| "CodeDirectory hash slot out of bounds".to_string())?;
-            slot.copy_from_slice(&digest);
-        }
-    }
-
-    Ok(())
+fn tar_gz(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let gzip = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::default());
+    let mut archive = tar::Builder::new(gzip);
+    let mut header = tar::Header::new_ustar();
+    header.set_path("sbc")?;
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o755);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_username("")?;
+    header.set_groupname("")?;
+    header.set_cksum();
+    archive.append(&header, bytes)?;
+    archive.into_inner()?.finish()
 }
 
-fn resolve_target_triple(spec: &str) -> &str {
-    CLIENT_TARGETS
-        .iter()
-        .find(|(short, _)| *short == spec)
-        .map_or(spec, |(_, triple)| *triple)
+fn windows_zip(dir: &Path, members: &[&str]) -> io::Result<Vec<u8>> {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).unwrap())
+        .unix_permissions(0o755);
+    for &name in members {
+        archive.start_file(name, options)?;
+        io::copy(&mut fs::File::open(dir.join(name))?, &mut archive)?;
+    }
+    Ok(archive.finish()?.into_inner())
+}
+
+// Never reuse a previous target tree or sign a file in Cargo's output directory.
+fn with_scratch<T>(parent: &Path, work: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let dir = parent.join(format!("xtask-tmp-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let result = work(&dir);
+    let cleanup = fs::remove_dir_all(&dir);
+    let value = result?;
+    cleanup?;
+    Ok(value)
 }
 
 fn build_once(
     root: &Path,
     package: &str,
-    target: &str,
+    target: Target,
     target_dir: &Path,
-    version_override: Option<&str>,
-) -> Result<(PathBuf, String, u64), String> {
-    let builder = select_builder(target);
-    let mut cmd = Command::new("cargo");
-    match builder {
-        Builder::Native => {
-            cmd.arg("build");
-        }
-        Builder::Zigbuild => {
-            cmd.arg("zigbuild");
-        }
-    }
-
-    cmd.current_dir(root)
-        .args([
-            "--release",
-            "--locked",
-            "-p",
-            package,
-            "--target",
-            target,
-            "--target-dir",
-        ])
-        .arg(target_dir)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("SOURCE_DATE_EPOCH", "0")
-        .env_remove("RUSTFLAGS")
-        .env_remove("SBC_E2E_TRUSTED_PUBLIC_KEY")
-        .env_remove("SBC_E2E_CA_CERT_PATH")
-        .env(
-            "CARGO_ENCODED_RUSTFLAGS",
-            deterministic_encoded_rustflags(root, target),
-        );
-    if let Some(ver) = version_override {
-        match package {
-            "sbm" => {
-                cmd.env("SBM_VERSION", ver);
-            }
-            _ => {
-                cmd.env("SBC_VERSION", ver);
-            }
-        }
-    }
-
-    if target.contains("linux-musl") {
-        // Ensure C build scripts (ring, bundled sqlite) do not inherit stray host
-        // flags and produce deterministic object paths.
-        cmd.env("CFLAGS", "-g0");
-    }
-
-    println!(
-        "==> Building {package} for {target} via {builder:?} (target-dir: {})",
-        target_dir.display()
-    );
-    let status = cmd
-        .status()
-        .map_err(|err| format!("spawn cargo for {package}/{target}: {err}"))?;
+    options: &Options,
+) -> io::Result<Vec<u8>> {
+    let status = build_command(root, package, target, target_dir, options).status()?;
     if !status.success() {
-        return Err(format!(
-            "build failed for {package} ({target}) with status {status}"
-        ));
+        return Err(io::Error::other(format!("cargo failed: {status}")));
     }
-
-    let bin_path = target_dir
-        .join(target)
-        .join("release")
-        .join(binary_name(package, target));
-    let mut bytes = fs::read(&bin_path)
-        .map_err(|err| format!("read built artifact {}: {err}", bin_path.display()))?;
-
-    if target.contains("apple-darwin") && builder == Builder::Zigbuild {
-        normalize_macho_determinism(&mut bytes)?;
-        fs::write(&bin_path, &bytes)
-            .map_err(|err| format!("write normalized Mach-O {}: {err}", bin_path.display()))?;
+    let dir = target_dir.join(target.triple).join("release");
+    match (package, target.host) {
+        ("sbm", _) => fs::read(dir.join("sbm")),
+        (_, "windows") => windows_zip(&dir, target.binaries(package)),
+        (_, "macos") => with_scratch(target_dir, |stage| {
+            let bin = stage.join("sbc");
+            fs::copy(dir.join("sbc"), &bin)?;
+            let status = Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&bin)
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("codesign failed: {status}")));
+            }
+            tar_gz(&fs::read(bin)?)
+        }),
+        _ => tar_gz(&fs::read(dir.join("sbc"))?),
     }
-
-    let sha256 = sbm_crypto::sha256_hex(&bytes);
-    let size = bytes.len() as u64;
-    Ok((bin_path, sha256, size))
 }
 
-fn build_target(
-    root: &Path,
-    package: &str,
-    target_spec: &str,
-    repro_check: bool,
-    out_dir: Option<&Path>,
-    version_override: Option<&str>,
-) -> Result<(PathBuf, String, u64), String> {
-    let target = resolve_target_triple(target_spec);
-    let base_target_dir = root.join("target").join("xtask-build");
-    let (bin_a, sha_a, size_a) =
-        build_once(root, package, target, &base_target_dir, version_override)?;
-
-    let repro_status = if repro_check {
-        let second_dir = root
-            .join("target")
-            .join(format!("xtask-repro-{}", std::process::id()));
-        if second_dir.exists() {
-            fs::remove_dir_all(&second_dir)
-                .map_err(|err| format!("clean {}: {err}", second_dir.display()))?;
-        }
-        let (_bin_b, sha_b, size_b) =
-            build_once(root, package, target, &second_dir, version_override)?;
-        let _ = fs::remove_dir_all(&second_dir);
-        if sha_a != sha_b || size_a != size_b {
-            return Err(format!(
-                "non-deterministic build for {package} ({target}): first={sha_a} ({size_a} B), second={sha_b} ({size_b} B)"
-            ));
+fn build_target(root: &Path, package: &str, target: Target, options: &Options) -> io::Result<()> {
+    let target_dir = root.join("target/xtask-build");
+    let build = |dir: &Path| build_once(root, package, target, dir, options);
+    let bytes = build(&target_dir)?;
+    let asset = target.asset(package);
+    let sha = sbm_crypto::sha256_hex(&bytes);
+    let repro = if options.repro_check {
+        let second = with_scratch(&root.join("target"), build)?;
+        if bytes != second {
+            return Err(io::Error::other(format!(
+                "non-deterministic {asset}: {sha} != {}",
+                sbm_crypto::sha256_hex(&second)
+            )));
         }
         "PASS"
     } else {
         "SKIP"
     };
 
-    if let Some(dest_root) = out_dir {
-        let platform_dir = dest_root.join(package).join(target);
-        fs::create_dir_all(&platform_dir)
-            .map_err(|err| format!("create {}: {err}", platform_dir.display()))?;
-        let dest = platform_dir.join(binary_name(package, target));
-        fs::copy(&bin_a, &dest).map_err(|err| format!("copy to {}: {err}", dest.display()))?;
+    let triple = target.triple;
+    let compiled = target_dir.join(triple).join("release");
+    if let Some(out) = &options.out_dir {
+        let dest = out.join(package).join(triple);
+        fs::create_dir_all(&dest)?;
+        for name in target.binaries(package) {
+            fs::copy(compiled.join(name), dest.join(name))?;
+        }
     }
-
+    if let Some(dist) = &options.dist {
+        fs::create_dir_all(dist)?;
+        let dest = dist.join(&asset);
+        fs::write(&dest, &bytes)?;
+        if package == "sbm" {
+            fs::set_permissions(dest, fs::metadata(compiled.join("sbm"))?.permissions())?;
+        }
+        fs::write(
+            dist.join(format!("{asset}.sha256")),
+            format!("{sha}  {asset}\n"),
+        )?;
+    }
     println!(
-        "OK package={package} target={target} size={size_a} sha256={sha_a} repro={repro_status}"
+        "OK package={package} platform={} target={triple} asset={asset} size={} sha256={sha} repro={repro}",
+        target.platform,
+        bytes.len()
     );
-    Ok((bin_a, sha_a, size_a))
+    Ok(())
 }
 
 /// Validate strict SemVer `MAJOR.MINOR.PATCH[-PRERELEASE]` (no leading `v`, no `+build`).
@@ -562,73 +501,14 @@ fn bump_version(root: &Path, new_version: &str, update_lock: bool) -> Result<(),
     Ok(())
 }
 
-fn release_asset_filename(package: &str, platform: &str) -> String {
-    if platform.starts_with("windows-") {
-        format!("{package}-{platform}.exe")
-    } else {
-        format!("{package}-{platform}")
-    }
-}
-
-fn format_sha256sums(entries: &[(String, String)]) -> String {
-    let mut sorted = entries.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::new();
-    for (name, sha256) in sorted {
-        out.push_str(&format!("{sha256}  {name}\n"));
-    }
-    out
-}
-
-fn build_release_assets(root: &Path, out_dir: &Path, repro_check: bool) -> Result<(), String> {
-    let version = check_version(root, None)?;
-    fs::create_dir_all(out_dir).map_err(|err| format!("create {}: {err}", out_dir.display()))?;
-
-    let mut sums: Vec<(String, String)> = Vec::new();
-    for (platform, triple) in CLIENT_TARGETS {
-        let (bin_path, sha, _size) =
-            build_target(root, "sbc", triple, repro_check, None, Some(&version))?;
-        let asset_name = release_asset_filename("sbc", platform);
-        let dest = out_dir.join(&asset_name);
-        fs::copy(&bin_path, &dest).map_err(|err| format!("copy to {}: {err}", dest.display()))?;
-        sums.push((asset_name, sha));
-    }
-
-    let (sbm_path, sbm_sha, _size) = build_target(
-        root,
-        "sbm",
-        SERVER_DEFAULT_TARGET,
-        repro_check,
-        None,
-        Some(&version),
-    )?;
-    let sbm_asset = release_asset_filename("sbm", "linux-amd64");
-    let sbm_dest = out_dir.join(&sbm_asset);
-    fs::copy(&sbm_path, &sbm_dest)
-        .map_err(|err| format!("copy to {}: {err}", sbm_dest.display()))?;
-    sums.push((sbm_asset, sbm_sha));
-
-    let sums_text = format_sha256sums(&sums);
-    let sums_path = out_dir.join("SHA256SUMS");
-    fs::write(&sums_path, sums_text)
-        .map_err(|err| format!("write {}: {err}", sums_path.display()))?;
-    println!(
-        "OK release-assets version={version} dir={} assets={}",
-        out_dir.display(),
-        sums.len()
-    );
-    Ok(())
-}
-
 fn print_usage() {
     eprintln!(
-        "Usage:\n\
-         \x20 cargo xtask build-sbc [--target <triple|platform> | --all] [--version <ver>] [--repro-check] [--out-dir <dir>]\n\
-         \x20 cargo xtask build-sbm [--target <triple>] [--version <ver>] [--repro-check] [--out-dir <dir>]\n\
-         \x20 cargo xtask check-cross [--repro-check] [--targets <csv>] [--out-dir <dir>]\n\
-         \x20 cargo xtask release-assets --out-dir <dir> [--repro-check]\n\
-         \x20 cargo xtask bump-version <X.Y.Z[-prerelease]>\n\
-         \x20 cargo xtask check-version [--tag vX.Y.Z]"
+        "Usage:
+  cargo xtask <build-sbc|build-sbm> [--target <triple|platform>] [options]
+  cargo xtask check-cross [options]
+  cargo xtask bump-version <X.Y.Z[-prerelease]>
+  cargo xtask check-version [--tag vX.Y.Z]
+Build options: [--version <ver>] [--fast] [--repro-check] [--out-dir <dir>] [--dist <dir>]"
     );
 }
 
@@ -676,42 +556,18 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut targets: Vec<String> = Vec::new();
-    let mut build_all = false;
-    let mut repro_check = false;
-    let mut out_dir: Option<PathBuf> = None;
-    let mut version_override: Option<String> = None;
-
+    let mut targets = Vec::new();
+    let mut options = Options::default();
     while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} requires a value"));
         match arg.as_str() {
-            "--all" => build_all = true,
-            "--repro-check" => repro_check = true,
-            "--target" => {
-                let value = args.next().ok_or_else(|| {
-                    "--target requires a target triple or platform name".to_string()
-                })?;
-                targets.push(value);
-            }
-            "--targets" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--targets requires a comma-separated list".to_string())?;
-                for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    targets.push(item.to_string());
-                }
-            }
-            "--out-dir" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--out-dir requires a directory path".to_string())?;
-                out_dir = Some(PathBuf::from(value));
-            }
-            "--version" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--version requires a version string".to_string())?;
-                version_override = Some(value);
-            }
+            "--fast" => options.fast = true,
+            "--repro-check" => options.repro_check = true,
+            "--target" => targets.push(value()?),
+            "--targets" => targets.extend(value()?.split(',').map(|s| s.trim().to_owned())),
+            "--out-dir" => options.out_dir = Some(value()?.into()),
+            "--dist" => options.dist = Some(value()?.into()),
+            "--version" => options.version = Some(value()?),
             "-h" | "--help" => {
                 print_usage();
                 return Ok(());
@@ -720,79 +576,24 @@ fn run() -> Result<(), String> {
         }
     }
 
-    match subcommand.as_str() {
-        "build-sbc" => {
-            if build_all || targets.is_empty() {
-                targets = CLIENT_TARGETS
-                    .iter()
-                    .map(|(_, triple)| (*triple).to_string())
-                    .collect();
-            }
-            for target in &targets {
-                build_target(
-                    &root,
-                    "sbc",
-                    target,
-                    repro_check,
-                    out_dir.as_deref(),
-                    version_override.as_deref(),
-                )?;
-            }
-            Ok(())
-        }
-        "build-sbm" => {
-            if targets.is_empty() {
-                targets.push(SERVER_DEFAULT_TARGET.to_string());
-            }
-            for target in &targets {
-                build_target(
-                    &root,
-                    "sbm",
-                    target,
-                    repro_check,
-                    out_dir.as_deref(),
-                    version_override.as_deref(),
-                )?;
-            }
-            Ok(())
-        }
-        "check-cross" => {
-            if targets.is_empty() {
-                targets = CLIENT_TARGETS
-                    .iter()
-                    .map(|(_, triple)| (*triple).to_string())
-                    .collect();
-            }
-            for target in &targets {
-                build_target(
-                    &root,
-                    "sbc",
-                    target,
-                    repro_check,
-                    out_dir.as_deref(),
-                    version_override.as_deref(),
-                )?;
-            }
-            build_target(
-                &root,
-                "sbm",
-                SERVER_DEFAULT_TARGET,
-                repro_check,
-                out_dir.as_deref(),
-                None,
-            )?;
-            Ok(())
-        }
-        "release-assets" => {
-            let dest =
-                out_dir.ok_or_else(|| "release-assets requires --out-dir <dir>".to_string())?;
-            build_release_assets(&root, &dest, repro_check)
-        }
-        other => {
-            print_usage();
-            Err(format!("unknown subcommand: {other}"))
+    let host = env::consts::OS;
+    if host != "linux" && (options.repro_check || subcommand == "check-cross") {
+        return Err("check-cross and --repro-check require a Linux host".into());
+    }
+    let packages: &[&str] = match subcommand.as_str() {
+        "build-sbc" => &["sbc"],
+        "build-sbm" => &["sbm"],
+        "check-cross" if targets.is_empty() => &["sbc", "sbm"],
+        "check-cross" => return Err("check-cross always builds all Linux release targets".into()),
+        other => return Err(format!("unknown subcommand: {other}")),
+    };
+    for &package in packages {
+        for target in select_targets(host, package, &targets)? {
+            build_target(&root, package, target, &options)
+                .map_err(|err| format!("{package}/{}: {err}", target.triple))?;
         }
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -809,70 +610,150 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn synthetic_macho(random_uuid: [u8; 16], with_adhoc_sig: bool) -> Vec<u8> {
-        let code_limit = 4096usize;
-        let cs_len = if with_adhoc_sig { 12 + 8 + 44 + 32 } else { 0 };
-        let mut buf = vec![0u8; code_limit + cs_len];
-        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
-        let ncmds: u32 = if with_adhoc_sig { 2 } else { 1 };
-        buf[16..20].copy_from_slice(&ncmds.to_le_bytes());
-
-        // LC_UUID at offset 32
-        buf[32..36].copy_from_slice(&LC_UUID.to_le_bytes());
-        buf[36..40].copy_from_slice(&24u32.to_le_bytes());
-        buf[40..56].copy_from_slice(&random_uuid);
-
-        if with_adhoc_sig {
-            // LC_CODE_SIGNATURE at offset 56
-            buf[56..60].copy_from_slice(&LC_CODE_SIGNATURE.to_le_bytes());
-            buf[60..64].copy_from_slice(&16u32.to_le_bytes());
-            buf[64..68].copy_from_slice(&(code_limit as u32).to_le_bytes());
-            buf[68..72].copy_from_slice(&(cs_len as u32).to_le_bytes());
-
-            // SuperBlob at code_limit
-            let cs = code_limit;
-            buf[cs..cs + 4].copy_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
-            buf[cs + 4..cs + 8].copy_from_slice(&(cs_len as u32).to_be_bytes());
-            buf[cs + 8..cs + 12].copy_from_slice(&1u32.to_be_bytes());
-            buf[cs + 12..cs + 16].copy_from_slice(&0u32.to_be_bytes());
-            buf[cs + 16..cs + 20].copy_from_slice(&20u32.to_be_bytes());
-
-            // CodeDirectory at cs + 20
-            let cd = cs + 20;
-            buf[cd..cd + 4].copy_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
-            buf[cd + 4..cd + 8].copy_from_slice(&((44 + 32) as u32).to_be_bytes());
-            buf[cd + 8..cd + 12].copy_from_slice(&0x0002_0400u32.to_be_bytes());
-            buf[cd + 12..cd + 16].copy_from_slice(&CS_ADHOC_FLAG.to_be_bytes());
-            buf[cd + 16..cd + 20].copy_from_slice(&44u32.to_be_bytes());
-            buf[cd + 28..cd + 32].copy_from_slice(&1u32.to_be_bytes());
-            buf[cd + 32..cd + 36].copy_from_slice(&(code_limit as u32).to_be_bytes());
-            buf[cd + 36] = 32;
-            buf[cd + 37] = CS_HASHTYPE_SHA256;
-            buf[cd + 39] = 12; // 4096-byte pages
+    #[test]
+    fn validates_all_targets_before_building() {
+        for (host, platforms) in [
+            ("linux", vec!["linux-amd64", "linux-arm64"]),
+            ("macos", vec!["darwin-arm64", "darwin-amd64"]),
+            ("windows", vec!["windows-amd64"]),
+        ] {
+            let defaults = select_targets(host, "sbc", &[]).unwrap();
+            assert_eq!(
+                defaults.iter().map(|t| t.platform).collect::<Vec<_>>(),
+                platforms
+            );
+            for target in TARGETS {
+                for spec in [target.triple, target.platform] {
+                    assert_eq!(
+                        select_targets(host, "sbc", &[spec.into()]).is_ok(),
+                        target.host == host
+                    );
+                }
+            }
         }
-        buf
+        assert!(
+            select_targets("linux", "sbc", &["linux-arm64".into(), "bogus".into()])
+                .unwrap_err()
+                .contains("unknown")
+        );
+        assert!(select_targets("linux", "sbm", &["linux-arm64".into()]).is_err());
+        assert!(select_targets("macos", "sbm", &[]).is_err());
+        assert_eq!(select_targets("linux", "sbm", &[]).unwrap().len(), 1);
     }
 
     #[test]
-    fn normalizes_macho_uuid_and_refreshes_adhoc_page_hash() {
-        let mut a = synthetic_macho([0x11; 16], true);
-        let mut b = synthetic_macho([0x99; 16], true);
-        normalize_macho_determinism(&mut a).expect("normalize a");
-        normalize_macho_determinism(&mut b).expect("normalize b");
-        assert_eq!(a, b);
-
-        let expected_page0 = sbm_crypto::sha256_bytes(&a[0..4096]);
-        let slot_off = 4096 + 20 + 44;
-        assert_eq!(&a[slot_off..slot_off + 32], &expected_page0);
+    fn fast_build_selects_both_windows_binaries_once() {
+        let root = Path::new(".");
+        let win = select_targets("windows", "sbc", &[]).unwrap()[0];
+        let cmd = build_command(
+            root,
+            "sbc",
+            win,
+            root,
+            &Options {
+                fast: true,
+                ..Options::default()
+            },
+        );
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            &args[..9],
+            &[
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "sbc",
+                "--bin",
+                "sbc",
+                "--bin",
+                "sbc-host"
+            ]
+        );
+        let setting = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == key)
+                .unwrap()
+                .1
+                .unwrap()
+                .to_str()
+                .unwrap()
+        };
+        assert_eq!(setting("CARGO_PROFILE_RELEASE_LTO"), "off");
+        assert_eq!(setting("CARGO_PROFILE_RELEASE_CODEGEN_UNITS"), "16");
+        assert!(setting("CARGO_ENCODED_RUSTFLAGS").contains("target-feature=+crt-static"));
+        let full = build_command(root, "sbc", win, root, &Options::default());
+        assert!(
+            !full
+                .get_envs()
+                .any(|(k, _)| k == "CARGO_PROFILE_RELEASE_LTO")
+        );
     }
 
     #[test]
-    fn normalizes_macho_without_code_signature() {
-        let mut a = synthetic_macho([0xaa; 16], false);
-        let mut b = synthetic_macho([0xbb; 16], false);
-        normalize_macho_determinism(&mut a).expect("normalize a");
-        normalize_macho_determinism(&mut b).expect("normalize b");
-        assert_eq!(a, b);
+    fn reproducible_tar_metadata_and_payload() {
+        use std::io::Read;
+        let bytes = tar_gz(b"client").unwrap();
+        assert_eq!(bytes, tar_gz(b"client").unwrap());
+        let gzip = flate2::read::GzDecoder::new(bytes.as_slice());
+        let header = gzip.header().unwrap();
+        assert_eq!(header.mtime(), 0);
+        assert!(header.filename().is_none());
+        let mut archive = tar::Archive::new(gzip);
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        let h = entry.header();
+        assert_eq!(&*h.path_bytes(), b"sbc");
+        assert!(h.entry_type().is_file());
+        assert_eq!(h.mode().unwrap(), 0o755);
+        assert_eq!(h.mtime().unwrap(), 0);
+        assert_eq!(h.uid().unwrap(), 0);
+        assert_eq!(h.gid().unwrap(), 0);
+        assert_eq!(h.username().unwrap(), Some(""));
+        assert_eq!(h.groupname().unwrap(), Some(""));
+        let mut payload = Vec::new();
+        entry.read_to_end(&mut payload).unwrap();
+        assert_eq!(payload, b"client");
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn reproducible_zip_metadata_and_order() {
+        use std::io::Read;
+        let win = select_targets("windows", "sbc", &[]).unwrap()[0];
+        let names = win.binaries("sbc");
+        let bytes = with_scratch(&env::temp_dir(), |dir| {
+            for name in names {
+                fs::write(dir.join(name), name.as_bytes())?;
+            }
+            let bytes = windows_zip(dir, names)?;
+            assert_eq!(bytes, windows_zip(dir, names)?);
+            Ok(bytes)
+        })
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.len(), 2);
+        for (i, name) in ["sbc-host.exe", "sbc.exe"].iter().enumerate() {
+            let mut entry = zip.by_index(i).unwrap();
+            assert_eq!(entry.name(), *name);
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            assert_eq!(entry.unix_mode(), Some(0o100755));
+            let time = entry.last_modified().unwrap();
+            assert_eq!(
+                (
+                    time.year(),
+                    time.month(),
+                    time.day(),
+                    time.hour(),
+                    time.minute(),
+                    time.second()
+                ),
+                (1980, 1, 1, 0, 0, 0)
+            );
+            let mut payload = String::new();
+            entry.read_to_string(&mut payload).unwrap();
+            assert_eq!(payload, *name);
+        }
     }
 
     #[test]
@@ -918,19 +799,6 @@ mod tests {
             fs::read_to_string(dir.join("Cargo.toml"))
                 .unwrap()
                 .contains("serde = \"1.0\"")
-        );
-
-        let sums = format_sha256sums(&[
-            ("sbm-linux-amd64".to_string(), "b".repeat(64)),
-            ("sbc-darwin-arm64".to_string(), "a".repeat(64)),
-        ]);
-        assert_eq!(
-            sums,
-            format!(
-                "{}  sbc-darwin-arm64\n{}  sbm-linux-amd64\n",
-                "a".repeat(64),
-                "b".repeat(64)
-            )
         );
 
         let _ = fs::remove_dir_all(&dir);

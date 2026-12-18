@@ -8,7 +8,10 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 sbm-crypto.workspace = true
+tar.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
