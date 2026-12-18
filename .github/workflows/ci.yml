@@ -176,10 +176,13 @@ jobs:
           cd "$RUNNER_TEMP/dist"
           asset="${{ matrix.asset }}"
           sha256sum -c "$asset.sha256"
-          bin="./$asset"
+          bin="$RUNNER_TEMP/dist/$asset"
           if [[ "${{ matrix.package }}" == sbc ]]; then
-            tar -xzf "$asset"
-            bin=./sbc
+            test "$(tar -tzf "$asset")" = sbc
+            unpack=$(mktemp -d)
+            tar -xzf "$asset" -C "$unpack"
+            [[ -f "$unpack/sbc" && ! -L "$unpack/sbc" ]]
+            bin="$unpack/sbc"
           fi
           case "${{ matrix.platform }}" in
             linux-amd64) machine='Advanced Micro Devices X86-64' ;;
@@ -323,7 +326,10 @@ jobs:
 
           $localAppData = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           function Invoke-IsolatedHost {
-            $proc = Start-Process "$dir\sbc-host.exe" -PassThru -Environment @{ LOCALAPPDATA = $localAppData }
+            $psi = [Diagnostics.ProcessStartInfo]::new("$dir\sbc-host.exe")
+            $psi.UseShellExecute = $false
+            $psi.Environment['LOCALAPPDATA'] = $localAppData
+            $proc = [Diagnostics.Process]::Start($psi)
             try {
               if (!$proc.WaitForExit(30000)) {
                 $proc.Kill($true)
