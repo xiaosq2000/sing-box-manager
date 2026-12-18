@@ -86,6 +86,50 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(clap::Args)]
+struct ReleaseInputs {
+    /// Directory containing release assets and SHA256SUMS.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "prebuilt_version",
+        conflicts_with = "from_release"
+    )]
+    prebuilt_dir: Option<PathBuf>,
+    /// Exact local asset version without a v prefix or build metadata.
+    #[arg(long, value_name = "SEMVER", requires = "prebuilt_dir", value_parser = parse_prebuilt_version)]
+    prebuilt_version: Option<String>,
+    /// Fetch & SHA-256 verify prebuilt `sbm`/`sbc` binaries from a GitHub Release tag (e.g. `v1.0.0` or `latest`).
+    #[arg(long)]
+    from_release: Option<String>,
+    /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
+    #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
+    release_repo: String,
+    /// Optional path to offline Ed25519 manifest signing key (`~/.config/sbm/signing.key` by default).
+    #[arg(long)]
+    signing_key: Option<PathBuf>,
+}
+
+fn parse_prebuilt_version(value: &str) -> Result<String, String> {
+    sbm::release::validate_release_semver_strict(value)?;
+    Ok(value.to_owned())
+}
+
+impl ReleaseInputs {
+    fn configure(self, mut opts: ReleaseBuilderOptions) -> Result<ReleaseBuilderOptions, String> {
+        opts.signing_key = load_signing_key(
+            self.signing_key.as_deref(),
+            &opts.dotenv,
+            default_operator_dir().as_deref(),
+        )?;
+        opts.from_release = self.from_release;
+        opts.prebuilt_dir = self.prebuilt_dir;
+        opts.prebuilt_version = self.prebuilt_version;
+        opts.release_repo = self.release_repo;
+        Ok(opts)
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Print binary version.
@@ -200,15 +244,8 @@ enum Commands {
 
     /// Build a deterministic content-addressed release (`releases/rel-<id[:12]>/`) and signed client downloads.
     Release {
-        /// Fetch & SHA-256 verify prebuilt `sbm`/`sbc` binaries from a GitHub Release tag (e.g. `v1.0.0` or `latest`).
-        #[arg(long)]
-        from_release: Option<String>,
-        /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
-        #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
-        release_repo: String,
-        /// Optional path to offline Ed25519 manifest signing key (`~/.config/sbm/signing.key` by default).
-        #[arg(long)]
-        signing_key: Option<PathBuf>,
+        #[command(flatten)]
+        inputs: ReleaseInputs,
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -248,21 +285,14 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Atomically deploy a release (or build & deploy in one step via `--from-release`) and commit a sequential generation.
+    /// Atomically deploy a release (or build & deploy from prebuilt assets) and commit a sequential generation.
     Deploy {
         /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
         hostname: Option<String>,
-        /// Fetch & SHA-256 verify prebuilt binaries from a GitHub Release tag (`v0.3.0` or `latest`), sign locally, and deploy in one step.
-        #[arg(long, conflicts_with = "release")]
-        from_release: Option<String>,
-        /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
-        #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
-        release_repo: String,
-        /// Optional path to offline Ed25519 manifest signing key when `--from-release` is set.
-        #[arg(long)]
-        signing_key: Option<PathBuf>,
-        /// Explicit local `rel-<12hex>` directory under `releases/` (defaults to `releases/latest`).
-        #[arg(long)]
+        #[command(flatten)]
+        inputs: ReleaseInputs,
+        /// Explicit local release directory (defaults to releases/latest).
+        #[arg(long, conflicts_with_all = ["from_release", "prebuilt_dir"])]
         release: Option<String>,
         /// Remote deploy root directory.
         #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
@@ -2340,12 +2370,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Release {
-            from_release,
-            release_repo,
-            signing_key,
-            json,
-        } => {
+        Commands::Release { inputs, json } => {
             if cli.remote.is_some() {
                 return Err(
                     "`sbm release` always runs locally on the build host; omit --remote"
@@ -2356,15 +2381,7 @@ fn run() -> Result<(), String> {
             let dotenv = load_local_env(&project_root);
             let settings =
                 ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
-            let loaded_key = load_signing_key(
-                signing_key.as_deref(),
-                &dotenv,
-                default_operator_dir().as_deref(),
-            )?;
-            let mut opts = ReleaseBuilderOptions::production(project_root, dotenv);
-            opts.from_release = from_release;
-            opts.release_repo = release_repo;
-            opts.signing_key = loaded_key;
+            let opts = inputs.configure(ReleaseBuilderOptions::production(project_root, dotenv))?;
             let res = build_release(&settings, &opts)?;
             if json {
                 println!(
@@ -2493,9 +2510,7 @@ fn run() -> Result<(), String> {
         }
         Commands::Deploy {
             hostname,
-            from_release,
-            release_repo,
-            signing_key,
+            inputs,
             release,
             remote_root,
             bootstrap,
@@ -2522,17 +2537,12 @@ fn run() -> Result<(), String> {
                 ));
             }
 
-            let selected_release = if let Some(tag_spec) = from_release {
-                let loaded_key = load_signing_key(
-                    signing_key.as_deref(),
-                    &dotenv,
-                    default_operator_dir().as_deref(),
-                )?;
-                let mut rel_opts =
-                    ReleaseBuilderOptions::production(project_root.clone(), dotenv.clone());
-                rel_opts.from_release = Some(tag_spec);
-                rel_opts.release_repo = release_repo;
-                rel_opts.signing_key = loaded_key;
+            let selected_release = if inputs.from_release.is_some() || inputs.prebuilt_dir.is_some()
+            {
+                let rel_opts = inputs.configure(ReleaseBuilderOptions::production(
+                    project_root.clone(),
+                    dotenv.clone(),
+                ))?;
                 let built = build_release(&settings, &rel_opts)?;
                 Some(built.release_dir_name)
             } else {

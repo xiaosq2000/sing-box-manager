@@ -79,6 +79,244 @@ fn pack_zip(dir_name: &str, binary_bytes: &[u8]) -> Vec<u8> {
     cur.into_inner()
 }
 
+const LINUX_ARCHIVE: &str = "sbc-linux-amd64.tar.gz";
+const WINDOWS_ARCHIVE: &str = "sbc-windows-amd64.zip";
+
+fn cli_tar(name: &[u8], kind: tar::EntryType) -> Vec<u8> {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+    header.set_entry_type(kind);
+    header.set_size(5);
+    header.set_cksum();
+    tar.append(&header, &b"linux"[..]).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn cli_zip(names: &[&str]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for name in names {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(name.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn with_checksums(mut files: HashMap<String, Vec<u8>>) -> HashMap<String, Vec<u8>> {
+    files.remove("SHA256SUMS");
+    let sums: String = files
+        .iter()
+        .map(|(name, bytes)| format!("{}  {name}\n", sha256_hex(bytes)))
+        .collect();
+    files.insert("SHA256SUMS".into(), sums.into_bytes());
+    files
+}
+
+fn archive_fixture() -> HashMap<String, Vec<u8>> {
+    with_checksums(HashMap::from([
+        ("sbm-linux-amd64".into(), b"server".to_vec()),
+        (
+            LINUX_ARCHIVE.into(),
+            cli_tar(b"sbc", tar::EntryType::Regular),
+        ),
+        (
+            WINDOWS_ARCHIVE.into(),
+            cli_zip(&["sbc.exe", "sbc-host.exe"]),
+        ),
+    ]))
+}
+
+fn write_assets(dir: &Path, files: &HashMap<String, Vec<u8>>) {
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        sbm::release::set_unix_mode(&path, 0o600).unwrap();
+    }
+}
+
+async fn serve_release(
+    settings: &ServerSettings,
+    root: &Path,
+    release_name: &str,
+) -> (u16, String, tokio::task::JoinHandle<()>) {
+    let mut settings = settings.clone();
+    settings.releases_root = root.join("releases");
+    settings.database_path = root.join(format!("{release_name}.db"));
+    settings.config_root = root.join("config");
+    assert_eq!(
+        resolve_latest_release_dir_name(&settings.releases_root)
+            .unwrap()
+            .as_deref(),
+        Some(release_name)
+    );
+    let current = settings.releases_root.join("current");
+    if current.is_symlink() {
+        fs::remove_file(&current).unwrap();
+    }
+    std::os::unix::fs::symlink(release_name, current).unwrap();
+
+    let mut store = Store::open(&settings.database_path).unwrap();
+    store.ensure_all_nodes_secrets(&settings).unwrap();
+    let acct = store.create_account("alice", &SUPPORTED_PROTOCOLS).unwrap();
+    let app = build_router(AppState {
+        settings: Arc::new(settings),
+        store: Arc::new(Mutex::new(store)),
+        tls: None,
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (
+        port,
+        acct.subscription_token.expose_secret().clone(),
+        handle,
+    )
+}
+
+fn assert_archive_served(settings: &ServerSettings, opts: &ReleaseBuilderOptions) {
+    let result = build_release(settings, opts).unwrap();
+    assert_eq!(
+        fs::read(result.server_package_dir.join("sbm")).unwrap(),
+        b"server"
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (port, token, handle) =
+                serve_release(settings, &opts.project_root, &result.release_dir_name).await;
+            let prefix = format!("/sub/{token}/files");
+            let (status, bytes) = http_get(port, &format!("{prefix}/manifest.json")).await;
+            assert_eq!(status, 200);
+            let signature = fs::read_to_string(
+                result
+                    .release_dir
+                    .join(CLIENT_DIR_NAME)
+                    .join(CLIENT_SIGNATURE_NAME),
+            )
+            .unwrap();
+            assert!(verify_manifest_b64(
+                &[opts.trusted_public_keys[0].as_str()],
+                &bytes,
+                signature.trim()
+            ));
+            let manifest: ClientManifest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(manifest.version, 1);
+            assert_eq!(manifest.sbc_version, result.sbm_version);
+            for (platform, expected) in [("linux-amd64", "linux"), ("windows-amd64", "sbc.exe")] {
+                let path = format!("sbc/{platform}/sbc");
+                let artifact = manifest.artifacts.iter().find(|a| a.path == path).unwrap();
+                assert_eq!(artifact.size, expected.len() as u64);
+                assert_eq!(artifact.sha256, sha256_hex(expected.as_bytes()));
+                let (status, bytes) = http_get(port, &format!("{prefix}/{path}")).await;
+                assert_eq!(status, 200);
+                assert_eq!(bytes, expected.as_bytes());
+            }
+            handle.abort();
+        });
+}
+
+fn assert_rejected(settings: &ServerSettings, opts: &ReleaseBuilderOptions, reason: &str) {
+    let root = opts.project_root.join("releases");
+    let before = resolve_latest_release_dir_name(&root).unwrap();
+    let err = build_release(settings, opts).unwrap_err();
+    assert!(err.contains(reason), "expected {reason}, got {err}");
+    assert_eq!(resolve_latest_release_dir_name(&root).unwrap(), before);
+}
+
+fn check_local_archives(settings: &ServerSettings, mut opts: ReleaseBuilderOptions) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = opts.project_root.join("prebuilt");
+    fs::create_dir(&dir).unwrap();
+    let good = archive_fixture();
+    write_assets(&dir, &good);
+    opts.from_release = None;
+    opts.prebuilt_dir = Some(dir.clone());
+    opts.prebuilt_version = Some("0.5.2-rc.1".into());
+    assert_archive_served(settings, &opts);
+    for (name, bytes) in &good {
+        let path = dir.join(name);
+        assert_eq!(fs::read(&path).unwrap(), *bytes);
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    for version in ["0.6.0-0", "0.6.0-rc.1", "0.6.0"] {
+        opts.prebuilt_version = Some(version.into());
+        assert_rejected(settings, &opts, "upgrade sbm");
+    }
+    opts.prebuilt_version = Some("0.5.9".into());
+    fs::write(dir.join(WINDOWS_ARCHIVE), b"tampered").unwrap();
+    assert_rejected(settings, &opts, "failed sha256 verification");
+
+    let mut invalid = good.clone();
+    invalid.insert(WINDOWS_ARCHIVE.into(), Vec::new());
+    write_assets(&dir, &with_checksums(invalid));
+    assert_rejected(settings, &opts, "nonempty regular file");
+
+    let mut missing = good.clone();
+    missing.remove(WINDOWS_ARCHIVE);
+    write_assets(&dir, &with_checksums(missing));
+    assert_rejected(settings, &opts, "SHA256SUMS missing");
+
+    let sums = &good["SHA256SUMS"];
+    fs::write(dir.join("SHA256SUMS"), [sums.as_slice(), sums].concat()).unwrap();
+    assert_rejected(settings, &opts, "duplicate entry");
+
+    let mut mixed = good.clone();
+    mixed.remove(LINUX_ARCHIVE);
+    mixed.insert("sbc-linux-amd64".into(), b"bare".to_vec());
+    write_assets(&dir, &with_checksums(mixed));
+    assert_rejected(settings, &opts, "mixed");
+    // ZipWriter forbids duplicates. Rename an equal-length member in both
+    // headers so the central index appears to contain just two names.
+    let mut duplicate = cli_zip(&["sbc.exe", "sbc-host.exe", "dup.exe"]);
+    for i in 0..=duplicate.len() - 7 {
+        if &duplicate[i..i + 7] == b"dup.exe" {
+            duplicate[i..i + 7].copy_from_slice(b"sbc.exe");
+        }
+    }
+    assert_eq!(
+        zip::ZipArchive::new(std::io::Cursor::new(&duplicate))
+            .unwrap()
+            .len(),
+        2
+    );
+    for (name, bytes, reason) in [
+        (WINDOWS_ARCHIVE, duplicate, "ZIP local entry"),
+        (WINDOWS_ARCHIVE, cli_zip(&["sbc.exe"]), "sbc-host.exe"),
+        (
+            WINDOWS_ARCHIVE,
+            cli_zip(&["sbc.exe", "sbc-host.exe", "extra"]),
+            "sbc-host.exe",
+        ),
+        (
+            LINUX_ARCHIVE,
+            cli_tar(b"sbc", tar::EntryType::Symlink),
+            "regular sbc",
+        ),
+        (
+            LINUX_ARCHIVE,
+            cli_tar(b"./sbc", tar::EntryType::Regular),
+            "regular sbc",
+        ),
+    ] {
+        let mut bad = good.clone();
+        bad.insert(name.into(), bytes);
+        write_assets(&dir, &with_checksums(bad));
+        assert_rejected(settings, &opts, reason);
+    }
+    write_assets(&dir, &good);
+    fs::rename(dir.join(LINUX_ARCHIVE), dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join(LINUX_ARCHIVE)).unwrap();
+    assert_rejected(settings, &opts, "regular file");
+}
+
 fn compile_valid_srs(sing_box: &Path, work_dir: &Path) -> Vec<u8> {
     let src = work_dir.join("fixture-rule.json");
     let out = work_dir.join("fixture-rule.srs");
@@ -99,6 +337,7 @@ fn compile_valid_srs(sing_box: &Path, work_dir: &Path) -> Vec<u8> {
 
 #[derive(Default)]
 struct MockGithubStats {
+    requests: usize,
     release_api_hits: usize,
     sbm_release_api_hits: usize,
     commit_api_hits: usize,
@@ -144,6 +383,9 @@ fn start_mock_github_server(
                 }));
                 sbm_downloads.insert(dl_key, bytes.clone());
             }
+            if tag_name == "v0.5.8" {
+                entries.push(entries[0].clone());
+            }
             let payload = serde_json::to_vec(&json!({
                 "tag_name": tag_name,
                 "assets": entries,
@@ -153,6 +395,7 @@ fn start_mock_github_server(
         }
 
         for stream in listener.incoming().flatten() {
+            stats_bg.lock().unwrap().requests += 1;
             let mut s = stream;
             let mut buf = vec![0u8; 8192];
             let Ok(n) = std::io::Read::read(&mut s, &mut buf) else {
@@ -314,6 +557,9 @@ fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
     );
 
     let mut sbm_releases = HashMap::new();
+    for tag in ["v0.5.9", "v0.5.8"] {
+        sbm_releases.insert(format!("tags/{tag}"), (tag.to_owned(), archive_fixture()));
+    }
     sbm_releases.insert(
         "tags/v1.0.0".to_string(),
         ("v1.0.0".to_string(), good_sbm_files),
@@ -390,25 +636,26 @@ nodes:
             Ok(())
         }),
         from_release: None,
+        prebuilt_dir: None,
+        prebuilt_version: None,
         release_repo: sbm::release::DEFAULT_RELEASE_REPO.to_string(),
         signing_key: Some(loaded_key.clone()),
         trusted_public_keys: vec![pub_b64.clone()],
     };
 
     // 0. Mismatched trusted_public_keys MUST fail immediately before building or signing.
+    let mut production = ReleaseBuilderOptions::production(work.clone(), dotenv.clone());
+    production.github_api_base.clone_from(&opts.github_api_base);
+    production.signing_key = Some(loaded_key.clone());
+    production
+        .trusted_public_keys
+        .clone_from(&opts.trusted_public_keys);
+    assert_rejected(&settings, &production, "--prebuilt-dir");
+    assert_eq!(stats.lock().unwrap().requests, 0);
+
     let mismatch_opts = ReleaseBuilderOptions {
-        project_root: work.clone(),
-        dotenv: dotenv.clone(),
-        http: ReleaseHttpClient::default(),
-        github_api_base: opts.github_api_base.clone(),
-        raw_github_base: opts.raw_github_base.clone(),
-        platforms: platforms.clone(),
-        sbc_builder: Arc::clone(&opts.sbc_builder),
-        sbm_builder: Arc::clone(&opts.sbm_builder),
-        from_release: None,
-        release_repo: opts.release_repo.clone(),
-        signing_key: Some(loaded_key.clone()),
         trusted_public_keys: vec!["different-trusted-pubkey=".to_string()],
+        ..opts.clone()
     };
     let mismatch_err = build_release(&settings, &mismatch_opts).unwrap_err();
     assert!(
@@ -515,34 +762,8 @@ nodes:
         .build()
         .unwrap();
     rt.block_on(async {
-        let mut srv_settings = settings.clone();
-        srv_settings.releases_root = work.join("releases");
-        srv_settings.config_root = work.join("config");
-        srv_settings.database_path = work.join("sbm.db");
-
-        // Create `releases/current` symlink matching `sbm deploy`.
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            &first.release_dir_name,
-            srv_settings.releases_root.join("current"),
-        )
-        .unwrap();
-
-        let mut store = Store::open(&srv_settings.database_path).unwrap();
-        store.ensure_all_nodes_secrets(&srv_settings).unwrap();
-        let acct = store.create_account("alice", &SUPPORTED_PROTOCOLS).unwrap();
-        let token = acct.subscription_token.expose_secret().clone();
-
-        let app = build_router(AppState {
-            settings: Arc::new(srv_settings),
-            store: Arc::new(Mutex::new(store)),
-            tls: None,
-        });
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let srv_port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let (srv_port, token, handle) =
+            serve_release(&settings, &work, &first.release_dir_name).await;
 
         let (code, body) = http_get(srv_port, &format!("/sub/{token}?format=sbc")).await;
         assert_eq!(code, 200);
@@ -621,26 +842,11 @@ nodes:
 
     // 6. `--from-release v1.0.0` downloads & SHA-256 verifies prebuilt binaries from GitHub Release,
     //    signs locally with clean SemVer `1.0.0`, and never invokes local `sbc_builder`/`sbm_builder`.
-    let from_rel_opts = ReleaseBuilderOptions {
-        project_root: work.clone(),
-        dotenv,
-        http: ReleaseHttpClient {
-            allow_bearer_on_loopback: true,
-            ..ReleaseHttpClient::default()
-        },
-        github_api_base: format!("http://127.0.0.1:{mock_port}/api"),
-        raw_github_base: format!("http://127.0.0.1:{mock_port}/raw"),
-        platforms,
-        sbc_builder: Arc::new(|_, _, _, _| {
-            Err("sbc_builder must not be called when --from-release is set".to_string())
-        }),
-        sbm_builder: Arc::new(|_, _, _| {
-            Err("sbm_builder must not be called when --from-release is set".to_string())
-        }),
+    let mut from_rel_opts = ReleaseBuilderOptions {
+        sbc_builder: Arc::new(|_, _, _, _| panic!("unexpected sbc build")),
+        sbm_builder: Arc::new(|_, _, _| panic!("unexpected sbm build")),
         from_release: Some("v1.0.0".to_string()),
-        release_repo: sbm::release::DEFAULT_RELEASE_REPO.to_string(),
-        signing_key: Some(loaded_key),
-        trusted_public_keys: vec![pub_b64],
+        ..opts
     };
     let tagged_rel = build_release(&settings, &from_rel_opts).expect("from-release v1.0.0");
     assert_eq!(tagged_rel.sbm_version, "1.0.0");
@@ -662,17 +868,55 @@ nodes:
     assert_eq!(stats.lock().unwrap().sbm_release_api_hits, 1);
 
     // 7. Tampered binary in `--from-release v1.0.1` fails SHA256SUMS verification fail-closed.
-    let bad_rel_opts = ReleaseBuilderOptions {
-        from_release: Some("v1.0.1".to_string()),
-        ..from_rel_opts
-    };
-    let bad_err = build_release(&settings, &bad_rel_opts).unwrap_err();
-    assert!(
-        bad_err.contains("failed sha256 verification"),
-        "expected sha256 mismatch error, got: {bad_err}"
-    );
+    from_rel_opts.from_release = Some("v1.0.1".into());
+    assert_rejected(&settings, &from_rel_opts, "failed sha256 verification");
+    from_rel_opts.from_release = Some("v0.5.8".into());
+    assert_rejected(&settings, &from_rel_opts, "duplicate GitHub release asset");
+    from_rel_opts.from_release = Some("v0.5.9".into());
+    assert_archive_served(&settings, &from_rel_opts);
+    check_local_archives(&settings, from_rel_opts);
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn cli_rejects_invalid_prebuilt_options() {
+    for command in ["release", "deploy"] {
+        for args in [
+            &["--prebuilt-dir", "."][..],
+            &["--prebuilt-version", "0.5.9"],
+            &["--prebuilt-dir", ".", "--prebuilt-version", "v0.5.9"],
+            &["--prebuilt-dir", ".", "--prebuilt-version", "0.5.9+build"],
+            &[
+                "--prebuilt-dir",
+                ".",
+                "--prebuilt-version",
+                "0.5.9",
+                "--from-release",
+                "latest",
+            ],
+            &[
+                "--prebuilt-dir",
+                ".",
+                "--prebuilt-version",
+                "0.5.9",
+                "--release",
+                "rel-0123456789ab",
+            ],
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+                .arg(command)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{command} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
 
 #[test]
