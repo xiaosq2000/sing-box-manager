@@ -178,7 +178,6 @@ function Test-ToastCase([string]$Label, [string]$Aumid, [string]$Tag) {
     $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
     $toast.Tag = $Tag
     $toast.Group = 'sbc-probe'
-    $sub = Register-ObjectEvent -InputObject $toast -EventName Failed -SourceIdentifier "ToastFail-$Tag"
     try {
         $notifier.Show($toast)
         Write-Host '  Show()=OK'
@@ -187,17 +186,14 @@ function Test-ToastCase([string]$Label, [string]$Aumid, [string]$Tag) {
         Write-Host ("  Show() THREW: hr=0x{0:X8} type={1} msg={2}" -f $inner.HResult, $inner.GetType().FullName, $inner.Message)
     }
     Start-Sleep -Milliseconds 1500
-    $ev = Get-Event -SourceIdentifier "ToastFail-$Tag" -ErrorAction SilentlyContinue
-    if ($ev) {
-        foreach ($e in $ev) {
-            $ec = $e.SourceEventArgs.ErrorCode
-            Write-Host ("  Failed event FIRED: hr=0x{0:X8} msg={1}" -f $ec.HResult, $ec.Message)
-        }
-        Remove-Event -SourceIdentifier "ToastFail-$Tag" -ErrorAction SilentlyContinue
-    } else {
-        Write-Host '  Failed event: none'
+
+    try {
+        $postSetting = $notifier.GetType().GetProperty('Setting').GetValue($notifier, $null)
+        Write-Host ("  Post-Show .Setting={0}" -f $postSetting)
+    } catch {
+        $inner = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+        Write-Host ("  Post-Show .Setting THREW: hr=0x{0:X8} msg={1}" -f $inner.HResult, $inner.Message)
     }
-    Unregister-Event -SourceIdentifier "ToastFail-$Tag" -ErrorAction SilentlyContinue
 
     try {
         $hist = [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($Aumid)
@@ -207,6 +203,8 @@ function Test-ToastCase([string]$Label, [string]$Aumid, [string]$Tag) {
         $inner = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
         Write-Host ("  History.GetHistory THREW: hr=0x{0:X8} msg={1}" -f $inner.HResult, $inner.Message)
     }
+    $notifKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\$Aumid"
+    Write-Host ("  Notifications\Settings exists={0}" -f (Test-Path $notifKey))
 }
 
 $nonce = "{0}-{1}" -f $PID, ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
