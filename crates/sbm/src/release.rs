@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -789,7 +789,7 @@ pub fn build_release(
     let mut payload_digests: BTreeSet<String> = BTreeSet::new();
 
     let (release_ver, sbm_binary_path, prebuilt_sbc) = if let Some(assets) = prebuilt {
-        (assets.version, assets.sbm_binary, Some(assets.sbc_binaries))
+        (assets.version, assets.sbm_binary, Some(assets.sbc_archives))
     } else {
         let local_ver =
             compute_sbc_version(&opts.project_root, &git_meta.commit_sha, git_meta.dirty)?;
@@ -1864,11 +1864,14 @@ fn build_client_downloads(
     };
 
     for platform in &opts.platforms {
-        let sbc_out = client_dir.join("sbc").join(platform.name).join("sbc");
+        let os = sbm_model::ClientOs::from_platform_tag(platform.name)
+            .ok_or("unknown client platform")?;
+        let path = os.host_archive_portal_path(platform.name);
+        let sbc_out = client_dir.join(&path);
         if let Some(prebuilt_map) = prebuilt_sbc {
             let src = prebuilt_map
                 .get(platform.name)
-                .ok_or_else(|| format!("missing prebuilt sbc binary for {}", platform.name))?;
+                .ok_or_else(|| format!("missing prebuilt sbc archive for {}", platform.name))?;
             if let Some(parent) = sbc_out.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("create {}: {err}", parent.display()))?;
@@ -1883,13 +1886,8 @@ fn build_client_downloads(
         } else {
             (opts.sbc_builder)(&opts.project_root, platform, sbc_ver, &sbc_out)?;
         }
-        set_unix_mode(&sbc_out, EXECUTABLE_ARCHIVE_MODE)?;
-        let sbc_member = record_member(
-            &sbc_out,
-            format!("sbc/{}/sbc", platform.name),
-            EXECUTABLE_ARCHIVE_MODE,
-            None,
-        )?;
+        set_unix_mode(&sbc_out, REGULAR_ARCHIVE_MODE)?;
+        let sbc_member = record_member(&sbc_out, path, REGULAR_ARCHIVE_MODE, None)?;
         artifacts.push(ManifestArtifact {
             kind: ArtifactKind::Sbc,
             platform: Some(platform.name.to_string()),
@@ -1980,7 +1978,7 @@ fn build_client_downloads(
 struct PrebuiltSbmRelease {
     version: String,
     sbm_binary: PathBuf,
-    sbc_binaries: BTreeMap<String, PathBuf>,
+    sbc_archives: BTreeMap<String, PathBuf>,
 }
 
 /// Parse standard `SHA256SUMS` lines (`<64-hex>  <filename>`) strictly (fail-closed).
@@ -2266,11 +2264,10 @@ fn resolve_sbm_release_assets(
         )
     };
     let core = validate_release_semver_strict(&version)?;
-    // The first possible prerelease of this core is 0.6.0-0. Neither
-    // packaging format can pair a newer server with our signed manifest.
-    if opts.signing_key.is_some() && core >= [0, 6, 0] {
+    // The lowest possible prerelease of this core is 0.6.0-0.
+    if opts.signing_key.is_some() && core < [0, 6, 0] {
         return Err(format!(
-            "release {version} requires newer client manifest support; upgrade sbm"
+            "signed archive releases require >= 0.6.0-0, got {version}; roll back using an existing deployed generation"
         ));
     }
     let sums =
@@ -2280,10 +2277,15 @@ fn resolve_sbm_release_assets(
     // archives as bare executables.
     let mut clients = BTreeMap::new();
     let mut archives = None;
-    for platform in &opts.platforms {
+    for platform in if opts.signing_key.is_some() {
+        PLATFORMS
+    } else {
+        &opts.platforms
+    } {
         let bare = platform.sbc_release_asset_name();
-        let ext = if platform.is_zip { "zip" } else { "tar.gz" };
-        let archive = format!("sbc-{}.{ext}", platform.name);
+        let os = sbm_model::ClientOs::from_platform_tag(platform.name)
+            .ok_or("unknown client platform")?;
+        let archive = format!("sbc-{}{}", platform.name, os.host_archive_ext());
         let (name, packed) = match (sums.contains_key(&bare), sums.contains_key(&archive)) {
             (true, false) => (bare, false),
             (false, true) => (archive, true),
@@ -2301,6 +2303,9 @@ fn resolve_sbm_release_assets(
         clients.insert(platform.name, (name, platform.is_zip));
     }
     let archives = archives.ok_or("no requested client platforms")?;
+    if opts.signing_key.is_some() && !archives {
+        return Err("bare sbc assets are not supported for signed releases; supply the complete native archive family".into());
+    }
     // Check every local reference, including assets outside the requested
     // subset. Recheck staged bytes below to detect changes during copying.
     if let Some(dir) = &opts.prebuilt_dir {
@@ -2365,34 +2370,31 @@ fn resolve_sbm_release_assets(
     };
 
     let sbm_binary = fetch("sbm-linux-amd64", EXECUTABLE_ARCHIVE_MODE)?;
-    let mut sbc_binaries = BTreeMap::new();
+    let mut sbc_archives = BTreeMap::new();
     for (platform, (name, is_zip)) in clients {
-        let cli = if archives {
-            let archive = fetch(&name, REGULAR_ARCHIVE_MODE)?;
-            let cli = inputs.join(format!("cli-{platform}"));
-            extract_prebuilt_cli(&archive, is_zip, &cli).map_err(|err| format!("{name}: {err}"))?;
-            cli
-        } else {
-            fetch(&name, REGULAR_ARCHIVE_MODE)?
-        };
-        sbc_binaries.insert(platform.to_string(), cli);
+        let asset = fetch(&name, REGULAR_ARCHIVE_MODE)?;
+        if archives {
+            validate_host_archive(&asset, is_zip).map_err(|err| format!("{name}: {err}"))?;
+        }
+        sbc_archives.insert(platform.to_string(), asset);
     }
     Ok(PrebuiltSbmRelease {
         version,
         sbm_binary,
-        sbc_binaries,
+        sbc_archives,
     })
 }
 
 const MAX_CLI_BYTES: u64 = 128 * 1024 * 1024;
 
-fn extract_prebuilt_cli(path: &Path, is_zip: bool, dest: &Path) -> Result<(), String> {
-    let file = open_prebuilt(path, MAX_ARCHIVE_BYTES)?;
-    let mut output = File::create(dest).map_err(|err| format!("create CLI: {err}"))?;
+fn validate_host_archive(path: &Path, is_zip: bool) -> Result<(), String> {
+    let file = open_prebuilt(path, 200 * 1024 * 1024)?;
+    let mut output = io::sink();
     if is_zip {
-        extract_windows_cli(file, &mut output)?;
+        validate_windows_archive(file)?;
     } else {
-        let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+        let mut archive =
+            tar::Archive::new(flate2::bufread::GzDecoder::new(io::BufReader::new(file)));
         let mut seen = false;
         for entry in archive.entries().map_err(|err| err.to_string())?.raw(true) {
             let mut entry = entry.map_err(|err| err.to_string())?;
@@ -2427,77 +2429,28 @@ fn extract_prebuilt_cli(path: &Path, is_zip: bool, dest: &Path) -> Result<(), St
                 return Err("invalid trailing tar data".into());
             }
         }
+        if tail
+            .into_inner()
+            .into_inner()
+            .read(&mut buf)
+            .map_err(|e| e.to_string())?
+            != 0
+        {
+            return Err("trailing gzip data".into());
+        }
     }
-    set_unix_mode(dest, EXECUTABLE_ARCHIVE_MODE)
+    Ok(())
 }
 
-// ZipArchive indexes by decoded name and can hide duplicate records. Read
-// the physical headers first, without buffering or inflating the payloads.
-fn check_windows_headers(file: &mut File) -> io::Result<()> {
-    use io::{ErrorKind::InvalidData, SeekFrom};
-    let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
-    let dword = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
-    let invalid = || io::Error::new(InvalidData, "expected exactly sbc.exe and sbc-host.exe");
-    let read_name = |file: &mut File, lengths: &[u8]| -> io::Result<Vec<u8>> {
-        let n = word(lengths);
-        let mut fields = vec![0; n + word(&lengths[2..])];
-        file.read_exact(&mut fields)?;
-        let mut extra = &fields[n..];
-        while !extra.is_empty() {
-            let (header, rest) = extra.split_at_checked(4).ok_or_else(invalid)?;
-            if word(header) == 0x7075 {
-                return Err(io::Error::new(InvalidData, "ZIP Unicode Path override"));
-            }
-            extra = rest.get(word(&header[2..])..).ok_or_else(invalid)?;
-        }
-        fields.truncate(n);
-        Ok(fields)
-    };
-    // Our package has a single disk, two entries, and no archive comment.
-    let end = file.seek(SeekFrom::End(-22))?;
-    let mut eocd = [0; 22];
-    file.read_exact(&mut eocd)?;
-    let mut pos = dword(&eocd[16..]);
-    if &eocd[..12] != b"PK\x05\x06\0\0\0\0\x02\0\x02\0"
-        || word(&eocd[20..]) != 0
-        || pos + dword(&eocd[12..]) != end
-    {
-        return Err(invalid());
-    }
-    let mut names = BTreeSet::from([b"sbc.exe".as_slice(), b"sbc-host.exe".as_slice()]);
-    for _ in 0..2 {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut central = [0; 46];
-        file.read_exact(&mut central)?;
-        let name = read_name(file, &central[28..])?;
-        pos = file.stream_position()? + word(&central[32..]) as u64;
-        let mut local = [0; 30];
-        file.seek(SeekFrom::Start(dword(&central[42..])))?;
-        file.read_exact(&mut local)?;
-        if &central[..4] != b"PK\x01\x02" || &local[..4] != b"PK\x03\x04" {
-            return Err(invalid());
-        }
-        let local_name = read_name(file, &local[26..])?;
-        if local_name != name || !names.remove(name.as_slice()) {
-            return Err(invalid());
-        }
-    }
-    if pos != end {
-        return Err(invalid());
-    }
-    file.rewind()
-}
-
-fn extract_windows_cli(mut file: File, output: &mut File) -> Result<(), String> {
-    check_windows_headers(&mut file).map_err(|err| format!("ZIP headers: {err}"))?;
+fn validate_windows_archive(mut file: File) -> Result<(), String> {
+    sbm_model::check_windows_headers(&mut file).map_err(|err| format!("ZIP headers: {err}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|err| err.to_string())?;
-    let central_start = zip.central_directory_start();
+
     if zip.len() != 2 {
         return Err("expected exactly sbc.exe and sbc-host.exe".into());
     }
-    let mut expected = BTreeMap::new();
-    for name in ["sbc.exe", "sbc-host.exe"] {
-        let entry = zip
+    for &name in sbm_model::ClientOs::Windows.host_members() {
+        let mut entry = zip
             .by_name(name)
             .map_err(|err| format!("invalid {name}: {err}"))?;
         let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
@@ -2508,50 +2461,8 @@ fn extract_windows_cli(mut file: File, output: &mut File) -> Result<(), String> 
         {
             return Err(format!("invalid regular file {name}"));
         }
-        expected.insert(
-            name.as_bytes(),
-            (
-                entry.header_start(),
-                entry.compressed_size(),
-                entry.size(),
-                entry.crc32(),
-                entry.compression(),
-            ),
-        );
-    }
-
-    // ZipArchive indexes by name, collapsing duplicates. Match every local
-    // header and its offset independently, including the discarded host.
-    let mut stream = io::BufReader::new(zip.into_inner());
-    stream.rewind().map_err(|err| err.to_string())?;
-    loop {
-        let offset = stream.stream_position().map_err(|err| err.to_string())?;
-        let Some(mut entry) =
-            zip::read::read_zipfile_from_stream(&mut stream).map_err(|err| err.to_string())?
-        else {
-            if offset != central_start || !expected.is_empty() {
-                return Err("incomplete ZIP local entries".into());
-            }
-            break;
-        };
         let size = entry.size();
-        if expected.remove(entry.name_raw())
-            != Some((
-                offset,
-                entry.compressed_size(),
-                size,
-                entry.crc32(),
-                entry.compression(),
-            ))
-        {
-            return Err("duplicate or inconsistent ZIP local entry".into());
-        }
-        let copied = if entry.name_raw() == b"sbc.exe" {
-            copy_bounded(&mut entry, output, 0, MAX_CLI_BYTES)?
-        } else {
-            copy_bounded(&mut entry, &mut io::sink(), 0, MAX_CLI_BYTES)?
-        };
-        if copied != size {
+        if copy_bounded(&mut entry, &mut io::sink(), 0, MAX_CLI_BYTES)? != size {
             return Err("invalid ZIP entry size".into());
         }
     }
@@ -2671,7 +2582,7 @@ pub fn default_build_sbc(
             platform.target_triple,
             "--version",
             version,
-            "--out-dir",
+            "--dist",
         ])
         .arg(&tmp_dir)
         .env_remove("SBC_E2E_TRUSTED_PUBLIC_KEY")
@@ -2695,15 +2606,10 @@ pub fn default_build_sbc(
         ));
     }
 
-    let bin_name = if platform.target_triple.contains("windows") {
-        "sbc.exe"
-    } else {
-        "sbc"
-    };
-    let built = tmp_dir
-        .join("sbc")
-        .join(platform.target_triple)
-        .join(bin_name);
+    let os =
+        sbm_model::ClientOs::from_platform_tag(platform.name).ok_or("unknown client platform")?;
+    let built = tmp_dir.join(format!("sbc-{}{}", platform.name, os.host_archive_ext()));
+    validate_host_archive(&built, platform.is_zip)?;
     fs::copy(&built, output).map_err(|err| {
         format!(
             "copy built sbc {} -> {}: {err}",
@@ -2711,7 +2617,7 @@ pub fn default_build_sbc(
             output.display()
         )
     })?;
-    set_unix_mode(output, EXECUTABLE_ARCHIVE_MODE)?;
+    set_unix_mode(output, REGULAR_ARCHIVE_MODE)?;
     Ok(())
 }
 
@@ -3049,7 +2955,7 @@ mod tests {
             kind: ArtifactKind::Sbc,
             platform: Some("linux-amd64".to_string()),
             tag: None,
-            path: "sbc/linux-amd64/sbc".to_string(),
+            path: "sbc/linux-amd64/sbc.tar.gz".to_string(),
             size: 1234,
             sha256: "c".repeat(64),
         };

@@ -135,7 +135,16 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: ./scripts/dev/test-install-ps1.ps1
+      - name: Check out v0.5.1 for migration tests
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 4272c49f3faf2ba1b4c3c30590e0b58ed2ec0184
+          path: .v051-src
+          fetch-depth: 1
+          persist-credentials: false
       - name: Run Rust sbc E2E lifecycle
+        env:
+          SBC_E2E_LEGACY_V051_SRC: ${{ github.workspace }}/.v051-src
         run: cargo test -p sbc --test e2e_lifecycle --locked -- --nocapture
 
   e2e-macos:
@@ -193,7 +202,16 @@ jobs:
           & chmod +x (Join-Path $destDir 'sing-box')
       - name: Run native Rust sbc-core & sbc unit tests on macOS
         run: cargo test -p sbc-core -p sbc-platform -p sbc --lib --locked
+      - name: Check out v0.5.1 for migration tests
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 4272c49f3faf2ba1b4c3c30590e0b58ed2ec0184
+          path: .v051-src
+          fetch-depth: 1
+          persist-credentials: false
       - name: Run macOS Rust sbc E2E lifecycle
+        env:
+          SBC_E2E_LEGACY_V051_SRC: ${{ github.workspace }}/.v051-src
         run: cargo test -p sbc --test e2e_lifecycle --locked -- --nocapture
 
   e2e-tun:

@@ -73,7 +73,9 @@ build_guest_sbc() {
 
 echo "Building disposable static Rust sbc binaries for Ubuntu Noble guest..."
 build_guest_sbc "1.0.0-tun.1" "$ASSETS/sbc"
-build_guest_sbc "1.0.0-tun.2" "$ASSETS/release/sbc/linux-amd64/sbc"
+build_guest_sbc "1.0.0-tun.2" "$WORK/sbc-tun-2/sbc"
+mkdir -p "$ASSETS/release/sbc/linux-amd64"
+tar -czf "$ASSETS/release/sbc/linux-amd64/sbc.tar.gz" -C "$WORK/sbc-tun-2" sbc
 
 install -m 755 "$BINARY" "$ASSETS/sing-box"
 if [ -f "$(dirname "$BINARY")/libcronet.so" ]; then

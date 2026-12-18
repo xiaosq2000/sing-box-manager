@@ -14,7 +14,12 @@ use crate::storage::random_hex_secret;
 use crate::trust::verify_artifact_bytes;
 
 mod archive;
+mod host_archive;
 mod rules;
+
+pub use host_archive::{
+    HostSnapshot, HostSwapGuard, StagedHost, probe_windows_host, verify_host_installed,
+};
 pub use rules::StagedRules;
 
 /// Verified immutable `sing-box` core snapshot stored at `<data>/store/<content_id>/`.

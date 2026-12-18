@@ -491,6 +491,8 @@ pub enum LinkAction {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
+    #[arg(long, hide = true)]
+    pub archive: Option<std::path::PathBuf>,
     /// Shell whose rc file receives `sbc init` (`bash` or `zsh`)
     #[arg(long)]
     pub shell: Option<InitShellArg>,

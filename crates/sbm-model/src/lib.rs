@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, Serializer};
 pub const ENVELOPE_VERSION: u32 = 1;
 
 /// Signed client download manifest schema version.
-pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION: u32 = 2;
 
 /// Maximum local Hysteria2 Brutal bandwidth override (Mbps).
 pub const MAX_BRUTAL_MBPS: u32 = 10_000;
@@ -233,6 +233,40 @@ pub enum ClientOs {
 }
 
 impl ClientOs {
+    pub fn from_platform_tag(platform: &str) -> Option<Self> {
+        match platform.split_once('-')?.0 {
+            "linux" => Some(Self::Linux),
+            "darwin" => Some(Self::Darwin),
+            "windows" => Some(Self::Windows),
+            _ => None,
+        }
+    }
+    pub const fn host_archive_ext(self) -> &'static str {
+        match self {
+            Self::Windows => ".zip",
+            _ => ".tar.gz",
+        }
+    }
+    pub fn host_archive_portal_path(self, platform: &str) -> String {
+        format!("sbc/{platform}/sbc{}", self.host_archive_ext())
+    }
+    /// Promotion order: service entry first, CLI last (the same file on Unix).
+    pub const fn host_members(self) -> &'static [&'static str] {
+        match self {
+            Self::Windows => &["sbc-host.exe", "sbc.exe"],
+            _ => &["sbc"],
+        }
+    }
+
+    pub const fn host_cli(self) -> &'static str {
+        let members = self.host_members();
+        members[members.len() - 1]
+    }
+
+    pub const fn host_service_entry(self) -> &'static str {
+        self.host_members()[0]
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Linux => "linux",
@@ -240,6 +274,103 @@ impl ClientOs {
             Self::Windows => "windows",
         }
     }
+}
+
+// ZipArchive indexes by decoded name and can hide duplicate records. Read
+// the physical headers first, without buffering or inflating the payloads.
+pub fn check_windows_headers<R: std::io::Read + std::io::Seek>(
+    file: &mut R,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind::InvalidData, SeekFrom};
+    let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
+    let dword = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+    let invalid = || {
+        std::io::Error::new(
+            InvalidData,
+            format!(
+                "expected exactly {}",
+                ClientOs::Windows.host_members().join(" and ")
+            ),
+        )
+    };
+    let read_name = |file: &mut R, lengths: &[u8]| -> std::io::Result<Vec<u8>> {
+        let n = word(lengths);
+        let mut fields = vec![0; n + word(&lengths[2..])];
+        file.read_exact(&mut fields)?;
+        let mut extra = &fields[n..];
+        while !extra.is_empty() {
+            let (header, rest) = extra.split_at_checked(4).ok_or_else(invalid)?;
+            if word(header) == 0x0001 {
+                return Err(std::io::Error::new(InvalidData, "ZIP64 extra field"));
+            }
+            if word(header) == 0x7075 {
+                return Err(std::io::Error::new(
+                    InvalidData,
+                    "ZIP Unicode Path override",
+                ));
+            }
+            extra = rest.get(word(&header[2..])..).ok_or_else(invalid)?;
+        }
+        fields.truncate(n);
+        Ok(fields)
+    };
+    // Our package has a single disk, two entries, and no archive comment.
+    let end = file.seek(SeekFrom::End(-22))?;
+    let mut eocd = [0; 22];
+    file.read_exact(&mut eocd)?;
+    let mut pos = dword(&eocd[16..]);
+    if &eocd[..12] != b"PK\x05\x06\0\0\0\0\x02\0\x02\0"
+        || word(&eocd[20..]) != 0
+        || pos == u64::from(u32::MAX)
+        || dword(&eocd[12..]) == u64::from(u32::MAX)
+        || pos + dword(&eocd[12..]) != end
+    {
+        return Err(invalid());
+    }
+    let start = pos;
+    let mut ranges = Vec::new();
+    let mut names: std::collections::BTreeSet<_> = ClientOs::Windows
+        .host_members()
+        .iter()
+        .map(|s| s.as_bytes())
+        .collect();
+    for _ in 0..2 {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut central = [0; 46];
+        file.read_exact(&mut central)?;
+        // The EOCD fixes both counts to two. Require literal single-disk
+        // offsets and sizes too; local headers must match these bytes below.
+        if word(&central[34..]) != 0
+            || [20, 24, 42]
+                .into_iter()
+                .any(|i| dword(&central[i..]) == u64::from(u32::MAX))
+        {
+            return Err(invalid());
+        }
+        let name = read_name(file, &central[28..])?;
+        pos = file.stream_position()? + word(&central[32..]) as u64;
+        let mut local = [0; 30];
+        file.seek(SeekFrom::Start(dword(&central[42..])))?;
+        file.read_exact(&mut local)?;
+        if &central[..4] != b"PK\x01\x02" || &local[..4] != b"PK\x03\x04" {
+            return Err(invalid());
+        }
+        let local_name = read_name(file, &local[26..])?;
+        let offset = dword(&central[42..]);
+        ranges.push((offset, file.stream_position()? + dword(&central[20..])));
+        if local[6..10] != central[8..12]
+            || local[14..26] != central[16..28]
+            || local_name != name
+            || !names.remove(name.as_slice())
+        {
+            return Err(invalid());
+        }
+    }
+    ranges.sort_unstable();
+    if ranges[0].0 != 0 || ranges[0].1 != ranges[1].0 || ranges[1].1 != start || pos != end {
+        return Err(invalid());
+    }
+    file.rewind()
 }
 
 /// Subscriber portal OS tab selection (detected from HTTP `User-Agent`).

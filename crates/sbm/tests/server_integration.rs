@@ -595,13 +595,13 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
     fs::create_dir_all(rel.join("client/sbc/linux-amd64")).expect("mkdir client/sbc");
     fs::create_dir_all(rel.join("rules")).expect("mkdir rules");
 
-    let sbc_bytes = b"fake-rust-sbc-binary-payload";
+    let sbc_bytes = b"opaque-sbc-archive-payload";
     let rule_bytes = b"fake-srs-rule-payload";
-    fs::write(rel.join("client/sbc/linux-amd64/sbc"), sbc_bytes).unwrap();
+    fs::write(rel.join("client/sbc/linux-amd64/sbc.tar.gz"), sbc_bytes).unwrap();
     fs::write(rel.join("rules/geosite-cn.srs"), rule_bytes).unwrap();
     fs::write(rel.join("client/unlisted.bin"), b"NOPE").unwrap();
 
-    // Signed ClientManifest (`version: 1`, `artifacts` allowlist).
+    // Signed ClientManifest (`version: 2`, `artifacts` allowlist).
     let client_manifest = serde_json::json!({
         "version": MANIFEST_VERSION,
         "build_id": "build-rel-layout",
@@ -609,7 +609,7 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
         "sing_box_version": "1.14.3",
         "minimum_sing_box_version": "1.14.0",
         "artifacts": [
-            {"kind": "sbc", "platform": "linux-amd64", "path": "sbc/linux-amd64/sbc", "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
+            {"kind": "sbc", "platform": "linux-amd64", "path": "sbc/linux-amd64/sbc.tar.gz", "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
             {"kind": "rule-set", "tag": "GeoSite-CN", "path": "rules/geosite-cn.srs", "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)}
         ]
     });
@@ -627,7 +627,7 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
         "client_members": [
             {"arcname": "manifest.json", "src": "client/manifest.json", "mode": 420, "size": client_manifest_bytes.len(), "sha256": client_manifest_sha},
             {"arcname": "manifest.json.sig", "src": "client/manifest.json.sig", "mode": 420, "size": 7, "sha256": sbm_crypto::sha256_hex(b"sig-ok\n")},
-            {"arcname": "sbc/linux-amd64/sbc", "src": "client/sbc/linux-amd64/sbc", "mode": 493, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
+            {"arcname": "sbc/linux-amd64/sbc.tar.gz", "src": "client/sbc/linux-amd64/sbc.tar.gz", "mode": 420, "size": sbc_bytes.len(), "sha256": sbm_crypto::sha256_hex(sbc_bytes)},
             {"arcname": "rules/geosite-cn.srs", "src": "rules/geosite-cn.srs", "mode": 420, "size": rule_bytes.len(), "sha256": sbm_crypto::sha256_hex(rule_bytes)},
             {"arcname": "unsigned-extra.bin", "src": "client/unsigned-extra.bin", "mode": 420, "size": 8, "sha256": sbm_crypto::sha256_hex(b"UNSIGNED")}
         ]
@@ -656,11 +656,22 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
         let _ = axum::serve(listener, app).await;
     });
 
-    // 1. Rust sbc binary and rules under <release>/rules/ must both resolve with Content-Length.
+    assert_eq!(
+        http_request(
+            port,
+            "GET",
+            &format!("/sub/{token}/files/sbc/linux-amd64/sbc"),
+            &[]
+        )
+        .await
+        .0,
+        404
+    );
+    // 1. Rust sbc archive and rules under <release>/rules/ must both resolve with Content-Length.
     let (code, hdrs, body) = http_request(
         port,
         "GET",
-        &format!("/sub/{token}/files/sbc/linux-amd64/sbc"),
+        &format!("/sub/{token}/files/sbc/linux-amd64/sbc.tar.gz"),
         &[],
     )
     .await;

@@ -1,9 +1,8 @@
 //! Platform adapter wiring (`ServiceManager`, `ShellEnvAdapter`, `DesktopProxy`, `TunBackend`,
 //! `CaptureController`, `ClashClient`, `DiagnosticRequester`, and terminal secret prompts).
 
-use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::Path;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -249,20 +248,12 @@ pub fn pick_loopback_port(exclude: &[u16]) -> Result<u16, String> {
     Err("could not allocate a distinct loopback port".into())
 }
 
-/// Copy exactly the verified installer bytes, unless already running from the destination.
-pub fn install_self_binary(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let current = env::current_exe().map_err(|err| format!("locate current sbc binary: {err}"))?;
-    if let (Ok(src_canon), Ok(dst_canon)) =
-        (std::fs::canonicalize(&current), std::fs::canonicalize(dest))
-        && src_canon == dst_canon
-    {
-        return Ok(());
-    }
-    sbc_core::paths::ensure_private_dir(
-        dest.parent()
-            .ok_or_else(|| "sbc binary path has no parent".to_string())?,
-    )?;
-    sbc_core::paths::write_file_atomic(dest, bytes, 0o755)
+#[cfg(windows)]
+pub fn register_toast() -> Result<(), String> {
+    use sbc_platform::windows::{
+        toast_identity::WindowsToastIdentity, win32::native::NativeWindowsRegistry,
+    };
+    WindowsToastIdentity::new(NativeWindowsRegistry).register()
 }
 
 #[cfg(test)]

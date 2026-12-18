@@ -1,4 +1,4 @@
-//! Archive member contract. The installed service still uses the CLI in this release.
+//! Archive member contract.
 use sbc_core::paths::Layout;
 use sbm_model::ClientOs;
 use std::path::PathBuf;
@@ -19,15 +19,9 @@ pub struct HostLayout {
 
 impl HostLayout {
     pub const fn for_os(os: ClientOs) -> Self {
-        match os {
-            ClientOs::Linux | ClientOs::Darwin => Self {
-                cli: HostMember("sbc"),
-                service_entry: HostMember("sbc"),
-            },
-            ClientOs::Windows => Self {
-                cli: HostMember("sbc.exe"),
-                service_entry: HostMember("sbc-host.exe"),
-            },
+        Self {
+            cli: HostMember(os.host_cli()),
+            service_entry: HostMember(os.host_service_entry()),
         }
     }
 
@@ -40,11 +34,8 @@ impl HostLayout {
 #[test]
 fn installed_members_and_service_entry_for_each_os() {
     let layout = Layout::in_dir(std::path::Path::new("fixture"));
-    for (os, names) in [
-        (ClientOs::Linux, vec!["sbc"]),
-        (ClientOs::Darwin, vec!["sbc"]),
-        (ClientOs::Windows, vec!["sbc.exe", "sbc-host.exe"]),
-    ] {
+    for os in [ClientOs::Linux, ClientOs::Darwin, ClientOs::Windows] {
+        let names: Vec<_> = os.host_members().iter().copied().rev().collect();
         let host = HostLayout::for_os(os);
         assert_eq!(host.cli.0, names[0]);
         assert_eq!(host.service_entry.0, *names.last().unwrap());

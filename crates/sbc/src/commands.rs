@@ -1255,6 +1255,10 @@ pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), 
 
 pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
     let report = upgrade(storage, progress::observer(json_out)).await?;
+    #[cfg(windows)]
+    if report.sbc_updated {
+        crate::platform::register_toast()?;
+    }
     let message = format!(
         "{} (sbc {} / sing-box {}, {} rules updated)",
         if report.upgraded {

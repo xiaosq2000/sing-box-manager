@@ -37,6 +37,19 @@ function Get-SbcStoredLink {
     if (Test-Path -LiteralPath $credsPath -PathType Leaf) {
         try {
             $parsed = ConvertFrom-Json ([IO.File]::ReadAllText($credsPath))
+            $pending = [string]$parsed.pending_link
+            if ($pending.Length) {
+                $statePath = Join-Path $Root 'state.json'
+                $state = ConvertFrom-Json ([IO.File]::ReadAllText($statePath)) -ErrorAction Stop
+                if ($null -eq $state) { return '' }
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($pending))
+                    $digest = [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+                }
+                finally { $sha.Dispose() }
+                if ($digest -eq $state.link_id) { return $pending }
+            }
             if ($parsed -and $parsed.subscription_link) {
                 return ([string]$parsed.subscription_link).Trim()
             }
@@ -149,6 +162,33 @@ function Invoke-SbcRequest {
         if ($null -ne $stream) { $stream.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
     }
+}
+
+function Expand-SbcCli {
+    param([string] $Archive, [string] $Binary)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $entries = @($zip.Entries | Where-Object { $_.FullName -ceq 'sbc.exe' })
+        if ($entries.Count -ne 1) { throw 'Expected exactly one sbc.exe' }
+        $entry = $entries[0]
+        if ($entry.Length -le 0 -or $entry.Length -gt 128MB) { throw 'Invalid sbc.exe size' }
+        $source = $entry.Open()
+        try {
+            $target = [IO.File]::Open($Binary, [IO.FileMode]::CreateNew)
+            try {
+                $buffer = New-Object byte[] 65536
+                while (($count = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    if ($target.Position + $count -gt $entry.Length) { throw 'Invalid sbc.exe size' }
+                    $target.Write($buffer, 0, $count)
+                }
+                if ($target.Position -ne $entry.Length) { throw 'Incomplete sbc.exe' }
+            }
+            finally { $target.Dispose() }
+        }
+        finally { $source.Dispose() }
+    }
+    finally { $zip.Dispose() }
 }
 
 function Read-SbcLink {
@@ -280,7 +320,12 @@ function Invoke-SbcProgram {
     $process = New-Object Diagnostics.Process
     try {
         $process.StartInfo.FileName = $Binary
-        $process.StartInfo.Arguments = $Arguments -join ' '
+        # Double backslashes before literal quotes and the closing delimiter.
+        $quoted = foreach ($argument in $Arguments) {
+            $escaped = $argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+            '"' + $escaped + '"'
+        }
+        $process.StartInfo.Arguments = $quoted -join ' '
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.CreateNoWindow = $true
         $process.StartInfo.RedirectStandardInput = $true
@@ -363,8 +408,10 @@ function Install-Sbc {
         $link = $uri.AbsoluteUri.TrimEnd('/')
         [void][IO.Directory]::CreateDirectory($work)
         $binary = Join-Path $work 'sbc.exe'
-        Invoke-SbcRequest -Uri ([Uri]($link + '/files/sbc/windows-amd64/sbc')) -Destination $binary
-        $arguments = @('install')
+        $archive = Join-Path $work 'sbc.zip'
+        Invoke-SbcRequest -Uri ([Uri]($link + '/files/sbc/windows-amd64/sbc.zip')) -Destination $archive
+        Expand-SbcCli $archive $binary
+        $arguments = @('install', '--archive', $archive)
         if ($Auth) { $arguments += @('--auth', $Auth) }
         if ($Route) { $arguments += @('--route', $Route) }
         if ($Protocol) { $arguments += @('--protocol', $Protocol) }

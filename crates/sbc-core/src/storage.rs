@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{SubscriptionSnapshot, build_version};
 use crate::paths::{Layout, ensure_private_dir, write_file_atomic};
-pub use crate::store::CoreSnapshot;
+pub use crate::store::{CoreSnapshot, HostSnapshot};
 use crate::trust::{is_shared_host, should_enable_local_auth};
 
 /// Default local mixed HTTP/SOCKS5 listen port.
@@ -343,8 +343,10 @@ pub struct ClientState {
     /// Client-defined rule role tag -> verified SHA-256 hex digest.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub rule_role_digests: std::collections::BTreeMap<String, String>,
-    /// Verified SHA-256 hex digest of the installed `sbc` binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_host: Option<HostSnapshot>,
+    /// Legacy bare executable digest; never compare with an archive digest.
+    #[serde(default, skip_serializing)]
     pub installed_sbc_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,

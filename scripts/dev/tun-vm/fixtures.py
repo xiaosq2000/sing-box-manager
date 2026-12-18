@@ -352,7 +352,7 @@ def host(assets: Path, sing_box: Path) -> None:  # noqa: C901 -- nested fixture 
                         allowed = {
                             "manifest.json",
                             "manifest.json.sig",
-                            "sbc/linux-amd64/sbc",
+                            "sbc/linux-amd64/sbc.tar.gz",
                         }
                         allowed.update(
                             "rules/" + p.name

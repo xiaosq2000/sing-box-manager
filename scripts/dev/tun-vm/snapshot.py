@@ -5,6 +5,7 @@ import hashlib
 import json
 import stat
 import sys
+import tarfile
 from pathlib import Path
 
 ASSETS = Path(__file__).parent
@@ -49,6 +50,14 @@ def main() -> None:
     if phase == "legacy":
         assert state.get("active_core") is None
     else:
+        host = state["active_host"]
+        package = ASSETS / "release/sbc/linux-amd64/sbc.tar.gz"
+        assert host["archive_sha256"] == digest(package)
+        with tarfile.open(package) as bundle:
+            member = bundle.extractfile("sbc")
+            assert member is not None
+            cli = hashlib.sha256(member.read()).hexdigest()
+        assert host["files"]["sbc"] == cli == digest(data / "cli/sbc")
         (archive,) = (ASSETS / "release/sing-box").glob("*.tar.gz")
         assert state["active_core"] == {
             "archive_sha256": digest(archive),
