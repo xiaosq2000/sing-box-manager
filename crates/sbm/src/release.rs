@@ -626,6 +626,13 @@ pub fn build_release(
         ));
     }
 
+    if Arc::ptr_eq(&opts.sbc_builder, &DEFAULT_SBC_BUILDER)
+        && !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    {
+        return Err(
+            "a Linux x86_64 host is required to run Linux amd64 sing-box verification".into(),
+        );
+    }
     let prebuilt = opts.from_release.is_some() || opts.prebuilt_dir.is_some();
     if !prebuilt
         && opts.signing_key.is_some()
@@ -686,7 +693,12 @@ pub fn build_release(
 
     // Keep all transient binaries and input archives out of the published tree.
     let inputs = staging_dir.join(".inputs");
-    fs::create_dir(&inputs).map_err(|err| format!("create release inputs: {err}"))?;
+    #[cfg(unix)]
+    let created =
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&inputs);
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&inputs);
+    created.map_err(|err| format!("create release inputs: {err}"))?;
     let prebuilt = if prebuilt {
         Some(resolve_sbm_release_assets(
             &rt,
@@ -2157,7 +2169,6 @@ fn github_prebuilt(
         .join(owner)
         .join(repo_name)
         .join(&tag_name);
-    fs::create_dir_all(&cache).map_err(|err| format!("create release cache: {err}"))?;
     Ok(GithubPrebuilt {
         version: clean_ver.to_owned(),
         assets,
@@ -2175,6 +2186,22 @@ fn open_prebuilt(path: &Path, limit: u64) -> Result<File, String> {
         ));
     }
     File::open(path).map_err(|err| format!("open {}: {err}", path.display()))
+}
+
+// The cache is disposable. Publish a separate inode, never a link to verified inputs.
+fn cache_prebuilt(staged: &Path, cached: &Path) -> io::Result<()> {
+    let dir = cached.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".prebuilt-{}.tmp", std::process::id()));
+    let mut source = File::open(staged)?;
+    let mut output = File::create_new(&tmp)?;
+    let result = io::copy(&mut source, &mut output);
+    drop(output);
+    result
+        .and_then(|_| fs::rename(&tmp, cached))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 fn check_github_digest(asset: &GithubReleaseAsset, expected: &str) -> Result<(), String> {
@@ -2239,6 +2266,13 @@ fn resolve_sbm_release_assets(
         )
     };
     let core = validate_release_semver_strict(&version)?;
+    // The first possible prerelease of this core is 0.6.0-0. Neither
+    // packaging format can pair a newer server with our signed manifest.
+    if opts.signing_key.is_some() && core >= [0, 6, 0] {
+        return Err(format!(
+            "release {version} requires newer client manifest support; upgrade sbm"
+        ));
+    }
     let sums =
         parse_sha256sums(std::str::from_utf8(&sums).map_err(|_| "invalid UTF-8 in SHA256SUMS")?)?;
 
@@ -2267,14 +2301,6 @@ fn resolve_sbm_release_assets(
         clients.insert(platform.name, (name, platform.is_zip));
     }
     let archives = archives.ok_or("no requested client platforms")?;
-    // The numeric prerelease 0 sorts before every other prerelease, so this
-    // compares against 0.6.0-0 including all prereleases of that core.
-    if archives && core >= [0, 6, 0] {
-        return Err(format!(
-            "archive release {version} requires a newer sbm with archive client manifest support; upgrade sbm"
-        ));
-    }
-
     // Check every local reference, including assets outside the requested
     // subset. Recheck staged bytes below to detect changes during copying.
     if let Some(dir) = &opts.prebuilt_dir {
@@ -2293,6 +2319,19 @@ fn resolve_sbm_release_assets(
             .get(name)
             .ok_or_else(|| format!("SHA256SUMS missing checksum for {name}"))?;
         let dest = inputs.join(name);
+        let stage = |path: &Path| -> Result<(), String> {
+            let mut source = open_prebuilt(path, MAX_ARCHIVE_BYTES)?;
+            let mut staged = File::create(&dest).map_err(|err| format!("stage {name}: {err}"))?;
+            copy_bounded(&mut source, &mut staged, 0, MAX_ARCHIVE_BYTES)?;
+            Ok(())
+        };
+        let verify = || -> Result<(), String> {
+            open_prebuilt(&dest, MAX_ARCHIVE_BYTES)?;
+            if sha256_file(&dest)? != *expected {
+                return Err(format!("release asset {name} failed sha256 verification"));
+            }
+            set_unix_mode(&dest, mode)
+        };
         if let Some(release) = &github {
             let asset = release
                 .assets
@@ -2300,41 +2339,27 @@ fn resolve_sbm_release_assets(
                 .ok_or_else(|| format!("missing GitHub release asset {name}"))?;
             check_github_digest(asset, expected)?;
             let cached = release.cache.join(name);
-            if open_prebuilt(&cached, MAX_ARCHIVE_BYTES).is_ok()
-                && sha256_file(&cached)? == *expected
-            {
-                return Ok(cached);
-            }
-            let (status, _, digest) = rt.block_on(opts.http.download_to_file(
-                &asset.browser_download_url,
-                token,
-                &dest,
-                MAX_ARCHIVE_BYTES,
-            ))?;
-            if !(200..300).contains(&status) {
-                return Err(format!("downloading {name} failed with HTTP {status}"));
-            }
-            if digest != *expected {
-                return Err(format!("release asset {name} failed sha256 verification"));
-            }
-            open_prebuilt(&dest, MAX_ARCHIVE_BYTES)?;
-            set_unix_mode(&dest, mode)?;
-            // The cache and staging tree can be on different filesystems.
-            if fs::rename(&dest, &cached).is_ok() {
-                return Ok(cached);
+            if stage(&cached).and_then(|_| verify()).is_err() {
+                // Stream directly into private staging, replacing any invalid cache copy.
+                let (status, _, _) = rt.block_on(opts.http.download_to_file(
+                    &asset.browser_download_url,
+                    token,
+                    &dest,
+                    MAX_ARCHIVE_BYTES,
+                ))?;
+                if !(200..300).contains(&status) {
+                    return Err(format!("downloading {name} failed with HTTP {status}"));
+                }
+                verify()?;
+                let _ = cache_prebuilt(&dest, &cached);
             }
         } else {
             let dir = opts
                 .prebuilt_dir
                 .as_ref()
                 .ok_or("missing prebuilt directory")?;
-            let mut source = open_prebuilt(&dir.join(name), MAX_ARCHIVE_BYTES)?;
-            let mut staged = File::create(&dest).map_err(|err| format!("stage {name}: {err}"))?;
-            copy_bounded(&mut source, &mut staged, 0, MAX_ARCHIVE_BYTES)?;
-            if sha256_file(&dest)? != *expected {
-                return Err(format!("release asset {name} failed sha256 verification"));
-            }
-            set_unix_mode(&dest, mode)?;
+            stage(&dir.join(name))?;
+            verify()?;
         }
         Ok(dest)
     };
@@ -2348,7 +2373,7 @@ fn resolve_sbm_release_assets(
             extract_prebuilt_cli(&archive, is_zip, &cli).map_err(|err| format!("{name}: {err}"))?;
             cli
         } else {
-            fetch(&name, EXECUTABLE_ARCHIVE_MODE)?
+            fetch(&name, REGULAR_ARCHIVE_MODE)?
         };
         sbc_binaries.insert(platform.to_string(), cli);
     }
@@ -2406,7 +2431,65 @@ fn extract_prebuilt_cli(path: &Path, is_zip: bool, dest: &Path) -> Result<(), St
     set_unix_mode(dest, EXECUTABLE_ARCHIVE_MODE)
 }
 
-fn extract_windows_cli(file: File, output: &mut File) -> Result<(), String> {
+// ZipArchive indexes by decoded name and can hide duplicate records. Read
+// the physical headers first, without buffering or inflating the payloads.
+fn check_windows_headers(file: &mut File) -> io::Result<()> {
+    use io::{ErrorKind::InvalidData, SeekFrom};
+    let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as usize;
+    let dword = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+    let invalid = || io::Error::new(InvalidData, "expected exactly sbc.exe and sbc-host.exe");
+    let read_name = |file: &mut File, lengths: &[u8]| -> io::Result<Vec<u8>> {
+        let n = word(lengths);
+        let mut fields = vec![0; n + word(&lengths[2..])];
+        file.read_exact(&mut fields)?;
+        let mut extra = &fields[n..];
+        while !extra.is_empty() {
+            let (header, rest) = extra.split_at_checked(4).ok_or_else(invalid)?;
+            if word(header) == 0x7075 {
+                return Err(io::Error::new(InvalidData, "ZIP Unicode Path override"));
+            }
+            extra = rest.get(word(&header[2..])..).ok_or_else(invalid)?;
+        }
+        fields.truncate(n);
+        Ok(fields)
+    };
+    // Our package has a single disk, two entries, and no archive comment.
+    let end = file.seek(SeekFrom::End(-22))?;
+    let mut eocd = [0; 22];
+    file.read_exact(&mut eocd)?;
+    let mut pos = dword(&eocd[16..]);
+    if &eocd[..12] != b"PK\x05\x06\0\0\0\0\x02\0\x02\0"
+        || word(&eocd[20..]) != 0
+        || pos + dword(&eocd[12..]) != end
+    {
+        return Err(invalid());
+    }
+    let mut names = BTreeSet::from([b"sbc.exe".as_slice(), b"sbc-host.exe".as_slice()]);
+    for _ in 0..2 {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut central = [0; 46];
+        file.read_exact(&mut central)?;
+        let name = read_name(file, &central[28..])?;
+        pos = file.stream_position()? + word(&central[32..]) as u64;
+        let mut local = [0; 30];
+        file.seek(SeekFrom::Start(dword(&central[42..])))?;
+        file.read_exact(&mut local)?;
+        if &central[..4] != b"PK\x01\x02" || &local[..4] != b"PK\x03\x04" {
+            return Err(invalid());
+        }
+        let local_name = read_name(file, &local[26..])?;
+        if local_name != name || !names.remove(name.as_slice()) {
+            return Err(invalid());
+        }
+    }
+    if pos != end {
+        return Err(invalid());
+    }
+    file.rewind()
+}
+
+fn extract_windows_cli(mut file: File, output: &mut File) -> Result<(), String> {
+    check_windows_headers(&mut file).map_err(|err| format!("ZIP headers: {err}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|err| err.to_string())?;
     let central_start = zip.central_directory_start();
     if zip.len() != 2 {

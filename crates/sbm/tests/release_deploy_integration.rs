@@ -113,6 +113,49 @@ fn with_checksums(mut files: HashMap<String, Vec<u8>>) -> HashMap<String, Vec<u8
     files
 }
 
+// Clone the first directory record without adding a third local entry.
+fn aliased_zip() -> Vec<u8> {
+    let mut bytes = cli_zip(&["sbc.exe", "sbc-host.exe"]);
+    let end = bytes.len() - 22;
+    let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+    let record = bytes[start..start + 46 + b"sbc.exe".len()].to_vec();
+    bytes[end + 8..end + 12].copy_from_slice(&[3, 0, 3, 0]);
+    bytes[end + 12..end + 16].copy_from_slice(&((end - start + record.len()) as u32).to_le_bytes());
+    bytes.splice(end..end, record);
+    assert_eq!(
+        zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+            .unwrap()
+            .len(),
+        2
+    );
+    bytes
+}
+
+fn unicode_path_zip(local: bool) -> Vec<u8> {
+    let mut bytes = cli_zip(&["alt.exe", "sbc-host.exe"]);
+    let mut crc = flate2::Crc::new();
+    crc.update(b"alt.exe");
+    let mut field = b"\x75\x70\x0c\0\x01".to_vec();
+    field.extend(crc.sum().to_le_bytes());
+    field.extend(b"sbc.exe");
+    let end = bytes.len() - 22;
+    let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+    let (length, offset) = if local {
+        let second = start + 46 + 7 + 42;
+        let pos = u32::from_le_bytes(bytes[second..second + 4].try_into().unwrap());
+        bytes[second..second + 4].copy_from_slice(&(pos + field.len() as u32).to_le_bytes());
+        bytes[end + 16..end + 20].copy_from_slice(&((start + field.len()) as u32).to_le_bytes());
+        (28, 30 + 7)
+    } else {
+        bytes[end + 12..end + 16]
+            .copy_from_slice(&((end - start + field.len()) as u32).to_le_bytes());
+        (start + 30, start + 46 + 7)
+    };
+    bytes[length..length + 2].copy_from_slice(&(field.len() as u16).to_le_bytes());
+    bytes.splice(offset..offset, field);
+    bytes
+}
+
 fn archive_fixture() -> HashMap<String, Vec<u8>> {
     with_checksums(HashMap::from([
         ("sbm-linux-amd64".into(), b"server".to_vec()),
@@ -182,6 +225,16 @@ fn assert_archive_served(settings: &ServerSettings, opts: &ReleaseBuilderOptions
         fs::read(result.server_package_dir.join("sbm")).unwrap(),
         b"server"
     );
+    assert_clients_served(settings, opts, &result, b"linux", b"sbc.exe");
+}
+
+fn assert_clients_served(
+    settings: &ServerSettings,
+    opts: &ReleaseBuilderOptions,
+    result: &sbm::release::ReleaseResult,
+    linux: &[u8],
+    windows: &[u8],
+) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -207,14 +260,14 @@ fn assert_archive_served(settings: &ServerSettings, opts: &ReleaseBuilderOptions
             let manifest: ClientManifest = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(manifest.version, 1);
             assert_eq!(manifest.sbc_version, result.sbm_version);
-            for (platform, expected) in [("linux-amd64", "linux"), ("windows-amd64", "sbc.exe")] {
+            for (platform, expected) in [("linux-amd64", linux), ("windows-amd64", windows)] {
                 let path = format!("sbc/{platform}/sbc");
                 let artifact = manifest.artifacts.iter().find(|a| a.path == path).unwrap();
                 assert_eq!(artifact.size, expected.len() as u64);
-                assert_eq!(artifact.sha256, sha256_hex(expected.as_bytes()));
+                assert_eq!(artifact.sha256, sha256_hex(expected));
                 let (status, bytes) = http_get(port, &format!("{prefix}/{path}")).await;
                 assert_eq!(status, 200);
-                assert_eq!(bytes, expected.as_bytes());
+                assert_eq!(bytes, expected);
             }
             handle.abort();
         });
@@ -288,7 +341,18 @@ fn check_local_archives(settings: &ServerSettings, mut opts: ReleaseBuilderOptio
         2
     );
     for (name, bytes, reason) in [
-        (WINDOWS_ARCHIVE, duplicate, "ZIP local entry"),
+        (WINDOWS_ARCHIVE, duplicate, "ZIP headers"),
+        (WINDOWS_ARCHIVE, aliased_zip(), "ZIP headers"),
+        (
+            WINDOWS_ARCHIVE,
+            unicode_path_zip(false),
+            "ZIP Unicode Path override",
+        ),
+        (
+            WINDOWS_ARCHIVE,
+            unicode_path_zip(true),
+            "ZIP Unicode Path override",
+        ),
         (WINDOWS_ARCHIVE, cli_zip(&["sbc.exe"]), "sbc-host.exe"),
         (
             WINDOWS_ARCHIVE,
@@ -342,6 +406,8 @@ struct MockGithubStats {
     sbm_release_api_hits: usize,
     commit_api_hits: usize,
     raw_file_hits: usize,
+    mutate_cache: Option<PathBuf>,
+    prebuilt_downloads: usize,
     saw_auth_on_raw: bool,
     saw_auth_on_api: bool,
 }
@@ -433,6 +499,9 @@ fn start_mock_github_server(
                         ("404 Not Found", b"not found".to_vec())
                     }
                 } else if let Some(dl_key) = path.strip_prefix("/sbm-dl/") {
+                    if !dl_key.ends_with("/SHA256SUMS") {
+                        stats_bg.lock().unwrap().prebuilt_downloads += 1;
+                    }
                     if let Some(bytes) = sbm_downloads.get(dl_key) {
                         ("200 OK", bytes.clone())
                     } else {
@@ -440,6 +509,18 @@ fn start_mock_github_server(
                     }
                 } else if path.starts_with("/api/repos/") && path.contains("/commits/") {
                     let mut g = stats_bg.lock().unwrap();
+                    // Rule resolution runs after all prebuilts are staged but before packaging.
+                    if let Some(cache) = g.mutate_cache.take() {
+                        for name in [
+                            "sbm-linux-amd64",
+                            "sbc-linux-amd64",
+                            "sbc-windows-amd64.exe",
+                        ] {
+                            let path = cache.join(name);
+                            assert!(path.is_file());
+                            fs::write(path, b"changed after verification").unwrap();
+                        }
+                    }
                     g.commit_api_hits += 1;
                     if has_auth {
                         g.saw_auth_on_api = true;
@@ -534,10 +615,10 @@ fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
         ),
     );
 
-    // Prepare prebuilt GitHub Release fixtures (`v1.0.0` valid, `v1.0.1` tampered checksum).
-    let pre_sbm = b"prebuilt-sbm-linux-amd64-1.0.0".to_vec();
-    let pre_sbc_linux = b"prebuilt-sbc-linux-amd64-1.0.0".to_vec();
-    let pre_sbc_win = b"prebuilt-sbc-windows-amd64-1.0.0".to_vec();
+    // Prepare prebuilt GitHub Release fixtures (`v0.5.1` valid, `v0.5.2` tampered checksum).
+    let pre_sbm = b"prebuilt-sbm-linux-amd64-0.5.1".to_vec();
+    let pre_sbc_linux = b"prebuilt-sbc-linux-amd64-0.5.1".to_vec();
+    let pre_sbc_win = b"prebuilt-sbc-windows-amd64-0.5.1".to_vec();
     let valid_sums = format!(
         "{}  sbc-linux-amd64\n{}  sbc-windows-amd64.exe\n{}  sbm-linux-amd64\n",
         sha256_hex(&pre_sbc_linux),
@@ -561,12 +642,16 @@ fn rust_release_builder_produces_verified_release_served_by_sbm_serve() {
         sbm_releases.insert(format!("tags/{tag}"), (tag.to_owned(), archive_fixture()));
     }
     sbm_releases.insert(
-        "tags/v1.0.0".to_string(),
-        ("v1.0.0".to_string(), good_sbm_files),
+        "tags/v0.6.0-rc.1".into(),
+        ("v0.6.0-rc.1".into(), good_sbm_files.clone()),
     );
     sbm_releases.insert(
-        "tags/v1.0.1".to_string(),
-        ("v1.0.1".to_string(), bad_sbm_files),
+        "tags/v0.5.1".to_string(),
+        ("v0.5.1".to_string(), good_sbm_files),
+    );
+    sbm_releases.insert(
+        "tags/v0.5.2".to_string(),
+        ("v0.5.2".to_string(), bad_sbm_files),
     );
 
     let (mock_port, stats) = start_mock_github_server(version, assets, sbm_releases, srs_bytes);
@@ -840,16 +925,22 @@ nodes:
         "dry-run must not mutate remote services or current symlink"
     );
 
-    // 6. `--from-release v1.0.0` downloads & SHA-256 verifies prebuilt binaries from GitHub Release,
-    //    signs locally with clean SemVer `1.0.0`, and never invokes local `sbc_builder`/`sbm_builder`.
+    // 6. `--from-release v0.5.1` downloads & SHA-256 verifies prebuilt binaries from GitHub Release,
+    //    signs locally with clean SemVer `0.5.1`, and never invokes local `sbc_builder`/`sbm_builder`.
     let mut from_rel_opts = ReleaseBuilderOptions {
         sbc_builder: Arc::new(|_, _, _, _| panic!("unexpected sbc build")),
         sbm_builder: Arc::new(|_, _, _| panic!("unexpected sbm build")),
-        from_release: Some("v1.0.0".to_string()),
+        from_release: Some("v0.5.1".to_string()),
         ..opts
     };
-    let tagged_rel = build_release(&settings, &from_rel_opts).expect("from-release v1.0.0");
-    assert_eq!(tagged_rel.sbm_version, "1.0.0");
+    let cache = work
+        .join(&settings.upstream_cache_root)
+        .join("sbm-releases")
+        .join(&from_rel_opts.release_repo)
+        .join("v0.5.1");
+    stats.lock().unwrap().mutate_cache = Some(cache.clone());
+    let tagged_rel = build_release(&settings, &from_rel_opts).expect("from-release v0.5.1");
+    assert_eq!(tagged_rel.sbm_version, "0.5.1");
     assert_eq!(
         fs::read(tagged_rel.server_package_dir.join("sbm")).unwrap(),
         pre_sbm
@@ -864,11 +955,42 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(tagged_cm.sbc_version, "1.0.0");
+    assert_eq!(tagged_cm.sbc_version, "0.5.1");
     assert_eq!(stats.lock().unwrap().sbm_release_api_hits, 1);
 
-    // 7. Tampered binary in `--from-release v1.0.1` fails SHA256SUMS verification fail-closed.
-    from_rel_opts.from_release = Some("v1.0.1".into());
+    assert_eq!(stats.lock().unwrap().prebuilt_downloads, 3);
+    for (name, bytes) in [
+        ("sbm-linux-amd64", &pre_sbm),
+        ("sbc-linux-amd64", &pre_sbc_linux),
+        ("sbc-windows-amd64.exe", &pre_sbc_win),
+    ] {
+        assert_eq!(
+            fs::read(cache.join(name)).unwrap(),
+            b"changed after verification"
+        );
+        fs::write(cache.join(name), bytes).unwrap();
+    }
+    stats.lock().unwrap().mutate_cache = Some(cache);
+    let hit = build_release(&settings, &from_rel_opts).unwrap();
+    assert!(stats.lock().unwrap().mutate_cache.is_none());
+    assert_eq!(stats.lock().unwrap().prebuilt_downloads, 3);
+    assert_eq!(hit.release_id, tagged_rel.release_id);
+    assert_eq!(
+        fs::read(hit.server_package_dir.join("sbm")).unwrap(),
+        pre_sbm
+    );
+    assert_clients_served(
+        &settings,
+        &from_rel_opts,
+        &hit,
+        &pre_sbc_linux,
+        &pre_sbc_win,
+    );
+    from_rel_opts.from_release = Some("v0.6.0-rc.1".into());
+    assert_rejected(&settings, &from_rel_opts, "upgrade sbm");
+
+    // 7. Tampered binary in `--from-release v0.5.2` fails SHA256SUMS verification fail-closed.
+    from_rel_opts.from_release = Some("v0.5.2".into());
     assert_rejected(&settings, &from_rel_opts, "failed sha256 verification");
     from_rel_opts.from_release = Some("v0.5.8".into());
     assert_rejected(&settings, &from_rel_opts, "duplicate GitHub release asset");

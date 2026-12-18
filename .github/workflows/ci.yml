@@ -155,7 +155,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: linux-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}-${{ github.event_name }}
+          shared-key: linux-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}
           save-if: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - name: Build Linux release asset
         shell: bash
@@ -214,7 +214,7 @@ jobs:
           targets: ${{ github.event_name == 'pull_request' && 'aarch64-apple-darwin' || 'aarch64-apple-darwin,x86_64-apple-darwin' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: macos-${{ github.event_name }}
+          shared-key: macos
           save-if: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - name: Build and verify signed macOS archives
         shell: bash
@@ -264,6 +264,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Exclude only the Cargo target directory from Defender if permitted
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         shell: pwsh
         run: |
           try { Add-MpPreference -ExclusionPath (Join-Path $PWD 'target') -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped: $_" }
@@ -272,7 +273,7 @@ jobs:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-${{ github.event_name }}
+          shared-key: windows
           save-if: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - name: Test native Windows adapters and client
         run: cargo test -p sbc-core -p sbc-platform -p sbc --locked
@@ -286,60 +287,4 @@ jobs:
         shell: pwsh
         run: |
           $ver = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')).Groups[1].Value
-          $zip = "$env:RUNNER_TEMP\dist\sbc-windows-amd64.zip"
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ((Get-Content "$zip.sha256" -Raw) -cne "$hash  sbc-windows-amd64.zip`n") { throw 'Invalid ZIP checksum' }
-          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
-          try {
-            $entries = $archive.Entries
-            if ($entries.Count -ne 2 -or $entries[0].FullName -cne 'sbc-host.exe' -or $entries[1].FullName -cne 'sbc.exe') {
-              throw 'Unexpected ZIP entries'
-            }
-          } finally { $archive.Dispose() }
-
-          $dir = "$env:RUNNER_TEMP\unpacked"
-          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dir)
-          $compiled = "$env:RUNNER_TEMP\out\sbc\x86_64-pc-windows-msvc"
-          $subsystems = @{
-            'sbc.exe' = [System.Reflection.PortableExecutable.Subsystem]::WindowsCui
-            'sbc-host.exe' = [System.Reflection.PortableExecutable.Subsystem]::WindowsGui
-          }
-          foreach ($name in $subsystems.Keys) {
-            $exe = Join-Path $dir $name
-            if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne (Get-FileHash "$compiled\$name" -Algorithm SHA256).Hash) {
-              throw "Compiled binary mismatch: $name"
-            }
-            $stream = [IO.File]::OpenRead($exe)
-            try {
-              $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
-              try {
-                $headers = $reader.PEHeaders
-                if ($headers.CoffHeader.Machine -ne [System.Reflection.PortableExecutable.Machine]::Amd64 -or
-                    $headers.PEHeader.Subsystem -ne $subsystems[$name]) { throw "Invalid PE headers: $name" }
-              } finally { $reader.Dispose() }
-            } finally { $stream.Dispose() }
-          }
-          $version = & "$dir\sbc.exe" version
-          if ($LASTEXITCODE -ne 0 -or $version -cne "sbc $ver") { throw "Unexpected version: $version" }
-          & "$dir\sbc.exe" --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'CLI help failed' }
-
-          $localAppData = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
-          function Invoke-IsolatedHost {
-            $psi = [Diagnostics.ProcessStartInfo]::new("$dir\sbc-host.exe")
-            $psi.UseShellExecute = $false
-            $psi.Environment['LOCALAPPDATA'] = $localAppData
-            $proc = [Diagnostics.Process]::Start($psi)
-            try {
-              if (!$proc.WaitForExit(30000)) {
-                $proc.Kill($true)
-                throw 'Host timed out'
-              }
-              return $proc.ExitCode
-            } finally { $proc.Dispose() }
-          }
-          if ((Invoke-IsolatedHost) -ne 0) { throw 'Default Off host failed' }
-          $log = Get-Content "$localAppData\sbc\sing-box.log" -Raw
-          if (!$log.Contains("sbc-host $ver starting") -or !$log.Contains('capture mode is off')) { throw 'Missing host events' }
-          Set-Content "$localAppData\sbc\config.toml" 'invalid = ['
-          if ((Invoke-IsolatedHost) -eq 0) { throw 'Host accepted malformed TOML' }
+          ./scripts/dev/verify-windows-package.ps1 -ZipPath "$env:RUNNER_TEMP\dist\sbc-windows-amd64.zip" -CompiledDir "$env:RUNNER_TEMP\out\sbc\x86_64-pc-windows-msvc" -Version $ver

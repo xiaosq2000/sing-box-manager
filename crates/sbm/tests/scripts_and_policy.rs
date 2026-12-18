@@ -1260,6 +1260,32 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
         }
     }
 
+    let verifier = fs::read_to_string(root.join("scripts/dev/verify-windows-package.ps1")).unwrap();
+    assert!(verifier.is_ascii());
+    require(
+        &verifier,
+        &[
+            "version",
+            "--help",
+            "ZipFile]::OpenRead",
+            "FullName -cne 'sbc-host.exe'",
+            "FullName -cne 'sbc.exe'",
+            "Get-FileHash",
+            "PEReader",
+            "Machine]::Amd64",
+            "Subsystem]::WindowsGui",
+            "Subsystem]::WindowsCui",
+            "ProcessStartInfo",
+            "UseShellExecute = $false",
+            "LOCALAPPDATA",
+            "WaitForExit(30000)",
+            "Kill($true)",
+            "capture mode is off",
+            "config.toml",
+            "Invoke-IsolatedHost) -eq 0",
+        ],
+    );
+
     let ci = load_wf("ci.yml");
     let release = load_wf("release.yml");
     for doc in [&ci, &release] {
@@ -1348,30 +1374,33 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
             &win_run,
             &[
                 "x86_64-pc-windows-msvc",
-                "ZipFile]::OpenRead",
-                "FullName -cne 'sbc-host.exe'",
-                "FullName -cne 'sbc.exe'",
-                "Get-FileHash",
-                "PEReader",
-                "Machine]::Amd64",
-                "Subsystem]::WindowsGui",
-                "Subsystem]::WindowsCui",
-                "ProcessStartInfo",
-                "UseShellExecute = $false",
-                "LOCALAPPDATA",
-                "WaitForExit(30000)",
-                "Kill($true)",
-                "capture mode is off",
-                "config.toml",
-                "Invoke-IsolatedHost) -eq 0",
+                "--dist",
+                "scripts/dev/verify-windows-package.ps1",
+                "-ZipPath",
+                "-CompiledDir",
+                "-Version $ver",
             ],
         );
+        for (job, key) in [
+            (
+                linux,
+                "linux-${{ matrix.package }}-${{ matrix.platform }}-${{ hashFiles('pixi.lock') }}",
+            ),
+            (mac, "macos"),
+            (win, "windows"),
+        ] {
+            assert!(
+                steps(job)
+                    .iter()
+                    .any(|step| step["with"]["shared-key"] == key)
+            );
+        }
         let targets = steps(mac)
             .iter()
             .find_map(|s| s["with"]["targets"].as_str())
             .unwrap();
         assert!(targets.contains("aarch64-apple-darwin,x86_64-apple-darwin"));
-        for run in [&linux_run, &mac_run, &win_run] {
+        for run in [&linux_run, &mac_run] {
             require(run, &["--dist", "version", "--help"]);
         }
     }
@@ -1398,6 +1427,18 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
         ],
     );
     let win = &jobs["build-windows"];
+    let defender = steps(win)
+        .iter()
+        .find(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|s| s.contains("Add-MpPreference"))
+        })
+        .unwrap();
+    assert_eq!(
+        defender["if"],
+        "github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository"
+    );
     assert!(
         steps(win)
             .iter()
