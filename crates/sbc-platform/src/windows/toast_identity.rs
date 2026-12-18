@@ -1,4 +1,4 @@
-//! Per-user Toast registration. Not invoked by the installer yet.
+//! Per-user HKCU Toast AUMID registration invoked on Windows install and uninstall.
 use super::win32::{NotifyKind, RegValue, RegValueKind, WindowsRegistry};
 
 pub const WINDOWS_TOAST_AUMID: &str = "io.sbc.client";

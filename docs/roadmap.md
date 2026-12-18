@@ -100,7 +100,7 @@
 
 > sbc 有新版：sbc 0.7.1、sing-box 1.14.4。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。
 
-- **原生投递**：只列有更新的组件，纯文本，不设按钮或点击回调；版本文本清洗、限长，不拼接进可执行脚本，不显示账户、节点或订阅信息。三端经统一平台层投递：Linux 经纯 Rust `zbus` 调用会话总线 `org.freedesktop.Notifications`（无会话总线时静默跳过）；Windows 经 `InteractiveToken` 下的 `sbc-host.exe` 调用微软官方 `windows` crate 原生 WinRT `ToastNotificationManager`（复用 `v0.6.0` 已验证的身份注册，结合 `ToastNotifier.Setting` 判断是否记录投递成功，零 PowerShell、零闪窗）；macOS 在单二进制形态下经固定安全参数传递投递至通知中心（不将不可信文本拼入可执行脚本，若未来引入签名 `.app` bundle 再无缝切换 `UNUserNotificationCenter`）。
+- **原生投递**：只列有更新的组件，纯文本，不设按钮或点击回调；版本文本清洗、限长，不拼接进可执行脚本，不显示账户、节点或订阅信息。三端经统一平台层投递：Linux 经纯 Rust `zbus` 调用会话总线 `org.freedesktop.Notifications`（无会话总线时静默跳过）；Windows 经 `InteractiveToken` 下的 `sbc-host.exe` 调用微软官方 `windows` crate 原生 WinRT `ToastNotificationManager`（复用 `v0.6.0` 已验证的 HKCU `AppUserModelId` 身份注册，结合 `ToastNotifier.Setting` 判断是否记录投递成功；首条发送前若 `Setting` 返回 `0x80070490`（`ERROR_NOT_FOUND`）不视为禁用，须在 `Show` 后复核并在卸载时同步清理 `Notifications\Settings` 键，零 PowerShell、零闪窗）；macOS 在单二进制形态下经固定安全参数传递投递至通知中心（不将不可信文本拼入可执行脚本，若未来引入签名 `.app` bundle 再无缝切换 `UNUserNotificationCenter`）。
 - **频率**：每次检查成功后，按待升级的 `(sbc_version, sing_box_version)` 组合判断。首次发现或目标组合变化立即提醒；同一组合自上次成功投递满 7 × 24h 后，在下一次仍有该更新的成功检查时再提醒。检查失败不使用旧缓存弹窗，已无更新则停止提醒。
 - **失败与并发**：系统通知接口接受请求且未处于禁用状态才记录投递时间，不推断用户已读。无桌面会话、权限不足或超时均静默跳过，下次正常检查再试。投递有超时，在释放 `sbc.lock` 后执行，不阻塞代理。提醒记录跨重启保留、兼容旧状态；写回前核对最新状态，不能用旧快照覆盖并发升级或配置变更。
 
