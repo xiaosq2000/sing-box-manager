@@ -1,10 +1,20 @@
-use crate::command::{CommandRunner, escape_xml};
+#![cfg(any(windows, test))]
+
+use crate::command::escape_xml;
 use crate::{DesktopSession, layout::HostLayout};
-use sbc_core::paths::{FileLock, Layout, remove_if_present, write_file_atomic};
+use sbc_core::paths::{FileLock, Layout, remove_if_present};
 use sbc_core::service::ServiceManager;
 use sbm_model::ClientOs;
-use std::env;
 use std::path::PathBuf;
+
+#[cfg(windows)]
+mod scheduler;
+#[cfg(windows)]
+mod sid;
+#[cfg(windows)]
+pub use scheduler::NativeTaskSchedulerBackend;
+#[cfg(windows)]
+pub use sid::detect_windows_user_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsTaskLogon {
@@ -22,31 +32,92 @@ impl WindowsTaskLogon {
 }
 const FOREIGN_TASK: &str = "refusing to modify another SID's \\sbc task";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TaskState {
-    Absent,
-    Ready,
-    Running,
-    Queued,
-    Disabled,
-}
-
 pub const WINDOWS_TASK_NAME: &str = "sbc";
 
-/// Windows Task Scheduler manager for the single `sbc` supervisor task.
-pub struct WindowsTaskService<R: CommandRunner> {
-    pub layout: Layout,
-    pub user_id: String,
-    pub runner: R,
-}
+mod backend {
+    use super::WindowsTaskLogon;
 
-impl<R: CommandRunner> WindowsTaskService<R> {
-    pub fn xml_path(&self) -> PathBuf {
-        self.layout
-            .tasks_dir()
-            .join(format!("{WINDOWS_TASK_NAME}.xml"))
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TaskState {
+        Absent,
+        Ready,
+        Running,
+        Queued,
+        Disabled,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RegisteredTaskInfo {
+        pub state: TaskState,
+        pub principal_user_id: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum TaskRegisterError {
+        AccessDenied(String),
+        Other(String),
+    }
+
+    // Scheduler setup failures are never eligible for a logon retry.
+    impl From<String> for TaskRegisterError {
+        fn from(message: String) -> Self {
+            Self::Other(message)
+        }
+    }
+
+    impl From<TaskRegisterError> for String {
+        fn from(error: TaskRegisterError) -> Self {
+            match error {
+                TaskRegisterError::AccessDenied(message) | TaskRegisterError::Other(message) => {
+                    message
+                }
+            }
+        }
+    }
+
+    pub trait TaskSchedulerBackend: Send + Sync {
+        fn query_task(&self, name: &str) -> Result<Option<RegisteredTaskInfo>, String>;
+        fn resolve_principal_sid(&self, principal: &str) -> Result<String, String>;
+        fn register_task_xml(
+            &self,
+            name: &str,
+            xml: &str,
+            logon: WindowsTaskLogon,
+            replace: bool,
+        ) -> Result<(), TaskRegisterError>;
+        fn run_task(&self, name: &str) -> Result<(), String>;
+        fn stop_task(&self, name: &str) -> Result<(), String>;
+        fn delete_task(&self, name: &str) -> Result<(), String>;
+    }
+}
+use backend::{RegisteredTaskInfo, TaskRegisterError, TaskSchedulerBackend, TaskState};
+
+pub(crate) fn is_interactive_fallback_hresult(code: i32) -> bool {
+    matches!(
+        code as u32,
+        0x80070005 // E_ACCESSDENIED
+        | 0x80041320 // SCHED_E_USER_NOT_LOGGED_ON
+        | 0x80070569 // ERROR_LOGON_TYPE_NOT_GRANTED
+        | 0x80070522 // ERROR_PRIVILEGE_NOT_HELD
+    )
+}
+
+/// Windows Task Scheduler manager for the single `sbc` supervisor task.
+pub struct WindowsTaskService<B: TaskSchedulerBackend> {
+    pub layout: Layout,
+    pub user_id: String,
+    pub(crate) backend: B,
+}
+
+fn legacy_task_xml(layout: &Layout) -> PathBuf {
+    layout.tasks_dir().join(format!("{WINDOWS_TASK_NAME}.xml"))
+}
+
+pub(crate) fn cleanup_legacy_task_xml(layout: &Layout) {
+    let _ = remove_if_present(&legacy_task_xml(layout));
+}
+
+impl<B: TaskSchedulerBackend> WindowsTaskService<B> {
     pub fn render_xml(&self, logon_type: &str) -> String {
         let user = escape_xml(&self.user_id);
         let entry = HostLayout::for_os(ClientOs::Windows)
@@ -104,43 +175,18 @@ impl<R: CommandRunner> WindowsTaskService<R> {
 
     // Resolve account names too: Task Scheduler may normalize a SID when storing XML.
     fn owned_state(&self) -> Result<TaskState, String> {
-        let script = r#"
-$ErrorActionPreference='Stop'
-try { $t=Get-ScheduledTask -TaskName 'sbc' -TaskPath '\' }
-catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'NotFound'; exit 0 }; throw }
-$id=$t.Principal.UserId
-if (!$id) { throw 'Missing task principal' }
-if ($id -notmatch '^S-1-') { $id=([Security.Principal.NTAccount]::new($id)).Translate([Security.Principal.SecurityIdentifier]).Value }
-if ($id -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { 'Foreign'; exit 0 }
-$t.State.ToString()
-"#;
-        let out = self.runner.run(
-            "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", script],
-            None,
-        )?;
-        match out.trim() {
-            "NotFound" | "ObjectNotFound" => Ok(TaskState::Absent),
-            "Ready" => Ok(TaskState::Ready),
-            "Running" => Ok(TaskState::Running),
-            "Queued" => Ok(TaskState::Queued),
-            "Disabled" => Ok(TaskState::Disabled),
-            "Foreign" => Err(FOREIGN_TASK.into()),
-            _ => Err("cannot determine Windows task state".into()),
+        let Some(info) = self.backend.query_task(WINDOWS_TASK_NAME)? else {
+            return Ok(TaskState::Absent);
+        };
+        let principal = info.principal_user_id.trim();
+        if principal.is_empty() {
+            return Err("missing task principal".into());
         }
-    }
-
-    fn register_with_logon(&self, logon: WindowsTaskLogon, replace: bool) -> Result<(), String> {
-        let xml_path = self.xml_path();
-        let utf16 = encode_utf16le_bom(&self.render_xml(logon.xml()));
-        write_file_atomic(&xml_path, &utf16, 0o644)?;
-        let path = xml_path.to_string_lossy();
-        let mut args = vec!["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", &path];
-        if replace {
-            args.push("/F");
+        let sid = self.backend.resolve_principal_sid(principal)?;
+        if !sid.eq_ignore_ascii_case(&self.user_id) {
+            return Err(FOREIGN_TASK.into());
         }
-        self.runner.run("schtasks.exe", &args, None)?;
-        Ok(())
+        Ok(info.state)
     }
 
     pub fn install_with_logon(&self) -> Result<WindowsTaskLogon, String> {
@@ -176,33 +222,36 @@ $t.State.ToString()
         &self,
         preferred: WindowsTaskLogon,
     ) -> Result<WindowsTaskLogon, String> {
-        // Check ownership again immediately before /Create /F.
+        let register = |logon: WindowsTaskLogon, replace| {
+            self.backend.register_task_xml(
+                WINDOWS_TASK_NAME,
+                &self.render_xml(logon.xml()),
+                logon,
+                replace,
+            )
+        };
         let replace = self.owned_state()? != TaskState::Absent;
-        match self.register_with_logon(preferred, replace) {
-            Ok(()) => Ok(preferred),
-            Err(e)
-                if preferred == WindowsTaskLogon::InteractiveToken
-                    && [
-                        "access is denied",
-                        "access denied",
-                        "denied by policy",
-                        "0x80070005",
-                    ]
-                    .iter()
-                    .any(|s| e.to_ascii_lowercase().contains(s)) =>
+        let installed = match register(preferred, replace) {
+            Ok(()) => preferred,
+            Err(TaskRegisterError::AccessDenied(_))
+                if preferred == WindowsTaskLogon::InteractiveToken =>
             {
-                self.register_with_logon(
+                // A task might have appeared or changed owners since the first attempt.
+                register(
                     WindowsTaskLogon::S4u,
                     self.owned_state()? != TaskState::Absent,
                 )?;
-                Ok(WindowsTaskLogon::S4u)
+                WindowsTaskLogon::S4u
             }
-            Err(e) => Err(e),
-        }
+            Err(error) => return Err(error.into()),
+        };
+        // Older versions staged the task definition on disk.
+        cleanup_legacy_task_xml(&self.layout);
+        Ok(installed)
     }
 }
 
-impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
+impl<B: TaskSchedulerBackend> ServiceManager for WindowsTaskService<B> {
     fn install(&self) -> Result<(), String> {
         self.install_with_logon().map(|_| ())
     }
@@ -210,9 +259,7 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
         if self.owned_state()? == TaskState::Absent {
             return Err("Windows task not installed".into());
         }
-        self.runner
-            .run("schtasks.exe", &["/Run", "/TN", WINDOWS_TASK_NAME], None)?;
-        Ok(())
+        self.backend.run_task(WINDOWS_TASK_NAME)
     }
     fn stop(&self) -> Result<(), String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -223,12 +270,11 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
                 Ok(TaskState::Absent | TaskState::Ready | TaskState::Disabled)
                     if FileLock::try_acquire(&self.layout.proxy_lock())?.is_some() =>
                 {
+                    cleanup_legacy_task_xml(&self.layout);
                     return Ok(());
                 }
                 Ok(TaskState::Running | TaskState::Queued) if !ended => {
-                    if let Err(e) =
-                        self.runner
-                            .run("schtasks.exe", &["/End", "/TN", WINDOWS_TASK_NAME], None)
+                    if let Err(e) = self.backend.stop_task(WINDOWS_TASK_NAME)
                         && !matches!(
                             self.owned_state(),
                             Ok(TaskState::Absent | TaskState::Ready | TaskState::Disabled)
@@ -259,253 +305,342 @@ impl<R: CommandRunner> ServiceManager for WindowsTaskService<R> {
     fn remove(&self) -> Result<(), String> {
         self.stop()?;
         if self.owned_state()? != TaskState::Absent
-            && let Err(e) = self.runner.run(
-                "schtasks.exe",
-                &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
-                None,
-            )
+            && let Err(e) = self.backend.delete_task(WINDOWS_TASK_NAME)
             && !matches!(self.owned_state(), Ok(TaskState::Absent))
         {
             return Err(e);
         }
-        remove_if_present(&self.xml_path())?;
+        remove_if_present(&legacy_task_xml(&self.layout))?;
         Ok(())
     }
 }
 
-/// Encode UTF-16LE with BOM as consumed by Windows `schtasks.exe /Create /XML`.
-pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + text.len() * 2);
-    out.push(0xFF);
-    out.push(0xFE);
-    for unit in text.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out
-}
-
-/// Resolve the Windows user SID or domain\account for Task Scheduler XML.
-pub fn detect_windows_user_id(runner: &dyn CommandRunner) -> Result<String, String> {
-    if let Ok(out) = runner.run(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-        ],
-        None,
-    ) && let Some(sid) = parse_windows_sid(&out)
-    {
-        return Ok(sid);
-    }
-    let user =
-        env::var("USERNAME").map_err(|_| "cannot determine Windows user name".to_string())?;
-    if let Ok(domain) = env::var("USERDOMAIN")
-        && !domain.is_empty()
-    {
-        return Ok(format!("{domain}\\{user}"));
-    }
-    Ok(user)
-}
-
-fn parse_windows_sid(output: &str) -> Option<String> {
-    let line = output.lines().find(|l| !l.trim().is_empty())?.trim();
-    (line.starts_with("S-1-") && line.len() > 8).then(|| line.to_string())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
+    use WindowsTaskLogon::{InteractiveToken, S4u};
+    use std::{collections::VecDeque, fs, sync::Mutex};
 
-    use std::fs;
+    const OWNER: &str = "S-1-5-21-1000";
+    const OTHER: &str = "S-1-5-21-2000";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Action {
+        Register(WindowsTaskLogon, bool),
+        Run,
+        Stop,
+        Delete,
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        observations: VecDeque<Result<Option<RegisteredTaskInfo>, String>>,
+        actions: Vec<Action>,
+        registration_error: Option<TaskRegisterError>,
+        delete_error: Option<String>,
+        old_owner: Option<FileLock>,
+    }
+
+    fn task(state: TaskState, principal: &str) -> Option<RegisteredTaskInfo> {
+        (state != TaskState::Absent).then(|| RegisteredTaskInfo {
+            state,
+            principal_user_id: principal.into(),
+        })
+    }
+
+    impl TaskSchedulerBackend for Mutex<Fake> {
+        fn query_task(&self, name: &str) -> Result<Option<RegisteredTaskInfo>, String> {
+            assert_eq!(name, WINDOWS_TASK_NAME);
+            let mut fake = self.lock().unwrap();
+            if fake.observations.len() > 1 {
+                return fake.observations.pop_front().unwrap();
+            }
+            fake.old_owner = None;
+            fake.observations.front().unwrap().clone()
+        }
+
+        fn resolve_principal_sid(&self, principal: &str) -> Result<String, String> {
+            match principal {
+                r"DOMAIN\owner" => Ok(OWNER.to_ascii_lowercase()),
+                r"DOMAIN\other" => Ok(OTHER.into()),
+                OWNER | OTHER => Ok(principal.into()),
+                _ => Err("unresolved account".into()),
+            }
+        }
+
+        fn register_task_xml(
+            &self,
+            name: &str,
+            xml: &str,
+            logon: WindowsTaskLogon,
+            replace: bool,
+        ) -> Result<(), TaskRegisterError> {
+            assert_eq!(name, WINDOWS_TASK_NAME);
+            assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
+            assert!(xml.contains(&format!("<LogonType>{}</LogonType>", logon.xml())));
+            assert!(xml.contains(&format!("<UserId>{OWNER}</UserId>")));
+            assert!(xml.contains("sbc-host.exe</Command>"));
+            assert!(!xml.contains("<Arguments"));
+            let mut fake = self.lock().unwrap();
+            fake.actions.push(Action::Register(logon, replace));
+            fake.registration_error.take().map_or(Ok(()), Err)
+        }
+
+        fn run_task(&self, name: &str) -> Result<(), String> {
+            assert_eq!(name, WINDOWS_TASK_NAME);
+            let mut fake = self.lock().unwrap();
+            assert!(fake.old_owner.is_none());
+            fake.actions.push(Action::Run);
+            Ok(())
+        }
+
+        fn stop_task(&self, name: &str) -> Result<(), String> {
+            assert_eq!(name, WINDOWS_TASK_NAME);
+            self.lock().unwrap().actions.push(Action::Stop);
+            Ok(())
+        }
+
+        fn delete_task(&self, name: &str) -> Result<(), String> {
+            assert_eq!(name, WINDOWS_TASK_NAME);
+            let mut fake = self.lock().unwrap();
+            fake.actions.push(Action::Delete);
+            fake.delete_error.take().map_or(Ok(()), Err)
+        }
+    }
+
+    fn service(label: &str, state: TaskState, principal: &str) -> WindowsTaskService<Mutex<Fake>> {
+        let root = std::env::temp_dir().join(format!("sbc-task-{label}-{}", std::process::id()));
+        WindowsTaskService {
+            layout: Layout {
+                exe_suffix: ".exe".into(),
+                ..Layout::in_dir(&root)
+            },
+            user_id: OWNER.into(),
+            backend: Mutex::new(Fake {
+                observations: [Ok(task(state, principal))].into(),
+                ..Fake::default()
+            }),
+        }
+    }
+
     #[test]
-    fn parses_windows_sid_output() {
-        assert_eq!(
-            parse_windows_sid("S-1-5-21-1234567890-1001\r\n"),
-            Some("S-1-5-21-1234567890-1001".to_string())
-        );
-        assert_eq!(parse_windows_sid("garbage"), None);
+    fn fallback_is_limited_to_logon_and_permission_errors() {
+        for code in [0x80070005u32, 0x80041320, 0x80070569, 0x80070522] {
+            assert!(is_interactive_fallback_hresult(code as i32));
+        }
+        for code in [0x80070057u32, 0x80004005, 0x80070002, 0] {
+            assert!(!is_interactive_fallback_hresult(code as i32));
+        }
     }
 
     #[test]
     fn foreign_task_is_never_modified() {
-        struct Foreign;
-        impl CommandRunner for Foreign {
-            fn run(&self, program: &str, _: &[&str], _: Option<&[u8]>) -> Result<String, String> {
-                assert_eq!(program, "powershell.exe");
-                Ok("Foreign".into())
-            }
+        for principal in [OTHER, r"DOMAIN\other"] {
+            let svc = service("foreign", TaskState::Running, principal);
+            assert_eq!(
+                svc.install_preflighted(InteractiveToken).unwrap_err(),
+                FOREIGN_TASK
+            );
+            assert_eq!(svc.start().unwrap_err(), FOREIGN_TASK);
+            assert_eq!(svc.stop().unwrap_err(), FOREIGN_TASK);
+            assert_eq!(svc.remove().unwrap_err(), FOREIGN_TASK);
+            assert!(!svc.is_active());
+            assert!(svc.backend.lock().unwrap().actions.is_empty());
         }
-        let svc = WindowsTaskService {
-            layout: Layout::in_dir(&std::env::temp_dir()),
-            user_id: "test".into(),
-            runner: Foreign,
-        };
+    }
+
+    #[test]
+    fn missing_or_unresolvable_principal_fails_closed() {
+        for principal in ["", "  ", "unknown"] {
+            let svc = service("missing", TaskState::Ready, principal);
+            assert!(svc.install_preflighted(InteractiveToken).is_err());
+            assert!(svc.start().is_err());
+            assert!(svc.backend.lock().unwrap().actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn create_then_update_by_account_and_remove_disabled_task_without_staging_xml() {
+        let svc = service("upgrade", TaskState::Absent, OWNER);
+        let path = legacy_task_xml(&svc.layout);
+        let command = escape_xml(&svc.layout.cli_dir().join("sbc-host.exe").to_string_lossy());
         assert!(
-            svc.install_for_session(DesktopSession::Interactive)
-                .is_err()
+            svc.render_xml(InteractiveToken.xml())
+                .contains(&format!("<Command>{command}</Command>"))
         );
-        assert!(svc.remove().is_err());
         assert!(svc.start().is_err());
-    }
-
-    #[test]
-    fn disabled_task_is_idle_and_removable() {
-        struct Disabled;
-        impl CommandRunner for Disabled {
-            fn run(
-                &self,
-                program: &str,
-                args: &[&str],
-                _: Option<&[u8]>,
-            ) -> Result<String, String> {
-                if program == "powershell.exe" {
-                    return Ok("Disabled".into());
-                }
-                assert_eq!(args.first(), Some(&"/Delete"));
-                Ok(String::new())
-            }
-        }
-        let root = std::env::temp_dir().join(format!("sbc-disabled-{}", std::process::id()));
-        let svc = WindowsTaskService {
-            layout: Layout::in_dir(&root),
-            user_id: "fixture".into(),
-            runner: Disabled,
-        };
-        svc.remove().unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn windows_restart_waits_for_the_old_proxy_owner_after_task_ready() {
-        // Model two Ready observations. Only the second releases the old owner.
-        struct StoppingTask(Mutex<(usize, Option<FileLock>)>);
-        impl CommandRunner for StoppingTask {
-            fn run(
-                &self,
-                program: &str,
-                args: &[&str],
-                _: Option<&[u8]>,
-            ) -> Result<String, String> {
-                let mut state = self.0.lock().unwrap();
-                match (program, args.first().copied()) {
-                    ("schtasks.exe", Some("/End")) => {}
-                    ("powershell.exe", _) => {
-                        state.0 += 1;
-                        match state.0 {
-                            1 => return Ok("Queued".into()),
-                            2 => return Err("transient".into()),
-                            3 => {}
-                            _ => state.1 = None,
-                        }
-                        return Ok("Ready".into());
-                    }
-                    ("schtasks.exe", Some("/Run")) => assert!(state.1.is_none(), "early /Run"),
-                    _ => panic!("unexpected task command"),
-                }
-                Ok(String::new())
-            }
-        }
-
-        let root = std::env::temp_dir().join(format!("sbc-task-restart-{}", std::process::id()));
-        let layout = Layout::in_dir(&root);
-        let path = layout.proxy_lock();
-        let owner = FileLock::acquire(&path).unwrap();
-        let svc = WindowsTaskService {
-            layout,
-            user_id: "test".into(),
-            runner: StoppingTask(Mutex::new((0, Some(owner)))),
-        };
-        svc.restart().unwrap();
-        assert!(
-            FileLock::try_acquire(&path).unwrap().is_some(),
-            "restarted while proxy.lock was still held"
-        );
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn interactive_preferred_with_explicit_policy_and_headless_fallback() {
-        let dir = std::env::temp_dir().join(format!("sbc-svc-win-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        struct FailFirstCreate(Mutex<Vec<String>>);
-        impl CommandRunner for FailFirstCreate {
-            fn run(
-                &self,
-                program: &str,
-                args: &[&str],
-                _stdin: Option<&[u8]>,
-            ) -> Result<String, String> {
-                if program == "powershell.exe" {
-                    return Ok("Ready".into());
-                }
-                if args.first() == Some(&"/Delete") {
-                    return Err("delete failed".into());
-                }
-                if program == "schtasks.exe" && args.first() == Some(&"/Create") {
-                    // The fallback overwrites this path, so snapshot each attempt now.
-                    let path = args.windows(2).find(|pair| pair[0] == "/XML").unwrap()[1];
-                    let raw = fs::read(path).unwrap();
-                    let bytes = raw.strip_prefix(&[0xFF, 0xFE]).expect("UTF-16LE BOM");
-                    let (pairs, remainder) = bytes.as_chunks::<2>();
-                    assert!(remainder.is_empty());
-                    let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-                    let mut attempts = self.0.lock().unwrap();
-                    attempts.push(String::from_utf16(&units).unwrap());
-                    if attempts.len() == 1 {
-                        return Err("InteractiveToken denied by policy".to_string());
-                    }
-                }
-                Ok(String::new())
-            }
-        }
-
-        let svc = WindowsTaskService {
-            layout: Layout {
-                exe_suffix: ".exe".to_string(),
-                ..Layout::in_dir(&dir)
-            },
-            user_id: "S-1-5-21-1000".to_string(),
-            runner: FailFirstCreate(Mutex::default()),
-        };
         assert_eq!(
             svc.install_for_session(DesktopSession::Interactive)
                 .unwrap(),
-            WindowsTaskLogon::S4u
+            InteractiveToken
         );
-        assert_eq!(
-            svc.install_for_session(DesktopSession::Interactive)
-                .unwrap(),
-            WindowsTaskLogon::InteractiveToken
-        );
+        assert!(!svc.layout.tasks_dir().exists());
+        svc.backend.lock().unwrap().observations =
+            [Ok(task(TaskState::Disabled, r"DOMAIN\owner"))].into();
+        fs::create_dir_all(svc.layout.tasks_dir()).unwrap();
+        fs::write(&path, "legacy").unwrap();
         assert_eq!(
             svc.install_for_session(DesktopSession::Headless).unwrap(),
-            WindowsTaskLogon::S4u
+            S4u
+        );
+        assert!(!path.exists());
+        fs::write(&path, "legacy").unwrap();
+        svc.remove().unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            svc.backend.lock().unwrap().actions,
+            [
+                Action::Register(InteractiveToken, false),
+                Action::Register(S4u, true),
+                Action::Delete
+            ]
+        );
+        fs::remove_dir_all(svc.layout.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fallback_rechecks_ownership_and_cleans_legacy_xml() {
+        for principal in [OWNER, OTHER] {
+            let svc = service("fallback", TaskState::Absent, OWNER);
+            {
+                let mut fake = svc.backend.lock().unwrap();
+                fake.observations
+                    .push_back(Ok(task(TaskState::Ready, principal)));
+                fake.registration_error = Some(TaskRegisterError::AccessDenied("拒绝访问".into()));
+            }
+            fs::create_dir_all(svc.layout.tasks_dir()).unwrap();
+            let path = legacy_task_xml(&svc.layout);
+            fs::write(&path, "legacy").unwrap();
+            let result = svc.install_for_session(DesktopSession::Interactive);
+            let mut expected = vec![Action::Register(InteractiveToken, false)];
+            if principal == OWNER {
+                assert_eq!(result.unwrap(), S4u);
+                expected.push(Action::Register(S4u, true));
+                assert!(!path.exists());
+            } else {
+                assert_eq!(result.unwrap_err(), FOREIGN_TASK);
+                assert!(path.exists());
+            }
+            assert_eq!(svc.backend.lock().unwrap().actions, expected);
+            fs::remove_dir_all(svc.layout.data.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn no_retry_for_other_errors_or_headless_and_no_registration_for_unknown_session() {
+        let svc = service("policy", TaskState::Absent, OWNER);
+        svc.backend.lock().unwrap().registration_error =
+            Some(TaskRegisterError::Other("access denied".into()));
+        assert_eq!(
+            svc.install_for_session(DesktopSession::Interactive)
+                .unwrap_err(),
+            "access denied"
+        );
+        svc.backend.lock().unwrap().registration_error =
+            Some(TaskRegisterError::AccessDenied("policy".into()));
+        assert_eq!(
+            svc.install_for_session(DesktopSession::Headless)
+                .unwrap_err(),
+            "policy"
         );
         assert!(
             svc.install_for_session(DesktopSession::Unknown("error".into()))
                 .is_err()
         );
+        assert_eq!(
+            svc.backend.lock().unwrap().actions,
+            [
+                Action::Register(InteractiveToken, false),
+                Action::Register(S4u, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_failure_is_reported_if_task_still_exists() {
+        let svc = service("delete", TaskState::Ready, OWNER);
+        svc.backend.lock().unwrap().delete_error = Some("delete failed".into());
         assert_eq!(svc.remove().unwrap_err(), "delete failed");
-        let attempts = svc.runner.0.into_inner().unwrap();
-        assert_eq!(attempts.len(), 4);
-        for (xml, logon) in
-            attempts
-                .iter()
-                .zip(["InteractiveToken", "S4U", "InteractiveToken", "S4U"])
-        {
-            assert!(xml.contains(&format!("<LogonType>{logon}</LogonType>")));
+        fs::remove_dir_all(svc.layout.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stop_cleans_up_legacy_task_xml() {
+        let svc = service("stop-legacy", TaskState::Ready, OWNER);
+        let path = svc.layout.tasks_dir().join("sbc.xml");
+        fs::create_dir_all(svc.layout.tasks_dir()).unwrap();
+        fs::write(&path, "legacy").unwrap();
+        svc.stop().unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(svc.layout.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn restart_waits_for_idle_even_when_proxy_lock_is_free() {
+        let svc = service("restart", TaskState::Running, OWNER);
+        svc.backend.lock().unwrap().observations.extend([
+            Ok(task(TaskState::Running, OWNER)),
+            Ok(task(TaskState::Queued, OWNER)),
+            Ok(task(TaskState::Ready, OTHER)),
+        ]);
+        assert_eq!(svc.restart().unwrap_err(), FOREIGN_TASK);
+        assert_eq!(svc.backend.lock().unwrap().actions, [Action::Stop]);
+    }
+
+    #[test]
+    fn stop_waits_for_idle_state_and_the_old_proxy_owner() {
+        for initial in [TaskState::Queued, TaskState::Running] {
+            let svc = service("stop", initial, OWNER);
+            {
+                let mut fake = svc.backend.lock().unwrap();
+                fake.old_owner = Some(FileLock::acquire(&svc.layout.proxy_lock()).unwrap());
+                fake.observations.extend([
+                    Err("transient".into()),
+                    Ok(task(TaskState::Running, OWNER)),
+                    Ok(task(TaskState::Ready, OWNER)),
+                    // Only this last observation releases proxy.lock.
+                    Ok(task(TaskState::Ready, OWNER)),
+                ]);
+            }
+            svc.stop().unwrap();
+            assert!(
+                FileLock::try_acquire(&svc.layout.proxy_lock())
+                    .unwrap()
+                    .is_some()
+            );
+            svc.start().unwrap();
+            assert_eq!(
+                svc.backend.lock().unwrap().actions,
+                [Action::Stop, Action::Run]
+            );
+            fs::remove_dir_all(svc.layout.data.parent().unwrap()).unwrap();
         }
-        let command = escape_xml(&svc.layout.cli_dir().join("sbc-host.exe").to_string_lossy());
-        for xml in attempts {
-            assert!(xml.contains(&format!("<Command>{command}</Command>")));
-            assert!(!xml.contains("<Arguments"));
-        }
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_token_matches_sid_and_sam_account() {
+        use windows_sys::Win32::Security::Authentication::Identity::{
+            GetUserNameExW, NameSamCompatible,
+        };
+        let sid = detect_windows_user_id().unwrap();
+        assert!(sid.starts_with("S-1-"));
+        let backend = NativeTaskSchedulerBackend;
+        assert_eq!(backend.resolve_principal_sid(&sid).unwrap(), sid);
+        let mut account = [0u16; 512];
+        let mut len = account.len() as u32;
+        // SAFETY: account has space for len UTF-16 units.
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetUserNameExW(NameSamCompatible, account.as_mut_ptr(), &mut len) };
+        assert!(ok);
+        let account = String::from_utf16(&account[..len as usize]).unwrap();
+        assert_eq!(backend.resolve_principal_sid(&account).unwrap(), sid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scheduler_reports_missing_task() {
+        let name = format!("sbc-nonexistent-test-task-{}", std::process::id());
+        assert_eq!(NativeTaskSchedulerBackend.query_task(&name).unwrap(), None);
     }
 }

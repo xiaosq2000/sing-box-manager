@@ -526,8 +526,11 @@ pub mod native {
                     }
                     REG_SZ | REG_EXPAND_SZ => {
                         let units: Vec<u16> = buf
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u16::from_le_bytes)
                             .collect();
                         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
                         let text = String::from_utf16_lossy(&units[..end]);
@@ -758,7 +761,7 @@ pub mod native {
 
         /// Assign a raw Windows process `HANDLE` to this Job Object.
         #[allow(unsafe_code)]
-        pub fn assign_process_handle(&self, process_handle: HANDLE) -> Result<(), String> {
+        pub(crate) fn assign_process_handle(&self, process_handle: HANDLE) -> Result<(), String> {
             // SAFETY: Caller passes a live Win32 process handle.
             let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
             if ok == 0 {

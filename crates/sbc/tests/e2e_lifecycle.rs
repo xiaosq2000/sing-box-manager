@@ -1159,6 +1159,26 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             .unwrap();
     };
 
+    let set_link = |token, link: &str, extra_args: &[&str]| {
+        portal_state.lock().unwrap().token = token;
+        let child = Command::new(&sbc_bin)
+            .args(["config", "link", "set"])
+            .args(extra_args)
+            .arg("--json")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = send_link(child, link);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(read_json(layout.credentials_file())["subscription_link"] == link);
+    };
+
     if let Some(legacy) = &legacy {
         for off in [true, false] {
             portal_state.lock().unwrap().token = E2E_TOKEN;
@@ -1171,15 +1191,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             wait_for_proxy_page(port, "reached-trojan");
 
             // Recreate the committed window before optional credential compaction.
-            portal_state.lock().unwrap().token = SECOND_TOKEN;
-            let child = Command::new(&sbc_bin)
-                .args(["config", "link", "set", "--json"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            assert!(send_link(child, &second_link).status.success());
+            set_link(SECOND_TOKEN, &second_link, &[]);
             let stage_committed_link = || {
                 let mut creds = read_json(layout.credentials_file());
                 assert!(creds["subscription_link"] == second_link);
@@ -1311,6 +1323,17 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     let proxy_port = st["listen_port"].as_u64().unwrap() as u16;
     wait_for_proxy_page(proxy_port, "reached-trojan");
 
+    // Exercise the current CLI even when the legacy fixture is unavailable.
+    for (token, link) in [(SECOND_TOKEN, &second_link), (E2E_TOKEN, &sub_link)] {
+        set_link(token, link, &[]);
+        assert_eq!(
+            read_json(layout.state_file())["link_id"],
+            sha256_hex(link.as_bytes())
+        );
+        wait_for_applied_snapshot(&sbc_bin);
+        wait_for_proxy_page(proxy_port, "reached-trojan");
+    }
+
     // 3. Hot-switch route & protocol (`trojan` -> `snell` v6) without restarting sing-box.
     let pid_before = read_pid(&layout).expect("sing-box pid file present");
     let route_res = run_sbc_json(&sbc_bin, &["route", "gfw", "--json"]);
@@ -1400,6 +1423,13 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         .envelope
         .release
         .minimum_sbc_version = E2E_VER_NEW.into();
+    #[cfg(windows)]
+    let legacy_xml = {
+        let path = layout.tasks_dir().join("sbc.xml");
+        fs::create_dir_all(layout.tasks_dir()).unwrap();
+        fs::write(&path, "legacy").unwrap();
+        path
+    };
     let upg_res = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
     assert_eq!(portal_state.lock().unwrap().envelope_requests, requests);
     assert_eq!(upg_res["schema_version"], 1);
@@ -1430,6 +1460,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             .unwrap()
             .contains(&format!("sbc-host {E2E_VER_NEW} starting"))
     );
+    #[cfg(windows)]
+    assert!(!legacy_xml.exists(), "archive upgrade left legacy task XML");
     let after_upgrade = read_pid(&layout).unwrap();
     let repeat = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
     assert_eq!(repeat["upgraded"], false);
