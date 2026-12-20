@@ -19,6 +19,127 @@ pub enum DeliveryOutcome {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locale {
+    Zh,
+    En,
+}
+
+pub fn parse_unix_locale<F: FnMut(&str) -> Option<String>>(mut getenv: F) -> Locale {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        let Some(value) = getenv(key).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let tag = if key == "LANGUAGE" {
+            value.split(':').find(|s| !s.is_empty()).unwrap_or_default()
+        } else {
+            &value
+        };
+        // Even C and POSIX override all lower-priority preferences.
+        let language = tag.split(['.', '@', '_', '-']).next().unwrap_or_default();
+        return if language.eq_ignore_ascii_case("zh") {
+            Locale::Zh
+        } else {
+            Locale::En
+        };
+    }
+    Locale::En
+}
+
+pub fn locale_from_windows_lang_id(lang_id: u16) -> Locale {
+    if lang_id & 0x03ff == 0x04 {
+        Locale::Zh
+    } else {
+        Locale::En
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopUpgradeMessage {
+    pub summary: String,
+    pub body: String,
+}
+
+pub fn sanitize_version_text(raw: &str) -> Option<String> {
+    let mut chars = raw.chars().peekable();
+    let mut clean = String::new();
+    let mut space = false;
+    let mut remaining = 32;
+    while let Some(c) = chars.next() {
+        // Remove the entire ANSI CSI sequence, not just its escape byte.
+        if c == '\u{9b}' || (c == '\x1b' && chars.next_if_eq(&'[').is_some()) {
+            chars.find(|c| ('@'..='~').contains(c));
+            continue;
+        }
+        if c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            continue;
+        }
+        if c.is_whitespace() {
+            space = !clean.is_empty();
+            continue;
+        }
+        if space {
+            if remaining < 2 {
+                break;
+            }
+            clean.push(' ');
+            remaining -= 1;
+            space = false;
+        }
+        clean.push(c);
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    (!clean.is_empty()).then_some(clean)
+}
+
+pub fn format_desktop_upgrade_message(
+    notice: &UpgradeNotice,
+    locale: Locale,
+) -> Option<DesktopUpgradeMessage> {
+    let components: Vec<_> = [
+        ("sbc", &notice.sbc_version),
+        ("sing-box", &notice.sing_box_version),
+    ]
+    .into_iter()
+    .filter_map(|(name, version)| {
+        let version = sanitize_version_text(version.as_deref()?)?;
+        // Even malformed state must not turn a version into a link or notification markup.
+        if version.contains([':', '/', '@', '<', '>', '&']) {
+            return None;
+        }
+        Some(format!("{name} {version}"))
+    })
+    .collect();
+    if components.is_empty() {
+        return None;
+    }
+    let (summary, body) = match locale {
+        Locale::Zh => (
+            "sbc 有新版",
+            format!(
+                "{}。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。",
+                components.join("、")
+            ),
+        ),
+        Locale::En => (
+            "sbc update available",
+            format!(
+                "{}. Run `sbc upgrade` in your terminal; the connection may drop briefly.",
+                components.join(", ")
+            ),
+        ),
+    };
+    Some(DesktopUpgradeMessage {
+        summary: summary.into(),
+        body,
+    })
+}
+
 pub trait DesktopNotifier: Send + Sync {
     fn notify_upgrade(&self, notice: &UpgradeNotice) -> DeliveryOutcome;
 }
@@ -288,6 +409,79 @@ mod tests {
     use super::*;
     use DesktopNotifyOutcome::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn locale_respects_explicit_overrides_and_primary_language() {
+        let parse = |values: [&str; 4]| {
+            parse_unix_locale(|key| {
+                let index = ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
+                    .iter()
+                    .position(|k| *k == key)?;
+                Some(values[index].into())
+            })
+        };
+        use Locale::*;
+        assert_eq!(parse(["C", "zh", "zh", "zh"]), En);
+        assert_eq!(parse(["", "POSIX", "zh", "zh"]), En);
+        assert_eq!(parse(["", "zh_CN.UTF-8", "en", "en"]), Zh);
+        assert_eq!(parse(["", "", "::zh-Hant:en", "en"]), Zh);
+        assert_eq!(parse(["", "", "en_US:zh", "zh"]), En);
+        assert_eq!(parse(["", "", "", "ZH@foo"]), Zh);
+        assert_eq!(parse(["", "", "", "zho"]), En);
+        assert_eq!(parse_unix_locale(|_| None), En);
+        for id in [0x0804, 0x0404, 0x0c04] {
+            assert_eq!(locale_from_windows_lang_id(id), Zh);
+        }
+        assert_eq!(locale_from_windows_lang_id(0x0409), En);
+    }
+
+    #[test]
+    fn desktop_text_contains_only_clean_versions_and_upgrade_advice() {
+        assert_eq!(
+            sanitize_version_text("  \x1b[31m0.7\x1b[0m\n\u{202e}  \u{200f} β  ").as_deref(),
+            Some("0.7 β")
+        );
+        assert_eq!(
+            sanitize_version_text(&"版".repeat(40)),
+            Some("版".repeat(32))
+        );
+        assert_eq!(sanitize_version_text("\u{061c}\u{200e}\u{2066}\0 "), None);
+        let mut notice = UpgradeNotice {
+            sbc_version: None,
+            sing_box_version: None,
+        };
+        assert_eq!(format_desktop_upgrade_message(&notice, Locale::En), None);
+        notice.sbc_version = Some("https://example.invalid/sub/secret".into());
+        notice.sing_box_version = Some("<a href='secret'>1.14.4</a>".into());
+        assert_eq!(format_desktop_upgrade_message(&notice, Locale::Zh), None);
+        notice.sbc_version = Some(" 0.7.1 ".into());
+        notice.sing_box_version = Some("\u{2069}".into());
+        let message = |notice: &UpgradeNotice, locale| {
+            format_desktop_upgrade_message(notice, locale).unwrap()
+        };
+        assert_eq!(
+            message(&notice, Locale::Zh).body,
+            "sbc 0.7.1。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。"
+        );
+        notice.sing_box_version = Some("1.14.4".into());
+        let zh = message(&notice, Locale::Zh);
+        assert_eq!(zh.summary, "sbc 有新版");
+        assert_eq!(
+            zh.body,
+            "sbc 0.7.1、sing-box 1.14.4。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。"
+        );
+        let en = message(&notice, Locale::En);
+        assert_eq!(en.summary, "sbc update available");
+        assert_eq!(
+            en.body,
+            "sbc 0.7.1, sing-box 1.14.4. Run `sbc upgrade` in your terminal; the connection may drop briefly."
+        );
+        notice.sbc_version = None;
+        assert_eq!(
+            message(&notice, Locale::En).body,
+            "sing-box 1.14.4. Run `sbc upgrade` in your terminal; the connection may drop briefly."
+        );
+    }
 
     struct Mock<F>(F);
     impl<F: Fn() -> DeliveryOutcome + Send + Sync> DesktopNotifier for Mock<F> {
