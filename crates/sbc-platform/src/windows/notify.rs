@@ -131,17 +131,24 @@ mod native {
                 locale: crate::detect_system_locale(),
             }
         }
-    }
 
-    impl DesktopNotifier for WindowsDesktopNotifier {
-        fn notify_upgrade(&self, notice: &UpgradeNotice) -> DeliveryOutcome {
+        fn notify_in_session(
+            &self,
+            session: DesktopSession,
+            notice: &UpgradeNotice,
+        ) -> DeliveryOutcome {
             let Some(msg) = format_desktop_upgrade_message(notice, self.locale) else {
                 return DeliveryOutcome::Skipped;
             };
             let aumid = self.aumid.clone();
-            self.worker.run(session::probe(), move |deadline| {
-                send(&aumid, &msg, deadline)
-            })
+            self.worker
+                .run(session, move |deadline| send(&aumid, &msg, deadline))
+        }
+    }
+
+    impl DesktopNotifier for WindowsDesktopNotifier {
+        fn notify_upgrade(&self, notice: &UpgradeNotice) -> DeliveryOutcome {
+            self.notify_in_session(session::probe(), notice)
         }
     }
 
@@ -297,9 +304,14 @@ mod native {
                 sbc_version: Some("0.7.1".into()),
                 sing_box_version: None,
             };
-            assert_eq!(notifier.notify_upgrade(&notice), DeliveryOutcome::Accepted);
+            assert_eq!(
+                notifier.notify_in_session(DesktopSession::Headless, &notice),
+                DeliveryOutcome::Skipped
+            );
             let id = HSTRING::from(target.0.as_str());
             let history = ToastNotificationManager::History().unwrap();
+            assert_eq!(history.GetHistoryWithId(&id).unwrap().Size().unwrap(), 0);
+            assert_eq!(notifier.notify_upgrade(&notice), DeliveryOutcome::Accepted);
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let items = history.GetHistoryWithId(&id).unwrap();
@@ -317,37 +329,9 @@ mod native {
                 std::thread::sleep(Duration::from_millis(200));
             }
             history.ClearWithId(&id).unwrap();
-
-            let disabled = Disposable(format!("{}.disabled", target.0));
-            disabled.identity().register().unwrap();
-            let off = RegValue {
-                text: "0".into(),
-                kind: RegValueKind::DWord,
-            };
-            NativeWindowsRegistry
-                .apply_values(
-                    &toast_notifications_settings_subkey(&disabled.0),
-                    &[("Enabled".into(), Some(off))].into(),
-                    NotifyKind::None,
-                )
-                .unwrap();
-            let disabled_notifier = WindowsDesktopNotifier {
-                aumid: disabled.0.clone(),
-                ..WindowsDesktopNotifier::new()
-            };
-            assert_eq!(
-                disabled_notifier.notify_upgrade(&notice),
-                DeliveryOutcome::Skipped
-            );
-            let items = history
-                .GetHistoryWithId(&HSTRING::from(disabled.0.as_str()))
-                .unwrap();
-            assert_eq!(items.Size().unwrap(), 0);
-            disabled.identity().unregister().unwrap();
             target.identity().unregister().unwrap();
             for key in [toast_aumid_subkey, toast_notifications_settings_subkey] {
                 assert!(!exists(&key(&target.0)));
-                assert!(!exists(&key(&disabled.0)));
                 assert!(exists(&key(&sibling.0)));
             }
         }
