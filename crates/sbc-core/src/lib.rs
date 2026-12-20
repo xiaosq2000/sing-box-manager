@@ -6,11 +6,12 @@
 //! - Loopback Clash API REST + RFC 6455 WebSocket client
 //! - Pure-Rust `tokio` + `hyper` + `tokio-rustls` diagnostic engine
 //! - Portal client & immutable core and rule store
-//! - Ports for platform services, shell, desktop proxy and TUN
+//! - Private reminder receipts and ports for notifications, services, shell, desktop proxy and TUN
 
 pub mod clash;
 pub mod diagnostic;
 pub mod model;
+pub mod notify;
 pub mod paths;
 pub mod portal;
 pub mod scopes;

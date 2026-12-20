@@ -23,9 +23,7 @@ use crate::clash::ClashClient;
 use crate::paths::{
     FileLock, Layout, ensure_private_dir, now_utc_rfc3339, remove_if_present, write_file_atomic,
 };
-use crate::service::ServiceManager;
 use crate::storage::{CaptureMode, ClientState, ClientStorage, MaintenanceSchedules, UpgradeMode};
-use crate::update::{UpdateExecutor, UpdateIntent};
 
 /// Default per-file log size cap (2 MiB × 2 files = 4 MiB total).
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -174,33 +172,6 @@ pub enum Tick {
 pub trait MaintenanceRunner: Send + Sync {
     fn run_refresh(&self) -> Result<Tick, String>;
     fn run_upgrade_check(&self) -> Result<Tick, String>;
-}
-
-/// The supervisor owns scheduling, not a second subscription or upgrade pipeline.
-pub struct UpdateMaintenance<S> {
-    pub storage: ClientStorage,
-    pub service: S,
-}
-
-impl<S: ServiceManager> UpdateMaintenance<S> {
-    fn tick(&self, intent: UpdateIntent) -> Result<Tick, String> {
-        let executor = UpdateExecutor::new(&self.storage, &self.service)?;
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("build maintenance runtime: {e}"))?
-            .block_on(executor.scheduled(intent))
-    }
-}
-
-impl<S: ServiceManager> MaintenanceRunner for UpdateMaintenance<S> {
-    fn run_refresh(&self) -> Result<Tick, String> {
-        self.tick(UpdateIntent::ScheduledRefresh)
-    }
-
-    fn run_upgrade_check(&self) -> Result<Tick, String> {
-        self.tick(UpdateIntent::ScheduledUpgradeCheck)
-    }
 }
 
 /// Default no-op maintenance callbacks for lightweight tests.

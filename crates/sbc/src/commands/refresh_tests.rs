@@ -771,22 +771,12 @@ test "$1" = check && test "$5" = stdin && test -f "${0%/*}/libcronet.so" && grep
 #[cfg(unix)]
 mod boundaries {
     use super::*;
+    use sbc_core::notify::{DeliveryOutcome, DesktopNotifier};
     use sbc_core::paths::{FileLock, write_file_atomic};
-    use sbc_core::supervisor::{ProxySnapshot, Tick};
+    use sbc_core::supervisor::{MaintenanceRunner, ProxySnapshot, Tick};
     use sbc_core::trust::SubscriptionLink;
-    use sbc_core::update::{ActivationStatus, UpdateIntent};
-
-    // Match the supervisor's Busy handling. A concurrent fork can briefly
-    // retain the previous writer's flock until the child execs.
-    async fn tick(update: &UpdateExecutor<'_>, intent: UpdateIntent) -> Result<Tick, String> {
-        for _ in 0..100 {
-            match update.scheduled(intent.clone()).await? {
-                Tick::Busy => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
-                result => return Ok(result),
-            }
-        }
-        panic!("writer lock never released");
-    }
+    use sbc_core::update::{ActivationStatus, ScheduledOutcome, UpdateIntent, UpgradeNotice};
+    use sbc_platform::UpdateMaintenance;
 
     struct Fixture {
         root: PathBuf,
@@ -943,8 +933,13 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             assert_eq!(f.calls(), 1);
             assert_eq!(f.requests.envelopes.load(Ordering::Relaxed), 1);
             assert_eq!(
-                tick(&update, UpdateIntent::ScheduledRefresh).await.unwrap(),
-                Tick::RulesNotUpdated
+                update
+                    .scheduled(UpdateIntent::ScheduledRefresh)
+                    .await
+                    .unwrap(),
+                ScheduledOutcome::Refreshed {
+                    rules_not_updated: true
+                }
             );
             assert_eq!(f.calls(), 1);
             f.storage.save_state(&old).unwrap();
@@ -998,15 +993,25 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             UpdateIntent::ScheduledRefresh,
             UpdateIntent::ScheduledUpgradeCheck,
         ] {
-            assert_eq!(update.scheduled(intent).await.unwrap(), Tick::Busy);
+            assert_eq!(
+                update.scheduled(intent).await.unwrap(),
+                ScheduledOutcome::Busy
+            );
         }
         drop(lock);
         let before = f.committed();
         assert_eq!(
-            tick(&update, UpdateIntent::ScheduledUpgradeCheck)
+            update
+                .scheduled(UpdateIntent::ScheduledUpgradeCheck)
                 .await
                 .unwrap(),
-            Tick::Done
+            ScheduledOutcome::Checked {
+                link_id: f.storage.load_state().unwrap().link_id.unwrap(),
+                notice: Some(UpgradeNotice {
+                    sbc_version: Some("0.3.1".into()),
+                    sing_box_version: None
+                }),
+            }
         );
         assert_eq!(f.requests.envelopes.load(Ordering::Relaxed), 0);
         let state = f.storage.load_state().unwrap();
@@ -1031,6 +1036,236 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         );
         assert_eq!(f.calls(), 1);
         assert_eq!(svc.restarts.load(Ordering::SeqCst), 0);
+    }
+
+    struct Notifier<F>(F);
+
+    impl<F: Fn(&UpgradeNotice) -> DeliveryOutcome + Send + Sync> DesktopNotifier for Notifier<F> {
+        fn notify_upgrade(&self, notice: &UpgradeNotice) -> DeliveryOutcome {
+            (self.0)(notice)
+        }
+    }
+
+    // Keep the loopback portal running while the synchronous supervisor callbacks
+    // drive their own current-thread runtimes.
+    fn portal_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    impl Fixture {
+        fn maintenance<F>(&self, notify: F) -> UpdateMaintenance<Service, Notifier<F>>
+        where
+            F: Fn(&UpgradeNotice) -> DeliveryOutcome + Send + Sync,
+        {
+            let mut runner =
+                UpdateMaintenance::new(self.storage.clone(), Service::default(), Notifier(notify));
+            runner.keys = Some(vec![self.key.clone()]);
+            runner.now_unix = Arc::new(|| 100);
+            runner
+        }
+    }
+
+    #[test]
+    fn signed_checks_project_the_verified_link_and_repeat_a_noop_at_seven_days() {
+        let rt = portal_runtime();
+        for (sbc, core) in [(true, false), (false, true), (true, true), (false, false)] {
+            let f = rt.block_on(Fixture::new("scheduled", true));
+            let mut state = f.storage.load_state().unwrap();
+            let link_id = state.link_id.replace("previous".into()).unwrap();
+            state.pending_activation_retry = true;
+            if !sbc {
+                state.installed_sbc_version = Some("0.3.1".into());
+                state.active_host = None;
+            }
+            if core {
+                state.installed_sing_box_version = Some("1.14.2".into());
+            }
+            f.storage.save_state(&state).unwrap();
+            let notice = (sbc || core).then(|| UpgradeNotice {
+                sbc_version: sbc.then(|| "0.3.1".into()),
+                sing_box_version: core.then(|| "1.14.3".into()),
+            });
+            let calls = AtomicUsize::new(0);
+            let mut runner = f.maintenance(|target| {
+                assert_eq!(Some(target), notice.as_ref());
+                calls.fetch_add(1, Ordering::Relaxed);
+                DeliveryOutcome::Accepted
+            });
+            let check = || {
+                let update = executor(&f.storage, &runner.service, &f.key);
+                assert_eq!(
+                    rt.block_on(update.scheduled(UpdateIntent::ScheduledUpgradeCheck))
+                        .unwrap(),
+                    ScheduledOutcome::Checked {
+                        link_id: link_id.clone(),
+                        notice: notice.clone()
+                    }
+                );
+            };
+            check();
+            assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+            // Make a spurious CommitState observable even within one wall-clock second.
+            let mut first = f.storage.load_state().unwrap();
+            if let Some(pending) = &mut first.pending_upgrade {
+                pending.checked_at = "2000-01-01T00:00:00Z".into();
+                f.storage.save_state(&first).unwrap();
+            }
+            runner.now_unix = Arc::new(|| 100 + 604_799);
+            assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(sbc || core));
+            runner.now_unix = Arc::new(|| 100 + 604_800);
+            check();
+            assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+            assert_eq!(calls.load(Ordering::Relaxed), 2 * usize::from(sbc || core));
+            let after = f.storage.load_state().unwrap();
+            assert!(after.pending_activation_retry);
+            assert_eq!(after.pending_upgrade, first.pending_upgrade);
+            assert_eq!(f.calls(), 0);
+            runner.service.assert_not_started();
+            assert_eq!(runner.service.stops.load(Ordering::Relaxed), 0);
+            for requests in [
+                &f.requests.sbc,
+                &f.requests.core,
+                &f.requests.rules,
+                &f.requests.envelopes,
+                &f.requests.usage,
+            ] {
+                assert_eq!(requests.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_disabled_and_busy_checks_leave_desktop_receipts_alone() {
+        use sbc_core::storage::UpgradeMode;
+        let rt = portal_runtime();
+        for case in ["wrong-signature", "catalog-down"] {
+            let f = rt.block_on(Fixture::new(case, true));
+            let layout = f.storage.layout();
+            let receipt = layout.desktop_notify_receipt_file();
+            write_file_atomic(&receipt, b"unchanged", 0o600).unwrap();
+            let runner = f.maintenance(|_| panic!("unexpected notification"));
+            let update = executor(&f.storage, &runner.service, &f.key);
+            let lock = FileLock::acquire(&layout.lock_file()).unwrap();
+            assert_eq!(runner.run_upgrade_check(), Ok(Tick::Busy));
+            assert_eq!(runner.run_refresh(), Ok(Tick::Busy));
+            drop(lock);
+            assert!(runner.run_upgrade_check().is_err());
+            for (capture, mode) in [
+                (CaptureMode::Off, UpgradeMode::Check),
+                (CaptureMode::Proxy, UpgradeMode::Off),
+            ] {
+                let mut cfg = f.storage.load_config().unwrap();
+                cfg.capture_mode = capture;
+                cfg.schedules.upgrade_mode = mode;
+                f.storage.save_config(&cfg).unwrap();
+                assert_eq!(
+                    rt.block_on(update.scheduled(UpdateIntent::ScheduledUpgradeCheck))
+                        .unwrap(),
+                    ScheduledOutcome::Skipped
+                );
+                assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+            }
+            assert_eq!(fs::read(receipt).unwrap(), b"unchanged");
+            assert!(!layout.desktop_notify_lock_file().exists());
+        }
+    }
+
+    #[test]
+    fn delivery_and_receipt_failures_do_not_retry_the_catalog() {
+        let rt = portal_runtime();
+        let f = rt.block_on(Fixture::new("delivery", true));
+        let layout = f.storage.layout();
+        for outcome in [
+            DeliveryOutcome::Skipped,
+            DeliveryOutcome::Failed("private detail".into()),
+        ] {
+            let runner = f.maintenance(|_| outcome.clone());
+            assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+            assert!(!layout.desktop_notify_receipt_file().exists());
+        }
+        let runner = f.maintenance(|_| {
+            fs::create_dir(layout.desktop_notify_receipt_file()).unwrap();
+            DeliveryOutcome::Accepted
+        });
+        assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+        let log = fs::read_to_string(layout.log_file()).unwrap();
+        assert!(log.contains("notification failed") && log.contains("receipt unavailable"));
+        assert!(!log.contains("private detail"));
+        assert!(!log.contains("upgrade-notify.json"));
+    }
+
+    #[test]
+    fn manual_upgrade_ends_only_the_desktop_reminder_window() {
+        use sbc_core::notify::try_claim_terminal_hint;
+        let rt = portal_runtime();
+        let f = rt.block_on(Fixture::new("manual-withdrawal", true));
+        let layout = f.storage.layout();
+        let initial = f.storage.load_state().unwrap();
+        let calls = AtomicUsize::new(0);
+        let runner = f.maintenance(|notice| {
+            assert_eq!(notice.sbc_version.as_deref(), Some("0.3.1"));
+            assert!(notice.sing_box_version.is_none());
+            calls.fetch_add(1, Ordering::Relaxed);
+            DeliveryOutcome::Accepted
+        });
+        assert!(try_claim_terminal_hint(layout, 100).unwrap());
+        assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+        assert!(layout.desktop_notify_receipt_file().is_file());
+        let update = executor(&f.storage, &runner.service, &f.key);
+        assert!(rt.block_on(update.upgrade()).unwrap().sbc_updated);
+        let mut state = f.storage.load_state().unwrap();
+        assert!(state.pending_upgrade.is_none());
+        assert!(!layout.desktop_notify_receipt_file().exists());
+
+        // Restore the old host so the same signed catalog advertises A again.
+        write_file_atomic(&layout.sbc_binary(), b"old sbc", 0o755).unwrap();
+        state.installed_sbc_version = initial.installed_sbc_version;
+        state.active_host = initial.active_host;
+        f.storage.save_state(&state).unwrap();
+        assert_eq!(runner.run_upgrade_check(), Ok(Tick::Done));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(!try_claim_terminal_hint(layout, 101).unwrap());
+        assert!(try_claim_terminal_hint(layout, 100 + 86_400).unwrap());
+    }
+
+    #[test]
+    fn overlapping_tun_checks_deduplicate_without_blocking_manual_upgrade() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        let rt = portal_runtime();
+        let f = rt.block_on(Fixture::new("overlap", true));
+        let mut cfg = f.storage.load_config().unwrap();
+        cfg.capture_mode = CaptureMode::Tun;
+        f.storage.save_config(&cfg).unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let timeout = Duration::from_secs(10);
+        let first = f.maintenance(|_| {
+            entered.send(()).unwrap();
+            resume
+                .lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .expect("writer blocked by notification");
+            DeliveryOutcome::Accepted
+        });
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| first.run_upgrade_check());
+            waiting.recv_timeout(timeout).unwrap();
+            let second = f.maintenance(|_| panic!("duplicate delivery"));
+            assert_eq!(second.run_upgrade_check(), Ok(Tick::Done));
+            let update = executor(&f.storage, &second.service, &f.key);
+            let report = rt.block_on(update.upgrade()).unwrap();
+            assert!(report.upgraded && report.sbc_updated);
+            release.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), Ok(Tick::Done));
+        });
     }
 
     #[tokio::test]
@@ -1221,7 +1456,8 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         let mut state = f.storage.load_state().unwrap();
         state.pending_activation_retry = true;
         f.storage.save_state(&state).unwrap();
-        let err = tick(&update, UpdateIntent::ScheduledRefresh)
+        let err = update
+            .scheduled(UpdateIntent::ScheduledRefresh)
             .await
             .unwrap_err();
         assert!(err.contains("retry with sbc refresh"), "{err}");

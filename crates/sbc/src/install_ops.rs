@@ -379,7 +379,7 @@ pub async fn cmd_install(
                 if let Some(svc) = &service {
                     #[cfg(windows)]
                     {
-                        crate::platform::register_toast()?;
+                        sbc_platform::register_toast_identity()?;
                         if svc.install_preflighted(logon)?
                             == sbc_platform::windows::service::WindowsTaskLogon::S4u
                         {
@@ -561,9 +561,7 @@ pub async fn cmd_uninstall(
     #[cfg(windows)]
     {
         let win_env = WindowsEnvironment::new(NativeWindowsRegistry);
-        let _ =
-            sbc_platform::windows::toast_identity::WindowsToastIdentity::new(NativeWindowsRegistry)
-                .unregister();
+        let _ = sbc_platform::unregister_toast_identity();
         let _ = win_env.update_path(&layout.cli_dir().to_string_lossy(), false);
     }
     #[cfg(not(windows))]
