@@ -224,6 +224,8 @@ pub struct StatusSnapshot {
     pub desktop_scope_saved: bool,
     pub desktop_scope_state: String,
     pub sbc_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_sbc_version: Option<String>,
     pub sing_box_version: Option<String>,
     pub pending_upgrade: Option<sbc_core::storage::PendingUpgrade>,
     pub pending_activation_retry: bool,
@@ -356,6 +358,7 @@ pub(crate) async fn status_for(
         desktop_scope_saved: cfg.proxy_scopes.desktop,
         desktop_scope_state,
         sbc_version: build_version().to_string(),
+        installed_sbc_version: state.installed_sbc_version.clone(),
         sing_box_version: state.installed_sing_box_version.clone(),
         pending_upgrade: state.pending_upgrade.clone(),
         pending_activation_retry: state.pending_activation_retry,

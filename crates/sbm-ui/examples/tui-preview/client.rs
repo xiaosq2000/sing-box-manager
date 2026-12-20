@@ -631,6 +631,7 @@ impl Client {
             t("保存", "Save")
         };
         Screen {
+            banner: None,
             status: self.status(ui),
             heading: heading.into(),
             rows,

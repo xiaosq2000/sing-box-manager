@@ -1,13 +1,17 @@
 //! Terminal-default colors. Only the focus pointer uses an accent.
-use super::app::{AppEffect as E, AppState, Page, Popup, clean, preset_label};
+use super::app::{
+    AppEffect as E, AppState, Feedback, Page, Popup, UpgradeProgress, clean, preset_label,
+};
 use ratatui::{
     Frame,
     style::Stylize,
     text::{Line, Span},
 };
 use sbc_core::{
+    notify::{sanitize_version_text, upgrade_components},
     storage::{CaptureMode, SelectionFallback},
     supervisor::ProxySnapshot,
+    update::{ActivationStatus, UpdateReport, UpgradeNotice},
 };
 use sbm_model::{Protocol, ROUTE_STRATEGIES, RouteStrategy};
 use sbm_ui::{
@@ -356,7 +360,103 @@ fn diagnostic(a: &AppState) -> (Vec<Row>, [Row; 2]) {
     (full, [summary.into(), short])
 }
 
-fn dialog(a: &AppState, popup: Popup) -> Dialog {
+fn upgrade_banner(a: &AppState, width: usize) -> Option<Row> {
+    if a.needs_reopen() {
+        return Some(
+            a.t("升级已保存 · 请重新打开 sbc", "Update saved · Reopen sbc")
+                .into(),
+        );
+    }
+    let notice = UpgradeNotice::from(a.visible_pending_upgrade()?);
+    let labels: Vec<_> = upgrade_components(&notice)
+        .map(|(name, v)| format!("{name} {v}"))
+        .collect();
+    let components = labels.join(a.t("、", ", "));
+    let hint = a.t(" · u 升级", " · u Upgrade");
+    let full = format!("{}{components}{hint}", a.t("有新版：", "Update: "));
+    if sbm_ui::display_width(&full) <= width {
+        return Some(full.into());
+    }
+    let budget = width.saturating_sub(sbm_ui::display_width(hint));
+    let short = if labels.len() == 2 && sbm_ui::display_width(&components) > budget {
+        "sbc + sing-box".into()
+    } else {
+        truncate_display(&components, budget)
+    };
+    Some(format!("{short}{hint}").into())
+}
+
+fn upgrade_progress(a: &AppState) -> String {
+    use UpgradeProgress as P;
+    match &a.upgrade_progress {
+        None => a.t("升级", "Upgrading").into(),
+        Some(P::FetchingManifest) => a.t("获取清单", "Fetching manifest").into(),
+        Some(P::Downloading {
+            received, total, ..
+        }) => {
+            let mut label = format!("{} {}", a.t("下载", "Download"), format_bytes(*received));
+            if let Some(size) = total.filter(|n| *n > 0) {
+                let percent = u128::from((*received).min(size)) * 100 / u128::from(size);
+                label.push_str(&format!(" {percent}%"));
+            }
+            label
+        }
+        Some(P::Retry {
+            attempt,
+            max_attempts,
+            ..
+        }) => format!("{} {attempt}/{max_attempts}", a.t("重试", "Retry")),
+        Some(P::Verifying) => a.t("验证中", "Verifying").into(),
+        Some(P::Activating) => a.t("激活中", "Activating").into(),
+    }
+}
+
+fn upgrade_outcome(a: &AppState, report: &UpdateReport, screen: &mut Screen) {
+    let t = |z, e| a.t(z, e);
+    let retry = report.pending_activation_retry
+        || report.activation_error.is_some()
+        || report.activation == ActivationStatus::Failed;
+    let summary = if retry {
+        if report.disk_committed || report.upgraded {
+            t("已保存，请重试激活", "Saved; retry activation")
+        } else {
+            t("请重试激活", "Retry activation")
+        }
+    } else if report.upgraded {
+        t("升级已保存", "Update saved")
+    } else if report.activation == ActivationStatus::Applied {
+        t("服务已激活", "Service activated")
+    } else {
+        t("已是最新版本", "Already up to date")
+    };
+    let mut actions = vec![];
+    if report.tun_reapply_needed {
+        actions.push(t("请重新应用 TUN", "Reapply TUN"));
+    }
+    if report.software_only {
+        actions.push(t("仅软件", "Software only"));
+    }
+    // Home already has a persistent reopen banner.
+    if report.sbc_updated && a.page != Page::Home {
+        actions.push(t("请重新打开 sbc", "Reopen sbc"));
+    }
+    screen.detail.insert(0, summary.into());
+    if actions.is_empty() {
+        screen.compact[1] = summary.into();
+    } else {
+        let actions = Line::from(actions.join(" · "));
+        screen.detail.insert(1, actions.clone());
+        screen.compact[1] = actions;
+        // Don't displace a persistent warning in the two-row compact preview.
+        if a.page == Page::Home && warning(a).is_some() {
+            screen.heading = summary.into();
+        } else {
+            screen.compact[0] = summary.into();
+        }
+    }
+}
+
+fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
     let ui = &a.ui;
     let t = |z, e| ui.t(z, e);
     let mut info = vec![];
@@ -466,15 +566,63 @@ fn dialog(a: &AppState, popup: Popup) -> Dialog {
             (t("代理范围", "Proxy scopes"), items)
         }
         Popup::ConfirmUpgrade => {
-            info.push(
-                t(
-                    "验证并安装更新，代理可能短暂断开。",
-                    "Verify and install updates. Proxy may restart.",
-                )
-                .into(),
-            );
+            // At 32×10 the dialog has 26 columns and four information rows.
+            let columns = usize::from(width.min(62).saturating_sub(6));
+            let compact = columns < 42;
+            let mut title = t("升级客户端与内核？", "Upgrade client and core?");
+            if let Some(status) = &a.status
+                && let Some(pending) = &status.pending_upgrade
+            {
+                for (name, target) in upgrade_components(&UpgradeNotice::from(pending)) {
+                    let current = if name == "sbc" {
+                        Some(
+                            status
+                                .installed_sbc_version
+                                .as_deref()
+                                .unwrap_or(&status.sbc_version),
+                        )
+                    } else {
+                        status.sing_box_version.as_deref()
+                    }
+                    .and_then(sanitize_version_text)
+                    .unwrap_or_else(|| "—".into());
+                    let label = if compact {
+                        title = t("升级？上次检查：", "Upgrade? Last check:");
+                        ""
+                    } else if info.is_empty() {
+                        t("上次检查：", "Last check: ")
+                    } else {
+                        ""
+                    };
+                    let budget =
+                        columns.saturating_sub(sbm_ui::display_width(label) + name.len() + 4) / 2;
+                    info.push(
+                        format!(
+                            "{label}{name} {} → {}",
+                            truncate_display(&current, budget),
+                            truncate_display(&target, budget)
+                        )
+                        .into(),
+                    );
+                }
+            }
+            let copy = if compact {
+                [
+                    t("确认后重新检查并安装更新", "Re-check & install updates"),
+                    t("连接可能短暂中断。", "Connection may drop."),
+                ]
+            } else {
+                [
+                    t(
+                        "确认后重新检查并安装可用更新，",
+                        "Re-checks and installs available updates.",
+                    ),
+                    t("连接可能短暂中断。", "Connection may drop briefly."),
+                ]
+            };
+            info.extend(copy.map(Line::from));
             (
-                t("升级客户端与内核？", "Upgrade client and core?"),
+                title,
                 vec![t("取消", "Cancel").into(), t("确认", "Confirm").into()],
             )
         }
@@ -493,6 +641,7 @@ fn dialog(a: &AppState, popup: Popup) -> Dialog {
                         "o   开关       r   路由       m   菜单",
                         "o   Power     r   Route     m   Menu",
                     ),
+                    t("u   升级客户端与内核", "u   Upgrade client & core"),
                     t(
                         "p   比较可选线路延迟，不切换",
                         "p   Compare line latency without switching",
@@ -519,12 +668,13 @@ fn dialog(a: &AppState, popup: Popup) -> Dialog {
     Dialog { title, info, items }
 }
 
-fn page(a: &AppState) -> Screen {
+fn page(a: &AppState, width: u16) -> Screen {
     let ui = &a.ui;
     let t = |z, e| ui.t(z, e);
     let back = ("Esc", t("返回", "Back"));
     let mut s = Screen {
         status: status(a),
+        banner: None,
         heading: Line::default(),
         rows: vec![],
         cursor: Some(a.details_index),
@@ -534,6 +684,14 @@ fn page(a: &AppState) -> Screen {
     };
     match a.page {
         Page::Home => {
+            s.banner = upgrade_banner(
+                a,
+                usize::from(
+                    width
+                        .saturating_sub(if width >= 60 { 6 } else { 2 })
+                        .min(100),
+                ),
+            );
             s.heading = if a.nodes.len() == 1 {
                 t("协议", "Protocols")
             } else {
@@ -566,6 +724,9 @@ fn page(a: &AppState) -> Screen {
                 ("m", t("菜单", "Menu")),
                 ("q", t("退出", "Quit")),
             ];
+            if s.banner.is_some() && !a.needs_reopen() {
+                s.keys.insert(0, ("u", t("升级", "Upgrade")));
+            }
         }
         Page::Diagnostics => {
             s.heading = format!(
@@ -662,9 +823,19 @@ fn page(a: &AppState) -> Screen {
             ];
         }
     }
-    if let Some((message, _)) = &a.notice {
-        s.detail.insert(0, message.clone().into());
-        s.compact[1] = message.clone().into();
+    if let Some((feedback, _)) = &a.notice {
+        let message = match feedback {
+            Feedback::Text(text) => Some(text.clone()),
+            Feedback::Message(zh, en) => Some(t(zh, en).to_owned()),
+            Feedback::Upgrade(report) => {
+                upgrade_outcome(a, report, &mut s);
+                None
+            }
+        };
+        if let Some(message) = message {
+            s.detail.insert(0, message.clone().into());
+            s.compact[1] = message.into();
+        }
     }
     if let Some(effect) = &a.busy {
         let action = match effect {
@@ -677,7 +848,7 @@ fn page(a: &AppState) -> Screen {
             E::Speed => t("当前连接下载", "Live download").into(),
             E::Diagnose | E::Sites(_) | E::Ip(_) => t("诊断当前连接", "Checking live path").into(),
             E::Refresh => t("刷新订阅", "Refreshing").into(),
-            E::Upgrade => t("升级", "Upgrading").into(),
+            E::Upgrade => upgrade_progress(a),
             E::Status => t("读取状态", "Reading status").into(),
             _ => t("正在应用", "Applying").into(),
         };
@@ -691,8 +862,8 @@ pub fn draw(f: &mut Frame, a: &mut AppState) {
         f,
         &a.ui,
         Header::Sbc(power(a)),
-        page(a),
-        a.popup.map(|p| (dialog(a, p), a.choice)),
+        page(a, f.area().width),
+        a.popup.map(|p| (dialog(a, p, f.area().width), a.choice)),
         "sbc",
     );
 }

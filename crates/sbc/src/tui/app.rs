@@ -5,7 +5,9 @@ use crossterm::event::{
 };
 use sbc_core::clash::{ClashConnection, ConnectionsSnapshot};
 use sbc_core::diagnostic::{CheckPreset, DiagnosticSample};
-use sbc_core::storage::{CaptureMode, ClientConfig, ClientState};
+use sbc_core::notify::upgrade_components;
+use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, PendingUpgrade, UpgradeMode};
+use sbc_core::update::UpgradeNotice;
 use sbm_config::ClientNodes;
 use sbm_model::{Protocol, ROUTE_STRATEGIES, RouteStrategy, redact_subscription_tokens};
 use sbm_ui::{
@@ -94,7 +96,58 @@ pub struct Diagnostics {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeProgress {
+    FetchingManifest,
+    Downloading {
+        resource: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    Retry {
+        attempt: usize,
+        max_attempts: usize,
+        reason: String,
+    },
+    Verifying,
+    Activating,
+}
+
+pub enum Feedback {
+    Text(String),
+    Message(&'static str, &'static str),
+    Upgrade(Box<sbc_core::update::UpdateReport>),
+}
+
+#[derive(PartialEq, Eq)]
+struct UpgradeConfirmContext {
+    link_id: Option<String>,
+    pending_upgrade: Option<PendingUpgrade>,
+    installed_sbc_version: Option<String>,
+    installed_sing_box_version: Option<String>,
+    capture_mode: CaptureMode,
+    tun_active: bool,
+    pending_activation_retry: bool,
+}
+
+impl UpgradeConfirmContext {
+    fn capture(state: &ClientState, config: &ClientConfig, status: &StatusSnapshot) -> Self {
+        Self {
+            link_id: state.link_id.clone(),
+            pending_upgrade: state.pending_upgrade.clone(),
+            installed_sbc_version: state.installed_sbc_version.clone(),
+            installed_sing_box_version: state.installed_sing_box_version.clone(),
+            capture_mode: config.capture_mode,
+            tun_active: status.tun_active,
+            pending_activation_retry: state.pending_activation_retry,
+        }
+    }
+}
+
 pub struct AppState {
+    pub reopen_required: bool,
+    pub upgrade_progress: Option<UpgradeProgress>,
+    confirm_upgrade_context: Option<UpgradeConfirmContext>,
     pub ui: Ui,
     pub page: Page,
     pub popup: Option<Popup>,
@@ -108,7 +161,7 @@ pub struct AppState {
     pub busy: Option<AppEffect>,
     pub generation: u64,
     pub frame: u64,
-    pub notice: Option<(String, u64)>,
+    pub notice: Option<(Feedback, u64)>,
     pub delays: BTreeMap<String, Option<u64>>,
     pub diag: Diagnostics,
     pub preset: CheckPreset,
@@ -135,6 +188,9 @@ impl AppState {
             },
             page: Page::Home,
             popup: None,
+            reopen_required: false,
+            upgrade_progress: None,
+            confirm_upgrade_context: None,
             choice: 0,
             focus: Focus::default(),
             list: ListArea::default(),
@@ -165,7 +221,41 @@ impl AppState {
 
     /// Keep transient feedback separate from persistent snapshot warnings.
     pub fn notify(&mut self, message: &str) {
-        self.notice = Some((clean(message), self.frame + 45));
+        self.show_feedback(Feedback::Text(clean(message)));
+    }
+
+    pub fn show_feedback(&mut self, feedback: Feedback) {
+        if let Feedback::Upgrade(report) = &feedback {
+            self.reopen_required |= report.sbc_updated;
+        }
+        self.notice = Some((feedback, self.frame + 45));
+    }
+
+    pub fn needs_reopen(&self) -> bool {
+        self.reopen_required
+            || self.status.as_ref().is_some_and(|s| {
+                s.installed_sbc_version.as_deref().is_some_and(|installed| {
+                    sbc_core::model::compare_semver(installed, &s.sbc_version)
+                        .is_ok_and(|o| o.is_gt())
+                })
+            })
+    }
+
+    pub fn visible_pending_upgrade(&self) -> Option<&PendingUpgrade> {
+        if self.config.schedules.upgrade_mode == UpgradeMode::Off || self.needs_reopen() {
+            return None;
+        }
+        let pending = self.status.as_ref()?.pending_upgrade.as_ref()?;
+        upgrade_components(&UpgradeNotice::from(pending))
+            .next()
+            .map(|_| pending)
+    }
+
+    pub fn invalidate_confirmation(&mut self) {
+        if self.popup == Some(Popup::ConfirmUpgrade) {
+            self.choice = 0;
+            self.confirm_upgrade_context = None;
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -202,6 +292,13 @@ impl AppState {
         config: ClientConfig,
         state: ClientState,
     ) {
+        if self.popup == Some(Popup::ConfirmUpgrade) {
+            let context = UpgradeConfirmContext::capture(&state, &config, &status);
+            if self.confirm_upgrade_context.as_ref() != Some(&context) {
+                self.choice = 0;
+                self.confirm_upgrade_context = Some(context);
+            }
+        }
         let changed = self.state.envelope != state.envelope
             || self.state.rule_digests != state.rule_digests
             || self.state.rule_role_digests != state.rule_role_digests
@@ -372,6 +469,11 @@ impl AppState {
     }
 
     fn open(&mut self, popup: Popup, index: usize) {
+        self.confirm_upgrade_context = self
+            .status
+            .as_ref()
+            .filter(|_| popup == Popup::ConfirmUpgrade)
+            .map(|status| UpgradeConfirmContext::capture(&self.state, &self.config, status));
         self.popup = Some(popup);
         self.choice = index.min(popup.count().saturating_sub(1));
         self.notice = None;
@@ -662,6 +764,7 @@ impl AppState {
                     .position(|&r| r == self.route())
                     .unwrap_or(0),
             ),
+            Key::Char('u') => self.open(Popup::ConfirmUpgrade, 0),
             Key::Char('m') => self.open(Popup::Menu, 0),
             Key::Char('p') => return Some(E::Probe),
             Key::Char('d') => return Some(E::Diagnose),

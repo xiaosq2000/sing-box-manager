@@ -6,13 +6,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use sbc_core::notify::{current_unix_secs, is_terminal_hint_due_readonly, upgrade_components};
 use sbc_core::paths::Layout;
 use sbc_core::shell::{
     env_off_posix, env_on_posix, env_powershell, proxy_values, render_init_script, sh_quote,
 };
-use sbc_core::storage::{AuthMode, CaptureMode, ClientStorage, resolve_local_auth};
+use sbc_core::storage::{AuthMode, CaptureMode, ClientStorage, UpgradeMode, resolve_local_auth};
 use sbc_core::trust::is_shared_host;
 use sbc_core::tun::TUN_ACTIVE_MARKER;
+use sbc_core::update::UpgradeNotice;
 use sbm_model::{ClientOs, ROUTE_STRATEGIES, SUPPORTED_PROTOCOLS};
 use sbm_ui::ThemeChoice;
 
@@ -82,23 +84,40 @@ fn resolve_fast_path_auth(
     resolve_local_auth(config, c, shared).ok().flatten()
 }
 
+pub fn terminal_upgrade_notice(
+    storage: &ClientStorage,
+    mode: UpgradeMode,
+) -> Option<UpgradeNotice> {
+    if mode == UpgradeMode::Off {
+        return None;
+    }
+    let pending = storage.load_state().ok()?.pending_upgrade?;
+    let notice = UpgradeNotice::from(&pending);
+    let valid = upgrade_components(&notice).next().is_some();
+    valid.then_some(notice)
+}
+
 /// Render `sbc init <bash|zsh>` synchronously with PATH, prompt hook, and interactive completion loader.
 pub fn render_init(storage: &ClientStorage, shell: InitShellArg) -> Result<String, String> {
     let layout = storage.layout();
-    let config = storage.load_config().unwrap_or_default();
+    let config = storage.load_config();
+    let hint_bin = config
+        .as_ref()
+        .ok()
+        .and_then(|cfg| terminal_upgrade_notice(storage, cfg.schedules.upgrade_mode))
+        .filter(|_| is_terminal_hint_due_readonly(layout, current_unix_secs()))
+        .map(|_| layout.sbc_binary());
+    let config = config.unwrap_or_default();
     let creds = storage.load_credentials().ok().flatten();
-    let state = storage.load_state().ok().unwrap_or_default();
-
     let auth = resolve_fast_path_auth(&config, creds.as_ref());
     let known: BTreeMap<String, String> = proxy_values(config.listen_port, auth.as_ref());
-    let upgrade_available = state.pending_upgrade.is_some();
     let tun_marker = (Layout::current_os() == ClientOs::Linux).then_some(TUN_ACTIVE_MARKER);
 
     let mut script = render_init_script(
         shell.as_str(),
         &layout.cli_dir(),
         &layout.env_file(),
-        upgrade_available,
+        hint_bin.as_deref(),
         &known,
         tun_marker,
     )?;
@@ -122,7 +141,17 @@ pub fn render_init(storage: &ClientStorage, shell: InitShellArg) -> Result<Strin
 
 /// Render `sbc completion <bash|zsh|fish|powershell>` plus wired dynamic `__complete` hooks.
 pub fn render_completion(shell: CompletionShellArg) -> Result<String, String> {
-    let mut cmd = Cli::command_for_meta();
+    // Static clap_complete generators enumerate even hidden subcommands.
+    // Give them only public commands; the dynamic hooks below still call __complete.
+    let raw = Cli::command_for_meta();
+    let mut cmd = clap::Command::new("sbc")
+        .version(build_version())
+        .args(raw.get_arguments().cloned())
+        .subcommands(
+            raw.get_subcommands()
+                .filter(|cmd| !cmd.is_hide_set())
+                .cloned(),
+        );
     let mut buf: Vec<u8> = Vec::new();
     clap_complete::generate(shell.to_clap_shell(), &mut cmd, "sbc", &mut buf);
 
@@ -368,6 +397,7 @@ mod tests {
         let init_zsh = render_init(&storage, InitShellArg::Zsh).unwrap();
         assert!(init_zsh.contains("add-zsh-hook precmd _sbc_apply"));
         assert!(init_zsh.contains("completion zsh"));
+        assert!(!init_zsh.contains("_upgrade-hint"));
 
         for sh in [
             CompletionShellArg::Bash,
@@ -376,7 +406,23 @@ mod tests {
             CompletionShellArg::Powershell,
         ] {
             let script = render_completion(sh).unwrap();
-            assert!(script.contains("__complete"));
+            assert!(script.contains("sbc __complete"));
+            for hidden in [
+                "_upgrade-hint",
+                "_tun-apply",
+                "_tun-off",
+                "_verify-candidate",
+            ] {
+                assert!(!script.contains(hidden), "{sh:?} exposes {hidden}");
+            }
+            let long = if matches!(sh, CompletionShellArg::Fish) {
+                "-l "
+            } else {
+                "--"
+            };
+            for flag in ["json", "version"] {
+                assert!(script.contains(&format!("{long}{flag}")), "{sh:?}: {flag}");
+            }
         }
         let zsh_comp = render_completion(CompletionShellArg::Zsh).unwrap();
         assert!(zsh_comp.contains(":_sbc_complete_routes"));

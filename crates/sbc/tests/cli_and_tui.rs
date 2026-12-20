@@ -196,6 +196,303 @@ impl Drop for IsolatedEnv {
     }
 }
 
+#[cfg(unix)]
+mod terminal_hints {
+    use super::*;
+    use sbc_core::notify::{current_unix_secs, is_terminal_hint_due_readonly};
+    use sbc_core::storage::{PendingUpgrade, UpgradeMode};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Keep stderr on its own PTY so a hint on stdout cannot pass the test.
+    const PTY: &str = r#"
+import errno, os, pty, subprocess, sys, threading
+mode, *argv = sys.argv[1:]
+out, stdout = pty.openpty()
+err, stderr = pty.openpty()
+def drain(fd, dest):
+    try:
+        while chunk := os.read(fd, 4096):
+            dest.buffer.write(chunk)
+    except OSError as e:
+        if e.errno != errno.EIO:
+            raise
+threads = [threading.Thread(target=drain, args=pair) for pair in
+           [(out, sys.stdout), (err, sys.stderr)]]
+p = subprocess.Popen(argv, stdin=subprocess.PIPE if mode == 'pipe' else stdout,
+                     stdout=subprocess.DEVNULL if mode == 'redirect' else stdout,
+                     stderr=subprocess.DEVNULL if mode == 'quiet' else stderr, start_new_session=True)
+os.close(stdout)
+os.close(stderr)
+for t in threads:
+    t.start()
+if mode == 'tui':
+    os.write(out, b'q\n')
+try:
+    p.communicate(timeout=10)
+finally:
+    if p.poll() is None:
+        p.kill()
+for t in threads:
+    t.join()
+sys.exit(p.returncode)
+"#;
+
+    fn fixture(name: &str) -> IsolatedEnv {
+        let env = IsolatedEnv::new(name);
+        env.storage.save_config(&ClientConfig::default()).unwrap();
+        env.storage
+            .save_state(&ClientState {
+                installed_sbc_version: Some("0.7.0".into()),
+                pending_upgrade: Some(PendingUpgrade {
+                    sbc_version: Some("0.7.1".into()),
+                    sing_box_version: None,
+                    checked_at: "2026-12-08T14:00:00Z".into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let layout = env.storage.layout();
+        fs::create_dir_all(layout.cli_dir()).unwrap();
+        let bin = layout.sbc_binary();
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+if [ "$1" = _upgrade-hint ] && [ -n "${FAIL_HINT-}" ]; then exit 1; fi
+exec "$REAL_SBC" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        env
+    }
+
+    fn tty(env: &IsolatedEnv, mode: &str, args: &[&str]) -> Output {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", PTY, mode])
+            .args(args)
+            .env("REAL_SBC", sbc_bin())
+            .env("CALLS", env.root.join("calls"))
+            .env("INIT", env.root.join("init"))
+            .env("LC_ALL", if mode == "zh" { "zh_CN.UTF-8" } else { "C" })
+            .env("TERM", "xterm-256color")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("XDG_RUNTIME_DIR", env.root.join("runtime"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+        if mode == "fail" {
+            cmd.env("FAIL_HINT", "1");
+        }
+        let out = env.invoke(&mut cmd);
+        assert_eq!(out.status.success(), mode != "error", "{args:?}: {out:?}");
+        out
+    }
+
+    fn pane(env: &IsolatedEnv, shell: &str, mode: &str) -> Output {
+        let mut args = match shell {
+            "bash" => vec!["bash", "--noprofile", "--norc"],
+            _ => vec!["zsh", "-f"],
+        };
+        args.extend([
+            "-ic",
+            r#"
+set -eua
+. "$INIT"
+case $- in *a*) ;; *) exit 9 ;; esac
+test -z "${_sbc_init_allexport+x}"
+if env | grep -q '^_sbc_'; then exit 8; fi
+echo ready
+"#,
+        ]);
+        let out = tty(env, mode, &args);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "ready",
+            "{out:?}"
+        );
+        out
+    }
+
+    fn script(env: &IsolatedEnv, shell: &str, due: bool) {
+        // A read-only init must not even replace an existing receipt or create a lock.
+        let layout = env.storage.layout();
+        let timestamps = || {
+            [
+                layout.config.clone(),
+                layout.data.clone(),
+                layout.config_file(),
+                layout.state_file(),
+                layout.runtime_dir(),
+                layout.terminal_hint_receipt_file(),
+                layout.terminal_hint_lock_file(),
+            ]
+            .map(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
+        };
+        let before = timestamps();
+        let out = env.run(&["init", shell]);
+        assert_eq!(before, timestamps());
+        assert!(out.status.success() && out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with("# sbc shell integration"));
+        assert!(!text.contains("0.7.1"));
+        assert_eq!(text.matches("_upgrade-hint").count(), usize::from(due));
+        fs::write(env.root.join("init"), text).unwrap();
+    }
+
+    #[test]
+    fn bash_and_zsh_start_only_due_helpers_and_tolerate_failure() {
+        for shell in ["bash", "zsh"] {
+            let env = fixture(shell);
+            let layout = env.storage.layout();
+            let receipt = layout.terminal_hint_receipt_file();
+            let calls = || {
+                fs::read_to_string(env.root.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .filter(|&a| a == "_upgrade-hint")
+                    .count()
+            };
+            script(&env, shell, true);
+            assert!(!layout.runtime_dir().exists());
+            if shell == "zsh"
+                && !cfg!(target_os = "macos")
+                && Command::new("zsh")
+                    .arg("--version")
+                    .output()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            assert!(!env.root.join("calls").exists());
+            let out = pane(&env, shell, "tty");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                err.matches("sbc update available: sbc 0.7.1").count(),
+                1,
+                "{err}"
+            );
+            assert!(!err.contains('\x1b'));
+            assert_eq!(calls(), 1);
+            assert!(receipt.is_file());
+
+            script(&env, shell, false);
+            pane(&env, shell, "tty");
+            assert_eq!(calls(), 1);
+            let now = current_unix_secs();
+            let backdate = |age: i64| {
+                fs::write(&receipt, format!(r#"{{"shown_at_unix":{}}}"#, now - age)).unwrap()
+            };
+            backdate(86399);
+            assert!(!is_terminal_hint_due_readonly(layout, now));
+            backdate(86400);
+            script(&env, shell, true);
+            let zh = tty(&env, "zh", &[sbc_bin(), "logs"]);
+            assert!(String::from_utf8_lossy(&zh.stderr).contains("sbc 有新版：sbc 0.7.1"));
+            assert!(!zh.stderr.contains(&27));
+            backdate(86400);
+            pane(&env, shell, "fail");
+            assert_eq!(calls(), 2);
+            fs::remove_file(layout.sbc_binary()).unwrap();
+            pane(&env, shell, "tty");
+            assert_eq!(calls(), 2);
+            assert!(is_terminal_hint_due_readonly(layout, current_unix_secs()));
+        }
+    }
+
+    #[test]
+    fn simultaneous_panes_and_cli_share_one_claim() {
+        let env = fixture("panes");
+        script(&env, "bash", true);
+        let barrier = std::sync::Barrier::new(4);
+        let count = std::thread::scope(|scope| {
+            let jobs: Vec<_> = ["bash", "bash", "logs", "logs"]
+                .into_iter()
+                .map(|cmd| {
+                    let env = &env;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let out = if cmd == "logs" {
+                            tty(env, "tty", &[sbc_bin(), cmd])
+                        } else {
+                            pane(env, cmd, "tty")
+                        };
+                        String::from_utf8_lossy(&out.stderr)
+                            .matches("sbc update available:")
+                            .count()
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).sum::<usize>()
+        });
+        assert_eq!(count, 1);
+        script(&env, "bash", false);
+    }
+
+    #[test]
+    fn passive_cli_requires_success_and_all_three_terminals() {
+        let env = fixture("cli-hints");
+        let layout = env.storage.layout();
+        let receipt = layout.terminal_hint_receipt_file();
+        let bin = sbc_bin();
+        for (mode, args) in [
+            ("error", vec![bin, "upgrade"]),
+            ("error", vec![bin, "refresh"]),
+            ("pipe", vec![bin, "logs"]),
+            ("redirect", vec![bin, "logs"]),
+            ("quiet", vec![bin, "logs"]),
+            ("quiet", vec![bin, "_upgrade-hint"]),
+            ("tty", vec![bin, "_upgrade-hint", "--json"]),
+            ("tty", vec![bin, "logs", "--json"]),
+            ("tty", vec![bin, "status"]),
+            ("tty", vec![bin, "version"]),
+            ("tty", vec![bin, "init", "bash"]),
+            ("tty", vec![bin, "env"]),
+            ("tty", vec![bin, "completion", "bash"]),
+            ("tui", vec![bin, "tui"]),
+        ] {
+            let out = tty(&env, mode, &args);
+            if args[1] == "status" {
+                assert!(String::from_utf8_lossy(&out.stdout).contains("sbc status"));
+            }
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("sbc update available"));
+            assert!(!receipt.exists(), "{args:?}");
+        }
+        let state = parse_json(&tty(&env, "tty", &[bin, "status", "--json"]));
+        assert_eq!(state["sbc_version"], sbc::build_version());
+        assert_eq!(state["installed_sbc_version"], "0.7.0");
+        let hidden = env.run(&["_upgrade-hint"]);
+        assert!(hidden.status.success() && hidden.stdout.is_empty() && hidden.stderr.is_empty());
+        assert!(!receipt.exists());
+        for expected in [1, 0] {
+            let out = tty(&env, "tty", &[bin, "logs"]);
+            assert!(out.stdout.is_empty() && !out.stderr.contains(&27));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr)
+                    .matches("sbc update available")
+                    .count(),
+                expected
+            );
+        }
+        fs::remove_file(&receipt).unwrap();
+        let mut state = env.storage.load_state().unwrap();
+        let original = state.clone();
+        state.pending_upgrade.as_mut().unwrap().sbc_version = Some("\x1b[31m\u{202e}".into());
+        env.storage.save_state(&state).unwrap();
+        script(&env, "zsh", false);
+        assert!(tty(&env, "tty", &[bin, "_upgrade-hint"]).stderr.is_empty());
+        assert!(!receipt.exists());
+        env.storage.save_state(&original).unwrap();
+        let mut cfg = env.storage.load_config().unwrap();
+        cfg.schedules.upgrade_mode = UpgradeMode::Off;
+        env.storage.save_config(&cfg).unwrap();
+        script(&env, "bash", false);
+        for cmd in ["logs", "_upgrade-hint"] {
+            assert!(tty(&env, "tty", &[bin, cmd]).stderr.is_empty());
+            assert!(!receipt.exists());
+        }
+    }
+}
+
 fn parse_json(out: &Output) -> Value {
     let stdout = String::from_utf8_lossy(&out.stdout);
     serde_json::from_str(&stdout).unwrap_or_else(|err| {
