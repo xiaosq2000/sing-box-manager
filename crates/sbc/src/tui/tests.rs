@@ -5,6 +5,7 @@ use app::Popup;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use sbc_core::storage::{ActiveTunState, PendingUpgrade, SelectionFallback};
+use sbc_core::update::UpdateReport;
 use sbm_model::{
     AccountSummary, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NodeProtocols, NodeSpec,
     NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
@@ -117,6 +118,7 @@ fn populated_state() -> AppState {
         desktop_scope_saved: false,
         desktop_scope_state: "off".to_string(),
         sbc_version: "2.0.0".to_string(),
+        installed_sbc_version: None,
         sing_box_version: Some("1.14.3".to_string()),
         pending_upgrade: state.pending_upgrade.clone(),
         pending_activation_retry: state.pending_activation_retry,
@@ -513,6 +515,322 @@ fn upgrade_defaults_to_cancel_and_route_opens_on_the_live_strategy() {
     assert_eq!(a.choice, 3);
     press(&mut a, 'j');
     assert_eq!(press(&mut a, ' '), Some(E::Route(RouteStrategy::Global)));
+}
+
+#[test]
+fn home_banner_and_upgrade_dialog_fit_with_warnings_in_both_languages() {
+    for zh in [true, false] {
+        let mut a = populated_state();
+        a.ui.zh = zh;
+        let status = a.status.as_mut().unwrap();
+        status.pending_activation_retry = true;
+        status.pending_upgrade.as_mut().unwrap().sing_box_version = Some("1.14.4".into());
+        a.state.pending_upgrade = status.pending_upgrade.clone();
+        for (w, h) in [(32, 10), (76, 15)] {
+            a.notify("feedback");
+            let view = screen(&mut a, w, h);
+            for needle in [
+                "sing-box",
+                a.t("u 升级", "u Upgrade"),
+                a.t("请重试激活", "Retry activation"),
+                "feedback",
+            ] {
+                assert!(view.contains(needle), "{needle}: {view}");
+            }
+            assert!(
+                view.lines()
+                    .filter(|s| s.contains(a.t("u 升级", "u Upgrade")))
+                    .count()
+                    >= 2,
+                "{view}"
+            );
+            if w >= 76 {
+                assert!(
+                    view.contains(a.t(
+                        "有新版：sbc 2.0.1、sing-box 1.14.4",
+                        "Update: sbc 2.0.1, sing-box 1.14.4"
+                    )),
+                    "{view}"
+                );
+            }
+            assert_eq!(press(&mut a, 'u'), None);
+            assert_eq!(a.popup, Some(Popup::ConfirmUpgrade));
+            assert_eq!(a.choice, 0);
+            let dialog = screen(&mut a, w, h);
+            for needle in [
+                a.t("上次检查", "Last check"),
+                "sbc 2.0.0 → 2.0.1",
+                "sing-box 1.14.3 → 1.14.4",
+                a.t("重新检查", "Re-check"),
+                a.t("连接可能短暂中断", "Connection may drop"),
+                a.t("取消", "Cancel"),
+                a.t("确认", "Confirm"),
+            ] {
+                assert!(dialog.contains(needle), "{needle}: {dialog}");
+            }
+            assert_eq!(press(&mut a, ' '), None);
+            assert!(a.busy.is_none() && a.popup.is_none());
+        }
+        a.config.schedules.upgrade_mode = sbc_core::storage::UpgradeMode::Off;
+        assert!(!screen(&mut a, 76, 15).contains("2.0.1"));
+        press(&mut a, 'u');
+        assert_eq!(a.popup, Some(Popup::ConfirmUpgrade));
+        assert_eq!(press(&mut a, ' '), None);
+        a.config.schedules.upgrade_mode = sbc_core::storage::UpgradeMode::Check;
+        a.status.as_mut().unwrap().pending_upgrade = None;
+        press(&mut a, 'u');
+        assert_eq!(a.popup, Some(Popup::ConfirmUpgrade));
+        assert_eq!(press(&mut a, ' '), None);
+        assert_eq!(a.generation, 0);
+    }
+}
+
+#[test]
+fn confirmation_tracks_link_target_and_snapshot_availability() {
+    let mut a = populated_state();
+    press(&mut a, 'u');
+    press(&mut a, 'j');
+    let mut state = a.state.clone();
+    let mut status = a.status.clone().unwrap();
+    a.apply_snapshot(status.clone(), a.config.clone(), state.clone());
+    assert_eq!(a.choice, 1);
+    state.link_id = Some("other".into());
+    a.apply_snapshot(status.clone(), a.config.clone(), state.clone());
+    assert_eq!(a.choice, 0);
+    press(&mut a, 'j');
+    state.pending_upgrade.as_mut().unwrap().sbc_version = Some("2.0.2".into());
+    status.pending_upgrade = state.pending_upgrade.clone();
+    a.apply_snapshot(status.clone(), a.config.clone(), state.clone());
+    assert_eq!(a.choice, 0);
+    press(&mut a, 'j');
+    receive(&mut a, 0, Update::Unavailable("offline".into()));
+    assert_eq!(a.choice, 0);
+    assert!(a.visible_pending_upgrade().is_none());
+    assert!(!screen(&mut a, 76, 15).contains("2.0.2"));
+    press(&mut a, 'j');
+    a.apply_snapshot(status, a.config.clone(), state);
+    assert_eq!(a.choice, 0);
+    assert_eq!(press(&mut a, ' '), None);
+}
+
+#[test]
+fn material_changes_cancel_upgrade_but_telemetry_preserves_confirmation() {
+    for change in ["client", "core", "mode", "tun", "retry"] {
+        let mut a = populated_state();
+        press(&mut a, 'u');
+        press(&mut a, 'j');
+        let mut state = a.state.clone();
+        let mut config = a.config.clone();
+        let mut status = a.status.clone().unwrap();
+        status.usage = None;
+        status.last_refresh_at = None;
+        a.apply_snapshot(status.clone(), config.clone(), state.clone());
+        assert_eq!(a.choice, 1);
+        match change {
+            "client" => {
+                state.installed_sbc_version = Some("2.0.1".into());
+                status.installed_sbc_version = state.installed_sbc_version.clone();
+            }
+            "core" => {
+                state.installed_sing_box_version = Some("1.14.4".into());
+                status.sing_box_version = state.installed_sing_box_version.clone();
+            }
+            "mode" => config.capture_mode = CaptureMode::Off,
+            "tun" => status.tun_active = !status.tun_active,
+            "retry" => {
+                state.pending_activation_retry = true;
+                status.pending_activation_retry = true;
+            }
+            _ => unreachable!(),
+        }
+        a.apply_snapshot(status, config, state);
+        assert_eq!(a.choice, 0, "{change}");
+        assert_eq!(
+            a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            None
+        );
+        assert!(a.popup.is_none() && a.busy.is_none());
+    }
+}
+
+#[test]
+fn upgrade_confirmation_uses_the_installed_client_as_source() {
+    let mut a = populated_state();
+    let status = a.status.as_mut().unwrap();
+    status.sbc_version = "0.6.0".into();
+    status.installed_sbc_version = Some("0.7.0".into());
+    status.pending_upgrade.as_mut().unwrap().sbc_version = Some("0.7.1".into());
+    press(&mut a, 'u');
+    for (w, h) in [(32, 10), (76, 15)] {
+        let view = screen(&mut a, w, h);
+        assert!(view.contains("sbc 0.7.0 → 0.7.1"), "{view}");
+    }
+}
+
+#[test]
+fn successful_activation_retry_is_not_a_noop() {
+    for zh in [true, false] {
+        let mut a = populated_state();
+        a.ui.zh = zh;
+        let report = UpdateReport {
+            activation: sbc_core::update::ActivationStatus::Applied,
+            tun_reapply_needed: true,
+            ..Default::default()
+        };
+        receive(
+            &mut a,
+            0,
+            Update::Done(Ok(Some(Feedback::Upgrade(Box::new(report))))),
+        );
+        let view = screen(&mut a, 32, 10);
+        assert!(
+            view.contains(a.t("服务已激活", "Service activated")),
+            "{view}"
+        );
+        assert!(
+            view.contains(a.t("请重新应用 TUN", "Reapply TUN")),
+            "{view}"
+        );
+        assert!(!view.contains(a.t("已是最新版本", "Already up to date")));
+    }
+}
+
+#[test]
+fn coalesced_upgrade_progress_is_generation_scoped_and_cleared_on_completion() {
+    use TransferEvent as T;
+    let mut a = populated_state();
+    press(&mut a, 'u');
+    press(&mut a, 'j');
+    assert_eq!(press(&mut a, ' '), Some(E::Upgrade));
+    let (tx, mut rx) = watch::channel(None);
+    upgrade_observer(0, tx.clone())(T::Activating);
+    assert!(!sync_progress(&mut a, &mut rx));
+    let send = upgrade_observer(a.generation, tx);
+    let mut check = |a: &mut AppState, zh: &str, en: &str| {
+        assert!(sync_progress(a, &mut rx));
+        assert!(!sync_progress(a, &mut rx));
+        for (w, h) in [(32, 10), (76, 15)] {
+            for (lang, needle) in [(true, zh), (false, en)] {
+                a.ui.zh = lang;
+                let view = screen(a, w, h);
+                assert!(view.contains(needle), "{needle}: {view}");
+            }
+        }
+    };
+    send(T::FetchingManifest);
+    check(&mut a, "获取清单", "Fetching manifest");
+    send(T::Started {
+        resource: "sbc".into(),
+        total_bytes: Some(8192),
+    });
+    for bytes_received in 1..=4096 {
+        send(T::Bytes {
+            bytes_received,
+            total_bytes: None,
+        });
+    }
+    check(&mut a, "下载 4.00 KiB 50%", "Download 4.00 KiB 50%");
+    assert!(
+        matches!(&a.upgrade_progress,Some(UpgradeProgress::Downloading{resource,..}) if resource == "sbc")
+    );
+    send(T::Retry {
+        attempt: 2,
+        max_attempts: 3,
+        reason: "timeout".into(),
+    });
+    check(&mut a, "重试 2/3", "Retry 2/3");
+    send(T::Started {
+        resource: "sing-box".into(),
+        total_bytes: None,
+    });
+    send(T::Bytes {
+        bytes_received: 42,
+        total_bytes: None,
+    });
+    check(&mut a, "下载 42 B", "Download 42 B");
+    send(T::Verifying);
+    check(&mut a, "验证中", "Verifying");
+    send(T::Activating);
+    check(&mut a, "激活中", "Activating");
+    receive(&mut a, 1, Update::Unavailable("offline".into()));
+    assert!(a.upgrade_progress.is_none());
+    send(T::Activating);
+    assert!(!sync_progress(&mut a, &mut rx));
+}
+
+#[test]
+fn upgrade_results_keep_retry_tun_software_and_reopen_independent() {
+    for flags in 0..64 {
+        let mut a = populated_state();
+        a.ui.zh = false;
+        let upgraded = flags & 1 != 0;
+        let host = flags & 2 != 0 && upgraded;
+        let tun = flags & 4 != 0;
+        let software = flags & 8 != 0;
+        let retry = flags & 48 != 0;
+        let report = UpdateReport {
+            upgraded,
+            disk_committed: upgraded || retry,
+            // A restarted TUN maintenance service can be pending without a retry.
+            activation: if tun {
+                sbc_core::update::ActivationStatus::Pending
+            } else {
+                Default::default()
+            },
+            sbc_updated: host,
+            sing_box_updated: upgraded && !host,
+            tun_reapply_needed: tun,
+            software_only: software,
+            pending_activation_retry: flags & 16 != 0,
+            activation_error: (flags & 32 != 0).then(|| "failure".into()),
+            ..Default::default()
+        };
+        a.busy = Some(E::Upgrade);
+        a.upgrade_progress = Some(UpgradeProgress::Activating);
+        receive(
+            &mut a,
+            0,
+            Update::Done(Ok(Some(Feedback::Upgrade(Box::new(report))))),
+        );
+        assert!(a.upgrade_progress.is_none() && a.busy.is_none());
+        for (w, h) in [(32, 10), (76, 15)] {
+            let view = screen(&mut a, w, h);
+            assert_eq!(
+                view.contains("Already up to date"),
+                !upgraded && !retry,
+                "{view}"
+            );
+            assert_eq!(view.contains("Saved; retry activation"), retry, "{view}");
+            assert_eq!(view.contains("Reopen sbc"), host, "{view}");
+            assert_eq!(view.contains("Reapply TUN"), tun, "{view}");
+            assert_eq!(view.contains("Software only"), software, "{view}");
+        }
+        a.notice = None;
+        assert_eq!(a.needs_reopen(), host);
+        let view = screen(&mut a, 32, 10);
+        assert_eq!(view.contains("Reopen sbc"), host, "{view}");
+        assert_eq!(view.contains("2.0.1"), !host, "{view}");
+    }
+}
+
+#[test]
+fn disk_version_must_be_strictly_newer_to_hide_pending_updates() {
+    let mut a = populated_state();
+    for (installed, newer) in [
+        ("invalid", false),
+        ("1.9.9", false),
+        ("2.0.0+build", false),
+        ("2.0.1", true),
+    ] {
+        a.status.as_mut().unwrap().installed_sbc_version = Some(installed.into());
+        assert_eq!(a.needs_reopen(), newer);
+        assert_eq!(a.visible_pending_upgrade().is_none(), newer);
+        assert_eq!(screen(&mut a, 76, 15).contains("请重新打开 sbc"), newer);
+    }
+    let status = a.status.as_mut().unwrap();
+    status.installed_sbc_version = None;
+    status.pending_upgrade.as_mut().unwrap().sbc_version = Some("\x1b[0m\u{202e}".into());
+    assert!(a.visible_pending_upgrade().is_none());
 }
 
 #[test]

@@ -97,40 +97,56 @@ pub fn sanitize_version_text(raw: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
-pub fn format_desktop_upgrade_message(
+/// Shared component labels and safe version text for notifications and the TUI.
+pub fn upgrade_components(
     notice: &UpgradeNotice,
-    locale: Locale,
-) -> Option<DesktopUpgradeMessage> {
-    let components: Vec<_> = [
+) -> impl Iterator<Item = (&'static str, String)> + '_ {
+    [
         ("sbc", &notice.sbc_version),
         ("sing-box", &notice.sing_box_version),
     ]
     .into_iter()
     .filter_map(|(name, version)| {
         let version = sanitize_version_text(version.as_deref()?)?;
-        // Even malformed state must not turn a version into a link or notification markup.
-        if version.contains([':', '/', '@', '<', '>', '&']) {
-            return None;
-        }
-        Some(format!("{name} {version}"))
+        // Malformed state must not turn a version into a link or notification markup.
+        (!version.contains([':', '/', '@', '<', '>', '&'])).then_some((name, version))
     })
-    .collect();
-    if components.is_empty() {
-        return None;
-    }
+}
+
+fn component_labels(notice: &UpgradeNotice, locale: Locale) -> Option<String> {
+    let labels: Vec<_> = upgrade_components(notice)
+        .map(|(name, version)| format!("{name} {version}"))
+        .collect();
+    (!labels.is_empty()).then(|| {
+        labels.join(match locale {
+            Locale::Zh => "、",
+            Locale::En => ", ",
+        })
+    })
+}
+
+pub fn format_terminal_upgrade_hint(notice: &UpgradeNotice, locale: Locale) -> Option<String> {
+    let components = component_labels(notice, locale)?;
+    Some(match locale {
+        Locale::Zh => format!("sbc 有新版：{components}（运行 `sbc upgrade` 升级）"),
+        Locale::En => format!("sbc update available: {components} (run `sbc upgrade`)"),
+    })
+}
+
+pub fn format_desktop_upgrade_message(
+    notice: &UpgradeNotice,
+    locale: Locale,
+) -> Option<DesktopUpgradeMessage> {
+    let components = component_labels(notice, locale)?;
     let (summary, body) = match locale {
         Locale::Zh => (
             "sbc 有新版",
-            format!(
-                "{}。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。",
-                components.join("、")
-            ),
+            format!("{components}。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。"),
         ),
         Locale::En => (
             "sbc update available",
             format!(
-                "{}. Run `sbc upgrade` in your terminal; the connection may drop briefly.",
-                components.join(", ")
+                "{components}. Run `sbc upgrade` in your terminal; the connection may drop briefly."
             ),
         ),
     };
@@ -539,6 +555,23 @@ mod tests {
         set_pending(&storage, Some(&target(true, false)));
         test(&storage, &id);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_hint_uses_only_safe_components() {
+        let mut notice = target(true, true);
+        assert_eq!(
+            format_terminal_upgrade_hint(&notice, Locale::Zh).unwrap(),
+            "sbc 有新版：sbc 0.7.1、sing-box 1.14.4（运行 `sbc upgrade` 升级）"
+        );
+        notice.sbc_version = Some("\x1b[31m\u{202e}\n".into());
+        notice.sing_box_version = Some("1.14.4\n".into());
+        assert_eq!(
+            format_terminal_upgrade_hint(&notice, Locale::En).unwrap(),
+            "sbc update available: sing-box 1.14.4 (run `sbc upgrade`)"
+        );
+        notice.sing_box_version = Some("https://example.com".into());
+        assert!(format_terminal_upgrade_hint(&notice, Locale::Zh).is_none());
     }
 
     fn target(sbc: bool, core: bool) -> UpgradeNotice {

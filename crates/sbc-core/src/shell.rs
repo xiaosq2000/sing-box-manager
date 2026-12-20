@@ -137,7 +137,7 @@ pub fn render_init_script(
     shell_name: &str,
     cli_dir: &Path,
     env_file: &Path,
-    upgrade_available: bool,
+    upgrade_hint_bin: Option<&Path>,
     known_values: &BTreeMap<String, String>,
     tun_active_marker: Option<&str>,
 ) -> Result<String, String> {
@@ -159,11 +159,10 @@ pub fn render_init_script(
     } else {
         ""
     };
-    let upgrade_notice = if upgrade_available {
-        "case $- in *i*) printf '%s\\n' 'sbc: a newer version is available; run `sbc upgrade`' >&2 ;; esac\n"
-    } else {
-        ""
-    };
+    let upgrade_notice = upgrade_hint_bin.map_or_else(String::new, |bin| {
+        let bin = sh_quote(&bin.to_string_lossy());
+        format!("case $- in *i*) if [ -t 2 ] && [ -x {bin} ]; then {bin} _upgrade-hint >/dev/null || true; fi ;; esac\n")
+    });
 
     let helpers = render_proxy_helpers(shell_name, known_values, tun_active_marker);
     Ok(format!(
@@ -530,13 +529,13 @@ mod tests {
             "zsh",
             Path::new("/opt/sbc/cli"),
             Path::new("/opt/sbc/env.sh"),
-            true,
+            Some(Path::new("/opt/sbc/cli/sbc")),
             &known,
             Some("/run/sbc-tun/active"),
         )
         .unwrap();
         assert!(script.contains("add-zsh-hook precmd _sbc_apply"));
         assert!(script.contains("'/run/sbc-tun/active'"));
-        assert!(script.contains("sbc upgrade"));
+        assert!(script.contains("'/opt/sbc/cli/sbc' _upgrade-hint >/dev/null || true"));
     }
 }

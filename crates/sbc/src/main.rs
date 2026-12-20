@@ -1,9 +1,9 @@
 //! `sbc` client binary entrypoint with strict pre-Tokio synchronous fast path.
 //!
-//! `version`/`--version`/`-V`, `init`, `env`, `completion`, and `__complete`
+//! `version`/`--version`/`-V`, `init`, `env`, `completion`, `__complete`, and `_upgrade-hint`
 //! finish synchronously BEFORE any Tokio runtime is constructed.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -94,6 +94,15 @@ fn main() -> ExitCode {
                 Err(err) => report_error(&err, json_out),
             };
         }
+        Some(Command::InternalUpgradeHint) => {
+            if !json_out
+                && io::stderr().is_terminal()
+                && let Ok(storage) = default_storage()
+            {
+                maybe_print_terminal_upgrade_hint(&storage);
+            }
+            return ExitCode::SUCCESS;
+        }
         Some(Command::InternalComplete { kind }) => {
             if let Ok(storage) = default_storage() {
                 for item in dynamic_completions(&storage, kind) {
@@ -155,7 +164,8 @@ fn main() -> ExitCode {
         Err(err) => return report_error(&format!("initialize runtime: {err}"), json_out),
     };
 
-    let result: Result<(), CliError> = rt.block_on(async move {
+    let allowed = allows_passive_terminal_hint(cli.command.as_ref());
+    let result: Result<(), CliError> = rt.block_on(async {
         match cli.command {
             None | Some(Command::Tui) => run_tui(&storage).await.map_err(CliError::from),
             Some(Command::On) => cmd_on(&storage, json_out).await,
@@ -190,6 +200,7 @@ fn main() -> ExitCode {
                 | Command::Completion { .. }
                 | Command::Init { .. }
                 | Command::Env(_)
+                | Command::InternalUpgradeHint
                 | Command::InternalComplete { .. }
                 | Command::InternalVerifyCandidate(_)
                 | Command::InternalTunApply(_)
@@ -199,9 +210,82 @@ fn main() -> ExitCode {
     });
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if allowed
+                && !json_out
+                && io::stdin().is_terminal()
+                && io::stdout().is_terminal()
+                && io::stderr().is_terminal()
+            {
+                maybe_print_terminal_upgrade_hint(&storage);
+            }
+            ExitCode::SUCCESS
+        }
         Err(CliError::SilentFailure) => ExitCode::FAILURE,
         Err(CliError::Message(err)) => report_error(&err, json_out),
+    }
+}
+
+fn allows_passive_terminal_hint(cmd: Option<&Command>) -> bool {
+    matches!(
+        cmd,
+        Some(
+            Command::On
+                | Command::Off
+                | Command::Mode { .. }
+                | Command::Logs(_)
+                | Command::Route(_)
+                | Command::Node { .. }
+                | Command::Protocol { .. }
+                | Command::Ip(_)
+                | Command::Check(_)
+                | Command::Speed(_)
+                | Command::Refresh
+                | Command::Scope { .. }
+                | Command::Config { .. }
+                | Command::Service { .. }
+        )
+    )
+}
+
+fn maybe_print_terminal_upgrade_hint(storage: &ClientStorage) {
+    use sbc_core::notify::{
+        current_unix_secs, format_terminal_upgrade_hint, try_claim_terminal_hint,
+    };
+
+    if let Ok(config) = storage.load_config()
+        && let Some(notice) =
+            sbc::fast_path::terminal_upgrade_notice(storage, config.schedules.upgrade_mode)
+        && let Ok(true) = try_claim_terminal_hint(storage.layout(), current_unix_secs())
+        && let Some(message) =
+            format_terminal_upgrade_hint(&notice, sbc_platform::detect_system_locale())
+    {
+        let ui = Ui::detect_stderr(ThemeChoice::Auto);
+        let _ = writeln!(io::stderr(), "{}", ui.warn(&message));
+    }
+}
+
+#[test]
+fn passive_hints_exclude_lifecycle_and_output_commands() {
+    assert!(!allows_passive_terminal_hint(None));
+    for args in [
+        &["upgrade"][..],
+        &["status"],
+        &["tui"],
+        &["run"],
+        &["version"],
+        &["env"],
+        &["completion", "bash"],
+        &["init", "zsh"],
+        &["__complete", "nodes"],
+        &["_upgrade-hint"],
+        &["_tun-off"],
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("sbc").chain(args.iter().copied())).unwrap();
+        assert!(
+            !allows_passive_terminal_hint(cli.command.as_ref()),
+            "{args:?}"
+        );
     }
 }
 

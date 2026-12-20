@@ -24,6 +24,7 @@ pub enum Header {
 
 pub struct Screen {
     pub status: Row,
+    pub banner: Option<Row>,
     pub heading: Row,
     pub rows: Vec<Row>,
     pub cursor: Option<usize>,
@@ -214,14 +215,19 @@ pub fn draw(
         }
         return modal(f, ui, popup, focus);
     }
+    if let Some(banner) = page.banner {
+        line(f, main, header_rows, banner);
+        header_rows += 1;
+    }
     let wide = area.width >= 76 && main.height >= 13;
     // End the divider and place hints just below the taller column.
     let list_height = (page.rows.len() + 1).min(usize::from(main.height)) as u16;
     // In short splits give up the three gaps before hiding list items.
-    let gap =
-        u16::from(main.height >= 12 && (wide || main.height >= header_rows + list_height + 6));
+    let gap = u16::from(
+        main.height >= 12 && (wide || main.height >= list_height.saturating_add(header_rows + 6)),
+    );
     let start = header_rows + gap;
-    let available = main.height - start - gap - 1;
+    let available = main.height.saturating_sub(start + gap + 1);
     let needed = if wide {
         list_height.max(page.detail.len() as u16)
     } else {
@@ -260,7 +266,7 @@ pub fn draw(
             if client && row.spans.len() > 2 && row.width() > usize::from(body.width) {
                 row.spans.pop();
             }
-            line(f, body, body.height - 2 + i as u16, row);
+            line(f, body, body.height.saturating_sub(2) + i as u16, row);
         }
     }
     line(f, left, 0, page.heading.dim());
@@ -335,4 +341,58 @@ fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) -> ListArea {
         popup.items,
         Some(focus),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn banner_shifts_visible_rows_and_mouse_targets_together() {
+        let ui = Ui {
+            zh: false,
+            color: false,
+            glyphs: Glyphs::UNICODE,
+        };
+        for (w, h) in [(32, 10), (76, 15)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut top = 0;
+            for present in [false, true] {
+                let mut area = ListArea::default();
+                terminal
+                    .draw(|f| {
+                        area = draw(
+                            f,
+                            &ui,
+                            Header::Sbc("On".into()),
+                            Screen {
+                                status: "a long status which wraps below power".into(),
+                                banner: present.then(|| "Update".into()),
+                                heading: "Nodes".into(),
+                                rows: vec!["One".into(), "Two".into()],
+                                cursor: Some(1),
+                                detail: vec![],
+                                compact: Default::default(),
+                                keys: vec![("q", "Quit")],
+                            },
+                            None,
+                            "sbc",
+                        );
+                    })
+                    .unwrap();
+                let Rect { x, y, .. } = area.rect;
+                if present {
+                    assert_eq!(y, top + 1);
+                } else {
+                    top = y;
+                }
+                assert_eq!(area.index(x, y - 1), None);
+                assert_eq!(area.index(x, y), Some(0));
+                assert_eq!(area.index(x, y + 1), Some(1));
+                assert_eq!(area.index(x, y + 2), None);
+                assert_eq!(terminal.backend().buffer()[(x + 3, y)].symbol(), "O");
+            }
+        }
+    }
 }

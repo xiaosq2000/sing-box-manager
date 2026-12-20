@@ -186,6 +186,9 @@ pub enum Command {
     #[command(name = "_tun-off", hide = true)]
     InternalTunOff,
 
+    #[command(name = "_upgrade-hint", hide = true)]
+    InternalUpgradeHint,
+
     /// Hidden dynamic completion helper
     #[command(name = "__complete", hide = true)]
     InternalComplete {

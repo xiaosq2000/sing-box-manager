@@ -348,6 +348,7 @@ impl Operator {
             );
         }
         Screen {
+            banner: None,
             status,
             heading: if self.expanded {
                 format!(
@@ -413,6 +414,7 @@ impl Operator {
         };
         keys.push(("Esc", t("返回总览", "Back")));
         Screen {
+            banner: None,
             status: Line::from(title).bold(),
             heading: format!("{}  {}", t("账户", "Users"), ids.len()).into(),
             rows,
@@ -472,6 +474,7 @@ impl Operator {
             )
         };
         Screen {
+            banner: None,
             status: Line::from(format!(
                 "{}  /  {}",
                 t("全局账户", "Global accounts"),
@@ -523,6 +526,7 @@ impl Operator {
         };
         let versions = "0.3.9  →  0.4.0";
         Screen {
+            banner: None,
             status: t("模拟部署  /  hk-portal", "Demo deploy  /  hk-portal").into(),
             heading: format!("{}  {step}/{STAGES}", t("部署进度", "Deployment")).into(),
             rows,

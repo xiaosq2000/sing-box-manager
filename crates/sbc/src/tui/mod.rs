@@ -10,7 +10,7 @@ use crate::commands::{
     selection::current_snapshot, status_for,
 };
 use crate::platform::{build_controller, clash_client_for_state};
-use app::{AppEffect as E, AppState, Page, clean};
+use app::{AppEffect as E, AppState, Feedback, Page, UpgradeProgress, clean};
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -20,6 +20,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use sbc_core::clash::{ClashClient, ClashLogEntry, ConnectionsSnapshot, PROXY_SELECTOR};
 use sbc_core::diagnostic::{CheckPreset, DEFAULT_SPEED_MB, DiagnosticSample};
 use sbc_core::paths::Layout;
+use sbc_core::portal::{ProgressObserver, TransferEvent};
 use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, ClientStorage};
 use sbc_core::supervisor::read_log_tail;
 use sbm_model::ClientOs;
@@ -27,7 +28,7 @@ use sbm_ui::{ColorPolicy, Glyphs};
 use std::io::{self, IsTerminal};
 use std::time::{Duration, Instant};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -89,7 +90,75 @@ impl Drop for TerminalGuard {
 }
 
 type Sender = mpsc::Sender<(u64, Update)>;
-type Outcome = Result<Option<(&'static str, &'static str)>, String>;
+type Outcome = Result<Option<Feedback>, String>;
+type ProgressSlot = Option<(u64, UpgradeProgress)>;
+
+fn upgrade_observer(generation: u64, tx: watch::Sender<ProgressSlot>) -> ProgressObserver {
+    use TransferEvent as T;
+    use UpgradeProgress as P;
+    std::sync::Arc::new(move |event| {
+        tx.send_if_modified(|slot| {
+            let stage = match event {
+                T::FetchingSubscription | T::FetchingUsage | T::FetchingManifest => {
+                    P::FetchingManifest
+                }
+                T::Started {
+                    resource,
+                    total_bytes,
+                } => P::Downloading {
+                    resource,
+                    received: 0,
+                    total: total_bytes,
+                },
+                T::Bytes {
+                    bytes_received,
+                    total_bytes,
+                } => {
+                    // Keep the resource from Started without allocating on every chunk.
+                    if let Some((
+                        seq,
+                        P::Downloading {
+                            received, total, ..
+                        },
+                    )) = slot
+                        && *seq == generation
+                    {
+                        *received = bytes_received;
+                        *total = total_bytes.or(*total);
+                        return true;
+                    }
+                    return false;
+                }
+                T::Retry {
+                    attempt,
+                    max_attempts,
+                    reason,
+                } => P::Retry {
+                    attempt,
+                    max_attempts,
+                    reason,
+                },
+                T::Completed => return false,
+                T::Verifying => P::Verifying,
+                T::Activating => P::Activating,
+            };
+            *slot = Some((generation, stage));
+            true
+        });
+    })
+}
+
+fn sync_progress(app: &mut AppState, rx: &mut watch::Receiver<ProgressSlot>) -> bool {
+    if rx.has_changed().unwrap_or(false)
+        && let Some((generation, progress)) = &*rx.borrow_and_update()
+        && *generation == app.generation
+        && app.busy == Some(E::Upgrade)
+    {
+        app.upgrade_progress = Some(progress.clone());
+        return true;
+    }
+    false
+}
 
 enum Update {
     Snapshot(Box<(StatusSnapshot, ClientConfig, ClientState)>),
@@ -114,6 +183,8 @@ fn receive(app: &mut AppState, generation: u64, msg: Update) {
         Update::Unavailable(err) => {
             // An unreadable snapshot cannot vouch for the previous live line.
             app.status = None;
+            app.invalidate_confirmation();
+            app.upgrade_progress = None;
             app.diag = Default::default();
             app.delays.clear();
             app.nodes.clear();
@@ -123,8 +194,9 @@ fn receive(app: &mut AppState, generation: u64, msg: Update) {
         }
         Update::Done(outcome) => {
             app.busy = None;
+            app.upgrade_progress = None;
             match outcome {
-                Ok(Some((zh, en))) => app.notify(app.t(zh, en)),
+                Ok(Some(feedback)) => app.show_feedback(feedback),
                 Err(e) => app.notify(&e),
                 Ok(None) => {}
             }
@@ -230,6 +302,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
     let (tx, mut rx) = mpsc::channel(64);
+    let (progress, mut progress_rx) = watch::channel(None);
     let mut live: Option<(Page, JoinHandle<()>, mpsc::Receiver<Live>)> = None;
     let mut job: Option<JoinHandle<()>> = None;
     let start = Instant::now();
@@ -256,6 +329,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
             receive(&mut app, generation, msg);
             dirty = true;
         }
+        dirty |= sync_progress(&mut app, &mut progress_rx);
         let frame = start.elapsed().as_millis() as u64 / 100;
         dirty |= app.busy.is_some() && app.frame != frame;
         app.frame = frame;
@@ -345,14 +419,20 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
             None
         };
         refresh = Instant::now() + Duration::from_secs(5);
+        let progress = progress.clone();
         job = Some(tokio::spawn(async move {
             let result = match suspended {
                 Some(result) => result,
-                None => run_action(&st, &action, tags, generation, &out).await,
+                None => run_action(&st, &action, tags, generation, &out, progress).await,
             };
             let done = match snapshot(&st, action == E::Status).await {
                 Ok(snapshot) => {
                     let _ = out.send((generation, snapshot)).await;
+                    Update::Done(result)
+                }
+                // A failed status read must not discard a committed host update.
+                Err(e) if matches!(result, Ok(Some(Feedback::Upgrade(_)))) => {
+                    let _ = out.send((generation, Update::Unavailable(e))).await;
                     Update::Done(result)
                 }
                 Err(e) => Update::Unavailable(result.err().unwrap_or(e)),
@@ -446,6 +526,7 @@ async fn run_action(
     tags: Vec<String>,
     seq: u64,
     tx: &Sender,
+    progress: watch::Sender<ProgressSlot>,
 ) -> Outcome {
     let send = |msg| async move {
         let _ = tx.send((seq, msg)).await;
@@ -454,7 +535,10 @@ async fn run_action(
         if live {
             None
         } else {
-            Some(("已保存，尚未热切换", "Saved, not hot-switched"))
+            Some(Feedback::Message(
+                "已保存，尚未热切换",
+                "Saved, not hot-switched",
+            ))
         }
     };
     match effect {
@@ -473,7 +557,7 @@ async fn run_action(
         E::Route(route) => return Ok(switched(apply_route_change(st, *route).await?)),
         E::Refresh => {
             let result = perform_refresh(st).await?;
-            return Ok(Some(if result.rules_not_updated {
+            let (zh, en) = if result.rules_not_updated {
                 if result.disk_committed {
                     ("订阅已保存，规则未更新", "Saved; kept existing rules")
                 } else {
@@ -488,24 +572,13 @@ async fn run_action(
                 ("订阅已保存", "Subscription saved")
             } else {
                 ("订阅已是最新", "Subscription up to date")
-            }));
+            };
+            return Ok(Some(Feedback::Message(zh, en)));
         }
         E::Upgrade => {
-            let result = perform_upgrade(st, None).await?;
-            return Ok(Some(
-                if result.pending_activation_retry || result.activation_error.is_some() {
-                    ("已保存，请重试激活", "Saved; retry activation")
-                } else if result.software_only {
-                    (
-                        "仅软件，未验证订阅",
-                        "Software only; no subscription verified",
-                    )
-                } else if result.upgraded {
-                    ("升级完成，请重新打开 sbc", "Updated; reopen sbc")
-                } else {
-                    ("已是最新版本", "Already up to date")
-                },
-            ));
+            let observer = upgrade_observer(seq, progress);
+            let report = perform_upgrade(st, Some(observer)).await?;
+            return Ok(Some(Feedback::Upgrade(Box::new(report))));
         }
         E::Close(id) => resolve_clash(st, false)?
             .close_connection(id)
