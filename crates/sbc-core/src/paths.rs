@@ -238,6 +238,22 @@ impl Layout {
         self.data.join("runtime")
     }
 
+    pub fn desktop_notify_receipt_file(&self) -> PathBuf {
+        self.runtime_dir().join("upgrade-notify.json")
+    }
+
+    pub fn desktop_notify_lock_file(&self) -> PathBuf {
+        self.runtime_dir().join("upgrade-notify.lock")
+    }
+
+    pub fn terminal_hint_receipt_file(&self) -> PathBuf {
+        self.runtime_dir().join("upgrade-hint.json")
+    }
+
+    pub fn terminal_hint_lock_file(&self) -> PathBuf {
+        self.runtime_dir().join("upgrade-hint.lock")
+    }
+
     pub fn proxy_lock(&self) -> PathBuf {
         self.runtime_dir().join("proxy.lock")
     }
@@ -336,13 +352,24 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 /// On Windows, if renaming over a running executable fails, the active file is retired
 /// to a unique `<name>.old-<pid>-<seq>` path so updates and rollbacks remain race-free.
 pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
+    }
+    write_file_atomic_in_existing_dir(path, data, mode)
+}
+
+/// Publish atomically without recreating a removed parent directory.
+pub fn write_file_atomic_in_existing_dir(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), String> {
     #[cfg(not(unix))]
     let _ = mode;
     let parent = path
         .parent()
         .ok_or_else(|| format!("path has no parent directory: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
 
     let file_name = path
         .file_name()
@@ -482,7 +509,19 @@ impl FileLock {
 
     /// Try to acquire an exclusive lock without blocking. Returns `Ok(None)` if busy.
     pub fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
-        let file = open_lock_file(path)?;
+        Self::try_lock(path, open_lock_file(path)?)
+    }
+
+    /// Missing parents, like busy locks, are a reason to skip this attempt.
+    pub fn try_acquire_in_existing_dir(path: &Path) -> Result<Option<Self>, String> {
+        match open_lock_in_existing_dir(path) {
+            Ok(file) => Self::try_lock(path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("open lock file {}: {e}", path.display())),
+        }
+    }
+
+    fn try_lock(path: &Path, file: File) -> Result<Option<Self>, String> {
         match file.try_lock() {
             Ok(()) => Ok(Some(Self {
                 _file: file,
@@ -498,9 +537,8 @@ impl FileLock {
     }
 }
 
-// Win32 may defer range-lock release after CloseHandle. In particular, a
-// successful stop/readiness probe must not keep the next supervisor out.
-#[cfg(windows)]
+// Release at the guard boundary: Win32 may defer release after CloseHandle,
+// and a concurrent Unix fork can keep a duplicate descriptor until exec.
 impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self._file.unlock();
@@ -513,6 +551,11 @@ fn open_lock_file(path: &Path) -> Result<File, String> {
     {
         ensure_private_dir(parent)?;
     }
+    open_lock_in_existing_dir(path)
+        .map_err(|err| format!("open lock file {}: {err}", path.display()))
+}
+
+fn open_lock_in_existing_dir(path: &Path) -> std::io::Result<File> {
     let mut open = OpenOptions::new();
     open.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -521,10 +564,24 @@ fn open_lock_file(path: &Path) -> Result<File, String> {
         open.mode(0o600);
     }
     open.open(path)
-        .map_err(|err| format!("open lock file {}: {err}", path.display()))
 }
 
 const UNINSTALL_SENTINEL_PREFIX: &str = ".sbc-uninstall-";
+
+pub fn has_uninstall_sentinel(layout: &Layout) -> bool {
+    [&layout.config, &layout.data]
+        .into_iter()
+        .any(|dir| match fs::read_dir(dir) {
+            Ok(mut entries) => entries.any(|entry| match entry {
+                Ok(entry) => entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(UNINSTALL_SENTINEL_PREFIX.as_bytes()),
+                Err(_) => true,
+            }),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+}
 
 /// Locked sentinel file preventing detached Windows self-uninstall from racing a reinstall.
 #[derive(Debug)]
@@ -685,6 +742,9 @@ mod tests {
 
         let guard = FileLock::acquire(&lock_path).unwrap();
         assert!(FileLock::try_acquire(&lock_path).unwrap().is_none());
+        // Model an unrelated child between fork and exec.
+        #[cfg(unix)]
+        let _inherited = guard._file.try_clone().unwrap();
         drop(guard);
         assert!(FileLock::try_acquire(&lock_path).unwrap().is_some());
 

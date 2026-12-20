@@ -491,7 +491,7 @@ async fn run_action(
             }));
         }
         E::Upgrade => {
-            let result = perform_upgrade(st).await?;
+            let result = perform_upgrade(st, None).await?;
             return Ok(Some(
                 if result.pending_activation_retry || result.activation_error.is_some() {
                     ("已保存，请重试激活", "Saved; retry activation")

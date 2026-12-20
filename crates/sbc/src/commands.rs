@@ -1168,18 +1168,18 @@ async fn refresh(
         .await
 }
 
-pub async fn perform_upgrade(storage: &ClientStorage) -> Result<UpdateReport, String> {
-    upgrade(storage, None).await
-}
-
-async fn upgrade(
+pub async fn perform_upgrade(
     storage: &ClientStorage,
     progress: Option<ProgressObserver>,
 ) -> Result<UpdateReport, String> {
     let service = detect_service(storage.layout())?;
-    UpdateExecutor::new(storage, &service)?
+    let report = UpdateExecutor::new(storage, &service)?
         .upgrade_with_progress(progress)
-        .await
+        .await?;
+    if report.sbc_updated {
+        let _ = sbc_platform::register_toast_identity();
+    }
+    Ok(report)
 }
 
 fn show_update(
@@ -1254,11 +1254,7 @@ pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), 
 }
 
 pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
-    let report = upgrade(storage, progress::observer(json_out)).await?;
-    #[cfg(windows)]
-    if report.sbc_updated {
-        crate::platform::register_toast()?;
-    }
+    let report = perform_upgrade(storage, progress::observer(json_out)).await?;
     let message = format!(
         "{} (sbc {} / sing-box {}, {} rules updated)",
         if report.upgraded {

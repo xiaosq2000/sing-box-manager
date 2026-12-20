@@ -152,7 +152,8 @@ fn workspace_crate_dag_matches_architecture_plan() {
             let dep_name = dep["name"].as_str().expect("dep name");
             // Inspect declared dependencies across all targets and kinds, not transitive ones.
             assert!(
-                name != "sbc-core" || !matches!(dep_name, "windows-sys" | "rustix"),
+                name != "sbc-core"
+                    || !matches!(dep_name, "windows-sys" | "rustix" | "windows" | "zbus"),
                 "sbc-core must not depend directly on {dep_name}"
             );
             if workspace_names.contains(dep_name) {
@@ -217,7 +218,15 @@ fn forbidden_external_dependencies_are_absent() {
         ),
         (
             "sbc-core",
-            &["clap", "ratatui", "axum", "rusqlite", "core-foundation-sys"],
+            &[
+                "windows",
+                "zbus",
+                "clap",
+                "ratatui",
+                "axum",
+                "rusqlite",
+                "core-foundation-sys",
+            ],
         ),
         (
             "sbc-platform",

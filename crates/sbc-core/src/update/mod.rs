@@ -6,7 +6,7 @@ mod candidate;
 mod executor;
 mod plan;
 pub use candidate::verify_candidate;
-pub use executor::{ActivationStatus, UpdateExecutor, UpdateReport};
+pub use executor::{ActivationStatus, ScheduledOutcome, UpdateExecutor, UpdateReport};
 pub use plan::plan;
 
 #[cfg(test)]

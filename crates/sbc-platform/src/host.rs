@@ -1,7 +1,9 @@
 use crate::DesktopSession;
 use crate::command::RealCommandRunner;
+use sbc_core::notify::{DeliveryOutcome, DesktopNotifier};
 use sbc_core::paths::Layout;
 use sbc_core::supervisor::ChildLifecycle;
+use sbc_core::update::UpgradeNotice;
 use std::env;
 use std::path::PathBuf;
 
@@ -118,6 +120,34 @@ mod native {
     }
 }
 pub use native::*;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostDesktopNotifier;
+
+impl DesktopNotifier for HostDesktopNotifier {
+    fn notify_upgrade(&self, _: &UpgradeNotice) -> DeliveryOutcome {
+        DeliveryOutcome::Skipped
+    }
+}
+
+pub fn detect_desktop_notifier() -> HostDesktopNotifier {
+    HostDesktopNotifier
+}
+
+#[cfg(windows)]
+use crate::windows::{toast_identity::WindowsToastIdentity, win32::native::NativeWindowsRegistry};
+
+pub fn register_toast_identity() -> Result<(), String> {
+    #[cfg(windows)]
+    WindowsToastIdentity::new(NativeWindowsRegistry).register()?;
+    Ok(())
+}
+
+pub fn unregister_toast_identity() -> Result<(), String> {
+    #[cfg(windows)]
+    WindowsToastIdentity::new(NativeWindowsRegistry).unregister()?;
+    Ok(())
+}
 
 #[cfg(not(windows))]
 pub type HostShellEnv = crate::shell::PosixShellEnv;

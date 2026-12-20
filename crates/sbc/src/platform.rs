@@ -248,14 +248,6 @@ pub fn pick_loopback_port(exclude: &[u16]) -> Result<u16, String> {
     Err("could not allocate a distinct loopback port".into())
 }
 
-#[cfg(windows)]
-pub fn register_toast() -> Result<(), String> {
-    use sbc_platform::windows::{
-        toast_identity::WindowsToastIdentity, win32::native::NativeWindowsRegistry,
-    };
-    WindowsToastIdentity::new(NativeWindowsRegistry).register()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

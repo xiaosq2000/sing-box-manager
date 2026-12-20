@@ -16,7 +16,7 @@ use crate::storage::{
 use crate::store::{
     HostSwapGuard, StagedCore, StagedHost, StagedRules, probe_windows_host, verify_host_installed,
 };
-use crate::supervisor::{ProxySnapshot, Tick, proxy_pid, proxy_snapshot, wait_proxy_applied};
+use crate::supervisor::{ProxySnapshot, proxy_pid, proxy_snapshot, wait_proxy_applied};
 use crate::trust::{SubscriptionLink, trusted_public_keys};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -28,6 +28,28 @@ pub enum ActivationStatus {
     Failed,
     /// A live supervisor receipt confirmed the selected proxy revision.
     Applied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledOutcome {
+    Busy,
+    Skipped,
+    Refreshed {
+        rules_not_updated: bool,
+    },
+    Checked {
+        link_id: String,
+        notice: Option<UpgradeNotice>,
+    },
+}
+
+impl From<&PendingUpgrade> for UpgradeNotice {
+    fn from(pending: &PendingUpgrade) -> Self {
+        Self {
+            sbc_version: pending.sbc_version.clone(),
+            sing_box_version: pending.sing_box_version.clone(),
+        }
+    }
 }
 
 /// A failed activation never turns a successful disk commit into a prepare error.
@@ -85,14 +107,13 @@ impl<'a> UpdateExecutor<'a> {
         replacement: Option<&SubscriptionLink>,
         progress: Option<ProgressObserver>,
     ) -> Result<UpdateReport, String> {
-        let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
         let intent = match replacement {
             Some(link) => UpdateIntent::ChangeLink {
                 new_link_id: link.link_id(),
             },
             None => UpdateIntent::Refresh,
         };
-        self.execute_locked(intent, replacement, progress).await
+        self.execute_manual(intent, replacement, progress).await
     }
 
     pub async fn upgrade(&self) -> Result<UpdateReport, String> {
@@ -103,14 +124,29 @@ impl<'a> UpdateExecutor<'a> {
         &self,
         progress: Option<ProgressObserver>,
     ) -> Result<UpdateReport, String> {
-        let _lock = FileLock::acquire(&self.storage.layout().lock_file())?;
-        self.execute_locked(UpdateIntent::Upgrade, None, progress)
+        self.execute_manual(UpdateIntent::Upgrade, None, progress)
             .await
     }
 
-    pub async fn scheduled(&self, intent: UpdateIntent) -> Result<Tick, String> {
+    async fn execute_manual(
+        &self,
+        intent: UpdateIntent,
+        replacement: Option<&SubscriptionLink>,
+        progress: Option<ProgressObserver>,
+    ) -> Result<UpdateReport, String> {
+        let lock = FileLock::acquire(&self.storage.layout().lock_file())?;
+        let (report, _, cleared_pending) =
+            self.execute_locked(intent, replacement, progress).await?;
+        drop(lock);
+        if cleared_pending {
+            crate::notify::clear_desktop_receipt_if_unpending(self.storage);
+        }
+        Ok(report)
+    }
+
+    pub async fn scheduled(&self, intent: UpdateIntent) -> Result<ScheduledOutcome, String> {
         let Some(_lock) = FileLock::try_acquire(&self.storage.layout().lock_file())? else {
-            return Ok(Tick::Busy);
+            return Ok(ScheduledOutcome::Busy);
         };
         let cfg = self.storage.load_config()?;
         let enabled = match intent {
@@ -119,9 +155,12 @@ impl<'a> UpdateExecutor<'a> {
             _ => return Err("not a scheduled update".into()),
         };
         if !enabled || cfg.capture_mode == CaptureMode::Off {
-            return Ok(Tick::Done);
+            return Ok(ScheduledOutcome::Skipped);
         }
-        let report = self.execute_locked(intent, None, None).await?;
+        let (report, checked, _) = self.execute_locked(intent, None, None).await?;
+        if let Some(outcome) = checked {
+            return Ok(outcome);
+        }
         if let Some(error) = report.activation_error {
             return Err(format!("saved; activation failed: {error}"));
         }
@@ -135,10 +174,9 @@ impl<'a> UpdateExecutor<'a> {
                 "saved{rules}; activation unconfirmed; retry with sbc refresh or sbc upgrade"
             ));
         }
-        if report.rules_not_updated {
-            return Ok(Tick::RulesNotUpdated);
-        }
-        Ok(Tick::Done)
+        Ok(ScheduledOutcome::Refreshed {
+            rules_not_updated: report.rules_not_updated,
+        })
     }
 
     async fn execute_locked(
@@ -146,7 +184,7 @@ impl<'a> UpdateExecutor<'a> {
         intent: UpdateIntent,
         replacement: Option<&SubscriptionLink>,
         progress: Option<ProgressObserver>,
-    ) -> Result<UpdateReport, String> {
+    ) -> Result<(UpdateReport, Option<ScheduledOutcome>, bool), String> {
         let storage = self.storage;
         let layout = storage.layout();
         let software = matches!(
@@ -269,6 +307,9 @@ impl<'a> UpdateExecutor<'a> {
                     plan.actions
                 }
             };
+            if check_only {
+                break (actions, next);
+            }
             let mut proposed = next.clone();
             let fetching_rules = actions
                 .iter()
@@ -411,7 +452,12 @@ impl<'a> UpdateExecutor<'a> {
             .unwrap_or_else(|| build_version().into());
         report.sing_box_version = next.installed_sing_box_version.unwrap_or_default();
         report.last_refresh_at = next.last_refresh_at;
-        Ok(report)
+        let checked = check_only.then(|| ScheduledOutcome::Checked {
+            link_id,
+            notice: next.pending_upgrade.as_ref().map(UpgradeNotice::from),
+        });
+        let cleared_pending = original.pending_upgrade.is_some() && next.pending_upgrade.is_none();
+        Ok((report, checked, cleared_pending))
     }
 
     fn observe(
@@ -466,10 +512,7 @@ impl<'a> UpdateExecutor<'a> {
                     Err(_) => SubscriptionState::Incompatible,
                 },
             },
-            pending_upgrade: original.pending_upgrade.as_ref().map(|p| UpgradeNotice {
-                sbc_version: p.sbc_version.clone(),
-                sing_box_version: p.sing_box_version.clone(),
-            }),
+            pending_upgrade: original.pending_upgrade.as_ref().map(UpgradeNotice::from),
             capture_mode: cfg.capture_mode,
             service_active: active,
             tun_active: original.active_tun.is_some(),
