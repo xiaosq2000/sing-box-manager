@@ -561,7 +561,11 @@ pub async fn cmd_uninstall(
     #[cfg(windows)]
     {
         let win_env = WindowsEnvironment::new(NativeWindowsRegistry);
-        let _ = sbc_platform::unregister_toast_identity();
+        if let Err(err) = sbc_platform::unregister_toast_identity()
+            && !json_out
+        {
+            eprintln!("warning: failed to remove desktop notification registration: {err}");
+        }
         let _ = win_env.update_path(&layout.cli_dir().to_string_lossy(), false);
     }
     #[cfg(not(windows))]

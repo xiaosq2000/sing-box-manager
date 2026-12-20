@@ -734,6 +734,58 @@ fn powershell(script: &str) -> String {
 }
 
 #[cfg(windows)]
+fn check_host_toast(storage: &sbc_core::storage::ClientStorage, version: &str) {
+    use sbc_core::service::ServiceManager;
+
+    let layout = storage.layout();
+    let service = sbc_platform::detect_service(layout).unwrap();
+    let history = r#"
+        $id = 'io.sbc.client'
+        $history = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]::History
+    "#;
+    powershell(&format!("{history} $history.Clear($id)"));
+    // Force the installed scheduled task's startup catch-up, not a check in the test process.
+    service.stop().unwrap();
+    {
+        let _lock = sbc_core::paths::FileLock::acquire(&layout.lock_file()).unwrap();
+        let mut state = storage.load_state().unwrap();
+        state.last_upgrade_check_at = None;
+        storage.save_state(&state).unwrap();
+    }
+    service.start().unwrap();
+    wait_for_applied_snapshot(&layout.sbc_binary());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if let Ok(bytes) = fs::read(layout.desktop_notify_receipt_file())
+            && let Ok(receipt) = serde_json::from_slice::<Value>(&bytes)
+            && receipt["sbc_version"] == version
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no accepted host toast for {version}"
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+    powershell(&format!(
+        r#"
+        {history}
+        try {{
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            do {{
+                foreach ($toast in $history.GetHistory($id)) {{
+                    if ($toast.Content.GetXml().Contains('sbc {version}')) {{ return }}
+                }}
+                Start-Sleep -Milliseconds 250
+            }} while ([DateTime]::UtcNow -lt $deadline)
+            throw 'Expected upgrade toast missing from History'
+        }} finally {{ $history.Clear($id) }}
+    "#
+    ));
+}
+
+#[cfg(windows)]
 fn check_service(_layout: &Layout, legacy: bool) {
     let task = powershell(
         r#"
@@ -843,6 +895,7 @@ fn assert_removed(layout: &Layout, scopes: &str) {
         r#"
         if (Get-ScheduledTask -TaskName sbc -ErrorAction SilentlyContinue) { throw 'Task remains' }
         if (Test-Path 'HKCU:\Software\Classes\AppUserModelId\io.sbc.client') { throw 'AUMID remains' }
+        if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\io.sbc.client') { throw 'Toast settings remain' }
         $root = Join-Path $env:LOCALAPPDATA 'sbc\*'
         if (Get-Process | Where-Object { $_.Path -like $root }) { throw 'Client process remains' }
     "#,
@@ -900,6 +953,22 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         eprintln!("skipping disposable-host E2E test (set SBC_E2E=1 on CI/disposable VM)");
         return;
     }
+
+    #[cfg(windows)]
+    let interactive = {
+        let session = sbc_platform::detect_desktop_session();
+        if ["GITHUB_ACTIONS", "CI"]
+            .iter()
+            .any(|key| env::var(key).as_deref() == Ok("true"))
+        {
+            assert_eq!(
+                session,
+                sbc_platform::DesktopSession::Interactive,
+                "Windows CI requires an interactive desktop for toast coverage"
+            );
+        }
+        session == sbc_platform::DesktopSession::Interactive
+    };
 
     let layout = Layout::default_for_current_os().expect("resolve OS layout");
     for occupied in [
@@ -1360,6 +1429,10 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
 
     // Fail first on an archive digest mismatch, then on a signed but unusable CLI.
     publish(E2E_VER_NEW, &sbc_new);
+    #[cfg(windows)]
+    if interactive {
+        check_host_toast(&storage, E2E_VER_NEW);
+    }
     portal_state
         .lock()
         .unwrap()
@@ -1436,6 +1509,17 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(repeat["activation"], "not_requested");
     assert_eq!(portal_state.lock().unwrap().envelope_requests, requests);
     assert_eq!(read_pid(&layout).as_deref(), Some(after_upgrade.as_str()));
+
+    #[cfg(windows)]
+    if interactive {
+        // Only the signed catalog is consulted; the next archive must never be fetched.
+        let downloads = host_requests();
+        let next = "0.6.0-rc.3";
+        publish(next, &sbc_new);
+        check_host_toast(&storage, next);
+        assert_eq!(host_requests(), downloads);
+        publish(E2E_VER_NEW, &sbc_new);
+    }
 
     // 6. Release-only 200 and 304 both preserve the running snapshot.
     let ref1 = run_sbc_json(&sbc_bin, &["refresh", "--json"]);

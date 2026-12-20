@@ -399,7 +399,7 @@ pub mod native {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     };
     use windows_sys::Win32::Networking::WinInet::{
         INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
@@ -438,7 +438,7 @@ pub mod native {
             #[allow(unsafe_code)]
             let status = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
             match status {
-                ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+                ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
                 code => Err(format!(
                     "RegDeleteKeyW: {}",
                     std::io::Error::from_raw_os_error(code as i32)
@@ -526,8 +526,11 @@ pub mod native {
                     }
                     REG_SZ | REG_EXPAND_SZ => {
                         let units: Vec<u16> = buf
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u16::from_le_bytes)
                             .collect();
                         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
                         let text = String::from_utf16_lossy(&units[..end]);
@@ -758,7 +761,7 @@ pub mod native {
 
         /// Assign a raw Windows process `HANDLE` to this Job Object.
         #[allow(unsafe_code)]
-        pub fn assign_process_handle(&self, process_handle: HANDLE) -> Result<(), String> {
+        pub(crate) fn assign_process_handle(&self, process_handle: HANDLE) -> Result<(), String> {
             // SAFETY: Caller passes a live Win32 process handle.
             let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
             if ok == 0 {
@@ -791,10 +794,14 @@ pub(super) mod tests {
     pub(crate) struct MemRegistry {
         data: Arc<Mutex<BTreeMap<String, BTreeMap<String, RegValue>>>>,
         pub(crate) notifications: Arc<Mutex<Vec<NotifyKind>>>,
+        pub(crate) deny_delete: Option<String>,
     }
 
     impl WindowsRegistry for MemRegistry {
         fn delete_subkey(&self, subkey: &str) -> Result<(), String> {
+            if self.deny_delete.as_deref() == Some(subkey) {
+                return Err("access denied".into());
+            }
             self.data.lock().unwrap().remove(subkey);
             Ok(())
         }

@@ -1,9 +1,8 @@
 use crate::DesktopSession;
 use crate::command::RealCommandRunner;
-use sbc_core::notify::{DeliveryOutcome, DesktopNotifier};
+use sbc_core::notify::Locale;
 use sbc_core::paths::Layout;
 use sbc_core::supervisor::ChildLifecycle;
-use sbc_core::update::UpgradeNotice;
 use std::env;
 use std::path::PathBuf;
 
@@ -121,17 +120,35 @@ mod native {
 }
 pub use native::*;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HostDesktopNotifier;
-
-impl DesktopNotifier for HostDesktopNotifier {
-    fn notify_upgrade(&self, _: &UpgradeNotice) -> DeliveryOutcome {
-        DeliveryOutcome::Skipped
-    }
+#[cfg(unix)]
+pub fn detect_system_locale() -> Locale {
+    sbc_core::notify::parse_unix_locale(|key| env::var(key).ok())
 }
 
+#[cfg(windows)]
+pub fn detect_system_locale() -> Locale {
+    // SAFETY: queries the calling user's UI language without any pointer arguments.
+    #[allow(unsafe_code)]
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    sbc_core::notify::locale_from_windows_lang_id(id)
+}
+
+#[cfg(target_os = "linux")]
+pub use crate::linux::notify::LinuxDesktopNotifier as HostDesktopNotifier;
+#[cfg(windows)]
+pub use crate::windows::notify::WindowsDesktopNotifier as HostDesktopNotifier;
+#[cfg(target_os = "macos")]
+pub use sbc_core::notify::NoopDesktopNotifier as HostDesktopNotifier;
+
 pub fn detect_desktop_notifier() -> HostDesktopNotifier {
-    HostDesktopNotifier
+    #[cfg(target_os = "macos")]
+    {
+        HostDesktopNotifier
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HostDesktopNotifier::new()
+    }
 }
 
 #[cfg(windows)]

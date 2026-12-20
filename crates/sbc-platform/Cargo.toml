@@ -27,9 +27,16 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
+zbus.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+zbus = { workspace = true, features = ["service"] }
 
 [target.'cfg(windows)'.dependencies]
+windows.workspace = true
 windows-sys = { workspace = true, features = [
+  "Win32_Globalization",
   "Win32_Security_Authentication_Identity",
   "Win32_System_RemoteDesktop",
 ] }

@@ -1,4 +1,6 @@
 pub mod desktop;
+#[cfg(target_os = "linux")]
+pub(crate) mod notify;
 pub mod service;
 pub mod session;
 #[cfg(any(target_os = "linux", test))]
