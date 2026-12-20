@@ -88,6 +88,10 @@ impl<S: ServiceManager, N: DesktopNotifier> MaintenanceRunner for UpdateMaintena
 }
 
 pub async fn run_production_supervisor(storage: &ClientStorage) -> Result<(), String> {
+    // An older CLI can upgrade the host archive without re-registering the task.
+    #[cfg(windows)]
+    crate::windows::service::cleanup_legacy_task_xml(storage.layout());
+
     let maintenance = Arc::new(UpdateMaintenance::new(
         storage.clone(),
         detect_service(storage.layout())?,

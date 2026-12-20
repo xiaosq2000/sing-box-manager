@@ -1,4 +1,5 @@
 use crate::DesktopSession;
+#[cfg(not(windows))]
 use crate::command::RealCommandRunner;
 use sbc_core::notify::Locale;
 use sbc_core::paths::Layout;
@@ -86,7 +87,7 @@ mod native {
 mod native {
     use super::*;
     use crate::windows::{
-        service::{WindowsTaskService, detect_windows_user_id},
+        service::{NativeTaskSchedulerBackend, WindowsTaskService, detect_windows_user_id},
         session,
         win32::{
             WindowsEnvironment, WindowsInternetProxy, WindowsShellEnv,
@@ -94,16 +95,15 @@ mod native {
         },
     };
 
-    pub type HostService = WindowsTaskService<RealCommandRunner>;
+    pub type HostService = WindowsTaskService<NativeTaskSchedulerBackend>;
     pub type HostDesktop = WindowsInternetProxy<NativeWindowsRegistry>;
     pub type HostShellEnv = WindowsShellEnv<NativeWindowsRegistry>;
 
     pub fn detect_service(layout: &Layout) -> Result<HostService, String> {
-        let user_id = detect_windows_user_id(&RealCommandRunner)?;
         Ok(WindowsTaskService {
             layout: layout.clone(),
-            user_id,
-            runner: RealCommandRunner,
+            user_id: detect_windows_user_id()?,
+            backend: NativeTaskSchedulerBackend,
         })
     }
     pub fn detect_desktop() -> Option<HostDesktop> {
