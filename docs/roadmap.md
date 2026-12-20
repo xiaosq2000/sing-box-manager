@@ -1,16 +1,15 @@
 # sing-box-manager 未来路线图
 
-> 2026-12-18 · 基线 `v0.5.1`。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
+> 2026-12-19 · 基线 `v0.6.0`（已落地三端原生工具链构建、签名归档分发、`crates/sbc-platform` 宿主层与 Windows 无窗交互会话宿主；生产门户可待 `v0.7.0` 就绪后统一通知 `v0.5.x` 用户一次性迁移）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                   | 排期依据                                                                  |
-| ------ | --------- | ------------------------------------------------ | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| P0     | `v0.6.0`  | 原生多平台构建、归档分发与正交平台宿主层         | 三端切换原生工具链构建、签名归档分发与高正交平台宿主层，Windows 切入无窗桌面会话宿主。  | 先解决跨平台编译、平台层耦合与 Windows 会话问题，为后续原生能力扫清地基。 |
-| P1     | `v0.7.0`  | 原生新版提醒与手动升级                           | 不打开终端也能收到原生桌面提醒，用户确认后才下载并升级，终端与 TUI 补齐轻量提示与入口。 | 直接建立在 `v0.6.0` 宿主层之上；管理员可等本版就绪后通知旧用户一次迁移。  |
-| P2     | `v0.8.0`  | 全端设备、版本与来源 IP 可观测                   | 管理员可按账户或全局查询设备类型/名、安装版本、运行模式及来源 IP/地区。                 | 兼容仍在使用的旧客户端，为 `sbm` TUI 提供设备与版本观测数据。             |
-| P3     | `v0.9.0`  | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。     | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.10.0` `sbm` TUI 返工。   |
-| P4     | `v0.10.0` | `sbm` 共享运维层与运维 TUI                       | 管理员可在现代 `sbm` TUI 中安全管理账户、查看设备分布，并执行门户部署与回滚。           | 直接复用 `v0.9.0` `sbm-ui` 与 `v0.8.0` 设备可观测数据，一次成形。         |
+| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                               | 排期依据                                                                |
+| ------ | --------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| P0     | `v0.7.0`  | 原生新版提醒与手动升级                           | Linux 与 Windows 不打开终端即可收到原生桌面提醒，确认后才下载升级，三端补齐终端与 TUI 入口，并清除 Windows 运行态 PowerShell 依赖。 | 直接建立在 `v0.6.0` 宿主层之上；就绪后可通知 `v0.5.x` 旧用户一次迁移。  |
+| P1     | `v0.8.0`  | 全端设备、版本与来源 IP 可观测                   | 管理员可按账户或全局查询设备类型/名、安装版本、运行模式及来源 IP/地区。                                                             | 兼容仍在使用的旧客户端，为 `sbm` TUI 提供设备与版本观测数据。           |
+| P2     | `v0.9.0`  | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。                                                 | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.10.0` `sbm` TUI 返工。 |
+| P3     | `v0.10.0` | `sbm` 共享运维层与运维 TUI                       | 管理员可在现代 `sbm` TUI 中安全管理账户、查看设备分布，并执行门户部署与回滚。                                                       | 直接复用 `v0.9.0` `sbm-ui` 与 `v0.8.0` 设备可观测数据，一次成形。       |
 
 ## 2. 敏感配置与凭据分层边界
 
@@ -26,97 +25,66 @@
 
 ---
 
-## 3. v0.6.0 · 原生多平台构建、归档分发与正交平台宿主层（当前推进）
+## 3. v0.7.0 · 原生新版提醒与手动升级（当前推进）
 
-**TL;DR：** Linux、macOS 和 Windows 的 `sbc` 切换为目标 OS 原生工具链构建、签名归档分发与高正交平台宿主层，Windows 落地无窗桌面交互会话宿主，保留现有 CLI/TUI 体验与配置兼容。
+**TL;DR：** Linux 与 Windows 的交互式桌面无需打开终端即可收到原生新版提醒，三端终端和 TUI 提供轻量更新提示与一键升级入口；只有执行 `sbc upgrade` 或在 TUI 确认后才下载软件并尝试切换，升级时连接可能短暂中断。
 
-### 架构原则与边界
+### 架构原则与用户契约
 
-- **产品与打包克制**：坚持「桌面原生后台宿主 + 稳定 CLI/TUI 入口」分层，不做 Electron/Tauri 重型 GUI。为避免无付费 Apple Developer ID 证书下的权限漂移与目录替换复杂度，**本版不做 macOS `.app` bundle**——Linux 与 macOS 保持原生单二进制归档，Windows 采用 `sbc.exe`（CLI/TUI）+ 极薄无窗 GUI 宿主 `sbc-host.exe`（约 15 行入口，零逻辑重复）双成员归档。本版也不包含更新提醒、系统托盘界面、KDE 桌面代理扩展或 macOS 代理提权重写；保留现有 GNOME `gsettings`、macOS `networksetup`、Windows WinInet 代理语义。
-- **消除的重复与编译期正交**：将散落在 [service.rs](../crates/sbc-core/src/service.rs)、[scopes.rs](../crates/sbc-core/src/scopes.rs)、[win32.rs](../crates/sbc-platform/src/windows/win32.rs)、[paths.rs](../crates/sbc-core/src/paths.rs) 与 600+ 行手工 enum 分发的 [platform.rs](../crates/sbc/src/platform.rs) 一次物理抽离为独立 `crates/sbc-platform`（按正交能力 Trait + `linux`/`macos`/`windows` 子模块 + 编译期 `#[cfg]` 绑定组织），并在 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 的 workspace DAG 测试中由编译器强制约束 `sbc-core` 零平台依赖回边；同时移除 [xtask](../xtask/src/main.rs) 中约 300 行手写 Mach-O 签名补丁与非 Linux 跨系统 zigbuild 逻辑。`v0.6.0` 在 `crates/sbc-platform` 内继续沿用已实测的 `windows-sys`，避免在大改构建与分发时重写 941 行既有 Win32 逻辑；等 `v0.7.0` 落地原生通知时，再仅在 `crates/sbc-platform` 内引入 `zbus` 与微软官方 `windows` crate（并顺手清掉剩余 PowerShell 状态探测调用），做到零改动 `sbc-core`。
-- **免费版 GitHub Actions 分层构建与信任边界**：仓库为 Public，三端均改用目标 OS 原生工具链构建（区分构建覆盖与目标架构运行验收），且按**日常 PR 轻量 + Tag 全量发布**控制耗时与队列：日常 PR 在 `ubuntu-latest` / `windows-latest` 跑非 LTO 检查与测试（2–3 分钟级反馈），`macos-latest` 继续按 [ci-macos-scope.py](../scripts/dev/ci-macos-scope.py) / `ci:macos` 按需触发单架构 `arm64`；仅在 `main` push 与 `release.yml` 打 tag 时跑完整 5 目标 fat-LTO 归档打包，并把 `darwin-arm64` 与 `darwin-amd64` 合并在同一个 `macos-latest` job 内（只排一次队），配合 `rust-cache`、可选 `sccache` 及 Windows `target/` 排除扫描。不依赖付费商业证书：明确区分**首次引导**（依赖 HTTPS 门户与安装脚本，安装器保留原始归档交由 `sbc install` 验签后再落盘）与**后续自升级**（已安装可信客户端先经离线 Ed25519 `ClientManifest` 与 `SHA256SUMS` 验签再解包执行）。Linux 保留静态 musl 与 `--repro-check`；macOS 用原生 ad-hoc `codesign`，Windows 用 `x86_64-pc-windows-msvc`；同一正式版本不得重打包替换已发布归档。
-- **协议演进与命名优雅性**：代码与文档一律使用语义命名，保持单一类型 `ClientManifest`、`ArtifactKind::Sbc`、`ManifestArtifact` 与 `HostSnapshot`（对齐 `CoreSnapshot`），**绝不在 Rust 类型、模块、函数或测试中引入 `V1`/`V2` 后缀**。仅在协议线格式将 `MANIFEST_VERSION` 常量值递增为 `2` 以承载三端签名归档（对齐 `sing-box` 现有归档模式），使 `v0.5.x` 精确命中「清单版本不受支持，请升级 `sbc`」提示而绝不把归档误当裸二进制覆盖；在本地核心与规则完整兼容时，`v0.5.x` 普通 `sbc refresh` 保持降级可用。`v0.5.x` 通过一次性重跑 `install.sh` / `install.ps1` 迁移（保留用户配置与已提交凭据，重建运行态状态）；`v0.6.0+` 起 `sbc upgrade` 原生支持归档升级。门户 `sbm rollback` 仅回退服务端代次、不降级客户端；已升级的 `v0.6.x` 面对回滚后的旧清单门户时继续运行、拒绝旧清单升级，普通 `refresh` 按同样前提保留本地可信规则。
+- **严格分离四件事**：把「发现更新（`state.pending_upgrade`）」「提醒过用户（独立轻量回执）」「用户同意升级（显式重新检查并安装）」与「升级已生效（磁盘/服务/TUN/进程版本）」拆开，**绝不把可丢失的提醒时间戳写回 `state.json`**，消除后台提醒与前台持 `sbc.lock` 停服/升级之间的死锁环路。
+- **平台能力与依赖边界**：保持 `sbc-core` 零平台依赖回边（在 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 补充显式禁止 `sbc-core` 依赖 `windows` 与 `zbus`）。仅在 `crates/sbc-platform` 内引入 Linux-only `zbus` 与 Windows-only `windows` crate；`windows-sys` 继续负责既有 Win32（注册表、WinInet、Job Object、WTS、Token SID），`windows` 负责 COM 与 WinRT，不重写已稳定的 [win32.rs](../crates/sbc-platform/src/windows/win32.rs)。**macOS 本版不做桌面弹窗**（不走体验粗糙且不可查权限的 `osascript`），平台层返回静默跳过，待未来签名 `.app` bundle 再接入 `UNUserNotificationCenter`；macOS 本版完整提供终端 24h 提示与 TUI 首页升级入口。
+- **定时检查与手动升级行为**：沿用 `sbc config schedule upgrade off|check`（默认 `check`，24h ±10% 抖动）。`off` 关闭定时检查、桌面推送、终端被动提示与 TUI 首页主动宣传，不禁止手动 `sbc upgrade`、`sbc status` 或 TUI 按 `u`/菜单手动检查升级。`sbc off` 期间不做后台检查，恢复时补做已到期检查。后台检查只拉取并验签清单，零下载、零预检、零切换。用户确认后经统一入口复用 `v0.6.0` 归档升级流程，重新验签后下载、校验、离线预检并切换；Linux TUN 仍保留 `tun_update_available`，不静默提权。
+- **语言策略**：桌面通知与终端主动提示自动跟随系统 Locale（Unix 按非空优先级读 `LC_ALL`/`LC_MESSAGES`/`LANGUAGE`/`LANG`，Windows 读 `GetUserDefaultUILanguage` 主语言 ID；`zh*` 用中文，其余英文，不新增 `config.toml` 配置项）。常规 CLI 输出保持英文，TUI 保持默认中文与 `L` 键切换。
 
-### PR 1 · 物理抽离 `crates/sbc-platform` 与共用运行态（不切换 live 入口）
+### PR 1 · 检查结果结构化、独立提醒回执与生产组装
 
-新增独立 `crates/sbc-platform`，按正交能力 Trait（用户服务、桌面代理、Shell 环境、系统 TUN、桌面会话）与 OS 子模块（`linux` / `macos` / `windows`）组织可跨平台单测模拟的宿主实现，以编译期 `#[cfg]` 绑定消除 [platform.rs](../crates/sbc/src/platform.rs) 的 600+ 行手工 enum 转发样板，并同步更新 [workspace_policy.rs](../xtask/tests/workspace_policy.rs)（强制 `sbc-core` 仅保留平台无关领域核心与 trait 端口）及 [ci-macos-scope.py](../scripts/dev/ci-macos-scope.py)。本 PR **不改变当前清单版本与实际已安装服务入口**，保证 `main` 全端 CI 与 E2E 持续绿灯。
+- **结构化检查结果**：将 [executor.rs](../crates/sbc-core/src/update/executor.rs) 的 `scheduled()` 返回类型从模糊的 `Tick` 改为显式枚举（区分 `Busy`、`Skipped`、`Refreshed { rules_not_updated }`、`Checked(Option<UpgradeNotice>)`），直接复用现有 `UpgradeNotice`（不另造重复目标类型，不依赖 `checked_at` 或 `CommitState` 是否发生推断成功，且历史 `pending_activation_retry` 不得把本次签名升级检查误判为失败）。
+- **独立提醒回执与并发去重**：在安装私有目录为桌面（7 × 24h）和终端（24h）建立独立于 `state.json` 的轻量回执（`0600`，不存 URL/账户/正文）与各自稳定的 `.lock` 文件（非阻塞 `try_acquire`，绝不与 `sbc.lock` 嵌套，未安装或卸载期间不复活目录）：
+  - **桌面回执**：键为当前链接作用域与完整 `(sbc_version, sing_box_version)` 组合，按连续待升级期间去重（撤回后同版再现视作新发现）；首次发现或组合变化立即尝试，同组合自上次 `Accepted` 满 `604800s` 后的下一次成功检查再试；检查失败、无更新或 `UpgradeMode::Off` 均静默；跨重启保留，记录损坏或时钟异常不可导致永久失效或重复轰炸。
+  - **终端回执**：单安装共享 `86400s` 窗口，跨 shell 与交互 CLI，不因换目标穿透，不影响桌面、`sbc status` 或 TUI。
+- **生产组装与统一升级入口**：将 [supervisor.rs](../crates/sbc-core/src/supervisor.rs) 中的 `UpdateMaintenance` 生产装配移至 [sbc-platform/src/runtime.rs](../crates/sbc-platform/src/runtime.rs)，在 `sbc.lock` 释放后按策略调用平台通知适配器（通知忙、超时、禁用或写回执失败均不触发 15s `Busy` 重拉清单）。统一 [commands.rs](../crates/sbc/src/commands.rs) 与 [tui/mod.rs](../crates/sbc/src/tui/mod.rs) 的单一 `perform_upgrade(storage, progress)` 入口，移除 CLI 专属 `register_toast()?` 导致已提交升级报错的隐患，将 Windows 身份注册/清理收拢回 `sbc-platform`。更新 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 禁止 `sbc-core` 依赖 `windows` 与 `zbus`。
 
-- **共用生产 supervisor 入口**：从 [commands.rs](../crates/sbc/src/commands.rs) 抽出统一的生产级 `run_supervisor` 启动函数（接入 `UpdateMaintenance` 而非 `NoopMaintenance`），供 CLI `sbc run` 与后续 Windows `sbc-host.exe` 共用，保留 Windows Job Object 与 `proxy.lock` + 任务状态双重停止等待语义。
-- **Windows 无窗子进程与桌面身份接口**：统一在 `sing-box`、[scopes.rs](../crates/sbc-core/src/scopes.rs)、规则/候选检查与服务命令调用路径应用 `CREATE_NO_WINDOW`，并补齐每用户 `HKCU` 桌面通知身份注册与卸载清理接口。
-- **三端宿主布局与会话探测**：在平台层定义三端归档落地布局与桌面会话探测接口，保留现有服务定义直至 PR 3 端到端切换。
+**验收**：在 `sbc-core` 与 [refresh_tests.rs](../crates/sbc/src/commands/refresh_tests.rs) 用假时钟和模拟投递覆盖单/双组件、同目标 `NoOp`、历史 `pending_activation_retry`、首次/重启/`604799s`/`604800s`、时钟回拨、`A → B → A` 撤回再现、验签失败、关闭检查、忙锁、并发升级与双 TUN timer 不双发，确保检查零制品下载与零激活。
 
-**验收**：`SBM_REQUIRE_SING_BOX=1 pixi run check`、策略测试、三端单测及现有 `sbc.yml` E2E 全部零回归通过。
+### PR 2 · 原生后台桌面提醒（Linux `zbus` + Windows WinRT Toast，macOS 静默跳过）
 
-### PR 2 · 三端原生分层 CI、归档打包与发行契约
-
-- **原生分层构建与归档打包**：新增极薄 Windows GUI 子系统入口 `sbc-host.exe`（`#![windows_subsystem = "windows"]`，约 15 行直接调用 PR 1 抽出的共用生产 supervisor 入口）。改造 [ci.yml](../.github/workflows/ci.yml)、[release.yml](../.github/workflows/release.yml)、[xtask](../xtask/src/main.rs)、[pixi.toml](../pixi.toml)、[AGENTS.md](../AGENTS.md) 与 [scripts_and_policy.rs](../crates/sbm/tests/scripts_and_policy.rs)：
-  - `ubuntu-latest` 构建静态 musl `sbc-linux-amd64.tar.gz`、`sbc-linux-arm64.tar.gz` 与 `sbm-linux-amd64`（保留 `--repro-check`）。
-  - `macos-latest` 在单个 job 内以原生工具链构建 `darwin-arm64` 与 `darwin-amd64`（日常 PR 按需仅编 `arm64`），原生 `codesign --force --sign -` 签名并打包为 `sbc-darwin-<arch>.tar.gz`（校验阶段执行 `codesign --verify --strict`）。
-  - `windows-latest` 以 `x86_64-pc-windows-msvc` 原生编译并打包 `sbc.exe` + `sbc-host.exe` 为 `sbc-windows-amd64.zip`（PR 阶段跑非 LTO 快速构建与测试，排除 `target/` 实时杀毒扫描）。
-  - 删除手写 Mach-O 签名补丁与非 Linux 跨平台 zigbuild 路径；在 PR 3 正式切换前保持现行单文件分发路径不断裂。
-- **新的 `sbm release` 发行契约**：明确全五端完整发行消费原生 CI 产出的归档与 `SHA256SUMS`（`sbm release --from-release <tag>` 或本地预构建归档输入），不再假定单台 Linux 主机本地交叉编译全部五端；本地无参数构建收敛为明确支持的宿主/Linux 目标并同步调整 `pixi` 任务与验证规则。
-
-**验收**：三端原生 CI 覆盖归档结构、macOS 原生 `codesign --verify --strict` 与 `otool -L`（零非系统动态库依赖，无需 Xcode CLT）、Windows MSVC 签名清单下双成员摘要校验与启动、Linux `--repro-check`，以及更新后的 `scripts_and_policy.rs` 与发行集成测试。
-
-### PR 3 · 归档分发清单、安装升级与 Windows 无窗宿主端到端切换
-
-将清单 schema 递增、门户分发、双安装器、客户端归档消费、宿主快照模型与 Windows 服务入口切换在同一 PR 内原子生效，避免出现不可用的中间版本。
-
-- **清单与门户**：在 [sbm-model](../crates/sbm-model/src/lib.rs) 保持单一 `ClientManifest` 与 `ArtifactKind::Sbc` 命名不变，仅递增线协议常量 `MANIFEST_VERSION` 至 `2`；更新 [release.rs](../crates/sbm/src/release.rs) 与 [server.rs](../crates/sbm/src/server.rs) 签发与分发三端签名归档制品。
-- **宿主快照与摘要分离**：复用 [store.rs](../crates/sbc-core/src/store.rs) `CoreSnapshot` 的分离语义，新增 `HostSnapshot` 分别记录**归档 SHA-256**（签名制品身份与同版本冲突判断）与**解包成员摘要**（Linux/macOS 单二进制及 Windows `sbc.exe` + `sbc-host.exe` 的本地完整性校验），保留历史 `installed_sbc_sha256` 裸二进制字段语义不混用。
-- **安装器与归档升级**：更新 [install.sh](../scripts/client/install.sh) 与 [install.ps1](../scripts/client/install.ps1)（保持纯 ASCII、PowerShell 5.1 兼容、凭据不入命令行与历史、`install.ps1` 遵守 `pending_link + state.link_id` 恢复语义）拉取对应归档并保留原归档路径交由解包出的 `sbc install` 完成验签与落盘。扩展 [update/plan.rs](../crates/sbc-core/src/update/plan.rs)、[update/executor.rs](../crates/sbc-core/src/update/executor.rs)、[update/candidate.rs](../crates/sbc-core/src/update/candidate.rs) 与 [install_ops.rs](../crates/sbc/src/install_ops.rs) 完成防路径穿越/符号链接逃逸的安全解包、成员摘要校验、离线候选预检（`_verify-candidate`）与平台替换：
-  - **Linux / macOS**：单二进制原子替换 `cli/sbc`，沿用 `systemd --user`（含 TUN）与 `LaunchAgent`（`gui/<uid>`）。
-  - **Windows**：将 `(sbc.exe, sbc-host.exe)` 作为单个宿主提交单元；停服并等待 Task Ready 与 `proxy.lock` 双释放后成对替换，保留旧 `.old-*` 备份直至 `state.json` 提交成功以便半途失败时成对恢复；Scheduled Task 切换为优先 `InteractiveToken` 启动 `sbc-host.exe` 并落地已验证的 Windows Toast 身份注册（HKCU 注册项或用户级开始菜单快捷方式，并在 `sbc uninstall` 同步清理）。
-- **`v0.5.x` 迁移与服务定义更新**：重跑安装脚本时保留 `config.toml` 与已提交凭据（重建运行态状态），无论当前处于 `Off`、`Proxy` 还是 Linux `Tun` 均同步迁移服务定义（清理旧 `S4U` Windows 任务），且不自动启动 `Off`、不隐式重建特权 TUN 快照，同时重启 Linux TUN 下的用户态维护进程。
-
-**验收**：覆盖三端归档安装、恶意归档拒绝、离线预检失败不提交、Windows 成对替换失败恢复、真实 `v0.5.1` 源码构建的旧客户端跨版本迁移与门户回滚测试、`v0.6.0` 归档自升级及完整卸载零残留。
-
-### 合并与发版门禁
-
-- 每个实现 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml`（三端原生分层 CI）和三端 `sbc.yml`（按需加 `ci:macos`）。Windows E2E 需先确认任务账户是否存在交互式桌面会话，无会话时单独验证降级行为，不把回退 `S4U` 记作桌面宿主验收通过。
-- **真实旧版迁移与双向兼容验收**：使用真实 `v0.5.1` 源码（配合 `e2e-test-hooks`）构建旧客户端，在隔离环境验证 `v0.5.1 → v0.6.0-rc.1` 重跑安装脚本迁移（含 `Off`/换链场景）、`v0.6.0-rc.1 → 更高签名测试版` 归档自升级，以及门户回滚至旧清单时新旧客户端的预期行为。不向生产门户发布测试版本。
-- **三端原生宿主演收**：
-  - **Linux 与 Windows 真机桌面验收**：在真实已登录的 Linux 与 Windows（干净用户账户）桌面上验证后台服务运行在桌面交互会话、Windows 无控制台闪窗、CLI/TUI 与卸载零残留；同时在 Windows 上完成一次最小真机链路验证（「注册身份 → 发送原生测试 Toast → 宿主升级为新归档 → 再次发送」），确认 Windows 桌面通知身份底座成立。无头 CI 不能替代该项。
-  - **macOS 原生 CI 强化验收**：鉴于本版不含 `.app` bundle 与桌面弹窗，macOS 门禁由 `macos-latest` 原生 CI 覆盖 `codesign --verify --strict`、`otool -L` 系统动态库校验、`LaunchAgent` 生命周期、归档安装自升级与真实 `v0.5.1` 迁移测试；实体 Mac 桌面留作有条件时抽检（待 `v0.7.0` 落地 macOS 通知中心时再纳入强实机门禁）。
-- 合并后手动触发 `sbc.yml` 的 `e2e-tun`，在更新后的 Linux TUN QEMU VM 验证归档升级与 `tun_update_available`（并明确区分其与安装器 E2E 的覆盖范围）。正式发版与生产部署需单独授权；先执行门户 `--dry-run`，保留 `v0.5.1` 代次供 `sbm rollback`（生产门户可待 `v0.7.0` 就绪后再统一通知 `v0.5.x` 用户一次性迁移）。
-
----
-
-## 4. v0.7.0 · 原生新版提醒与手动升级（草案）
-
-**TL;DR：** 即使从不打开终端，桌面用户也能通过原生系统通知收到新版提醒；只有执行 `sbc upgrade` 或在 TUI 确认后才下载并安装，升级可能短暂断网。
-
-> 直接建立在 `v0.6.0` 抽离的 `crates/sbc-platform` 之上（本版仅在该平台 crate 内增量引入 `zbus` 与微软官方 `windows` crate，并可选清掉剩余 Windows PowerShell 子进程调用，不反向污染 `sbc-core`）。管理员可选择等本版就绪后再通知 `v0.5.x` 用户一次性重跑安装脚本完成迁移，此后由客户端持续提醒后续版本。
-
-### 用户可依赖的行为
-
-- 沿用 `sbc config schedule upgrade off|check`，默认 `check`，保留已有设置和检查间隔（默认 24h）。`off` 关闭定时版本检查和主动提醒，不禁止手动升级。`sbc off` 期间不做后台检查，恢复时补做已到期的检查。订阅与规则刷新策略不变。
-- 后台版本检查只获取并验证签名清单，沿用 `pending_upgrade` 记录待升级组件和目标版本。不扩展清单、不下载二进制、不预检候选、不切换服务。提醒不授权安装，也不保证该版本仍可用。
-- 用户确认后复用 `v0.6.0` 归档升级流程：重新获取并验证清单，按需下载、校验、离线预检，通过后直接切换，不等空闲。已有连接可能需要重连。Linux TUN 仍需用户显式应用特权快照，保留 `tun_update_available`，不静默提权。
-
-### PR 1 · 原生后台桌面提醒
-
-复用 [supervisor.rs](../crates/sbc-core/src/supervisor.rs) 的检查任务与 [update/plan.rs](../crates/sbc-core/src/update/plan.rs) 的版本判断，不另设轮询任务；将定时升级检查的返回值从模糊的 `Tick::Done` 细化为明确的检查成功结果与当前签名目标组合（不依赖 `pending_upgrade.checked_at` 推断检查是否刚成功）。通知示例：
+统一纯文本通知文案（仅列有更新组件，版本文本清洗限长，无按钮/回调、无账户/节点/订阅信息），例如：
 
 > sbc 有新版：sbc 0.7.1、sing-box 1.14.4。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。
 
-- **原生投递**：只列有更新的组件，纯文本，不设按钮或点击回调；版本文本清洗、限长，不拼接进可执行脚本，不显示账户、节点或订阅信息。三端经统一平台层投递：Linux 经纯 Rust `zbus` 调用会话总线 `org.freedesktop.Notifications`（无会话总线时静默跳过）；Windows 经 `InteractiveToken` 下的 `sbc-host.exe` 调用微软官方 `windows` crate 原生 WinRT `ToastNotificationManager`（复用 `v0.6.0` 已验证的 HKCU `AppUserModelId` 身份注册，结合 `ToastNotifier.Setting` 判断是否记录投递成功；首条发送前若 `Setting` 返回 `0x80070490`（`ERROR_NOT_FOUND`）不视为禁用，须在 `Show` 后复核并在卸载时同步清理 `Notifications\Settings` 键，零 PowerShell、零闪窗）；macOS 在单二进制形态下经固定安全参数传递投递至通知中心（不将不可信文本拼入可执行脚本，若未来引入签名 `.app` bundle 再无缝切换 `UNUserNotificationCenter`）。
-- **频率**：每次检查成功后，按待升级的 `(sbc_version, sing_box_version)` 组合判断。首次发现或目标组合变化立即提醒；同一组合自上次成功投递满 7 × 24h 后，在下一次仍有该更新的成功检查时再提醒。检查失败不使用旧缓存弹窗，已无更新则停止提醒。
-- **失败与并发**：系统通知接口接受请求且未处于禁用状态才记录投递时间，不推断用户已读。无桌面会话、权限不足或超时均静默跳过，下次正常检查再试。投递有超时，在释放 `sbc.lock` 后执行，不阻塞代理。提醒记录跨重启保留、兼容旧状态；写回前核对最新状态，不能用旧快照覆盖并发升级或配置变更。
+- **Linux**：在 `crates/sbc-platform` 引入 Linux-only 纯 Rust `zbus`（`default-features = false, features = ["tokio"]`），通过会话总线调用 `org.freedesktop.Notifications.Notify`（覆盖连接/鉴权/调用/回复总超时，非零 `u32` 返回计 `Accepted`）。会话探测结合环境与标准 `$XDG_RUNTIME_DIR/bus`（无桌面会话或无通知守护进程时静默跳过），验证静态 musl、`cargo tree` 与 `--repro-check` 字节一致。
+- **Windows**：通过微软官方 `windows` crate 调用原生 WinRT `ToastNotificationManager`（复用 `v0.6.0` 注册的 HKCU AUMID `io.sbc.client`，使用 `XmlDocument` DOM 文本节点零拼串），严格门控在当前进程 `DesktopSession::Interactive`（`WSF_VISIBLE`，不扩大到 `task_session()`，S4U 静默跳过）。遵循 24H2 实测规则：已知禁用直接跳过，仅首查精确 `0x80070490`（`ERROR_NOT_FOUND`）允许试发，`Show()` 成功且后查 `Setting == Enabled` 才记 `Accepted`。通过独立单在途 OS 线程 + `oneshot` 通道实现真超时隔离（线程内平衡 `RoInitialize`/`RoUninitialize`，超时即放弃，迟到线程不碰锁不写盘，未退出前不再派生新线程，不卡住停服）。`sbc uninstall` 停服后独立清理 `Software\Classes\AppUserModelId\io.sbc.client` 与 `Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\io.sbc.client` 两个叶键（仅卸载时删除、保护兄弟键、缺失幂等、权限错误可诊断）。
+- **macOS**：编译期空实现直接返回 `Skipped`，不调用 `launchctl` 或 `osascript`。
 
-**验收**：在 [refresh_tests.rs](../crates/sbc/src/commands/refresh_tests.rs) 等隔离测试中使用可控时钟和模拟投递，覆盖单组件与双组件、首次通知、重启、未满及刚满 7 天、目标变化、撤回、升级完成、失败重试、验签失败、关闭检查与并发升级；并在真实 Linux、macOS、Windows 桌面上从实际用户服务验证原生送达、升级后持续送达与无头环境静默降级。
+**验收**：隔离测试阻塞/超时/禁用/失败/迟到线程不阻塞主锁与停服；Linux 隔离 session bus 假服务测试 + 真机隔离 `systemd --user` 实测（覆盖早启动与登录后启动、Wayland/D-Bus 实送达与无头降级）；`windows-latest` 交互会话 CI 验证 WinRT `Show()`、后查 `Setting == Enabled`、`ToastNotificationManager.History.GetHistory`、S4U/禁用跳过、归档升级后二次投递与卸载注册表双键清理。
 
-### PR 2 · 终端提示与 TUI 首页升级入口
+### PR 3 · Windows Task Scheduler 全迁 COM 与原生 Token SID
 
-- **终端**：沿用 [shell.rs](../crates/sbc-core/src/shell.rs) 和 [fast_path.rs](../crates/sbc/src/fast_path.rs) 的 bash/zsh 初始化路径，生成的脚本只在交互式会话执行时提示；PowerShell 通过普通交互式 CLI 命令提示。主动提示走 `stderr`，共用独立于桌面的 24h 限频（独立落盘，不与 `sbc.lock` 竞争）。只读本地更新信息，不联网，不在每次绘制提示符时检查。
-- **脚本兼容**：`sbc init` 的 stdout 只输出脚本，生成脚本不消耗提示次数。非交互、管道、`--json`、补全和 `sbc env` 不附加提示。遵守 `NO_COLOR`。主动提示限频不隐藏用户主动查询的 `sbc status` 结果。
-- **TUI**：在 [首页](../crates/sbc/src/tui/render.rs) 持续显示可更新组件和版本变化，快捷键直达[现有确认框](../crates/sbc/src/tui/app.rs)，默认取消并提示可能短暂断网。确认后展示下载与校验进度，区分已生效、待应用和失败；明确区分已安装版本与当前运行进程版本（`build_version()`），升级完成后保留重新打开 `sbc` 提示并隐藏过时更新横幅。桌面或终端已提醒不隐藏首页入口。
+将 [windows/service.rs](../crates/sbc-platform/src/windows/service.rs) 彻底迁出 `powershell.exe` 与 `schtasks.exe` 混合路径（独立可回滚 PR，卸载后的独立延迟自删除脚本 [install_ops.rs](../crates/sbc/src/install_ops.rs) 维持原样）：
 
-**验收**：覆盖中英文、窄屏、无色、并发打开多个终端、24h 边界、脚本与管道输出不变，以及 TUI 取消零下载、确认后升级、失败重试和升级后提示消失。
+- **Task Scheduler 全生命周期 COM 化**：使用 `windows` crate 的 `ITaskService` / `ITaskFolder` / `IRegisteredTask` 统一实现任务查询、XML 内存注册（`RegisterTask`，无需临时 UTF-16LE XML 文件与 BOM）、启停与删除；依据标准 `HRESULT`（而非英文文本匹配）执行 `InteractiveToken → S4U` 降级，根除中文 Windows 报错文本解析失效问题。
+- **原生 Token SID 与严格所有权**：使用 Win32 `OpenProcessToken` + `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW` 替换 `detect_windows_user_id`（移除环境变量兜底）；保留任务 principal 账户名到 SID 解析、外来 SID 拒绝、`TASK_CREATE`/`TASK_UPDATE` 区分、`Queued`/`Running` 停服 + `proxy.lock` 释放 15s 双等语义，以及升级/卸载时清理历史 `tasks/sbc.xml`。
+- **可测试边界**：以轻量 Windows 私有后端 trait 替代测试中的 PowerShell 字符串 mock，完整保留跨平台行为单测；COM 对象仅在调用线程内创建、使用与释放，不跨 `.await`。
+
+**验收**：三端单测保留全部任务所有权、禁用状态、双释放等待与降级测试；`windows-latest` CI 完整跑通新装、升级、启停、重启、换链与卸载 E2E，运行态零 `powershell.exe` 与 `schtasks.exe` 调用。
+
+### PR 4 · 终端 24h 主动提示与 TUI 首页升级入口
+
+- **终端提示**：沿用 [shell.rs](../crates/sbc-core/src/shell.rs) 与 [fast_path.rs](../crates/sbc/src/fast_path.rs)，替换现有无节流 `printf`：`sbc init <bash|zsh>` 的 stdout 只输出纯脚本、零写入且不消耗次数；仅当已启用检查、存在 `pending_upgrade` 且只读预判 24h 回执已到期时，才在脚本交互分支（`case $- in *i*) [ -t 2 ] && ... ;; esac`）条件生成隐藏预 Tokio `_upgrade-hint` 调用（无更新或未到期零额外进程，失败不影响 `set -e`/`set -a` 与退出码）。全平台普通交互式 CLI 命令在 [main.rs](../crates/sbc/src/main.rs) 通过显式允许列表触发同一份 24h 限频提示（要求 `stdin`/`stdout`/`stderr` 均交互、非 `--json`、命令成功且进度行清理后输出 `stderr`），严格排除 `upgrade`/`status`/`tui`/`run`/`install`/`uninstall`/`version`/`init`/`env`/`completion`/`__complete`/内部命令与管道；遵守 `NO_COLOR`，不隐藏 `sbc status` 结果。
+- **TUI 首页与进度**：在 [sbm-ui/src/tui.rs](../crates/sbm-ui/src/tui.rs) `Screen` 增加可选 1 行 `banner: Option<Row>`（同步更新 `sbm-ui/examples/tui-preview`），宽窄屏均显示在顶栏下方且不与 `warning`/`notice` 冲突（不提前做 `v0.9.0` 视觉重写）。`StatusSnapshot` 保持 `sbc_version` 为运行进程 `build_version()`，新增可空 `installed_sbc_version`（兼容既有 JSON）。首页持续展示可更新横幅（`UpgradeMode::Off` 或状态不可用时不宣传旧缓存）、底栏有更新时露出 `u 升级`；首页按 `u` 随时直达与菜单共用的[确认框](../crates/sbc/src/tui/app.rs)（默认取消，明确“上次检查：A → B；确认后重新检查并安装可用更新，连接可能短暂中断”，后台刷新若换链或状态变化重置为取消，兼容 `32×10` 窄屏）。升级期间通过 `watch` 槽位节流合并 `TransferEvent` 字节进度（终态沿可靠通道送达），按「磁盘提交 × 服务激活 × TUN 重应用 × 需重开 `sbc`」结构化展示结果；仅当 `sbc` 实际更新或磁盘版本高于运行版本时保留“请重新打开 `sbc`”横幅并隐藏过时更新横幅。
+
+**验收**：PTY 下覆盖 Bash/Zsh、并发多窗格 + CLI、`86399s`/`86400s`、重定向/管道/`--json`/无色、`init` 与真实 shell 冷启动子进程数校验；TUI 覆盖中英文、无色、`32×10` 与 `76×15`、警告与横幅共存、鼠标坐标、取消零联网、刷新变链/变目标、下载重试、激活失败重试与升级后重开提示。
+
+### 合并与发版门禁
+
+- 每个实现 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml` 与 `sbc.yml`（Linux 补跑 `pixi run check-cross-rust` 验证静态 musl 与 `--repro-check`，涉及 macOS 或共用 CLI/TUI 路径按需加 `ci:macos`）。
+- **跨版本回归**：保留真实 `v0.5.1` 迁移 E2E，并补充真实 `v0.6.0`（`aeac512`）→ `v0.7.0` 状态兼容与「首次投递 → 归档自升级 → 新宿主二次投递」链路测试。
+- **三端验证**：Linux 完成隔离 session bus 单测、真实用户 `systemd --user` 桌面实测与手动 `e2e-tun` QEMU VM；Windows 由具备交互桌面会话能力的 `windows-latest` CI 完成 COM 任务生命周期 + WinRT Toast API/History + 升级续发 + 卸载清理全链路门禁（真机肉眼抽检视觉弹窗不阻塞发版，不将 History 等同于可见弹窗证明）；macOS 由 `macos-latest` 原生 CI 覆盖终端提示、TUI、`LaunchAgent`、`codesign --verify --strict` 与 `otool -L`。
+- 正式 `v0.7.0` 仅发布 GitHub Release；生产门户 `sbm release`/`deploy`/`install`/`gc` 保持不动，需单独授权（就绪后可一并通知 `v0.5.x` 用户一次性重跑安装脚本迁移）。
 
 ---
 
-## 5. v0.8.0 · 全端设备、版本与来源 IP 可观测（草案）
+## 4. v0.8.0 · 全端设备、版本与来源 IP 可观测（草案）
 
 **TL;DR：** 管理员可按账户或全局查询每台设备的类型、名称、安装版本、运行模式及最近来源 IP/地区，及时掌握版本收敛与异常共享。
 
@@ -126,7 +94,7 @@
 
 ---
 
-## 6. v0.9.0 · `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏（草案）
+## 5. v0.9.0 · `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏（草案）
 
 **TL;DR：** `sbc` TUI 升级为对齐 dotfiles 的细线语义风格与 `ipcheck.ing` 风格诊断仪表盘，并补齐共享隐私遮罩、默认输出脱敏与按需展示的管理员联系方式。
 
@@ -136,7 +104,7 @@
 
 ---
 
-## 7. v0.10.0 · `sbm` 共享运维层与运维 TUI（草案）
+## 6. v0.10.0 · `sbm` 共享运维层与运维 TUI（草案）
 
 **TL;DR：** 管理员可以在现代 `sbm` TUI 中管理账户、查看设备分布和门户部署，并分清哪些变更已经保存、哪些节点已确认生效。
 
@@ -174,9 +142,9 @@
 
 ---
 
-## 8. 延后与后续议题
+## 7. 延后与后续议题
 
-- **macOS `.app` bundle、轻量系统托盘 / 菜单栏与商业签名扩展**：在需要菜单栏/系统托盘（如独立 `tray-icon` crate）或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时，再引入 macOS `.app` bundle、跨端托盘快捷控制与预留的 CI 商业签名挂钩，并按需扩展 `windows-arm64` 原生构建。
+- **macOS `.app` bundle、原生通知中心、轻量系统托盘与商业签名扩展**：在需要 macOS 原生桌面通知（`UNUserNotificationCenter`）、菜单栏/系统托盘（如独立 `tray-icon` crate）或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时，再引入 macOS `.app` bundle、跨端托盘快捷控制与预留的 CI 商业签名挂钩，并按需扩展 `windows-arm64` 原生构建。
 - **客户端不可变对象安全 GC**：为 `store/<sha256>/sing-box` 与 `rules/<sha256>.srs` 设计不误删已提交状态、运行实例或 Linux TUN 特权快照引用对象的安全回收策略。
 - **历史协议兼容字段退役**：分别评估 `Envelope`、`ClientManifest` 与 `ReleaseManifest` 的兼容窗口；待全端真实流量与账户观测确认 `v0.4.x` / `v0.5.x` 兼容窗口彻底归零后（不单凭 `sbc-legacy` 占位判断），再清理门户响应与本地状态中的历史兼容字段。
 - **非 `portal.node` 远端部署与批量编排**：如有实际多节点发布需求，另立专题评估，不纳入 `v0.10.0` 门禁。
