@@ -2,8 +2,10 @@
 //! with replay deduplication (`connection_checkpoints`) and batched SQLite WAL persistence.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -17,14 +19,14 @@ use sbm_model::Protocol;
 use sbm_ui::safe_text;
 use serde::Serialize;
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::proto::{
     Connection, ConnectionEvent, ConnectionEvents, DEFAULT_STREAM_INTERVAL_NS, EVENT_CLOSED,
     EVENT_NEW, EVENT_UPDATE, SUBSCRIBE_CONNECTIONS_PATH, SubscribeConnectionsRequest,
     encode_grpc_frame,
 };
-use crate::store::{ConnectionCheckpoint, Store, TrafficBatch, UsageDelta};
+use crate::store::{ConnectionCheckpoint, Store, TrafficBatch, TrafficCommitError, UsageDelta};
 use crate::time::local_date;
 
 const MAX_DOMAIN_LEN: usize = 253;
@@ -446,8 +448,7 @@ impl ConnectionAggregator {
         }
     }
 
-    /// Snapshot pending deltas and checkpoint mutations without clearing them
-    /// (call [`Self::clear_pending`] only after SQLite commits the batch).
+    /// Snapshot pending deltas and checkpoint mutations without clearing them.
     pub fn peek_batch(&self, now_utc: DateTime<Utc>) -> TrafficBatch {
         let deltas = self
             .pending
@@ -481,7 +482,7 @@ impl ConnectionAggregator {
         }
     }
 
-    /// Clear pending deltas and dirty/removed checkpoint sets after an acknowledged commit.
+    /// Clear after transferring ownership of pending changes to a retained batch.
     pub fn clear_pending(&mut self) {
         self.pending.clear();
         self.dirty_checkpoints.clear();
@@ -690,151 +691,312 @@ pub struct CollectorConfig {
     pub record_domains: bool,
 }
 
-/// Run the persistent reconnecting `SubscribeConnections` collector inside `sbm serve`
-/// until `shutdown` fires, flushing pending deltas cleanly before exiting.
+type BatchAck = (u64, Result<(), TrafficCommitError>);
+
+// Leave the inode in place: unlinking a held lock would let another process
+// open a distinct file and race the final checkpoint commit.
+async fn collector_lock(path: &Path, node_id: &str) -> Result<Arc<File>, String> {
+    sbm_model::validate_node_id(node_id)?;
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("resolve collector database: {e}"))?;
+    let mut name = path
+        .file_name()
+        .ok_or("invalid collector database path")?
+        .to_owned();
+    name.push(format!(".sbm-collector-{node_id}.lock"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_file_name(name))
+        .map_err(|e| format!("open collector lock: {e}"))?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Arc::new(lock)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            Err(err) => return Err(format!("acquire collector lock: {err}")),
+        }
+    }
+}
+
+struct InFlightBatch {
+    batch_id: u64,
+    batch: TrafficBatch,
+}
+
+struct Submission {
+    pending: Arc<InFlightBatch>,
+    reply: oneshot::Sender<BatchAck>,
+}
+
+struct TrafficWriter {
+    sender: mpsc::SyncSender<Submission>,
+    lock: Arc<File>,
+    thread: std::thread::JoinHandle<()>,
+    #[cfg(test)]
+    attempts: usize,
+    next_id: u64,
+    in_flight: Option<Arc<InFlightBatch>>,
+    ack: Option<oneshot::Receiver<BatchAck>>,
+}
+
+impl TrafficWriter {
+    async fn start(
+        store: Store,
+        path: &Path,
+        cfg: &CollectorConfig,
+    ) -> Result<(Self, ConnectionAggregator), String> {
+        let lock = collector_lock(path, &cfg.node_id).await?;
+        let cfg = cfg.clone();
+        // The thread also owns the lock if the async task is cancelled mid-write.
+        let thread_lock = lock.clone();
+        let (mut store, aggregator, thread_lock) = tokio::task::spawn_blocking(move || {
+            if !cfg.record_domains {
+                store.clear_checkpoint_domains()?;
+            }
+            let prior = store.load_checkpoints(&cfg.node_id)?;
+            store.set_traffic_busy_timeout(Duration::from_millis(200))?;
+            let aggregator =
+                ConnectionAggregator::new(cfg.node_id, cfg.timezone, cfg.record_domains, prior);
+            Ok::<_, String>((store, aggregator, thread_lock))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let (sender, receiver) = mpsc::sync_channel::<Submission>(1);
+        let thread = std::thread::Builder::new()
+            .name("sbm-traffic".into())
+            .spawn(move || {
+                let _lock = thread_lock;
+                for Submission { pending, reply } in receiver {
+                    let result = store.apply_traffic_batch(&pending.batch);
+                    let fatal = matches!(
+                        result,
+                        Err(TrafficCommitError::Permanent(_) | TrafficCommitError::Uncertain(_))
+                    );
+                    if reply.send((pending.batch_id, result)).is_err() || fatal {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("start traffic writer: {e}"))?;
+        Ok((
+            Self {
+                lock,
+                sender,
+                thread,
+                #[cfg(test)]
+                attempts: 0,
+                next_id: 1,
+                in_flight: None,
+                ack: None,
+            },
+            aggregator,
+        ))
+    }
+
+    fn flush(&mut self, aggregator: &mut ConnectionAggregator) -> Result<(), String> {
+        if self.ack.is_some() {
+            return Ok(());
+        }
+        if self.in_flight.is_none() {
+            if aggregator.pending.is_empty()
+                && aggregator.dirty_checkpoints.is_empty()
+                && aggregator.removed_checkpoints.is_empty()
+            {
+                return Ok(());
+            }
+            self.in_flight = Some(Arc::new(InFlightBatch {
+                batch_id: self.next_id,
+                batch: aggregator.drain_batch(Utc::now()),
+            }));
+            self.next_id += 1;
+        }
+        let (reply, ack) = oneshot::channel();
+        self.sender
+            .try_send(Submission {
+                pending: self.in_flight.as_ref().unwrap().clone(),
+                reply,
+            })
+            .map_err(|err| format!("submit traffic batch: {err}"))?;
+        #[cfg(test)]
+        {
+            self.attempts += 1;
+        }
+        self.ack = Some(ack);
+        Ok(())
+    }
+
+    // Cancellation-safe: leave the receiver in place until it returns Ready.
+    // A lost or mismatched ACK is not proof of rollback; never replay it.
+    async fn acknowledge(&mut self) -> Result<(), String> {
+        let Some(ack) = &mut self.ack else {
+            return std::future::pending().await;
+        };
+        let (id, result) = ack
+            .await
+            .map_err(|_| "lost traffic ACK; commit status unknown")?;
+        if self.in_flight.as_ref().map(|batch| batch.batch_id) != Some(id) {
+            return Err("mismatched traffic ACK; commit status unknown".into());
+        }
+        self.ack = None;
+        match result {
+            Ok(()) => self.in_flight = None,
+            Err(err @ TrafficCommitError::Transient(_)) => {
+                eprintln!("sbm collector retaining batch {id} for retry: {err}")
+            }
+            Err(err) => return Err(format!("traffic batch {id}: {err}; refusing replay")),
+        }
+        Ok(())
+    }
+
+    async fn drain(
+        &mut self,
+        aggregator: &mut ConnectionAggregator,
+        mut retries: usize,
+        delay: Duration,
+    ) -> Result<(), String> {
+        loop {
+            self.flush(aggregator)?;
+            if self.ack.is_none() {
+                return Ok(());
+            }
+            self.acknowledge().await?;
+            if self.in_flight.is_some() {
+                if retries == 0 {
+                    return Err("traffic drain transient retry budget exhausted".into());
+                }
+                retries -= 1;
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+
+    async fn finish(
+        self,
+        aggregator: &ConnectionAggregator,
+        result: Result<(), String>,
+    ) -> Result<(), String> {
+        let status = result.map_err(|err| {
+            let unconfirmed = self
+                .in_flight
+                .as_ref()
+                .map(|pending| {
+                    format!(
+                        "batch_id={} deltas={} bytes={} checkpoints={}",
+                        pending.batch_id,
+                        pending.batch.deltas.len(),
+                        pending
+                            .batch
+                            .deltas
+                            .iter()
+                            .map(|d| u128::from(d.upload_bytes) + u128::from(d.download_bytes))
+                            .sum::<u128>(),
+                        pending.batch.upsert_checkpoints.len()
+                            + pending.batch.remove_checkpoints.len()
+                    )
+                })
+                .unwrap_or_else(|| "none".into());
+            format!(
+                "{err}; unconfirmed {unconfirmed}; buffered deltas={} bytes={} checkpoints={}",
+                aggregator.pending.len(),
+                aggregator
+                    .pending
+                    .values()
+                    .map(|&(up, down, _)| u128::from(up) + u128::from(down))
+                    .sum::<u128>(),
+                aggregator.dirty_checkpoints.len() + aggregator.removed_checkpoints.len()
+            )
+        });
+        drop(self.sender);
+        let joined = tokio::task::spawn_blocking(move || self.thread.join())
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result.map_err(|_| "traffic writer panicked".to_string()));
+        drop(self.lock);
+        status.and(joined)
+    }
+}
+
+/// Run the reconnecting collector with a single writable connection.
 pub async fn run_collector_loop(
     cfg: CollectorConfig,
-    store: Arc<Mutex<Store>>,
+    store: Store,
+    path: PathBuf,
     mut shutdown: watch::Receiver<bool>,
-) {
-    let mut init_backoff = Duration::from_secs(1);
-    let prior = loop {
-        if *shutdown.borrow() {
-            return;
-        }
-        let loaded = {
-            let guard = store.lock().expect("store lock");
-            if !cfg.record_domains
-                && let Err(err) = guard.clear_checkpoint_domains()
-            {
-                eprintln!("sbm collector clear_checkpoint_domains failed: {err}");
-            }
-            guard.load_checkpoints(&cfg.node_id)
-        };
-        match loaded {
-            Ok(map) => break map,
-            Err(err) => {
-                eprintln!(
-                    "sbm collector failed to load checkpoints (retry in {}s): {err}",
-                    init_backoff.as_secs()
-                );
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            return;
-                        }
-                    }
-                    _ = tokio::time::sleep(init_backoff) => {}
-                }
-                init_backoff = (init_backoff * 2).min(Duration::from_secs(30));
-            }
-        }
+) -> Result<(), String> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let (mut writer, mut aggregator) = tokio::select! {
+        _ = shutdown.changed() => return Ok(()),
+        result = TrafficWriter::start(store,&path,&cfg) => result?,
     };
-    let mut aggregator = ConnectionAggregator::new(
-        cfg.node_id.clone(),
-        cfg.timezone.clone(),
-        cfg.record_domains,
-        prior,
-    );
+    let result = collect(&cfg, &mut aggregator, &mut writer, shutdown).await;
+    writer.finish(&aggregator, result).await
+}
 
+async fn collect(
+    cfg: &CollectorConfig,
+    aggregator: &mut ConnectionAggregator,
+    writer: &mut TrafficWriter,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     let mut backoff = Duration::from_secs(1);
     let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-        match ConnectionStream::connect(&cfg.listen_addr, &cfg.secret, DEFAULT_STREAM_INTERVAL_NS)
-            .await
-        {
-            Ok(mut stream) => {
-                backoff = Duration::from_secs(1);
-                loop {
-                    tokio::select! {
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                flush_with_retry(&mut aggregator, &store).await;
-                                return;
-                            }
-                        }
-                        _ = flush_tick.tick() => {
-                            flush_to_store(&mut aggregator, &store);
-                        }
-                        frame = stream.next_frame() => {
-                            match frame {
-                                Ok(Some(events)) => {
-                                    aggregator.apply_frame(&events, Utc::now());
-                                }
-                                Ok(None) => {
-                                    flush_to_store(&mut aggregator, &store);
-                                    break;
-                                }
-                                Err(err) => {
-                                    eprintln!("sbm collector stream error: {err}");
-                                    flush_to_store(&mut aggregator, &store);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                eprintln!(
-                    "sbm collector connect retry in {}s: {err}",
-                    backoff.as_secs()
+    let mut stream: Option<ConnectionStream> = None;
+    let mut delay = Duration::ZERO;
+    'collect: while !*shutdown.borrow() {
+        // Keep connection setup alive across ticks and ACKs, even during backoff.
+        let event = async {
+            if stream.is_none() {
+                tokio::time::sleep(delay).await;
+                stream = Some(
+                    ConnectionStream::connect(
+                        &cfg.listen_addr,
+                        &cfg.secret,
+                        DEFAULT_STREAM_INTERVAL_NS,
+                    )
+                    .await?,
                 );
+                backoff = Duration::from_secs(1);
             }
-        }
-
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
+            stream.as_mut().unwrap().next_frame().await
+        };
+        let frame = {
+            tokio::pin!(event);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break 'collect,
+                    result = writer.acknowledge() => result?,
+                    _ = flush_tick.tick() => writer.flush(aggregator)?,
+                    frame = &mut event => break frame,
                 }
             }
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(Duration::from_secs(30));
-    }
-
-    flush_with_retry(&mut aggregator, &store).await;
-}
-
-async fn flush_with_retry(aggregator: &mut ConnectionAggregator, store: &Arc<Mutex<Store>>) {
-    for attempt in 0..5 {
-        if flush_to_store(aggregator, store) {
-            return;
-        }
-        if attempt < 4 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-    eprintln!(
-        "sbm collector final shutdown flush exhausted retries; pending deltas may rely on sing-box replay"
-    );
-}
-
-fn flush_to_store(aggregator: &mut ConnectionAggregator, store: &Arc<Mutex<Store>>) -> bool {
-    let batch = aggregator.peek_batch(Utc::now());
-    if batch.deltas.is_empty()
-        && batch.upsert_checkpoints.is_empty()
-        && batch.remove_checkpoints.is_empty()
-    {
-        return true;
-    }
-    let mut guard = store.lock().expect("store lock");
-    match guard.apply_traffic_batch(&batch) {
-        Ok(()) => {
-            aggregator.clear_pending();
-            true
-        }
-        Err(err) => {
-            eprintln!("sbm collector flush failed (retaining pending batch): {err}");
-            false
+        };
+        match frame {
+            Ok(Some(events)) => {
+                aggregator.apply_frame(&events, Utc::now());
+            }
+            disconnected => {
+                if let Err(err) = disconnected {
+                    eprintln!("sbm collector stream error (retry in {backoff:?}): {err}");
+                }
+                stream = None;
+                writer.flush(aggregator)?;
+                delay = backoff;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
         }
     }
+    // 13 attempts at 200 ms busy timeout + 12 backoffs = 5 s under a held lock.
+    writer
+        .drain(aggregator, 12, Duration::from_millis(200))
+        .await
 }
 
 #[cfg(test)]
@@ -872,6 +1034,220 @@ mod tests {
             outbound_type: "direct".to_string(),
             chain_list: Vec::new(),
         }
+    }
+
+    fn writer_fixture() -> (PathBuf, Store, CollectorConfig) {
+        let now = Utc::now();
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-writer-{}-{}",
+            std::process::id(),
+            now.timestamp_nanos_opt().unwrap()
+        ));
+        let path = dir.join("sbm.db");
+        let mut store = Store::open(&path).unwrap();
+        store.create_account("alice", &[Protocol::Trojan]).unwrap();
+        let cfg = CollectorConfig {
+            node_id: "main".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            secret: String::new(),
+            timezone: "UTC".into(),
+            record_domains: true,
+        };
+        (path, store, cfg)
+    }
+
+    fn cumulative(upload: i64) -> ConnectionEvents {
+        ConnectionEvents {
+            reset: true,
+            events: vec![ConnectionEvent {
+                r#type: EVENT_NEW,
+                id: "c".into(),
+                connection: Some(sample_conn(
+                    "c",
+                    "trojan",
+                    "u.1",
+                    "example.com:443",
+                    upload,
+                    50,
+                )),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn update() -> ConnectionEvents {
+        ConnectionEvents {
+            reset: false,
+            events: vec![ConnectionEvent {
+                r#type: EVENT_UPDATE,
+                id: "c".into(),
+                uplink_delta: 20,
+                downlink_delta: 10,
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_loads_the_predecessors_final_checkpoint() {
+        let (path, store, cfg) = writer_fixture();
+        let (mut first, mut agg) = TrafficWriter::start(store, &path, &cfg).await.unwrap();
+        agg.apply_frame(&cumulative(100), Utc::now());
+        first.flush(&mut agg).unwrap();
+        first.acknowledge().await.unwrap();
+        agg.apply_frame(&update(), Utc::now());
+        let next_store = Store::open(&path).unwrap();
+        assert_eq!(
+            next_store.load_checkpoints("main").unwrap()["c"].accounted_upload,
+            100
+        );
+        let next = TrafficWriter::start(next_store, &path, &cfg);
+        tokio::pin!(next);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut next)
+                .await
+                .is_err()
+        );
+        let result = first.drain(&mut agg, 1, Duration::ZERO).await;
+        first.finish(&agg, result).await.unwrap();
+        let (mut second, mut replay) = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.checkpoints["c"].accounted_upload, 120);
+        replay.apply_frame(&cumulative(120), Utc::now());
+        let result = second.drain(&mut replay, 1, Duration::ZERO).await;
+        second.finish(&replay, result).await.unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row("SELECT sum(upload_bytes) FROM daily_usage", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            120
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT accounted_upload FROM connection_checkpoints",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            120
+        );
+        drop(db);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sql_failure_and_failed_commit_stop_without_replay() {
+        for (kind,sql) in [
+            ("permanent", "CREATE TRIGGER fail BEFORE INSERT ON connection_checkpoints BEGIN SELECT RAISE(ABORT,'rejected'); END;"),
+            ("uncertain", "CREATE TABLE deferred_error(id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER fail AFTER INSERT ON daily_usage BEGIN INSERT INTO deferred_error VALUES (999); END;")
+        ] {
+            let (path,store,cfg) = writer_fixture();
+            let db=rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(sql).unwrap();
+            let (mut writer,mut agg) = TrafficWriter::start(store,&path,&cfg).await.unwrap();
+            agg.apply_frame(&cumulative(100),Utc::now());
+            writer.flush(&mut agg).unwrap();
+            agg.apply_frame(&update(),Utc::now());
+            let result = writer.drain(&mut agg,5,Duration::ZERO).await;
+            assert_eq!(writer.attempts,1);
+            let err=writer.finish(&agg,result).await.unwrap_err();
+            assert!(err.contains(kind) && err.contains("batch_id=1") && err.contains("buffered deltas=1"),"{err}");
+            assert_eq!(db.query_row("SELECT count(*) FROM daily_usage",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            drop(db);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_exhausts_busy_budget_and_joins() {
+        let (path, store, cfg) = writer_fixture();
+        let (mut writer, mut agg) = TrafficWriter::start(store, &path, &cfg).await.unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        agg.apply_frame(&cumulative(100), Utc::now());
+        let err = tokio::time::timeout(Duration::from_secs(2), async {
+            let result = writer.drain(&mut agg, 1, Duration::from_millis(1)).await;
+            assert_eq!(writer.attempts, 2);
+            writer.finish(&agg, result).await
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            err.contains("budget exhausted") && err.contains("batch_id=1 deltas=1"),
+            "{err}"
+        );
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), collector_lock(&path, "main"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        drop(db);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_orders_retries_and_drains_new_frames_at_shutdown() {
+        let (path, store, cfg) = writer_fixture();
+        let dir = path.parent().unwrap();
+        let now = Utc::now();
+        let (mut writer, mut agg) = TrafficWriter::start(store, &path, &cfg).await.unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        agg.apply_frame(&cumulative(100), now);
+        let update = update();
+        writer.flush(&mut agg).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), writer.acknowledge())
+                .await
+                .is_err()
+        );
+        agg.apply_frame(&update, now);
+        writer.flush(&mut agg).unwrap();
+        assert_eq!(writer.next_id, 2);
+        assert_eq!(agg.peek_batch(now).deltas[0].upload_bytes, 20);
+        other.execute_batch("COMMIT").unwrap();
+        writer.acknowledge().await.unwrap();
+        assert!(writer.in_flight.is_none());
+        assert_eq!(agg.peek_batch(now).deltas[0].upload_bytes, 20);
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.flush(&mut agg).unwrap();
+        writer.acknowledge().await.unwrap();
+        let failed = writer.in_flight.clone().unwrap();
+        assert_eq!(failed.batch_id, 2);
+        agg.apply_frame(&update, now);
+        other.execute_batch("ROLLBACK").unwrap();
+        writer.flush(&mut agg).unwrap();
+        assert!(Arc::ptr_eq(&failed, writer.in_flight.as_ref().unwrap()));
+        writer.drain(&mut agg, 1, Duration::ZERO).await.unwrap();
+        assert_eq!(writer.next_id, 4);
+        writer.finish(&agg, Ok(())).await.unwrap();
+        let totals = other
+            .query_row(
+                "SELECT SUM(upload_bytes),SUM(download_bytes) FROM daily_usage",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(totals, (140, 70));
+        assert_eq!(
+            other
+                .query_row(
+                    "SELECT accounted_upload FROM connection_checkpoints",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            140
+        );
+        drop(other);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

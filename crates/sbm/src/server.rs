@@ -38,19 +38,72 @@ use serde_json::json;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::config::{HttpsMode, ServerSettings};
-use crate::store::{AccountRecord, Store};
+use crate::store::{AccountRecord, AccountWithCredentials, CredentialRecord, NodeSecretSet, Store};
 use crate::time::{billing_cycle_for_date, local_date};
 use crate::tls::TlsRuntime;
+
+#[cfg(test)]
+mod tests;
 
 const EMBEDDED_INSTALL_SH: &str = include_str!("../../../scripts/client/install.sh");
 const EMBEDDED_INSTALL_PS1: &str = include_str!("../../../scripts/client/install.ps1");
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Only the idle list is locked. Wait for capacity asynchronously, then move
+/// one connection and its permit into the blocking job (even on cancellation).
+#[derive(Clone)]
+pub struct ReadOnlyStorePool {
+    idle: Arc<Mutex<Vec<Store>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    acquire_timeout: std::time::Duration,
+}
+
+impl ReadOnlyStorePool {
+    pub fn open(path: &Path, size: usize) -> Result<Self, String> {
+        if size == 0 || size > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err("invalid SQLite reader count".into());
+        }
+        let idle = (0..size)
+            .map(|_| Store::open_read_only(path))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            idle: Arc::new(Mutex::new(idle)),
+            permits: Arc::new(tokio::sync::Semaphore::new(size)),
+            acquire_timeout: std::time::Duration::from_secs(5),
+        })
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Store) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let permit =
+            tokio::time::timeout(self.acquire_timeout, self.permits.clone().acquire_owned())
+                .await
+                .map_err(|_| "SQLite read pool overloaded: timed out waiting for a reader")?
+                .map_err(|e| e.to_string())?;
+        let idle = self.idle.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let store = idle
+                .lock()
+                .expect("idle readers")
+                .pop()
+                .expect("reserved reader");
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&store)));
+            idle.lock().expect("idle readers").push(store);
+            result.unwrap_or_else(|_| Err("SQLite reader panicked".into()))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
 /// Shared application state for `sbm serve`.
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<ServerSettings>,
-    pub store: Arc<Mutex<Store>>,
+    pub readers: ReadOnlyStorePool,
     pub tls: Option<TlsRuntime>,
 }
 
@@ -312,53 +365,110 @@ fn load_client_release(settings: &ServerSettings) -> Option<ClientReleaseInfo> {
     })
 }
 
-fn authenticate_token(state: &AppState, token: &str) -> Option<AccountRecord> {
-    let guard = state.store.lock().ok()?;
-    guard.find_account_by_token(token).ok().flatten()
+impl AppState {
+    async fn authenticated<T: Send + 'static>(
+        &self,
+        token: String,
+        read: impl FnOnce(&Store, &ServerSettings, AccountWithCredentials) -> Result<T, String>
+        + Send
+        + 'static,
+    ) -> Result<T, StatusCode> {
+        let settings = self.settings.clone();
+        self.readers
+            .read(move |store| {
+                store.read_snapshot(|store| {
+                    store
+                        .find_account_by_token_with_credentials(&token)?
+                        .map(|row| read(store, &settings, row))
+                        .transpose()
+                })
+            })
+            .await
+            .map_err(|err| {
+                eprintln!("sbm subscription snapshot unavailable: {err}");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
+struct SubscriptionSnapshot {
+    account: AccountRecord,
+    credentials: Vec<CredentialRecord>,
+    secrets: HashMap<String, NodeSecretSet>,
+    usage: Option<sbm_model::Usage>,
+}
+
+impl SubscriptionSnapshot {
+    fn load(
+        store: &Store,
+        settings: &ServerSettings,
+        row: AccountWithCredentials,
+        now: chrono::DateTime<Utc>,
+        include_usage: bool,
+    ) -> Result<Self, String> {
+        let AccountWithCredentials {
+            account,
+            credentials,
+        } = row;
+        let mut secrets = HashMap::new();
+        for id in settings
+            .nodes
+            .keys()
+            .filter(|id| account.node_policy.allows_node(id))
+        {
+            let secret = store.get_node_secrets(id)?.ok_or_else(|| {
+                format!("missing node_secrets for {id}; initialize with sbm serve or sbm sync")
+            })?;
+            secrets.insert(id.clone(), secret);
+        }
+        let usage = (include_usage && settings.traffic_stats.enabled)
+            .then(|| store.user_usage_by_id(account.id, settings, now))
+            .transpose()?;
+        Ok(Self {
+            account,
+            credentials,
+            secrets,
+            usage,
+        })
+    }
 }
 
 fn build_account_envelope(
     state: &AppState,
-    account: &AccountRecord,
+    snapshot: &SubscriptionSnapshot,
 ) -> Option<(Envelope, Vec<Protocol>, Protocol)> {
+    let account = &snapshot.account;
     let mut nodes = Vec::new();
     let mut held_set = BTreeSet::new();
-    {
-        let mut guard = state.store.lock().ok()?;
-        for (node_id, node) in &state.settings.nodes {
-            if !account.node_policy.allows_node(node_id) {
-                continue;
-            }
-            let secrets = match guard.get_node_secrets(node_id).ok()? {
-                Some(s) => s,
-                None => guard.ensure_node_secrets(node_id).ok()?,
-            };
-            let protocols = guard
-                .build_node_protocols(account, node_id, node, &secrets)
-                .ok()?;
-            let enabled = protocols.enabled_protocols();
-            if enabled.is_empty() {
-                continue;
-            }
-            held_set.extend(enabled);
-            let display_name = if node.name.trim().is_empty() {
-                node.host.clone()
-            } else {
-                node.name.clone()
-            };
-            nodes.push(NodeSpec {
-                id: node_id.clone(),
-                name: display_name,
-                host: node.host.clone(),
-                ip: node.ip.clone(),
-                billing_multiplier: node.billing_multiplier,
-                tls: NodeTlsSpec {
-                    enabled: node.tls.enabled,
-                    server_name: node.tls.server_name.clone(),
-                },
-                protocols,
-            });
+    for (node_id, node) in &state.settings.nodes {
+        let Some(secrets) = snapshot.secrets.get(node_id) else {
+            continue;
+        };
+        let protocols =
+            Store::build_node_protocols(&snapshot.credentials, account, node_id, node, secrets);
+        let enabled = protocols.enabled_protocols();
+        if enabled.is_empty() {
+            continue;
         }
+        held_set.extend(enabled);
+        let display_name = if node.name.trim().is_empty() {
+            node.host.clone()
+        } else {
+            node.name.clone()
+        };
+        nodes.push(NodeSpec {
+            id: node_id.clone(),
+            name: display_name,
+            host: node.host.clone(),
+            ip: node.ip.clone(),
+            billing_multiplier: node.billing_multiplier,
+            tls: NodeTlsSpec {
+                enabled: node.tls.enabled,
+                server_name: node.tls.server_name.clone(),
+            },
+            protocols,
+        });
     }
     if nodes.is_empty() {
         return None;
@@ -452,11 +562,11 @@ fn build_account_envelope(
 
 async fn health(State(state): State<AppState>) -> Response {
     let db_ok = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|s| s.ping().ok())
-        .is_some();
+        .readers
+        .read(Store::ping)
+        .await
+        .inspect_err(|err| eprintln!("sbm health: {err}"))
+        .is_ok();
     let tls_status = state
         .tls
         .as_ref()
@@ -598,10 +708,17 @@ async fn subscription(
     Query(query): Query<HashMap<String, String>>,
     req_headers: HeaderMap,
 ) -> Response {
-    let Some(account) = authenticate_token(&state, &token) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let mobile = query.get("format").is_none_or(|f| f == "mobile");
+    let snapshot = match state
+        .authenticated(token, move |store, settings, row| {
+            SubscriptionSnapshot::load(store, settings, row, Utc::now(), mobile)
+        })
+        .await
+    {
+        Ok(data) => data,
+        Err(status) => return status.into_response(),
     };
-    let Some((envelope, _held, _default_protocol)) = build_account_envelope(&state, &account)
+    let Some((envelope, _held, _default_protocol)) = build_account_envelope(&state, &snapshot)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -647,9 +764,7 @@ async fn subscription(
     let etag = canonical_etag(&body_bytes);
     let mut headers = private_headers(Some(&etag));
     if include_mobile_userinfo_header
-        && state.settings.traffic_stats.enabled
-        && let Ok(guard) = state.store.lock()
-        && let Ok(usage) = guard.user_usage(&account.username, &state.settings, Utc::now())
+        && let Some(usage) = snapshot.usage
         && let Ok(val) = HeaderValue::from_str(&format!(
             "upload={}; download={}",
             usage.upload_bytes, usage.download_bytes
@@ -668,24 +783,22 @@ async fn subscription(
     (StatusCode::OK, headers, body_bytes).into_response()
 }
 
+// Usage needs only the authenticated account ID, never node_secrets.
 async fn subscription_usage(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
-    let Some(account) = authenticate_token(&state, &token) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     if !state.settings.traffic_stats.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let usage = {
-        let Ok(guard) = state.store.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        match guard.user_usage(&account.username, &state.settings, Utc::now()) {
-            Ok(u) => u,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
+    let usage = match state
+        .authenticated(token, |store, settings, row| {
+            store.user_usage_by_id(row.account.id, settings, Utc::now())
+        })
+        .await
+    {
+        Ok(usage) => usage,
+        Err(status) => return status.into_response(),
     };
     (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response()
 }
@@ -695,10 +808,32 @@ async fn subscription_page(
     AxumPath(token): AxumPath<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let Some(account) = authenticate_token(&state, &token) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (snapshot, daily_series, top_domains) = match state
+        .authenticated(token.clone(), |store, settings, row| {
+            let now = Utc::now();
+            let id = row.account.id;
+            let snapshot = SubscriptionSnapshot::load(store, settings, row, now, true)?;
+            let stats = &settings.traffic_stats;
+            if !stats.enabled {
+                return Ok((snapshot, Vec::new(), Vec::new()));
+            }
+            let today = local_date(now, &stats.timezone)?;
+            let daily = store.user_daily_series_by_id(id, today, 30)?;
+            let domains = if stats.record_domains && stats.show_user_domains {
+                let cycle = billing_cycle_for_date(today, stats.billing_day);
+                store.user_top_domains_by_id(id, cycle.start, cycle.end, stats.domain_top_n)?
+            } else {
+                Vec::new()
+            };
+            Ok((snapshot, daily, domains))
+        })
+        .await
+    {
+        Ok(data) => data,
+        Err(status) => return status.into_response(),
     };
-    let Some((_envelope, held, default_protocol)) = build_account_envelope(&state, &account) else {
+    let Some((_envelope, held, default_protocol)) = build_account_envelope(&state, &snapshot)
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
@@ -710,38 +845,7 @@ async fn subscription_page(
     let origin = canonical_public_origin(&state.settings);
     let subscription_url = format!("{origin}/sub/{token}");
 
-    let now = Utc::now();
-    let (usage, daily_series, top_domains) = if state.settings.traffic_stats.enabled {
-        let Ok(guard) = state.store.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        let usage = guard
-            .user_usage(&account.username, &state.settings, now)
-            .ok();
-        let today = local_date(now, &state.settings.traffic_stats.timezone)
-            .unwrap_or_else(|_| now.date_naive());
-        let daily = guard
-            .user_daily_series(&account.username, today, 30)
-            .unwrap_or_default();
-        let domains = if state.settings.traffic_stats.record_domains
-            && state.settings.traffic_stats.show_user_domains
-        {
-            let cycle = billing_cycle_for_date(today, state.settings.traffic_stats.billing_day);
-            guard
-                .user_top_domains(
-                    &account.username,
-                    cycle.start,
-                    cycle.end,
-                    state.settings.traffic_stats.domain_top_n,
-                )
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        (usage, daily, domains)
-    } else {
-        (None, Vec::new(), Vec::new())
-    };
+    let SubscriptionSnapshot { account, usage, .. } = snapshot;
 
     let model = PortalViewModel {
         username: account.username,
@@ -827,11 +931,15 @@ impl HttpBody for AsyncFileBody {
     }
 }
 
+// Download authorization checks the token only; it does not consume node_secrets.
 async fn subscription_file(
     State(state): State<AppState>,
     AxumPath((token, rel_path)): AxumPath<(String, String)>,
 ) -> Response {
-    if authenticate_token(&state, &token).is_none() || !is_safe_relative_path(&rel_path) {
+    if let Err(status) = state.authenticated(token, |_, _, _| Ok(())).await {
+        return status.into_response();
+    }
+    if !is_safe_relative_path(&rel_path) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(release) = load_client_release(&state.settings) else {

@@ -9,7 +9,7 @@ use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -153,6 +153,284 @@ async fn http_request(
     )
 }
 
+async fn wal_server(settings: &ServerSettings) -> (u16, tokio::task::JoinHandle<()>) {
+    let app = build_router(AppState {
+        settings: Arc::new(settings.clone()),
+        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        tls: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (
+        port,
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    )
+}
+
+#[tokio::test]
+async fn wal_gets_never_generate_secrets_or_wait_for_the_writer() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-wal-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let settings = test_settings(&dir);
+    let mut store = Store::open(&settings.database_path).unwrap();
+    let alice = store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let sub = format!("/sub/{}", alice.subscription_token.expose_secret());
+    let (port, server) = wal_server(&settings).await;
+    let other = rusqlite::Connection::open(&settings.database_path).unwrap();
+    for path in [sub.clone(), format!("{sub}/")] {
+        assert_eq!(http_request(port, "GET", &path, &[]).await.0, 503);
+        assert_eq!(
+            other
+                .query_row("SELECT COUNT(*) FROM node_secrets", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    let client = dir.join("releases/current/client");
+    fs::create_dir_all(&client).unwrap();
+    let manifest = sbm_model::ClientManifest {
+        version: MANIFEST_VERSION,
+        build_id: "deadbeef1234".into(),
+        sbc_version: "1.0.0".into(),
+        sing_box_version: "1.14.3".into(),
+        minimum_sing_box_version: "1.14.0".into(),
+        artifacts: Vec::new(),
+    };
+    fs::write(
+        client.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let file = format!("{sub}/files/manifest.json");
+    let usage = format!("{sub}/usage");
+    for path in [&usage, &file] {
+        assert_eq!(http_request(port, "GET", path, &[]).await.0, 200);
+    }
+    store.ensure_all_nodes_secrets(&settings).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM node_secrets;")
+        .unwrap();
+
+    // EOF submits the first real batch. A reconnect proves the collector has
+    // processed the frame; shutdown then drains that batch under the held lock.
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = sbm::collector::CollectorConfig {
+        node_id: "main".into(),
+        timezone: "UTC".into(),
+        record_domains: true,
+        secret: String::new(),
+        listen_addr: api.local_addr().unwrap().to_string(),
+    };
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let mut collector = tokio::spawn(sbm::collector::run_collector_loop(
+        cfg,
+        store,
+        settings.database_path.clone(),
+        rx,
+    ));
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), api.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let grpc = tokio::spawn(async move {
+        use sbm::proto::{Connection, ConnectionEvent, ConnectionEvents, encode_grpc_frame};
+        let service = hyper::service::service_fn(|_| async {
+            let frame = ConnectionEvents {
+                reset: true,
+                events: vec![ConnectionEvent {
+                    id: "held".into(),
+                    connection: Some(Connection {
+                        id: "held".into(),
+                        user: "u.1".into(),
+                        inbound_type: "trojan".into(),
+                        uplink: 120,
+                        uplink_total: 120,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            };
+            Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                bytes::Bytes::from(encode_grpc_frame(&frame)),
+            )))
+        });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(socket), service)
+            .await;
+    });
+    let _reconnect = tokio::time::timeout(Duration::from_secs(3), api.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(true).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut collector)
+            .await
+            .is_err()
+    );
+    let start = std::time::Instant::now();
+    let page = format!("{sub}/");
+
+    let results = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            http_request(port, "GET", &sub, &[]),
+            http_request(port, "GET", &page, &[]),
+            http_request(port, "GET", &usage, &[]),
+            http_request(port, "GET", &file, &[]),
+            http_request(port, "GET", "/health/", &[])
+        )
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        [
+            results.0.0,
+            results.1.0,
+            results.2.0,
+            results.3.0,
+            results.4.0
+        ],
+        [200; 5]
+    );
+    assert!(!collector.is_finished());
+    other.execute_batch("ROLLBACK").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), collector)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        other
+            .query_row("SELECT sum(upload_bytes) FROM daily_usage", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        120
+    );
+    grpc.abort();
+    server.abort();
+    let _ = server.await;
+    drop(other);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn wal_auth_usage_credentials_and_roster_follow_one_generation() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-snapshot-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let settings = test_settings(&dir);
+    let mut store = Store::open(&settings.database_path).unwrap();
+    store.ensure_all_nodes_secrets(&settings).unwrap();
+    let bob = store.create_account("bob", &[Protocol::Trojan]).unwrap();
+    let alice = store.create_account("alice", &[Protocol::Naive]).unwrap();
+    let new_token = sbm::store::random_subscription_token().unwrap();
+    let (port, server) = wal_server(&settings).await;
+    let bob_path = format!("/sub/{}?format=sbc", bob.subscription_token.expose_secret());
+    let usage_path = format!("/sub/{}/usage", alice.subscription_token.expose_secret());
+    let mut db = rusqlite::Connection::open(&settings.database_path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let today = local_date(Utc::now(), "Asia/Shanghai").unwrap().to_string();
+    // Two atomic generations: replace Alice (same name, distinct id/token/usage)
+    // and rotate Bob's credential together with a visible generation marker.
+    let mut switch = move |old: bool| {
+        let (id, token, name) = if old {
+            (2, alice.subscription_token.expose_secret(), "bob")
+        } else {
+            (3, new_token.expose_secret(), "robert")
+        };
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM accounts WHERE username='alice'", [])
+            .unwrap();
+        tx.execute("INSERT INTO accounts(id,username,subscription_token,created_at,updated_at) VALUES (?1,'alice',?2,'now','now')",rusqlite::params![id,token]).unwrap();
+        tx.execute(
+            "INSERT INTO credentials(account_id,protocol,secret) VALUES (?1,'naive','fixture')",
+            [id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO daily_usage VALUES ('main',?1,?2,'naive',?2,0,'2026-01-01T00:00:00Z')",
+            rusqlite::params![today, id],
+        )
+        .unwrap();
+        tx.execute("UPDATE accounts SET username=?1 WHERE id=1", [name])
+            .unwrap();
+        tx.execute(
+            "UPDATE credentials SET secret=?1 WHERE account_id=1",
+            [name],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    };
+    let mut expected = HashMap::new();
+    for old in [false, true] {
+        switch(old);
+        let roster = store.build_server_roster("main", false).unwrap();
+        let user = &roster.trojan[0];
+        expected.insert(
+            user.username.clone(),
+            (user.secret.clone(), roster.naive[0].account_id),
+        );
+        assert_eq!(
+            http_request(port, "GET", &usage_path, &[]).await.0,
+            if old { 200 } else { 404 }
+        );
+    }
+    let (stop, rx) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        let mut old = false;
+        while matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+            switch(old);
+            old = !old;
+        }
+    });
+    for _ in 0..64 {
+        let roster = store.build_server_roster("main", false).unwrap();
+        let user = &roster.trojan[0];
+        let (secret, id) = &expected[&user.username];
+        assert_eq!(user.secret.expose_secret(), secret.expose_secret());
+        assert_eq!(roster.naive[0].account_id, *id);
+        let (profile, usage) = tokio::join!(
+            http_request(port, "GET", &bob_path, &[]),
+            http_request(port, "GET", &usage_path, &[])
+        );
+        assert_eq!(profile.0, 200);
+        let envelope: Envelope = serde_json::from_str(&profile.2).unwrap();
+        assert_eq!(
+            envelope.nodes[0]
+                .protocols
+                .trojan
+                .as_ref()
+                .unwrap()
+                .password
+                .expose_secret(),
+            expected[&envelope.account.username].0.expose_secret()
+        );
+        match usage.0 {
+            200 => assert_eq!(
+                serde_json::from_str::<Usage>(&usage.2)
+                    .unwrap()
+                    .upload_bytes,
+                2
+            ),
+            404 => (),
+            code => panic!("unexpected status {code}"),
+        }
+    }
+    drop(stop);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let dir = env::temp_dir().join(format!("sbm-serve-test-{}", std::process::id()));
@@ -211,11 +489,11 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
         )
         .expect("create alice");
     let token = acc.subscription_token.expose_secret().clone();
-    let shared_store = Arc::new(Mutex::new(store));
+    store.ensure_all_nodes_secrets(&settings).unwrap();
 
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
-        store: Arc::clone(&shared_store),
+        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -275,7 +553,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     {
         let now = Utc::now();
         let today = local_date(now, "Asia/Shanghai").unwrap();
-        let mut guard = shared_store.lock().unwrap();
+        let guard = &mut store;
         guard
             .apply_traffic_batch(&TrafficBatch {
                 node_id: "main".to_string(),
@@ -649,9 +927,10 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
         .unwrap();
     let token = acc.subscription_token.expose_secret().clone();
 
+    store.ensure_all_nodes_secrets(&settings).unwrap();
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
-        store: Arc::new(Mutex::new(store)),
+        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -796,6 +1075,7 @@ async fn cli_live_filters_principals_and_reports_current_names() {
     let config = dir.join("runtime.yaml");
     fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
     let mut store = Store::open(&settings.database_path).unwrap();
+    store.ensure_all_nodes_secrets(&settings).unwrap();
     store.create_account("u_123", &[Protocol::Naive]).unwrap();
     store.create_account("alice", &[Protocol::Naive]).unwrap();
     drop(store);
@@ -847,6 +1127,88 @@ async fn cli_live_filters_principals_and_reports_current_names() {
     assert_eq!(views.len(), 1);
     assert_eq!(views[0]["username"], "alice");
     assert_eq!(views[0]["id"], "1");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_readers_neither_initialize_nor_modify_the_database() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-cli-ro-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let settings = test_settings(&dir);
+    let path = &settings.database_path;
+    let config = dir.join("runtime.yaml");
+    fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(&config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let cases: &[&[&str]] = &[
+        &["account", "list"],
+        &["account", "show", "alice"],
+        &["traffic", "summary"],
+        &["traffic", "user", "alice"],
+        &["traffic", "domains"],
+        &["live", "--once"],
+    ];
+    for args in cases {
+        assert!(!run(args).status.success());
+        assert!(!path.exists(), "{args:?} created the database");
+    }
+    let mut store = Store::open(path).unwrap();
+    store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    drop(store);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o440)).unwrap();
+    }
+    let before = fs::read(path).unwrap();
+    for args in cases {
+        let output = run(args);
+        let err = String::from_utf8_lossy(&output.stderr);
+        if args[0] == "live" {
+            assert!(!output.status.success());
+            assert!(
+                err.contains("sbm serve") && err.contains("sbm sync"),
+                "{err}"
+            );
+        } else {
+            assert!(output.status.success(), "{args:?}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o440
+            );
+        }
+        assert!(fs::read(path).unwrap() == before);
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM node_secrets", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            Store::open_read_only(path)
+                .unwrap()
+                .get_node_secrets("main")
+                .unwrap()
+                .is_none()
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1143,10 +1505,10 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         })
         .unwrap();
 
-    let shared_store = Arc::new(Mutex::new(store));
+    store.ensure_all_nodes_secrets(&settings).unwrap();
     let app = build_router(AppState {
+        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         settings: Arc::new(settings),
-        store: Arc::clone(&shared_store),
         tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1287,9 +1649,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     assert!(sbm_model::validate_node_id("all").is_err());
     assert!(sbm_model::validate_node_id("none").is_err());
     assert!(
-        shared_store
-            .lock()
-            .unwrap()
+        store
             .apply_traffic_batch(&TrafficBatch {
                 node_id: "jp-1".to_string(),
                 deltas: vec![UsageDelta {
@@ -1318,7 +1678,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         .unwrap();
     }
     assert!(
-        shared_store.lock().unwrap().get_account("bob").is_err(),
+        store.get_account("bob").is_err(),
         "corrupted node_policy JSON must fail closed"
     );
 

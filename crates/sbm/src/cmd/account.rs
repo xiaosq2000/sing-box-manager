@@ -1,0 +1,614 @@
+use super::trigger_sync_or_err;
+use chrono::Utc;
+use clap::Subcommand;
+use sbm::config::ServerSettings;
+use sbm::operator::render_terminal_qr;
+use sbm::store::{AccountNodePolicy, Store};
+use sbm_model::{
+    NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
+};
+use sbm_ui::{ColorPolicy, Ui, format_bytes, safe_text};
+
+#[derive(Subcommand)]
+pub(super) enum AccountAction {
+    /// List all accounts.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show full account details (status, protocols, cycle traffic, portal & subscription links).
+    Show {
+        username: String,
+        /// Also render a compact terminal QR code for mobile sing-box import.
+        #[arg(long)]
+        qr: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new account with random credentials.
+    Add {
+        username: String,
+        /// Comma-separated protocols or "all" (default: all).
+        #[arg(long, default_value = "all")]
+        protocols: String,
+        /// Print portal, subscription, and mobile import URLs immediately after creation.
+        #[arg(long)]
+        show_link: bool,
+        /// Also render a compact terminal QR code (implies --show-link).
+        #[arg(long)]
+        qr: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable an existing account and trigger node sync.
+    Enable { username: String },
+    /// Disable an existing account and trigger node sync.
+    Disable { username: String },
+    /// Permanently delete an account, its credentials, and all associated traffic/domain/checkpoint rows.
+    Delete { username: String },
+    /// Rotate per-protocol credentials for an account and trigger node sync.
+    Rotate {
+        username: String,
+        /// Rotate only one protocol (trojan, hysteria2, naive, snell).
+        #[arg(long)]
+        protocol: Option<String>,
+    },
+    /// Print the current subscription and portal URLs for an account.
+    Link {
+        username: String,
+        /// Also render a compact terminal QR code for mobile sing-box import.
+        #[arg(long)]
+        qr: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate per-account subscription_token to immediately invalidate leaked links.
+    ResetLink {
+        username: String,
+        /// Also render a compact terminal QR code for mobile sing-box import.
+        #[arg(long)]
+        qr: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure per-account node authorization and selection policy (triggers node sync).
+    Policy {
+        username: String,
+        /// Node selection mode: manual, auto, or pinned.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Comma-separated allowed node IDs, or "all" to authorize all configured nodes.
+        #[arg(long)]
+        nodes: Option<String>,
+        /// Preferred (or pinned) node ID, or "none" to clear.
+        #[arg(long)]
+        prefer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn parse_protocol_list(spec: &str) -> Result<Vec<Protocol>, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(SUPPORTED_PROTOCOLS.to_vec());
+    }
+    let mut out = Vec::new();
+    for item in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let proto: Protocol = item.parse()?;
+        if !out.contains(&proto) {
+            out.push(proto);
+        }
+    }
+    if out.is_empty() {
+        return Err("at least one protocol must be specified".to_string());
+    }
+    Ok(out)
+}
+
+struct AccountLinks {
+    portal_url: String,
+    subscription_url: String,
+    mobile_import_uri: String,
+}
+
+fn build_account_links(settings: &ServerSettings, username: &str, token: &str) -> AccountLinks {
+    let subscription_url = format!("{}/sub/{token}", settings.canonical_public_origin());
+    let portal_url = format!("{subscription_url}/");
+    let mobile = build_mobile_import_links(&subscription_url, username);
+    AccountLinks {
+        portal_url,
+        subscription_url,
+        mobile_import_uri: mobile.import_uri,
+    }
+}
+
+fn print_links_and_optional_qr(ui: &Ui, links: &AccountLinks, qr: bool) -> Result<(), String> {
+    println!("{}", ui.kv("Portal", &links.portal_url, 14));
+    println!("{}", ui.kv("Subscription", &links.subscription_url, 14));
+    println!("{}", ui.kv("Mobile URI", &links.mobile_import_uri, 14));
+    if qr {
+        let rendered = render_terminal_qr(
+            &links.mobile_import_uri,
+            ColorPolicy::detect() == ColorPolicy::Enabled,
+        )?;
+        println!("\n{rendered}");
+    }
+    Ok(())
+}
+
+pub(super) fn run_account_command(
+    settings: &ServerSettings,
+    action: AccountAction,
+    ui: &Ui,
+) -> Result<(), String> {
+    let mut store = match &action {
+        AccountAction::List { .. } | AccountAction::Show { .. } => {
+            Store::open_read_only(&settings.database_path)?
+        }
+        _ => Store::open(&settings.database_path)?,
+    };
+    match action {
+        AccountAction::List { json } => {
+            let accounts = store.list_accounts()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&accounts).map_err(|e| e.to_string())?
+                );
+            } else {
+                let rows: Vec<Vec<String>> = accounts
+                    .iter()
+                    .map(|a| {
+                        let protos = a
+                            .protocols
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        vec![
+                            a.username.clone(),
+                            if a.enabled { "enabled" } else { "disabled" }.to_string(),
+                            if protos.is_empty() {
+                                "-".to_string()
+                            } else {
+                                protos
+                            },
+                            format_node_policy(&a.node_policy),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    ui.table(&["Username", "State", "Protocols", "Node Policy"], &rows)
+                );
+            }
+            Ok(())
+        }
+        AccountAction::Show { username, qr, json } => {
+            let acc = store
+                .get_account(&username)?
+                .ok_or_else(|| format!("account not found: {username}"))?;
+            let links = build_account_links(
+                settings,
+                &acc.username,
+                acc.subscription_token.expose_secret(),
+            );
+            let usage = if settings.traffic_stats.enabled {
+                Some(store.user_usage_by_id(acc.id, settings, Utc::now())?)
+            } else {
+                None
+            };
+
+            if json {
+                let payload = serde_json::json!({
+                    "username": acc.username,
+                    "enabled": acc.enabled,
+                    "protocols": acc.protocols,
+                    "node_policy": acc.node_policy,
+                    "created_at": acc.created_at,
+                    "updated_at": acc.updated_at,
+                    "portal_url": links.portal_url,
+                    "subscription_url": links.subscription_url,
+                    "mobile_import_uri": links.mobile_import_uri,
+                    "usage": usage,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                let protos = if acc.protocols.is_empty() {
+                    "-".to_string()
+                } else {
+                    acc.protocols
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                println!(
+                    "{}",
+                    ui.header(&format!("Account {}", safe_text(&acc.username)))
+                );
+                println!(
+                    "{}",
+                    ui.kv(
+                        "State",
+                        if acc.enabled { "enabled" } else { "disabled" },
+                        14
+                    )
+                );
+                println!("{}", ui.kv("Protocols", &protos, 14));
+                println!(
+                    "{}",
+                    ui.kv("Node Policy", &format_node_policy(&acc.node_policy), 14)
+                );
+                if let Some(u) = usage {
+                    println!(
+                        "{}",
+                        ui.kv(
+                            "Cycle",
+                            &format!("{} .. {} ({})", u.cycle_start, u.cycle_end, u.timezone),
+                            14,
+                        )
+                    );
+                    let cap_suffix = match (u.plan_total_bytes, u.quota_percent()) {
+                        (Some(cap), Some(pct)) => format!(
+                            " · Billed {} / {} ({pct:.1}%)",
+                            format_bytes(u.billed_bytes()),
+                            format_bytes(cap),
+                        ),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "{}",
+                        ui.kv(
+                            "Usage",
+                            &format!(
+                                "Up {} · Down {} · Total {}{}",
+                                format_bytes(u.upload_bytes),
+                                format_bytes(u.download_bytes),
+                                format_bytes(u.total_bytes),
+                                cap_suffix,
+                            ),
+                            14,
+                        )
+                    );
+                }
+                print_links_and_optional_qr(ui, &links, qr)?;
+            }
+            Ok(())
+        }
+        AccountAction::Add {
+            username,
+            protocols,
+            show_link,
+            qr,
+            json,
+        } => {
+            let protos = parse_protocol_list(&protocols)?;
+            let record = store.create_account(&username, &protos)?;
+            trigger_sync_or_err(
+                &settings.sync_trigger_path,
+                &format!("created account {}", record.username),
+            )?;
+            let want_link = show_link || qr;
+            let links = want_link.then(|| {
+                build_account_links(
+                    settings,
+                    &record.username,
+                    record.subscription_token.expose_secret(),
+                )
+            });
+            if json {
+                let payload = if let Some(l) = links {
+                    serde_json::json!({
+                        "id": record.id,
+                        "username": record.username,
+                        "enabled": record.enabled,
+                        "created_at": record.created_at,
+                        "updated_at": record.updated_at,
+                        "protocols": record.protocols,
+                        "portal_url": l.portal_url,
+                        "subscription_url": l.subscription_url,
+                        "mobile_import_uri": l.mobile_import_uri,
+                    })
+                } else {
+                    serde_json::to_value(&record).map_err(|e| e.to_string())?
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "created account {} ({} protocols) and requested node sync",
+                        record.username,
+                        record.protocols.len()
+                    ))
+                );
+                if let Some(l) = links {
+                    print_links_and_optional_qr(ui, &l, qr)?;
+                }
+            }
+            Ok(())
+        }
+        AccountAction::Enable { username } => {
+            if !store.set_account_enabled(&username, true)? {
+                return Err(format!("account not found: {username}"));
+            }
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("enabled {username}"))?;
+            println!(
+                "{}",
+                ui.ok(&format!("enabled {username} and requested node sync"))
+            );
+            Ok(())
+        }
+        AccountAction::Disable { username } => {
+            if !store.set_account_enabled(&username, false)? {
+                return Err(format!("account not found: {username}"));
+            }
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("disabled {username}"))?;
+            println!(
+                "{}",
+                ui.ok(&format!("disabled {username} and requested node sync"))
+            );
+            Ok(())
+        }
+        AccountAction::Delete { username } => {
+            if !store.delete_account(&username)? {
+                return Err(format!("account not found: {username}"));
+            }
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("deleted {username}"))?;
+            println!(
+                "{}",
+                ui.ok(&format!(
+                    "deleted {username} (purged credentials and telemetry) and requested node sync"
+                ))
+            );
+            Ok(())
+        }
+        AccountAction::Rotate { username, protocol } => {
+            let parsed = match protocol {
+                Some(p) => Some(p.parse::<Protocol>()?),
+                None => None,
+            };
+            let rotated = store.rotate_credentials(&username, parsed)?;
+            trigger_sync_or_err(&settings.sync_trigger_path, &format!("rotated {username}"))?;
+            let names = rotated
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "{}",
+                ui.ok(&format!(
+                    "rotated {username} ({names}) and requested node sync"
+                ))
+            );
+            Ok(())
+        }
+        AccountAction::Link { username, qr, json } => {
+            let acc = store
+                .get_account(&username)?
+                .ok_or_else(|| format!("account not found: {username}"))?;
+            let links = build_account_links(
+                settings,
+                &acc.username,
+                acc.subscription_token.expose_secret(),
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "username": acc.username,
+                        "subscription_url": links.subscription_url,
+                        "portal_url": links.portal_url,
+                        "mobile_import_uri": links.mobile_import_uri,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                print_links_and_optional_qr(ui, &links, qr)?;
+            }
+            Ok(())
+        }
+        AccountAction::ResetLink { username, qr, json } => {
+            let new_token = store.reset_subscription_link(&username)?;
+            let links = build_account_links(settings, &username, new_token.expose_secret());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "username": username,
+                        "subscription_url": links.subscription_url,
+                        "portal_url": links.portal_url,
+                        "mobile_import_uri": links.mobile_import_uri,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!("rotated subscription link for {username}"))
+                );
+                print_links_and_optional_qr(ui, &links, qr)?;
+            }
+            Ok(())
+        }
+        AccountAction::Policy {
+            username,
+            mode,
+            nodes,
+            prefer,
+            json,
+        } => {
+            let parsed_mode = match mode {
+                Some(ref raw) => Some(parse_node_selection_mode(raw)?),
+                None => None,
+            };
+            let parsed_nodes = match nodes {
+                Some(ref raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            "--nodes must not be empty; pass 'all' or a comma-separated list of node ids"
+                                .to_string(),
+                        );
+                    }
+                    if trimmed.eq_ignore_ascii_case("all") {
+                        Some(Vec::new())
+                    } else {
+                        let mut list = Vec::new();
+                        for raw_id in trimmed.split(',') {
+                            let id = raw_id.trim();
+                            if id.is_empty() {
+                                return Err("--nodes contains an empty node id entry".to_string());
+                            }
+                            validate_node_id(id)?;
+                            if !settings.nodes.contains_key(id) {
+                                return Err(format!("unknown node id '{id}' in inventory"));
+                            }
+                            if !list.iter().any(|existing: &String| existing == id) {
+                                list.push(id.to_string());
+                            }
+                        }
+                        Some(list)
+                    }
+                }
+                None => None,
+            };
+            let parsed_prefer = match prefer {
+                Some(ref raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            "--prefer must not be empty; pass 'none' or a node id".to_string()
+                        );
+                    }
+                    if trimmed.eq_ignore_ascii_case("none") {
+                        Some(None)
+                    } else {
+                        validate_node_id(trimmed)?;
+                        if !settings.nodes.contains_key(trimmed) {
+                            return Err(format!(
+                                "unknown preferred node id '{trimmed}' in inventory"
+                            ));
+                        }
+                        Some(Some(trimmed.to_string()))
+                    }
+                }
+                None => None,
+            };
+
+            let (policy, changed) = store.update_account_node_policy(&username, |policy| {
+                let mut mutated = false;
+                if let Some(m) = parsed_mode {
+                    policy.mode = m;
+                    mutated = true;
+                }
+                if let Some(allowed) = parsed_nodes {
+                    policy.allowed_nodes = allowed;
+                    mutated = true;
+                }
+                if let Some(pref) = parsed_prefer {
+                    policy.preferred_node = pref;
+                    mutated = true;
+                }
+
+                if policy.mode == NodeSelectionMode::Pinned {
+                    let pin = if let Some(ref pref) = policy.preferred_node {
+                        if !policy.allowed_nodes.is_empty()
+                            && !policy.allowed_nodes.iter().any(|n| n == pref)
+                        {
+                            return Err(format!(
+                                "pinned preferred node '{pref}' is not in allowed_nodes ({})",
+                                policy.allowed_nodes.join(",")
+                            ));
+                        }
+                        pref.clone()
+                    } else if policy.allowed_nodes.len() == 1 {
+                        policy.allowed_nodes[0].clone()
+                    } else {
+                        return Err(
+                            "pinned mode requires exactly one target node via --prefer <node_id> or --nodes <node_id>"
+                                .to_string(),
+                        );
+                    };
+                    policy.preferred_node = Some(pin.clone());
+                    policy.allowed_nodes = vec![pin];
+                } else if let Some(ref pref) = policy.preferred_node
+                    && !policy.allowed_nodes.is_empty()
+                    && !policy.allowed_nodes.iter().any(|n| n == pref)
+                {
+                    return Err(format!(
+                        "preferred node '{pref}' is not in allowed_nodes ({})",
+                        policy.allowed_nodes.join(",")
+                    ));
+                }
+                Ok(mutated)
+            })?;
+
+            if changed {
+                trigger_sync_or_err(
+                    &settings.sync_trigger_path,
+                    &format!("updated node policy for {username}"),
+                )?;
+            }
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "username": username,
+                        "node_policy": policy,
+                        "updated": changed,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else if changed {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "updated node policy for {username}: {} (requested node sync)",
+                        format_node_policy(&policy)
+                    ))
+                );
+            } else {
+                println!("{}", ui.kv("Node Policy", &format_node_policy(&policy), 14));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_node_selection_mode(raw: &str) -> Result<NodeSelectionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" => Ok(NodeSelectionMode::Manual),
+        "auto" => Ok(NodeSelectionMode::Auto),
+        "pinned" => Ok(NodeSelectionMode::Pinned),
+        other => Err(format!(
+            "invalid node selection mode {other:?}: expected manual, auto, or pinned"
+        )),
+    }
+}
+
+fn format_node_policy(policy: &AccountNodePolicy) -> String {
+    let mode = match policy.mode {
+        NodeSelectionMode::Manual => "manual",
+        NodeSelectionMode::Auto => "auto",
+        NodeSelectionMode::Pinned => "pinned",
+    };
+    let nodes = if policy.allowed_nodes.is_empty() {
+        "all".to_string()
+    } else {
+        policy.allowed_nodes.join(",")
+    };
+    match &policy.preferred_node {
+        Some(pref) => format!("mode={mode}, nodes={nodes}, prefer={pref}"),
+        None => format!("mode={mode}, nodes={nodes}"),
+    }
+}

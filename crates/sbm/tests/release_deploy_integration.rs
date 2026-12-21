@@ -217,8 +217,8 @@ async fn serve_release(
     store.ensure_all_nodes_secrets(&settings).unwrap();
     let acct = store.create_account("alice", &SUPPORTED_PROTOCOLS).unwrap();
     let app = build_router(AppState {
+        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         settings: Arc::new(settings),
-        store: Arc::new(Mutex::new(store)),
         tls: None,
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
