@@ -156,11 +156,18 @@ enum Commands {
     #[command(name = "_apply-node", hide = true)]
     ApplyNode {
         #[arg(long)]
+        after_migration: bool,
+        #[arg(long)]
         package_dir: PathBuf,
         #[arg(long)]
         sysroot: Option<PathBuf>,
     },
 
+    /// Inspect or explicitly migrate the local database.
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// Internal WAL-safe SQLite hot backup helper invoked as `sudo -u sbm` before deploy/rollback.
     #[command(name = "_backup-db", hide = true)]
     BackupDb {
@@ -287,6 +294,9 @@ enum Commands {
 
     /// Atomically deploy a release (or build & deploy from prebuilt assets) and commit a sequential generation.
     Deploy {
+        /// Stop writers and migrate an older database in a maintenance window.
+        #[arg(long)]
+        migrate: bool,
         /// Optional SSH host alias, node ID, or user@host target (defaults to inventory `ssh_target` or `host`).
         hostname: Option<String>,
         #[command(flatten)]
@@ -351,6 +361,23 @@ enum Commands {
         /// Write rendered unit files into this directory instead of printing to stdout.
         #[arg(long)]
         out_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbAction {
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        database_path: Option<PathBuf>,
+    },
+    /// Stop all writers first. Creates and checks a hot backup before migration.
+    Migrate {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        database_path: Option<PathBuf>,
     },
 }
 
@@ -1742,8 +1769,17 @@ fn run_live_command(
     json: bool,
     ui: &Ui,
 ) -> Result<(), String> {
+    let mut store = Store::open(&settings.database_path)?;
+    let filter = user_filter
+        .as_deref()
+        .map(|name| {
+            store
+                .get_account(name)?
+                .map(|a| a.id)
+                .ok_or_else(|| format!("account not found: {name}"))
+        })
+        .transpose()?;
     let api_secret = {
-        let mut store = Store::open(&settings.database_path)?;
         store
             .ensure_node_secrets(settings.portal_node_id())?
             .connection_api
@@ -1772,10 +1808,7 @@ fn run_live_command(
 
         while let Some(frame) = stream.next_frame().await? {
             agg.apply_frame(&frame, Utc::now());
-            let mut conns = agg.live_connections();
-            if let Some(ref filter) = user_filter {
-                conns.retain(|c| c.username == *filter);
-            }
+            let conns = agg.live_connections(&store.account_names()?, filter);
             if json {
                 println!(
                     "{}",
@@ -2081,6 +2114,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Commands::ApplyNode {
+            after_migration,
             package_dir,
             sysroot,
         } => {
@@ -2089,11 +2123,55 @@ fn run() -> Result<(), String> {
             apply_node(
                 &settings,
                 &ApplyNodeOptions {
+                    after_migration,
                     package_dir: &package_dir,
                     config_path: Some(&resolved_cfg),
                     sysroot: sysroot.as_deref(),
                 },
             )
+        }
+        Commands::Db { action } => {
+            if cli.remote.is_some() {
+                return Err("db operations require a local database".into());
+            }
+            let path = |p: Option<PathBuf>| match p {
+                Some(p) => Ok(p),
+                None => ServerSettings::load(cli.config.as_deref()).map(|s| s.database_path),
+            };
+            match action {
+                DbAction::Status {
+                    json,
+                    database_path,
+                } => {
+                    let status = Store::status(&path(database_path)?)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&status).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "schema_version={} user_version={}",
+                            status.schema_version, status.user_version
+                        );
+                    }
+                }
+                DbAction::Migrate {
+                    json,
+                    database_path,
+                } => {
+                    let report = Store::migrate_file(&path(database_path)?)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&report).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!("{report:#?}");
+                    }
+                }
+            }
+            Ok(())
         }
         Commands::BackupDb { output, keep } => {
             let settings = ServerSettings::load(cli.config.as_deref())?;
@@ -2509,6 +2587,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Commands::Deploy {
+            migrate,
             hostname,
             inputs,
             release,
@@ -2553,6 +2632,7 @@ fn run() -> Result<(), String> {
             let mut opts = DeployOptions::production(project_root, dotenv);
             opts.remote_root = remote_root;
             opts.release = selected_release;
+            opts.migrate = migrate;
             opts.bootstrap = bootstrap;
             opts.acme_staging = acme_staging;
             opts.dry_run = dry_run;

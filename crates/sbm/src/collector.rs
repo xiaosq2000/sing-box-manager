@@ -47,7 +47,7 @@ pub struct LiveConnectionView {
 
 #[derive(Debug, Clone)]
 struct TrackedConnection {
-    username: String,
+    account_id: i64,
     protocol: String,
     domain: String,
     network: String,
@@ -60,7 +60,7 @@ struct TrackedConnection {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeltaKey {
     usage_date: NaiveDate,
-    username: String,
+    account_id: i64,
     protocol: String,
     domain: Option<String>,
 }
@@ -131,20 +131,26 @@ impl ConnectionAggregator {
     }
 
     /// Return current live connections (sorted by descending total bytes).
-    pub fn live_connections(&self) -> Vec<LiveConnectionView> {
+    pub fn live_connections(
+        &self,
+        names: &HashMap<i64, String>,
+        filter: Option<i64>,
+    ) -> Vec<LiveConnectionView> {
         let mut list: Vec<LiveConnectionView> = self
             .live
             .iter()
-            .filter(|(_, rec)| !rec.closed)
-            .map(|(id, rec)| LiveConnectionView {
-                id: id.clone(),
-                username: rec.username.clone(),
-                protocol: rec.protocol.clone(),
-                network: rec.network.clone(),
-                destination: rec.destination.clone(),
-                domain: rec.domain.clone(),
-                upload_bytes: rec.accounted_upload,
-                download_bytes: rec.accounted_download,
+            .filter(|(_, rec)| !rec.closed && filter.is_none_or(|id| id == rec.account_id))
+            .filter_map(|(id, rec)| {
+                Some(LiveConnectionView {
+                    id: id.clone(),
+                    username: names.get(&rec.account_id)?.clone(),
+                    protocol: rec.protocol.clone(),
+                    network: rec.network.clone(),
+                    destination: rec.destination.clone(),
+                    domain: rec.domain.clone(),
+                    upload_bytes: rec.accounted_upload,
+                    download_bytes: rec.accounted_download,
+                })
             })
             .collect();
         list.sort_by(|a, b| {
@@ -203,7 +209,7 @@ impl ConnectionAggregator {
                 let Some(conn) = &event.connection else {
                     return;
                 };
-                let Some((protocol, username)) = parse_protocol_and_user(conn) else {
+                let Some((protocol, account_id)) = parse_protocol_and_user(conn) else {
                     return;
                 };
                 let domain = extract_domain(conn);
@@ -216,12 +222,15 @@ impl ConnectionAggregator {
                     today
                 };
 
-                let (prior_up, prior_down, is_first_seen) =
-                    if let Some(cp) = self.checkpoints.get(&conn_id) {
-                        (cp.accounted_upload, cp.accounted_download, false)
-                    } else {
-                        (0, 0, true)
-                    };
+                let (prior_up, prior_down, is_first_seen) = if let Some(cp) = self
+                    .checkpoints
+                    .get(&conn_id)
+                    .filter(|cp| cp.account_id == account_id && cp.protocol == protocol)
+                {
+                    (cp.accounted_upload, cp.accounted_download, false)
+                } else {
+                    (0, 0, true)
+                };
 
                 let delta_up = total_up.saturating_sub(prior_up);
                 let delta_down = total_down.saturating_sub(prior_down);
@@ -231,7 +240,7 @@ impl ConnectionAggregator {
                 let new_down = prior_down.max(total_down);
 
                 self.record_delta(
-                    event_date, &username, &protocol, &domain, delta_up, delta_down, conn_inc,
+                    event_date, account_id, &protocol, &domain, delta_up, delta_down, conn_inc,
                 );
 
                 let cp_domain = if self.record_domains {
@@ -241,7 +250,7 @@ impl ConnectionAggregator {
                 };
                 self.update_checkpoint(
                     conn_id.clone(),
-                    username.clone(),
+                    account_id,
                     protocol.clone(),
                     cp_domain,
                     new_up,
@@ -252,7 +261,7 @@ impl ConnectionAggregator {
                     self.live.insert(
                         conn_id,
                         TrackedConnection {
-                            username,
+                            account_id,
                             protocol,
                             domain,
                             network: safe_text(&conn.network),
@@ -277,23 +286,44 @@ impl ConnectionAggregator {
                 }
                 rec.accounted_upload = rec.accounted_upload.saturating_add(d_up);
                 rec.accounted_download = rec.accounted_download.saturating_add(d_down);
-                let username = rec.username.clone();
+                let account_id = rec.account_id;
                 let protocol = rec.protocol.clone();
                 let domain = rec.domain.clone();
                 let new_up = rec.accounted_upload;
                 let new_down = rec.accounted_download;
 
-                self.record_delta(today, &username, &protocol, &domain, d_up, d_down, 0);
+                self.record_delta(today, account_id, &protocol, &domain, d_up, d_down, 0);
                 let cp_domain = if self.record_domains {
                     domain
                 } else {
                     String::new()
                 };
                 self.update_checkpoint(
-                    conn_id, username, protocol, cp_domain, new_up, new_down, false,
+                    conn_id, account_id, protocol, cp_domain, new_up, new_down, false,
                 );
             }
             EVENT_CLOSED => {
+                // Validate before removing live state: a bad frame must not consume the
+                // checkpoint or prevent a later legitimate delta/close.
+                let supplied = if let Some(conn) = &event.connection {
+                    let Some((protocol, account_id)) = parse_protocol_and_user(conn) else {
+                        return;
+                    };
+                    if self
+                        .live
+                        .get(&conn_id)
+                        .is_some_and(|r| r.account_id != account_id || r.protocol != protocol)
+                        || self
+                            .checkpoints
+                            .get(&conn_id)
+                            .is_some_and(|r| r.account_id != account_id || r.protocol != protocol)
+                    {
+                        return;
+                    }
+                    Some((account_id, protocol, conn))
+                } else {
+                    None
+                };
                 let mut d_up = event.uplink_delta.max(0) as u64;
                 let mut d_down = event.downlink_delta.max(0) as u64;
                 let closed_at_raw = if event.closed_at > 0 {
@@ -305,7 +335,7 @@ impl ConnectionAggregator {
 
                 let info = if let Some(rec) = self.live.remove(&conn_id) {
                     Some((
-                        rec.username,
+                        rec.account_id,
                         rec.protocol,
                         rec.domain,
                         rec.accounted_upload,
@@ -313,20 +343,17 @@ impl ConnectionAggregator {
                     ))
                 } else if let Some(cp) = self.checkpoints.get(&conn_id) {
                     Some((
-                        cp.username.clone(),
+                        cp.account_id,
                         cp.protocol.clone(),
                         cp.domain.clone(),
                         cp.accounted_upload,
                         cp.accounted_download,
                     ))
-                } else if let Some(conn) = &event.connection {
-                    parse_protocol_and_user(conn)
-                        .map(|(proto, user)| (user, proto, extract_domain(conn), 0u64, 0u64))
                 } else {
-                    None
+                    supplied.map(|(id, proto, conn)| (id, proto, extract_domain(conn), 0, 0))
                 };
 
-                let Some((username, protocol, domain, prior_up, prior_down)) = info else {
+                let Some((account_id, protocol, domain, prior_up, prior_down)) = info else {
                     return;
                 };
 
@@ -343,14 +370,14 @@ impl ConnectionAggregator {
                 let new_up = prior_up.saturating_add(d_up);
                 let new_down = prior_down.saturating_add(d_down);
 
-                self.record_delta(event_date, &username, &protocol, &domain, d_up, d_down, 0);
+                self.record_delta(event_date, account_id, &protocol, &domain, d_up, d_down, 0);
                 let cp_domain = if self.record_domains {
                     domain
                 } else {
                     String::new()
                 };
                 self.update_checkpoint(
-                    conn_id, username, protocol, cp_domain, new_up, new_down, true,
+                    conn_id, account_id, protocol, cp_domain, new_up, new_down, true,
                 );
             }
             _ => {}
@@ -361,7 +388,7 @@ impl ConnectionAggregator {
     fn record_delta(
         &mut self,
         usage_date: NaiveDate,
-        username: &str,
+        account_id: i64,
         protocol: &str,
         domain: &str,
         upload_bytes: u64,
@@ -373,7 +400,7 @@ impl ConnectionAggregator {
         }
         let key = DeltaKey {
             usage_date,
-            username: username.to_string(),
+            account_id,
             protocol: protocol.to_string(),
             domain: (self.record_domains && !domain.is_empty()).then(|| domain.to_string()),
         };
@@ -387,7 +414,7 @@ impl ConnectionAggregator {
     fn update_checkpoint(
         &mut self,
         connection_id: String,
-        username: String,
+        account_id: i64,
         protocol: String,
         domain: String,
         accounted_upload: u64,
@@ -405,7 +432,7 @@ impl ConnectionAggregator {
             ConnectionCheckpoint {
                 node_id: self.node_id.clone(),
                 connection_id: connection_id.clone(),
-                username,
+                account_id,
                 protocol,
                 domain,
                 accounted_upload,
@@ -428,7 +455,7 @@ impl ConnectionAggregator {
             .map(|(k, &(up, down, conns))| UsageDelta {
                 node_id: self.node_id.clone(),
                 usage_date: k.usage_date,
-                username: k.username.clone(),
+                account_id: k.account_id,
                 protocol: k.protocol.clone(),
                 domain: k.domain.clone(),
                 upload_bytes: up,
@@ -481,29 +508,27 @@ fn parse_sing_box_timestamp(raw: i64) -> Option<DateTime<Utc>> {
     }
 }
 
-/// Extract canonical `(protocol, username)` from a `sing-box` `Connection` event.
-pub fn parse_protocol_and_user(conn: &Connection) -> Option<(String, String)> {
-    let raw_user = conn.user.trim();
-    if raw_user.is_empty() {
+/// Only canonical principals from a recognized inbound are attributable.
+pub fn parse_protocol_and_user(conn: &Connection) -> Option<(String, i64)> {
+    let tag = conn.inbound.parse::<Protocol>().ok();
+    let protocol = if conn.inbound_type.is_empty() {
+        tag?
+    } else {
+        conn.inbound_type.parse::<Protocol>().ok()?
+    };
+    if tag.is_some_and(|p| p != protocol) {
         return None;
     }
-
-    // Prefer inbound / inbound_type as canonical protocol, falling back to `<proto>:<user>` prefix.
-    let inbound_proto = conn
-        .inbound_type
-        .parse::<Protocol>()
-        .or_else(|_| conn.inbound.parse::<Protocol>())
-        .ok();
-
-    if let Some((prefix, bare_user)) = raw_user.split_once(':')
-        && let Ok(prefix_proto) = prefix.parse::<Protocol>()
-    {
-        let proto = inbound_proto.unwrap_or(prefix_proto);
-        return Some((proto.as_str().to_string(), bare_user.to_string()));
+    let principal = match conn.user.split_once(':') {
+        Some((prefix, user)) if prefix == protocol.as_str() => user,
+        Some(_) => return None,
+        None => &conn.user,
+    };
+    let id = principal.strip_prefix("u.")?.parse::<i64>().ok()?;
+    if id <= 0 || principal != sbm_config::principal(id) {
+        return None;
     }
-
-    let proto = inbound_proto?;
-    Some((proto.as_str().to_string(), raw_user.to_string()))
+    Some((protocol.as_str().to_owned(), id))
 }
 
 /// Extract normalized hostname from `Connection.domain` or `Connection.destination`,
@@ -850,6 +875,90 @@ mod tests {
     }
 
     #[test]
+    fn rejects_legacy_names_and_ambiguous_principals() {
+        assert!(sbm_model::validate_username("u_123").is_ok());
+        assert!(sbm_model::validate_username("u.123").is_err());
+        for bad in [
+            "alice",
+            "u_123",
+            "trojan:alice",
+            "naive:u.123",
+            "u.0",
+            "u.-1",
+            "u.01",
+            "u.+1",
+            " u.1",
+        ] {
+            assert!(
+                parse_protocol_and_user(&sample_conn("1", "trojan", bad, "", 0, 0)).is_none(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_protocol_and_user(&sample_conn("1", "naive", "u.123", "", 0, 0)),
+            Some(("naive".into(), 123))
+        );
+    }
+    #[test]
+    fn close_requires_a_matching_identity_before_consuming_live_or_replay_state() {
+        let now = Utc::now();
+        let frame = |kind, connection| ConnectionEvents {
+            events: vec![ConnectionEvent {
+                id: "c".into(),
+                r#type: kind,
+                connection,
+                uplink_delta: 5,
+                ..Default::default()
+            }],
+            reset: false,
+        };
+        let mut agg = ConnectionAggregator::new("main".into(), "UTC".into(), true, HashMap::new());
+        agg.apply_frame(
+            &frame(
+                EVENT_NEW,
+                Some(sample_conn("c", "trojan", "trojan:u.1", "", 10, 20)),
+            ),
+            now,
+        );
+        agg.clear_pending();
+        let mut replay =
+            ConnectionAggregator::new("main".into(), "UTC".into(), true, agg.checkpoints.clone());
+        for tracker in [&mut agg, &mut replay] {
+            for (kind, user) in [
+                ("trojan", "u.2"),
+                ("trojan", "alice"),
+                ("naive", "u.1"),
+                ("trojan", "naive:u.1"),
+            ] {
+                tracker.apply_frame(
+                    &frame(
+                        EVENT_CLOSED,
+                        Some(sample_conn("c", kind, user, "", 999, 999)),
+                    ),
+                    now,
+                );
+                assert!(tracker.peek_batch(now).deltas.is_empty());
+                assert!(!tracker.checkpoints["c"].closed);
+                assert_eq!(tracker.checkpoints["c"].accounted_upload, 10);
+            }
+        }
+        assert!(agg.live.contains_key("c"));
+        agg.apply_frame(&frame(EVENT_UPDATE, None), now);
+        agg.apply_frame(&frame(EVENT_CLOSED, None), now);
+        assert!(agg.checkpoints["c"].closed);
+        assert_eq!(agg.checkpoints["c"].accounted_upload, 20);
+        replay.apply_frame(
+            &frame(
+                EVENT_CLOSED,
+                Some(sample_conn("c", "trojan", "trojan:u.1", "", 18, 20)),
+            ),
+            now,
+        );
+        assert_eq!(replay.peek_batch(now).deltas[0].upload_bytes, 8);
+        assert!(replay.checkpoints["c"].closed);
+    }
+
+    #[test]
     fn deduplicates_replay_frames_and_attributes_all_protocols() {
         let now = Utc::now();
         let mut agg = ConnectionAggregator::new(
@@ -868,7 +977,7 @@ mod tests {
                     connection: Some(sample_conn(
                         "c1",
                         "trojan",
-                        "trojan:alice",
+                        "trojan:u.1",
                         "api.anthropic.com:443",
                         100,
                         400,
@@ -880,7 +989,7 @@ mod tests {
                 ConnectionEvent {
                     r#type: EVENT_NEW,
                     id: "c2".to_string(),
-                    connection: Some(sample_conn("c2", "naive", "alice", "1.1.1.1:443", 50, 200)),
+                    connection: Some(sample_conn("c2", "naive", "u.1", "1.1.1.1:443", 50, 200)),
                     uplink_delta: 0,
                     downlink_delta: 0,
                     closed_at: 0,
@@ -907,6 +1016,15 @@ mod tests {
 
         let batch1 = agg.drain_batch(now);
         let mut store = Store::open_in_memory().expect("store");
+        store.create_account("alice", &[Protocol::Trojan]).unwrap();
+        let names = store.account_names().unwrap();
+        let views = agg.live_connections(
+            &names,
+            Some(store.get_account("alice").unwrap().unwrap().id),
+        );
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().all(|v| v.username == "alice"));
+        assert!(agg.live_connections(&names, Some(2)).is_empty());
         store.apply_traffic_batch(&batch1).expect("commit batch1");
 
         // Simulate daemon restart & reconnect replay of c1 (closed with final 150/550)
@@ -918,7 +1036,7 @@ mod tests {
         let mut c1_closed = sample_conn(
             "c1",
             "trojan",
-            "trojan:alice",
+            "trojan:u.1",
             "api.anthropic.com:443",
             150,
             550,
@@ -981,7 +1099,7 @@ mod tests {
             let mut conn = sample_conn(
                 cid,
                 "trojan",
-                "trojan:alice",
+                "trojan:u.1",
                 "private.example.com:443",
                 100 * (idx as i64 + 1),
                 200,
@@ -1023,6 +1141,7 @@ mod tests {
         assert_eq!(retry_peek.deltas.len(), 1);
 
         let mut store = Store::open_in_memory().expect("store");
+        store.create_account("alice", &[Protocol::Trojan]).unwrap();
         store.apply_traffic_batch(&peeked).expect("commit");
         agg.clear_pending();
         assert!(agg.peek_batch(receipt_utc).deltas.is_empty());

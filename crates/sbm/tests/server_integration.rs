@@ -246,6 +246,10 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     assert_eq!(env.version, ENVELOPE_VERSION);
     assert_eq!(env.account.username, "alice");
     assert_eq!(env.nodes[0].ip, "127.0.0.1");
+    assert_eq!(
+        env.nodes[0].protocols.naive.as_ref().unwrap().username,
+        format!("u.{}", acc.id)
+    );
     assert_eq!(env.release.minimum_sbc_version, "1.0.0");
     assert_eq!(env.release.manifest_sha256, original_digest);
     assert_eq!(env.release.build_id, manifest.build_id);
@@ -278,7 +282,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
                 deltas: vec![UsageDelta {
                     node_id: "main".to_string(),
                     usage_date: today,
-                    username: "alice".to_string(),
+                    account_id: acc.id,
                     protocol: "snell".to_string(),
                     domain: Some("api.anthropic.com".to_string()),
                     upload_bytes: 1024,
@@ -773,6 +777,128 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn cli_live_filters_principals_and_reports_current_names() {
+    use sbm::proto::{Connection, ConnectionEvent, ConnectionEvents, encode_grpc_frame};
+    let dir = env::temp_dir().join(format!(
+        "sbm-live-cli-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = test_settings(&dir);
+    settings
+        .nodes
+        .get_mut("main")
+        .unwrap()
+        .connection_api_listen = listener.local_addr().unwrap().to_string();
+    let config = dir.join("runtime.yaml");
+    fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
+    let mut store = Store::open(&settings.database_path).unwrap();
+    store.create_account("u_123", &[Protocol::Naive]).unwrap();
+    store.create_account("alice", &[Protocol::Naive]).unwrap();
+    drop(store);
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let svc = hyper::service::service_fn(|_| async {
+            let events = ["u.1", "u.2", "alice", "u_123"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, user)| ConnectionEvent {
+                    id: i.to_string(),
+                    connection: Some(Connection {
+                        user: user.into(),
+                        inbound_type: "naive".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect();
+            let bytes = encode_grpc_frame(&ConnectionEvents {
+                reset: true,
+                events,
+            });
+            Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                hyper::body::Bytes::from(bytes),
+            )))
+        });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(socket), svc)
+            .await;
+    });
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(config)
+            .args(["live", "--user", "alice", "--once", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let views: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0]["username"], "alice");
+    assert_eq!(views[0]["id"], "1");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_db_status_and_explicit_migration() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-db-cli-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let db = dir.join("sbm.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(include_str!("fixtures/sbm-v1.sql"))
+        .unwrap();
+    let invoke = |action: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["db", action, "--json", "--database-path"])
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        invoke("status"),
+        serde_json::json!({"schema_version":2,"user_version":1})
+    );
+    let report = invoke("migrate");
+    assert_eq!(
+        Store::status(Path::new(report["backup"].as_str().unwrap()))
+            .unwrap()
+            .user_version,
+        1
+    );
+    assert_eq!(invoke("status")["user_version"], 2);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=3")
+        .unwrap();
+    assert_eq!(invoke("status")["user_version"], 3);
+    assert!(Store::open_read_only(&db).err().unwrap().contains("future"));
+    assert!(Store::open(&db).is_err());
+    assert!(Store::migrate_file(&db).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn store_read_only_rotate_guard_and_purge_traffic() {
     let dir = env::temp_dir().join(format!("sbm-store-guards-{}", std::process::id()));
@@ -786,7 +912,7 @@ fn store_read_only_rotate_guard_and_purge_traffic() {
 
     let db_path = dir.join("sbm.db");
     let mut store = Store::open(&db_path).unwrap();
-    store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let alice = store.create_account("alice", &[Protocol::Trojan]).unwrap();
 
     // Rotating a protocol not held by alice must fail instead of granting Snell.
     let err = store
@@ -806,7 +932,7 @@ fn store_read_only_rotate_guard_and_purge_traffic() {
             deltas: vec![UsageDelta {
                 node_id: "main".to_string(),
                 usage_date: hist_date,
-                username: "alice".to_string(),
+                account_id: alice.id,
                 protocol: "trojan".to_string(),
                 domain: None,
                 upload_bytes: 700,
@@ -843,7 +969,7 @@ fn store_read_only_rotate_guard_and_purge_traffic() {
             deltas: vec![UsageDelta {
                 node_id: "main".to_string(),
                 usage_date: hist_date,
-                username: "alice".to_string(),
+                account_id: alice.id,
                 protocol: "trojan".to_string(),
                 domain: None,
                 upload_bytes: 500,
@@ -984,7 +1110,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
             deltas: vec![UsageDelta {
                 node_id: "jp-1".to_string(),
                 usage_date: today,
-                username: "alice".to_string(),
+                account_id: alice.id,
                 protocol: "trojan".to_string(),
                 domain: None,
                 upload_bytes: 100,
@@ -1003,7 +1129,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
             deltas: vec![UsageDelta {
                 node_id: "us-1".to_string(),
                 usage_date: today,
-                username: "alice".to_string(),
+                account_id: alice.id,
                 protocol: "trojan".to_string(),
                 domain: None,
                 upload_bytes: 200,
@@ -1169,7 +1295,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
                 deltas: vec![UsageDelta {
                     node_id: "us-1".to_string(),
                     usage_date: today,
-                    username: "alice".to_string(),
+                    account_id: alice.id,
                     protocol: "trojan".to_string(),
                     domain: None,
                     upload_bytes: 10,

@@ -54,7 +54,7 @@ fn sample_envelope(include_snell: bool) -> Envelope {
         }),
         naive: Some(NaiveEndpoint {
             port: 9443,
-            username: "alice".to_string(),
+            username: "u.1".to_string(),
             password: Secret::from("change-me"),
         }),
         snell: include_snell.then(|| SnellEndpoint {
@@ -112,11 +112,15 @@ fn sample_server_input(include_snell: bool, stats_enabled: bool) -> ServerConfig
     let roster = ServerRoster {
         trojan: vec![
             ServerUserCredential {
+                account_id: 1,
+                principal: sbm_config::principal(1),
                 username: "alice".to_string(),
                 secret: Secret::from("change-me"),
                 enabled: true,
             },
             ServerUserCredential {
+                account_id: 3,
+                principal: sbm_config::principal(3),
                 username: "disabled-user".to_string(),
                 secret: Secret::from("change-me"),
                 enabled: false,
@@ -124,11 +128,15 @@ fn sample_server_input(include_snell: bool, stats_enabled: bool) -> ServerConfig
         ],
         hysteria2: vec![
             ServerUserCredential {
+                account_id: 1,
+                principal: sbm_config::principal(1),
                 username: "alice".to_string(),
                 secret: Secret::from("change-me"),
                 enabled: true,
             },
             ServerUserCredential {
+                account_id: 3,
+                principal: sbm_config::principal(3),
                 username: "disabled-user".to_string(),
                 secret: Secret::from("change-me"),
                 enabled: false,
@@ -136,11 +144,15 @@ fn sample_server_input(include_snell: bool, stats_enabled: bool) -> ServerConfig
         ],
         naive: vec![
             ServerUserCredential {
+                account_id: 1,
+                principal: sbm_config::principal(1),
                 username: "alice".to_string(),
                 secret: Secret::from("change-me"),
                 enabled: true,
             },
             ServerUserCredential {
+                account_id: 3,
+                principal: sbm_config::principal(3),
                 username: "disabled-user".to_string(),
                 secret: Secret::from("change-me"),
                 enabled: false,
@@ -149,16 +161,22 @@ fn sample_server_input(include_snell: bool, stats_enabled: bool) -> ServerConfig
         snell: if include_snell {
             vec![
                 ServerUserCredential {
+                    account_id: 1,
+                    principal: sbm_config::principal(1),
                     username: "alice".to_string(),
                     secret: Secret::from("synthetic-snell-alice"),
                     enabled: true,
                 },
                 ServerUserCredential {
+                    account_id: 2,
+                    principal: sbm_config::principal(2),
                     username: "bob".to_string(),
                     secret: Secret::from("synthetic-snell-bob"),
                     enabled: true,
                 },
                 ServerUserCredential {
+                    account_id: 3,
+                    principal: sbm_config::principal(3),
                     username: "disabled-user".to_string(),
                     secret: Secret::from("synthetic-snell-disabled"),
                     enabled: false,

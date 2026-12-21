@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{NodeSettings, ServerSettings, generate_hex_secret};
 use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dates};
 
-const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug
 /// (3.51.3+ mainline excludes all vulnerable 3.50.x and 3.51.0–3.51.2 releases).
@@ -57,7 +57,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_snell_secret
 CREATE TABLE IF NOT EXISTS connection_checkpoints (
     node_id TEXT NOT NULL,
     connection_id TEXT NOT NULL,
-    username TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     protocol TEXT NOT NULL,
     domain TEXT NOT NULL,
     accounted_upload INTEGER NOT NULL,
@@ -70,32 +70,32 @@ CREATE TABLE IF NOT EXISTS connection_checkpoints (
 CREATE TABLE IF NOT EXISTS daily_usage (
     node_id TEXT NOT NULL,
     usage_date TEXT NOT NULL,
-    username TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     protocol TEXT NOT NULL,
     upload_bytes INTEGER NOT NULL,
     download_bytes INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (node_id, usage_date, username, protocol)
+    PRIMARY KEY (node_id, usage_date, account_id, protocol)
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_usage_user_date
-    ON daily_usage (username, usage_date);
+    ON daily_usage (account_id, usage_date);
 
 CREATE TABLE IF NOT EXISTS daily_domains (
     node_id TEXT NOT NULL,
     usage_date TEXT NOT NULL,
-    username TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     protocol TEXT NOT NULL,
     domain TEXT NOT NULL,
     upload_bytes INTEGER NOT NULL,
     download_bytes INTEGER NOT NULL,
     connections INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (node_id, usage_date, username, protocol, domain)
+    PRIMARY KEY (node_id, usage_date, account_id, protocol, domain)
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_domains_user_date
-    ON daily_domains (username, usage_date);
+    ON daily_domains (account_id, usage_date);
 
 CREATE TABLE IF NOT EXISTS node_secrets (
     node_id TEXT NOT NULL,
@@ -105,10 +105,7 @@ CREATE TABLE IF NOT EXISTS node_secrets (
     PRIMARY KEY (node_id, kind)
 );
 
-CREATE TABLE IF NOT EXISTS deleted_accounts (
-    username TEXT PRIMARY KEY,
-    deleted_at TEXT NOT NULL
-);
+
 "#;
 
 /// Server-owned per-node shared secret categories persisted in `sbm.db` (`node_secrets`).
@@ -242,7 +239,7 @@ pub struct CredentialRecord {
 pub struct ConnectionCheckpoint {
     pub node_id: String,
     pub connection_id: String,
-    pub username: String,
+    pub account_id: i64,
     pub protocol: String,
     pub domain: String,
     pub accounted_upload: u64,
@@ -255,7 +252,7 @@ pub struct ConnectionCheckpoint {
 pub struct UsageDelta {
     pub node_id: String,
     pub usage_date: NaiveDate,
-    pub username: String,
+    pub account_id: i64,
     pub protocol: String,
     pub domain: Option<String>,
     pub upload_bytes: u64,
@@ -323,9 +320,173 @@ pub struct Store {
     conn: Connection,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DbStatus {
+    pub schema_version: i64,
+    pub user_version: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct MigrationReport {
+    pub backup: Option<std::path::PathBuf>,
+    pub migrated_rows: i64,
+    pub orphan_rows: i64,
+    // Only daily_usage is billable. Domains and checkpoints duplicate those bytes.
+    pub migrated_bytes: i64,
+    pub orphan_bytes: i64,
+}
+
+fn user_version(conn: &Connection) -> Result<i64, String> {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| format!("read user_version: {e}"))
+}
+
+fn require_current(version: i64) -> Result<(), String> {
+    if version < SCHEMA_VERSION {
+        return Err(format!(
+            "old sbm.db schema version {version}: stop writers, back up and run sbm db migrate or sbm deploy --migrate"
+        ));
+    }
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported future sbm.db schema version {version} (supported: {SCHEMA_VERSION})"
+        ));
+    }
+    Ok(())
+}
+
+fn migrate_v1_to_v2(
+    tx: &rusqlite::Transaction<'_>,
+    report: &mut MigrationReport,
+) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE daily_usage RENAME TO old_usage;
+ALTER TABLE daily_domains RENAME TO old_domains;
+ALTER TABLE connection_checkpoints RENAME TO old_checkpoints;
+DROP INDEX idx_daily_usage_user_date;
+DROP INDEX idx_daily_domains_user_date;",
+    )?;
+    tx.execute_batch(SCHEMA_SQL)?;
+    let (migrated, orphan) = tx.query_row(
+        "SELECT
+ COALESCE(SUM(upload_bytes+download_bytes) FILTER (WHERE a.id IS NOT NULL),0),
+ COALESCE(SUM(upload_bytes+download_bytes) FILTER (WHERE a.id IS NULL),0)
+ FROM old_usage LEFT JOIN accounts a USING(username)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    report.migrated_bytes = migrated;
+    report.orphan_bytes = orphan;
+    // Unmatched rows stay only in the verified pre-migration backup.
+    for (old, new, key, fields) in [
+        (
+            "old_usage",
+            "daily_usage",
+            "usage_date",
+            "upload_bytes,download_bytes",
+        ),
+        (
+            "old_domains",
+            "daily_domains",
+            "usage_date",
+            "domain,upload_bytes,download_bytes,connections",
+        ),
+        (
+            "old_checkpoints",
+            "connection_checkpoints",
+            "connection_id",
+            "domain,accounted_upload,accounted_download,closed",
+        ),
+    ] {
+        let total: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {old}"), [], |r| r.get(0))?;
+        let sql = format!(
+            "INSERT INTO {new} (node_id, {key}, account_id, protocol, {fields}, updated_at)
+             SELECT node_id, {key}, a.id, protocol, {fields}, o.updated_at
+             FROM {old} o JOIN accounts a USING(username)"
+        );
+        let n = tx.execute(&sql, [])? as i64;
+        report.migrated_rows += n;
+        report.orphan_rows += total - n;
+        tx.execute_batch(&format!("DROP TABLE {old};"))?;
+    }
+    tx.execute_batch("DROP TABLE deleted_accounts;")
+}
+
 impl Store {
-    /// Open (and initialize if new) the unified SQLite WAL database at `path`.
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn status(path: &Path) -> Result<DbStatus, String> {
+        Self::check_service_user(path)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open database for status: {e}"))?;
+        Ok(DbStatus {
+            schema_version: SCHEMA_VERSION,
+            user_version: user_version(&conn)?,
+        })
+    }
+
+    pub fn migrate_file(path: &Path) -> Result<MigrationReport, String> {
+        Self::check_service_user(path)?;
+        let open = || {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| format!("open existing database: {e}"))
+        };
+        let mut conn = open()?;
+        assert_safe_sqlite_version(&conn)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+            .map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin migration: {e}"))?;
+        let mut version = user_version(&tx)?;
+        let mut report = MigrationReport::default();
+        if version == SCHEMA_VERSION {
+            return Ok(report);
+        }
+        if !(1..SCHEMA_VERSION).contains(&version) {
+            return Err(format!(
+                "unsupported migration from sbm.db version {version}"
+            ));
+        }
+        // Hold the writer reservation across VACUUM INTO on a second connection.
+        let backup = path.with_file_name("backups").join(format!(
+            "sbm-migration-v{version}-to-v{SCHEMA_VERSION}-{}.db",
+            Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
+        ));
+        Self { conn: open()? }.hot_backup_to(&backup, None)?;
+        let saved = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open backup: {e}"))?;
+        if !backup.is_file()
+            || fs::metadata(&backup).map_err(|e| e.to_string())?.len() == 0
+            || user_version(&saved)? != version
+            || saved
+                .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                != "ok"
+        {
+            return Err("invalid pre-migration backup".into());
+        }
+        report.backup = Some(backup);
+        while version < SCHEMA_VERSION {
+            match version {
+                1 => migrate_v1_to_v2(&tx, &mut report)
+                    .map_err(|e| format!("migrate v1 to v2: {e}"))?,
+                _ => return Err(format!("no migration from version {version}")),
+            }
+            if tx
+                .prepare("PRAGMA foreign_key_check")
+                .and_then(|mut q| q.exists([]))
+                .map_err(|e| e.to_string())?
+            {
+                return Err("migration foreign_key_check failed".into());
+            }
+            version += 1;
+            tx.pragma_update(None, "user_version", version)
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| format!("commit migration: {e}"))?;
+        Ok(report)
+    }
+
+    fn check_service_user(path: &Path) -> Result<(), String> {
         #[cfg(unix)]
         if rustix::process::geteuid().is_root()
             && path.starts_with(crate::config::DEFAULT_STATE_DIR)
@@ -337,6 +498,10 @@ impl Store {
                 crate::config::SERVICE_USER,
             ));
         }
+        Ok(())
+    }
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::check_service_user(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -347,7 +512,7 @@ impl Store {
             .map_err(|err| format!("open sqlite {}: {err}", path.display()))?;
         assert_safe_sqlite_version(&conn)?;
         let store = Self { conn };
-        store.configure_and_migrate(true)?;
+        store.configure_or_initialize(true)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -370,12 +535,7 @@ impl Store {
         assert_safe_sqlite_version(&conn)?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
             .map_err(|err| format!("configure read-only sqlite pragmas: {err}"))?;
-        let version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .map_err(|err| format!("read user_version: {err}"))?;
-        if version > SCHEMA_VERSION {
-            return Err(format!("unsupported sbm.db schema version: {version}"));
-        }
+        require_current(user_version(&conn)?)?;
         Ok(Self { conn })
     }
 
@@ -385,33 +545,49 @@ impl Store {
             Connection::open_in_memory().map_err(|err| format!("open memory sqlite: {err}"))?;
         assert_safe_sqlite_version(&conn)?;
         let store = Self { conn };
-        store.configure_and_migrate(false)?;
+        store.configure_or_initialize(false)?;
         Ok(store)
     }
 
-    fn configure_and_migrate(&self, enable_wal: bool) -> Result<(), String> {
+    fn configure_or_initialize(&self, enable_wal: bool) -> Result<(), String> {
         self.conn
             .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
             .map_err(|err| format!("configure sqlite pragmas: {err}"))?;
+        let version = user_version(&self.conn)?;
+        if version != 0 {
+            require_current(version)?;
+        }
         if enable_wal {
             let _: String = self
                 .conn
                 .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
                 .map_err(|err| format!("enable sqlite WAL: {err}"))?;
         }
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .map_err(|err| format!("read user_version: {err}"))?;
-        if version > SCHEMA_VERSION {
-            return Err(format!("unsupported sbm.db schema version: {version}"));
-        }
-        if version < SCHEMA_VERSION {
-            self.conn
-                .execute_batch(&format!(
-                    "BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
-                ))
-                .map_err(|err| format!("initialize sbm.db schema: {err}"))?;
+
+        if version == 0 {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| e.to_string())?;
+            let current = user_version(&tx)?;
+            if current == 0 {
+                if tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("refusing to initialize a nonempty unversioned database".into());
+                }
+                tx.execute_batch(SCHEMA_SQL)
+                    .map_err(|e| format!("initialize sbm.db schema: {e}"))?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                require_current(current)?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -592,11 +768,6 @@ impl Store {
             .map_err(|err| format!("begin create_account tx: {err}"))?;
 
         tx.execute(
-            "DELETE FROM deleted_accounts WHERE username = ?1",
-            params![username],
-        )
-        .map_err(|err| format!("clear deleted tombstone for {username}: {err}"))?;
-        tx.execute(
             "INSERT INTO accounts (username, enabled, subscription_token, created_at, updated_at)
              VALUES (?1, 1, ?2, ?3, ?4)",
             params![username, token.expose_secret(), &ts, &ts],
@@ -620,6 +791,15 @@ impl Store {
             .ok_or_else(|| "created account disappeared".to_string())
     }
 
+    pub fn account_names(&self) -> Result<HashMap<i64, String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,username FROM accounts")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect())
+            .map_err(|e| e.to_string())
+    }
     /// Fetch a single account by username.
     pub fn get_account(&self, username: &str) -> Result<Option<AccountRecord>, String> {
         let row = self
@@ -772,9 +952,13 @@ impl Store {
 
     /// Return all credentials for `account_id` in canonical protocol order.
     pub fn account_credentials(&self, account_id: i64) -> Result<Vec<CredentialRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
+        Self::credentials_for(&self.conn, account_id)
+    }
+    fn credentials_for(
+        conn: &Connection,
+        account_id: i64,
+    ) -> Result<Vec<CredentialRecord>, String> {
+        let mut stmt=conn.prepare(
                 "SELECT protocol, secret, enabled FROM credentials WHERE account_id = ?1 ORDER BY id ASC",
             )
             .map_err(|err| format!("prepare account_credentials: {err}"))?;
@@ -825,33 +1009,10 @@ impl Store {
     /// Atomically delete an account, its credentials (`ON DELETE CASCADE`), and all associated
     /// `daily_usage`, `daily_domains`, and `connection_checkpoints` rows in one transaction.
     pub fn delete_account(&mut self, username: &str) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| format!("begin delete_account tx: {err}"))?;
-        let changed = tx
-            .execute(
-                "DELETE FROM accounts WHERE username = ?1",
-                params![username],
-            )
-            .map_err(|err| format!("delete account {username}: {err}"))?;
-        if changed > 0 {
-            tx.execute(
-                "INSERT OR REPLACE INTO deleted_accounts (username, deleted_at) VALUES (?1, ?2)",
-                params![username, now_rfc3339()],
-            )
-            .map_err(|err| format!("record deleted tombstone for {username}: {err}"))?;
-            for table in ["daily_usage", "daily_domains", "connection_checkpoints"] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE username = ?1"),
-                    params![username],
-                )
-                .map_err(|err| format!("purge {table} for {username}: {err}"))?;
-            }
-        }
-        tx.commit()
-            .map_err(|err| format!("commit delete_account {username}: {err}"))?;
-        Ok(changed > 0)
+        self.conn
+            .execute("DELETE FROM accounts WHERE username=?1", params![username])
+            .map(|n| n > 0)
+            .map_err(|e| format!("delete account {username}: {e}"))
     }
 
     /// Rotate credentials for one protocol or all protocols held by `username`.
@@ -860,10 +1021,20 @@ impl Store {
         username: &str,
         protocol: Option<Protocol>,
     ) -> Result<Vec<Protocol>, String> {
-        let account = self
-            .get_account(username)?
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin rotate tx: {e}"))?;
+        let account_id: i64 = tx
+            .query_row(
+                "SELECT id FROM accounts WHERE username=?1",
+                [username],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("account not found: {username}"))?;
-        let existing = self.account_credentials(account.id)?;
+        let existing = Self::credentials_for(&tx, account_id)?;
         let targets: Vec<Protocol> = match protocol {
             Some(p) => {
                 if !existing.iter().any(|c| c.protocol == p) {
@@ -879,16 +1050,12 @@ impl Store {
             return Err(format!("account {username} has no credentials to rotate"));
         }
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|err| format!("begin rotate tx: {err}"))?;
         for &proto in &targets {
             let new_secret = random_secret(24)?;
             let changed = tx
                 .execute(
                     "UPDATE credentials SET secret = ?1 WHERE account_id = ?2 AND protocol = ?3",
-                    params![new_secret.expose_secret(), account.id, proto.as_str()],
+                    params![new_secret.expose_secret(), account_id, proto.as_str()],
                 )
                 .map_err(|err| format!("rotate {username}/{proto}: {err}"))?;
             if changed == 0 {
@@ -899,7 +1066,7 @@ impl Store {
         }
         tx.execute(
             "UPDATE accounts SET updated_at = ?1 WHERE id = ?2",
-            params![now_rfc3339(), account.id],
+            params![now_rfc3339(), account_id],
         )
         .map_err(|err| format!("touch account {username}: {err}"))?;
         tx.commit().map_err(|err| format!("commit rotate: {err}"))?;
@@ -1001,6 +1168,8 @@ impl Store {
                     cred.protocol.as_str(),
                 );
                 let entry = ServerUserCredential {
+                    account_id: account.id,
+                    principal: sbm_config::principal(account.id),
                     username: account.username.clone(),
                     secret: Secret::new(derived),
                     enabled: account.enabled && cred.enabled,
@@ -1065,7 +1234,7 @@ impl Store {
                 Protocol::Naive => {
                     out.naive = Some(NaiveEndpoint {
                         port: node.naive_port,
-                        username: account.username.clone(),
+                        username: sbm_config::principal(account.id),
                         password: derived,
                     });
                 }
@@ -1092,7 +1261,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT node_id, connection_id, username, protocol, domain, accounted_upload, accounted_download, closed
+                "SELECT node_id, connection_id, account_id, protocol, domain, accounted_upload, accounted_download, closed
                  FROM connection_checkpoints
                  WHERE node_id = ?1",
             )
@@ -1102,7 +1271,7 @@ impl Store {
                 Ok(ConnectionCheckpoint {
                     node_id: r.get(0)?,
                     connection_id: r.get(1)?,
-                    username: r.get(2)?,
+                    account_id: r.get(2)?,
                     protocol: r.get(3)?,
                     domain: r.get(4)?,
                     accounted_upload: r.get::<_, i64>(5)?.max(0) as u64,
@@ -1150,40 +1319,38 @@ impl Store {
 
         let tx = self
             .conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|err| format!("begin traffic batch tx: {err}"))?;
 
-        let is_deleted_account = |uname: &str| -> Result<bool, String> {
+        let missing = |id: i64| {
             tx.query_row(
-                "SELECT 1 FROM deleted_accounts WHERE username = ?1",
-                params![uname],
-                |_| Ok(()),
+                "SELECT NOT EXISTS(SELECT 1 FROM accounts WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
             )
-            .optional()
-            .map(|opt| opt.is_some())
-            .map_err(|err| format!("check deleted tombstone for {uname}: {err}"))
+            .map_err(|e| format!("check account {id}: {e}"))
         };
 
         for delta in &batch.deltas {
             if delta.upload_bytes == 0 && delta.download_bytes == 0 && delta.connections == 0 {
                 continue;
             }
-            if is_deleted_account(&delta.username)? {
+            if missing(delta.account_id)? {
                 continue;
             }
             let date_str = delta.usage_date.to_string();
             let node_id = batch.node_id.as_str();
             tx.execute(
-                "INSERT INTO daily_usage (node_id, usage_date, username, protocol, upload_bytes, download_bytes, updated_at)
+                "INSERT INTO daily_usage (node_id, usage_date, account_id, protocol, upload_bytes, download_bytes, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(node_id, usage_date, username, protocol) DO UPDATE SET
+                 ON CONFLICT(node_id, usage_date, account_id, protocol) DO UPDATE SET
                    upload_bytes = upload_bytes + excluded.upload_bytes,
                    download_bytes = download_bytes + excluded.download_bytes,
                    updated_at = excluded.updated_at",
                 params![
                     node_id,
                     &date_str,
-                    &delta.username,
+                    &delta.account_id,
                     &delta.protocol,
                     delta.upload_bytes as i64,
                     delta.download_bytes as i64,
@@ -1197,9 +1364,9 @@ impl Store {
                 && !domain.is_empty()
             {
                 tx.execute(
-                    "INSERT INTO daily_domains (node_id, usage_date, username, protocol, domain, upload_bytes, download_bytes, connections, updated_at)
+                    "INSERT INTO daily_domains (node_id, usage_date, account_id, protocol, domain, upload_bytes, download_bytes, connections, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(node_id, usage_date, username, protocol, domain) DO UPDATE SET
+                     ON CONFLICT(node_id, usage_date, account_id, protocol, domain) DO UPDATE SET
                        upload_bytes = upload_bytes + excluded.upload_bytes,
                        download_bytes = download_bytes + excluded.download_bytes,
                        connections = connections + excluded.connections,
@@ -1207,7 +1374,7 @@ impl Store {
                     params![
                         node_id,
                         &date_str,
-                        &delta.username,
+                        &delta.account_id,
                         &delta.protocol,
                         domain,
                         delta.upload_bytes as i64,
@@ -1221,7 +1388,7 @@ impl Store {
         }
 
         for cp in &batch.upsert_checkpoints {
-            if is_deleted_account(&cp.username)? {
+            if missing(cp.account_id)? {
                 continue;
             }
             let stored_domain = if batch.record_domains {
@@ -1232,10 +1399,10 @@ impl Store {
             let node_id = batch.node_id.as_str();
             tx.execute(
                 "INSERT INTO connection_checkpoints
-                    (node_id, connection_id, username, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
+                    (node_id, connection_id, account_id, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(node_id, connection_id) DO UPDATE SET
-                   domain = excluded.domain,
+                   account_id = excluded.account_id, protocol=excluded.protocol, domain = excluded.domain,
                    accounted_upload = excluded.accounted_upload,
                    accounted_download = excluded.accounted_download,
                    closed = excluded.closed,
@@ -1243,7 +1410,7 @@ impl Store {
                 params![
                     node_id,
                     &cp.connection_id,
-                    &cp.username,
+                    &cp.account_id,
                     &cp.protocol,
                     stored_domain,
                     cp.accounted_upload as i64,
@@ -1282,8 +1449,8 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT node_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(updated_at)
-                 FROM daily_usage
+                "SELECT node_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(daily_usage.updated_at)
+                 FROM daily_usage JOIN accounts a ON a.id=account_id
                  WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
                  GROUP BY node_id
                  ORDER BY node_id ASC",
@@ -1376,7 +1543,7 @@ impl Store {
             .conn
             .prepare(
                 "SELECT usage_date, SUM(upload_bytes), SUM(download_bytes)
-                 FROM daily_usage
+                 FROM daily_usage JOIN accounts a ON a.id=account_id
                  WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
                  GROUP BY usage_date",
             )
@@ -1426,7 +1593,7 @@ impl Store {
             .conn
             .prepare(
                 "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
-                 FROM daily_domains
+                 FROM daily_domains JOIN accounts a ON a.id=account_id
                  WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
                  GROUP BY domain
                  ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
@@ -1460,7 +1627,7 @@ impl Store {
             .conn
             .prepare(
                 "SELECT username, protocol, SUM(upload_bytes), SUM(download_bytes)
-                 FROM daily_usage
+                 FROM daily_usage JOIN accounts a ON a.id=account_id
                  WHERE usage_date >= ?1 AND usage_date <= ?2
                  GROUP BY username, protocol",
             )
@@ -1657,6 +1824,231 @@ fn prune_old_db_backups(dir: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_db(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        dir.join("sbm.db")
+    }
+
+    #[test]
+    fn migration_conserves_billing_and_replay_and_isolates_reused_names() {
+        let path = fixture_db("migration");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/sbm-v1.sql"))
+            .unwrap();
+        c.execute_batch("PRAGMA journal_mode=WAL;
+INSERT INTO accounts VALUES(42,'u_123',1,'token','{}','t','t');
+INSERT INTO credentials(account_id,protocol,secret) VALUES(42,'naive','secret');
+INSERT INTO deleted_accounts VALUES('gone','t');
+INSERT INTO daily_usage VALUES('main','2026-01-01','u_123','naive',20,30,'t'),('main','2026-01-01','gone','naive',3,4,'t');
+INSERT INTO daily_domains VALUES('main','2026-01-01','u_123','naive','example.org',20,30,1,'t'),('main','2026-01-01','gone','naive','test.org',3,4,1,'t');
+INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','example.org',17,25,0,'t'),('main','deleted','gone','naive','test.org',3,4,0,'t');").unwrap();
+        let billed = || {
+            c.query_row(
+                "SELECT SUM(upload_bytes+download_bytes) FROM daily_usage",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let total = billed();
+        let totals = |conn: &Connection| -> (i64, i64) {
+            conn.query_row(
+                "SELECT SUM(accounted_upload), SUM(accounted_download)
+                 FROM connection_checkpoints WHERE closed=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let before = totals(&c);
+        assert!(Store::open(&path).err().unwrap().contains("sbm db migrate"));
+        assert!(Store::open_read_only(&path).is_err());
+        assert_eq!(Store::status(&path).unwrap().user_version, 1);
+        let report = Store::migrate_file(&path).unwrap();
+        let backup = report.backup.unwrap();
+        assert_eq!(Store::status(&backup).unwrap().user_version, 1);
+        let archive =
+            Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let orphan: (i64, i64) = archive
+            .query_row(
+                "SELECT accounted_upload, accounted_download FROM connection_checkpoints
+             WHERE connection_id='deleted' AND username='gone' AND closed=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(orphan, (3, 4));
+        let kept = totals(&c);
+        assert_eq!(before, (kept.0 + orphan.0, kept.1 + orphan.1));
+        drop(archive);
+        assert_eq!((report.migrated_rows, report.orphan_rows), (3, 3));
+        assert_eq!((report.migrated_bytes, report.orphan_bytes), (50, 7));
+        assert_eq!(total, billed() + report.orphan_bytes);
+        assert_eq!(billed(), report.migrated_bytes);
+        assert!(
+            !c.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert_eq!(user_version(&c).unwrap(), 2);
+        assert!(Store::migrate_file(&path).unwrap().backup.is_none());
+        let mut store = Store::open(&path).unwrap();
+        let cps = store.load_checkpoints("main").unwrap();
+        assert_eq!(cps.len(), 1);
+        let cp = &cps["active"];
+        assert_eq!(
+            (
+                cp.account_id,
+                cp.accounted_upload,
+                cp.accounted_download,
+                cp.closed
+            ),
+            (42, 17, 25, false)
+        );
+        let roster = store.build_server_roster("main", false).unwrap();
+        assert_eq!(roster.naive[0].principal, "u.42");
+        assert!(store.delete_account("u_123").unwrap());
+        for table in [
+            "daily_usage",
+            "daily_domains",
+            "credentials",
+            "connection_checkpoints",
+        ] {
+            assert_eq!(
+                c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        let replacement = store.create_account("u_123", &[Protocol::Naive]).unwrap();
+        assert!(replacement.id > 42);
+        let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let delta = |account_id, upload_bytes| UsageDelta {
+            node_id: "main".into(),
+            usage_date: day,
+            account_id,
+            protocol: "naive".into(),
+            domain: Some("example.org".into()),
+            upload_bytes,
+            download_bytes: 0,
+            connections: 1,
+        };
+        store
+            .apply_traffic_batch(&TrafficBatch {
+                node_id: "main".into(),
+                deltas: vec![delta(42, 999), delta(replacement.id, 5)],
+                upsert_checkpoints: vec![cp.clone()],
+                record_domains: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(billed(), 5);
+        assert_eq!(
+            store.user_daily_series("u_123", day, 1).unwrap()[0].upload_bytes,
+            5
+        );
+        assert!(store.load_checkpoints("main").unwrap().is_empty());
+        drop(store);
+        drop(c);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_foreign_key_check_rolls_back_the_whole_migration() {
+        let path = fixture_db("invalid-fk");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/sbm-v1.sql"))
+            .unwrap();
+        c.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO credentials(account_id,protocol,secret) VALUES(999,'naive','secret');").unwrap();
+        assert!(
+            Store::migrate_file(&path)
+                .unwrap_err()
+                .contains("foreign_key_check")
+        );
+        assert_eq!(user_version(&c).unwrap(), 1);
+        assert!(c.prepare("SELECT username FROM daily_usage").is_ok());
+        drop(c);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rotate_reserves_writer_before_reading_accounts_or_credentials() {
+        let path = fixture_db("rotate");
+        let mut store = Store::open(&path).unwrap();
+        let mut other = Store::open(&path).unwrap();
+        store.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let tx = other
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            "INSERT INTO accounts VALUES(1,'alice',1,'token','{}','t','t');
+INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'naive','old');",
+        )
+        .unwrap();
+        // A read before BEGIN IMMEDIATE would instead return 'account not found'.
+        assert!(
+            store
+                .rotate_credentials("alice", None)
+                .unwrap_err()
+                .contains("begin rotate tx")
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            store.rotate_credentials("alice", None).unwrap(),
+            [Protocol::Naive]
+        );
+        assert_ne!(
+            store.account_credentials(1).unwrap()[0]
+                .secret
+                .expose_secret(),
+            "old"
+        );
+        drop(store);
+        drop(other);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ordinary_rotation_never_prunes_the_migration_archive() {
+        let path = fixture_db("retention");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(include_str!("../tests/fixtures/sbm-v1.sql"))
+            .unwrap();
+        let archive = Store::migrate_file(&path).unwrap().backup.unwrap();
+        assert!(
+            archive
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("sbm-migration-v1-to-v2-")
+        );
+        let original = fs::read(&archive).unwrap();
+        let dir = archive.parent().unwrap();
+        for i in 0..6 {
+            Store::backup_database_file(&path, &dir.join(format!("sbm-pre-{i}.db")), Some(5))
+                .unwrap();
+        }
+        assert_eq!(fs::read(&archive).unwrap(), original);
+        assert_eq!(
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|f| f.file_name().to_string_lossy().starts_with("sbm-pre-"))
+                .count(),
+            5
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn hot_backup_works_on_live_wal_db_and_prunes_old_backups() {

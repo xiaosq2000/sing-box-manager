@@ -137,7 +137,7 @@
       "tag": "naive",
       "server": "8.8.8.8",
       "server_port": 9443,
-      "username": "alice",
+      "username": "u.1",
       "password": "change-me",
       "tls": {
         "enabled": true,

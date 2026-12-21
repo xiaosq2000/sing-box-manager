@@ -40,6 +40,7 @@ fn snell_enabled_in(settings: &ServerSettings) -> bool {
 
 #[derive(Serialize, Deserialize)]
 struct WireCredential {
+    account_id: i64,
     username: String,
     #[serde(serialize_with = "serialize_wire_secret")]
     secret: Secret<String>,
@@ -59,6 +60,7 @@ impl From<ServerRoster> for WireRoster {
         let map = |v: Vec<ServerUserCredential>| {
             v.into_iter()
                 .map(|c| WireCredential {
+                    account_id: c.account_id,
                     username: c.username,
                     secret: c.secret,
                     enabled: c.enabled,
@@ -79,6 +81,8 @@ impl From<WireRoster> for ServerRoster {
         let map = |v: Vec<WireCredential>| {
             v.into_iter()
                 .map(|c| ServerUserCredential {
+                    account_id: c.account_id,
+                    principal: sbm_config::principal(c.account_id),
                     username: c.username,
                     secret: c.secret,
                     enabled: c.enabled,
@@ -527,6 +531,7 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
 /// Options controlling [`apply_node`] (`sbm _apply-node`).
 #[derive(Debug, Clone)]
 pub struct ApplyNodeOptions<'a> {
+    pub after_migration: bool,
     pub package_dir: &'a Path,
     pub config_path: Option<&'a Path>,
     /// Optional scratch filesystem root for non-root integration testing.
@@ -585,7 +590,7 @@ fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String>
 /// - Writes Hysteria2 UDP buffer sysctl (`99-sing-box-hysteria2.conf`).
 /// - Atomically installs `/usr/local/bin/sing-box`, `/usr/local/etc/sing-box/config.json` (`0600`),
 ///   and `/etc/systemd/system/sing-box.service` (`0644`), reloads & verifies `sing-box.service`,
-///   and automatically rolls back binary, config, unit, and active/enabled service state on failure.
+///   and rolls back on failure only outside a schema migration.
 pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Result<(), String> {
     #[cfg(unix)]
     if opts.sysroot.is_none() && !is_running_as_root() {
@@ -653,13 +658,22 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700));
     }
-    struct WorkGuard(PathBuf);
+    struct WorkGuard {
+        dir: PathBuf,
+        cleanup: bool,
+    }
     impl Drop for WorkGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if self.cleanup {
+                let _ = fs::remove_dir_all(&self.dir);
+            }
         }
     }
-    let _work_guard = WorkGuard(work_dir.clone());
+    // Never discard post-migration recovery material on a failed check or apply.
+    let mut guard = WorkGuard {
+        dir: work_dir.clone(),
+        cleanup: !opts.after_migration,
+    };
 
     let staged_bin = work_dir.join("sing-box");
     fs::copy(&pkg_sing_box, &staged_bin).map_err(|err| {
@@ -794,6 +808,11 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
     })();
 
     if let Err(apply_err) = apply_res {
+        if opts.after_migration {
+            return Err(format!(
+                "{apply_err}; not restoring pre-migration dataplane"
+            ));
+        }
         let mut rb_errors = Vec::new();
         let _ = Command::new("systemctl").args(["stop", unit_name]).status();
         let _ = Command::new("systemctl")
@@ -874,6 +893,6 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
             rb_errors.join("; ")
         ));
     }
-
+    guard.cleanup = true;
     Ok(())
 }

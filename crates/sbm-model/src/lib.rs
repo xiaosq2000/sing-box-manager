@@ -415,58 +415,19 @@ impl PortalOs {
     }
 }
 
-/// Parsed `major.minor.patch` semantic version triple.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SemVer {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
-}
+pub use semver::Version;
 
-impl SemVer {
-    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
-        Self {
-            major,
-            minor,
-            patch,
-        }
-    }
-
-    /// Minimum compatible `sing-box` release floor (`major.minor.0`).
-    pub const fn minor_floor(self) -> Self {
-        Self::new(self.major, self.minor, 0)
-    }
-}
-
-impl fmt::Display for SemVer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
-    }
-}
-
-/// Parse leading `major.minor.patch` from a version string (e.g. `"1.14.3"` or `"v1.14.3-rc1"`).
-pub fn parse_version(text: &str) -> Option<SemVer> {
-    let trimmed = text.trim().strip_prefix('v').unwrap_or(text.trim());
-    let mut parts = trimmed.split('.');
-    let major = parse_leading_u32(parts.next()?)?;
-    let minor = parse_leading_u32(parts.next()?)?;
-    let patch = parse_leading_u32(parts.next()?)?;
-    Some(SemVer::new(major, minor, patch))
-}
-
-fn parse_leading_u32(segment: &str) -> Option<u32> {
-    let digits_len = segment.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return None;
-    }
-    segment[..digits_len].parse().ok()
+/// Accept a Git tag or a plain semantic version, retaining prerelease and build.
+pub fn parse_version(text: &str) -> Option<Version> {
+    let tag = text.trim();
+    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
 /// Compute minimum compatible `sing-box` version (`major.minor.0`) matching Python `subscription.py`.
 pub fn minimum_sing_box_version(pinned: &str) -> Result<String, String> {
     let parsed =
         parse_version(pinned).ok_or_else(|| format!("unsupported sing-box version: {pinned}"))?;
-    Ok(parsed.minor_floor().to_string())
+    Ok(Version::new(parsed.major, parsed.minor, 0).to_string())
 }
 
 /// Validate an account username (`^[a-zA-Z0-9_-]{3,32}$`).
@@ -997,6 +958,15 @@ mod tests {
         );
         assert_eq!(minimum_sing_box_version("1.14.3").as_deref(), Ok("1.14.0"));
         assert!(minimum_sing_box_version("bad").is_err());
+        assert_eq!(
+            parse_version("v1.2.3-rc.1+sha").unwrap().to_string(),
+            "1.2.3-rc.1+sha"
+        );
+        assert_eq!(
+            minimum_sing_box_version("v1.2.3-rc.1+sha").unwrap(),
+            "1.2.0"
+        );
+        assert!(parse_version("1.2.3junk").is_none());
     }
 
     #[test]
