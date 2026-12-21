@@ -485,7 +485,7 @@ fn resolve_clash(st: &ClientStorage, current: bool) -> Result<ClashClient, Strin
     let cfg = st.load_config()?;
     let creds = st.load_credentials()?.ok_or("sbc is not installed")?;
     let state = st.load_state()?;
-    if current && !current_snapshot(st, &cfg, &state) {
+    if (current || cfg.capture_mode == CaptureMode::Proxy) && !current_snapshot(st, &cfg, &state) {
         return Err("Snapshot not applied".into());
     }
     clash_client_for_state(&cfg, &creds, &state).ok_or_else(|| "Proxy is off".into())

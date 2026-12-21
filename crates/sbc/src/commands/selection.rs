@@ -6,6 +6,7 @@ use std::time::Duration;
 use sbc_core::clash::{ClashClient, PROXY_SELECTOR};
 use sbc_core::paths::{FileLock, Layout};
 use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, ClientStorage, SelectionFallback};
+use sbc_core::supervisor::{ProxySnapshot, proxy_snapshot};
 use sbm_config::ClientNodes;
 use sbm_model::{NodeSelectionMode, NodeSpec, Protocol, SUPPORTED_PROTOCOLS, validate_node_id};
 use serde::Serialize;
@@ -67,21 +68,26 @@ pub(super) fn pending_tun(cfg: &ClientConfig, state: &ClientState) -> bool {
             .is_some_and(|tun| tun.tun_update_available)
 }
 
+pub(super) fn proxy_status(storage: &ClientStorage, state: &ClientState) -> ProxySnapshot {
+    if !state.has_rule_snapshots() {
+        return ProxySnapshot::Unknown;
+    }
+    match proxy_snapshot(storage.layout(), state) {
+        ProxySnapshot::Applied if state.pending_activation_retry => ProxySnapshot::Pending,
+        status => status,
+    }
+}
+
 /// Never interpret a tag or send a hot switch against another subscription.
-/// v0.3 installations have no verified snapshots until the first full refresh.
 pub(crate) fn current_snapshot(
     storage: &ClientStorage,
     cfg: &ClientConfig,
     state: &ClientState,
 ) -> bool {
     match cfg.capture_mode {
-        CaptureMode::Proxy if state.pending_activation_retry => false,
-        CaptureMode::Proxy if state.has_rule_snapshots() => {
-            sbc_core::supervisor::proxy_snapshot(storage.layout(), state)
-                == sbc_core::supervisor::ProxySnapshot::Applied
-        }
+        CaptureMode::Proxy => proxy_status(storage, state) == ProxySnapshot::Applied,
         CaptureMode::Tun => !pending_tun(cfg, state),
-        _ => true,
+        CaptureMode::Off => true,
     }
 }
 

@@ -157,14 +157,16 @@ for _ in $(seq 30); do
 	sleep 0.2
 done
 
-install -d -m 700 "$HOME/.local/bin" "$XDG_CONFIG_HOME/sbc" "$XDG_DATA_HOME/sbc/bin" "$XDG_DATA_HOME/sbc/rules" "$XDG_DATA_HOME/sbc/cli"
-install -m 755 "$ASSETS/sbc" "$XDG_DATA_HOME/sbc/cli/sbc"
+core_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["active_core"]["content_id"])' "$ASSETS/state.json")
+core_dir="$XDG_DATA_HOME/sbc/store/$core_id"
+install -d -m 700 "$HOME/.local/bin" "$XDG_CONFIG_HOME/sbc" "$core_dir" "$XDG_DATA_HOME/sbc/rules" "$XDG_DATA_HOME/sbc/cli"
+tar -xzf "$ASSETS/seed-host.tar.gz" -C "$XDG_DATA_HOME/sbc/cli" sbc
 ln -s "$XDG_DATA_HOME/sbc/cli/sbc" "$HOME/.local/bin/sbc"
 install -m 600 "$ASSETS/config.toml" "$XDG_CONFIG_HOME/sbc/config.toml"
 install -m 600 "$ASSETS/credentials.json" "$XDG_CONFIG_HOME/sbc/credentials.json"
 install -m 600 "$ASSETS/state.json" "$XDG_CONFIG_HOME/sbc/state.json"
-install -m 755 "$ASSETS/sing-box" "$XDG_DATA_HOME/sbc/bin/sing-box"
-if [ -f "$ASSETS/libcronet.so" ]; then install -m 644 "$ASSETS/libcronet.so" "$XDG_DATA_HOME/sbc/bin/libcronet.so"; fi
+install -m 755 "$ASSETS/sing-box" "$core_dir/sing-box"
+if [ -f "$ASSETS/libcronet.so" ]; then install -m 644 "$ASSETS/libcronet.so" "$core_dir/libcronet.so"; fi
 cp "$ASSETS"/seed-rules/*.srs "$XDG_DATA_HOME/sbc/rules/"
 portal=$(sed 's,/sub/.*$,,' "$ASSETS/subscription")
 
@@ -294,16 +296,18 @@ snapshot() {
 		"$XDG_CONFIG_HOME/sbc/state.json" "$XDG_DATA_HOME/sbc"
 }
 
-step "signed maintenance: reject tampering, migrate legacy core without switching TUN"
+step "signed maintenance: reject tampering, repair damaged user core without switching TUN"
 maintenance_pid() { systemctl --user show -p MainPID --value sbc.service; }
 before_pid=$(maintenance_pid)
 [ "$before_pid" -gt 0 ]
-legacy_hash=$(snapshot legacy)
+initial_hash=$(snapshot initial)
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/tampered"
 absent sbc upgrade --json
 [ "$(tun_pid)" = "$switch_pid" ]
-[ "$(snapshot legacy)" = "$legacy_hash" ]
+[ "$(snapshot initial)" = "$initial_hash" ]
 
+# The privileged copy stays live while upgrade restores the same signed object.
+printf 'damaged' >"$core_dir/sing-box"
 curl -fsS --max-time 5 -X POST "$portal/fixture/manifest/valid"
 sbc upgrade --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["upgraded"] and d["sbc_updated"] and d["sing_box_updated"] and d["sbc_version"]=="1.0.0-tun.2" and d["tun_reapply_needed"], d'
 [ "$(sbc version)" = 'sbc 1.0.0-tun.2' ]
@@ -311,24 +315,23 @@ after_pid=$(maintenance_pid)
 [ "$after_pid" -gt 0 ]
 [ "$after_pid" != "$before_pid" ]
 [ "$(tun_pid)" = "$switch_pid" ]
-[ "$(snapshot migration-pending)" = "$legacy_hash" ]
+[ "$(snapshot repair-pending)" = "$initial_hash" ]
 assert_path gfw.fixture.test proxy-alt
 assert_path ordinary.fixture.test direct
 
 sbc mode tun --json >/dev/null
 assert_modes
-migrated_pid=$(tun_pid)
-[ "$migrated_pid" != "$switch_pid" ]
-migrated_hash=$(snapshot migrated)
-[ "$migrated_hash" != "$legacy_hash" ]
+repaired_pid=$(tun_pid)
+[ "$repaired_pid" != "$switch_pid" ]
+repaired_hash=$(snapshot repaired)
 assert_path gfw.fixture.test proxy-alt
 assert_path ordinary.fixture.test direct
 
 step "changed rules stay pending until successful TUN reapply"
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/changed"
 sbc refresh --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["updated"] and d["tun_reapply_needed"], d'
-[ "$(tun_pid)" = "$migrated_pid" ]
-[ "$(snapshot rules-pending)" = "$migrated_hash" ]
+[ "$(tun_pid)" = "$repaired_pid" ]
+[ "$(snapshot rules-pending)" = "$repaired_hash" ]
 assert_path ordinary.fixture.test direct
 
 step "post-swap TUN verification failure restores the prior snapshot"
@@ -362,8 +365,8 @@ sudo rm "$dropin/fixture.conf" "$helper"
 sudo systemctl daemon-reload
 assert_modes
 restored_pid=$(tun_pid)
-[ "$restored_pid" != "$migrated_pid" ]
-[ "$(snapshot rules-pending)" = "$migrated_hash" ]
+[ "$restored_pid" != "$repaired_pid" ]
+[ "$(snapshot rules-pending)" = "$repaired_hash" ]
 assert_path ordinary.fixture.test direct
 
 step "retry applies only the new rule selection and clears the pending flag"
@@ -371,7 +374,7 @@ sbc mode tun --json >/dev/null
 assert_modes
 [ "$(tun_pid)" != "$restored_pid" ]
 changed_hash=$(snapshot changed)
-[ "$changed_hash" != "$migrated_hash" ]
+[ "$changed_hash" != "$repaired_hash" ]
 assert_path ordinary.fixture.test proxy-alt
 
 curl -fsS --max-time 5 -X POST "$portal/fixture/sub/failed"

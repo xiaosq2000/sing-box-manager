@@ -39,6 +39,7 @@ sbm-crypto.workspace = true
 sbm-model.workspace = true
 sbm-ui.workspace = true
 sbm-web.workspace = true
+semver.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

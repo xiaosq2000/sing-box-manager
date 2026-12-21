@@ -19,9 +19,7 @@ use sbc_core::storage::{
     AuthMode, BrutalOverride, CaptureMode, ClientStorage, DEFAULT_LOCAL_PROXY_USERNAME,
     StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
 };
-use sbc_core::supervisor::{
-    ProxySnapshot, proxy_pid, proxy_snapshot, read_log_tail, wait_proxy_applied,
-};
+use sbc_core::supervisor::{ProxySnapshot, proxy_pid, read_log_tail, wait_proxy_applied};
 use sbc_core::trust::{SubscriptionLink, is_shared_host, should_enable_local_auth};
 use sbc_core::tun::TunBackend;
 use sbc_core::update::{ActivationStatus, PlanWarning, UpdateExecutor, UpdateReport};
@@ -279,17 +277,15 @@ pub(crate) async fn status_for(
                 .map(|(now, _)| now);
         }
     }
-    let proxy_snapshot =
-        (cfg.capture_mode == CaptureMode::Proxy).then(|| match proxy_snapshot(layout, state) {
-            ProxySnapshot::Applied if state.pending_activation_retry => ProxySnapshot::Pending,
+    let proxy_snapshot = (cfg.capture_mode == CaptureMode::Proxy).then(|| {
+        match selection::proxy_status(storage, state) {
             ProxySnapshot::Applied if !core_ready => ProxySnapshot::Unknown,
             status => status,
-        });
-    if cfg.capture_mode == CaptureMode::Proxy
-        && state.has_rule_snapshots()
-        && proxy_snapshot != Some(ProxySnapshot::Applied)
-    {
+        }
+    });
+    if proxy_snapshot.is_some_and(|status| status != ProxySnapshot::Applied) {
         live_tag = None;
+        live_route = None;
     }
     let lines = selection::line_status(cfg, state, live_tag.as_deref());
     let active_protocol = lines
@@ -615,7 +611,10 @@ pub async fn cmd_route(
     }
 
     let mut active = cfg.active_route;
+    let can_read_live_route =
+        cfg.capture_mode == CaptureMode::Tun || selection::current_snapshot(storage, &cfg, &state);
     if let Some(ref c) = creds
+        && can_read_live_route
         && let Some(clash) = clash_client_for_state(&cfg, c, &state)
         && let Ok((live_mode, _)) = clash.modes().await
     {

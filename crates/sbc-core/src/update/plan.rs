@@ -1,9 +1,6 @@
-use std::cmp::Ordering;
-
 use super::*;
 use crate::model::{
     BinaryChangeDecision as BinaryChange, check_core_rule_compatibility, check_minimum_sbc_version,
-    compare_semver,
 };
 
 /// Decide against one set of observations. If staging reveals unavailable
@@ -315,23 +312,24 @@ fn binary_change(
     if digest.is_empty() {
         return Err(PlanRejection::MissingSignedArtifacts);
     }
-    let Some(installed) = installed else {
+    let Some(version) = crate::storage::valid_installed_version(installed) else {
         semver::Version::parse(candidate).map_err(|_| PlanRejection::InvalidVersion)?;
-        return Ok(BinaryChange::Upgrade);
-    };
-    // Legacy installations have no trusted identity. An equal version needs
-    // a verified download, not promotion of local bytes or an upgrade notice.
-    let Some(trusted) = trusted else {
-        let order =
-            compare_semver(candidate, installed).map_err(|_| PlanRejection::InvalidVersion)?;
-        return Ok(match order {
-            Ordering::Greater => BinaryChange::Upgrade,
-            Ordering::Less => BinaryChange::SkipDowngrade,
-            Ordering::Equal => BinaryChange::Repair,
+        // Invalid metadata needs repair, not an announcement of a newer release.
+        return Ok(if installed.is_some() {
+            BinaryChange::Repair
+        } else {
+            BinaryChange::Upgrade
         });
     };
-    match BinaryChange::decide(installed, trusted, candidate, digest, intact)
-        .map_err(|_| PlanRejection::InvalidVersion)?
+    // A missing snapshot is damage: only a verified download can repair it.
+    match BinaryChange::decide(
+        version,
+        trusted.unwrap_or(digest),
+        candidate,
+        digest,
+        intact && trusted.is_some(),
+    )
+    .map_err(|_| PlanRejection::InvalidVersion)?
     {
         BinaryChange::RejectSameVersionDigestMismatch => {
             Err(PlanRejection::SameVersionDigestMismatch)

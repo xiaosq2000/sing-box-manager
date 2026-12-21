@@ -331,8 +331,7 @@ struct Launch {
 
 impl Launch {
     fn prepare(storage: &ClientStorage, state: &ClientState) -> Result<Self, String> {
-        let binary = storage.resolve_active_core_binary(state)?;
-        storage.check_local_rules(state)?;
+        let (_, binary) = storage.verify_runtime(state)?;
         let cfg = storage.load_config()?;
         let creds = storage
             .load_credentials()?
@@ -755,13 +754,45 @@ mod tests {
     use crate::storage::ClientConfig;
 
     #[test]
+    fn launch_requires_verified_host_core_and_role_objects() {
+        let dir = std::env::temp_dir().join(format!("sbc-launch-{}", std::process::id()));
+        let storage = crate::state_machine::tests::seeded_storage(&dir);
+        let layout = storage.layout();
+        let mut state = storage.load_state().unwrap();
+        let bare = layout
+            .data
+            .join("bin")
+            .join(format!("sing-box{}", layout.exe_suffix));
+        write_file_atomic(&bare, b"untrusted", 0o755).unwrap();
+        let core = state.active_core.take();
+        let reject = |state: &ClientState, hint: &str| {
+            let error = Launch::prepare(&storage, state)
+                .err()
+                .expect("incomplete launch");
+            assert!(error.contains(hint), "{error}");
+            assert!(!layout.runtime_config().exists());
+        };
+        reject(&state, "active_core");
+        state.active_core = core;
+        let roles = std::mem::take(&mut state.rule_role_digests);
+        reject(&state, "sbc refresh");
+        state.rule_role_digests = roles;
+        let host = state.active_host.take();
+        reject(&state, "active_host");
+        state.active_host = host;
+        fs::write(layout.sbc_binary(), b"corrupt").unwrap();
+        reject(&state, "sbc upgrade");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn readiness_receipt_is_bound_to_the_child_and_subscription_not_the_etag() {
         let dir = std::env::temp_dir().join(format!("sbc-receipt-{}", std::process::id()));
         let layout = Layout::in_dir(&dir);
         ensure_private_dir(&layout.runtime_dir()).unwrap();
         let mut state = ClientState::default();
         let launch = Launch {
-            binary: layout.legacy_sing_box_binary(),
+            binary: layout.core_snapshot_binary(&"a".repeat(64)).unwrap(),
             revision: state.proxy_revision().unwrap(),
             controller: ClashClient::new(0, sbm_model::Secret::from("test")),
         };

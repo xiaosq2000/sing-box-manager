@@ -183,7 +183,7 @@ fn fixture_version() -> &'static str {
     if cfg!(windows) {
         sbc_core::model::build_version()
     } else {
-        "0.3.1"
+        "0.8.0"
     }
 }
 
@@ -407,7 +407,7 @@ fn fixture_envelope(floor: &str, include_edge: bool) -> sbm_model::Envelope {
         "version": ENVELOPE_VERSION,
         "account": {"username":"fixture"},
         "release": {"build_id":"independent", "manifest_sha256":"0".repeat(64),
-            "sbc_version":"0.3.1","minimum_sbc_version":floor,
+            "sbc_version":"0.8.0","minimum_sbc_version":floor,
             "sing_box_version":"1.14.3","minimum_sing_box_version":"1.14.0"},
         "routing": {"default_route":"china-direct","default_protocol":"trojan",
             "default_node":"main", "rule_sets":[{"tag":"ignored","path":"rules/../ignored","url":"https://example.invalid/ignored"}]},
@@ -533,7 +533,7 @@ async fn serve_with_archive(
     let floor = if etag == "raised-floor" {
         "99.0.0"
     } else {
-        "0.3.0"
+        "0.7.0"
     };
     let envelope = serde_json::to_vec(&fixture_envelope(floor, include_edge)).unwrap();
     let requests = Arc::new(Requests::default());
@@ -609,6 +609,21 @@ async fn serve_with_archive(
     (link, server, requests)
 }
 
+fn publish_core(layout: &Layout, bytes: &[u8], path: &str) -> sbc_core::storage::CoreSnapshot {
+    let artifact = ManifestArtifact {
+        kind: ArtifactKind::SingBox,
+        platform: Some(sbc_core::paths::current_platform_tag().into()),
+        tag: None,
+        path: path.into(),
+        size: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+    };
+    sbc_core::store::StagedCore::from_archive(layout, &artifact, bytes)
+        .unwrap()
+        .publish(layout)
+        .unwrap()
+}
+
 #[cfg(unix)]
 fn pack(script: &[u8]) -> Vec<u8> {
     use flate2::{Compression, write::GzEncoder};
@@ -625,7 +640,7 @@ fn pack(script: &[u8]) -> Vec<u8> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn same_version_upgrade_checks_before_migration_and_repairs_libraries_without_losing_tun() {
+async fn upgrade_repairs_missing_core_and_damaged_libraries_without_losing_tun() {
     use sbc_core::paths::write_file_atomic;
     use std::os::unix::fs::MetadataExt;
 
@@ -646,8 +661,10 @@ async fn same_version_upgrade_checks_before_migration_and_repairs_libraries_with
     let executor = executor(&storage, &service, &key);
     let upgrade = || executor.upgrade();
     write_file_atomic(&layout.sbc_binary(), b"fixture sbc", 0o755).unwrap();
-    let legacy = b"#!/bin/sh\ngrep inbounds >/dev/null\n";
-    write_file_atomic(&layout.legacy_sing_box_binary(), legacy, 0o755).unwrap();
+    let script_old = b"#!/bin/sh\ngrep inbounds >/dev/null\n";
+    let bare = layout.data.join("bin/sing-box");
+    write_file_atomic(&bare, script_old, 0o755).unwrap();
+    let initial_core = publish_core(&layout, &pack(script_old), "fixture.tar.gz");
     let (link, portal, requests) = serve_with_archive(
         b"rules".to_vec(),
         "old",
@@ -659,7 +676,8 @@ async fn same_version_upgrade_checks_before_migration_and_repairs_libraries_with
     storage.save_credentials(&creds).unwrap();
     storage
         .save_state(&ClientState {
-            installed_sbc_version: Some("0.3.1".into()),
+            active_core: Some(initial_core),
+            installed_sbc_version: Some("0.7.0".into()),
             installed_sing_box_version: Some("1.14.3".into()),
             ..Default::default()
         })
@@ -667,6 +685,22 @@ async fn same_version_upgrade_checks_before_migration_and_repairs_libraries_with
     executor.refresh(None).await.unwrap();
     assert_eq!(requests.envelopes.swap(0, Ordering::Relaxed), 1);
     let mut before = storage.load_state().unwrap();
+    before.active_core = None;
+    storage.save_state(&before).unwrap();
+    assert!(
+        storage
+            .resolve_active_core_binary(&before)
+            .unwrap_err()
+            .contains("sbc upgrade")
+    );
+    assert!(
+        executor
+            .refresh(None)
+            .await
+            .unwrap_err()
+            .contains("sbc upgrade")
+    );
+    assert_eq!(requests.envelopes.swap(0, Ordering::Relaxed), 1);
     before.active_tun = Some(ActiveTunState {
         interface: "fixture".into(),
         api_port: 19091,
@@ -679,8 +713,7 @@ async fn same_version_upgrade_checks_before_migration_and_repairs_libraries_with
     assert!(upgrade().await.unwrap_err().contains("check failed"));
     assert_eq!(storage.load_state().unwrap(), before);
     assert_eq!(requests.envelopes.load(Ordering::Relaxed), 0);
-    assert!(!layout.store_dir().exists());
-    assert_eq!(fs::read(layout.legacy_sing_box_binary()).unwrap(), legacy);
+    assert_eq!(fs::read(&bare).unwrap(), script_old);
     portal.abort();
 
     let script = br#"#!/bin/sh
@@ -708,8 +741,8 @@ test "$1" = check && test "$5" = stdin && test -f "${0%/*}/libcronet.so" && grep
 
     assert_eq!(requests.envelopes.load(Ordering::Relaxed), 0);
 
-    // Once selected, refresh and validation cannot silently use the legacy binary.
-    fs::write(layout.legacy_sing_box_binary(), b"not executable").unwrap();
+    // A bare binary is never a substitute for the selected object.
+    fs::write(&bare, b"not executable").unwrap();
     executor.refresh(None).await.unwrap();
     let library = binary.with_file_name("libcronet.so");
     fs::write(&library, b"corrupt").unwrap();
@@ -728,7 +761,7 @@ test "$1" = check && test "$5" = stdin && test -f "${0%/*}/libcronet.so" && grep
         b"rules".to_vec(),
         "rollback-core",
         false,
-        Some(pack(legacy)),
+        Some(pack(script_old)),
     )
     .await;
     creds.subscription_link = Secret::from(link);
@@ -749,7 +782,7 @@ test "$1" = check && test "$5" = stdin && test -f "${0%/*}/libcronet.so" && grep
 
     // A different signed archive at equal version cannot authorize even a repair.
     let (link, portal, _) =
-        serve_with_archive(b"rules".to_vec(), "other", false, Some(pack(legacy))).await;
+        serve_with_archive(b"rules".to_vec(), "other", false, Some(pack(script_old))).await;
     creds.subscription_link = Secret::from(link);
     storage.save_credentials(&creds).unwrap();
     let pinned = storage.load_state().unwrap();
@@ -780,6 +813,7 @@ mod boundaries {
 
     struct Fixture {
         root: PathBuf,
+        original_binary: PathBuf,
         storage: ClientStorage,
         server: tokio::task::JoinHandle<()>,
         requests: Arc<Requests>,
@@ -819,6 +853,16 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             } else {
                 pack(b"#!/bin/sh\ngrep . >/dev/null\n")
             };
+            let initial = pack(
+                b"#!/bin/sh\necho check >> \"${0%/*}/../../sing-box.calls\"\ngrep . >/dev/null\n",
+            );
+            let core = publish_core(&layout, &initial, "fixture.tar.gz");
+            let original_binary = layout.core_snapshot_binary(&core.content_id).unwrap();
+            let replace_core = matches!(
+                case,
+                "raised-floor" | "candidate-fails" | "no-receipt" | "interrupt" | "core-only"
+            );
+            let archive = if replace_core { archive } else { initial };
             let (link, server, requests) =
                 serve_with_archive(b"new rules".to_vec(), case, false, Some(archive)).await;
             let id = SubscriptionLink::parse(&link).unwrap().link_id();
@@ -835,13 +879,16 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
                 .unwrap();
             let mut state = ClientState {
                 link_id: Some(id),
-                installed_sbc_version: Some("0.3.0".into()),
+                installed_sbc_version: Some("0.7.0".into()),
                 active_host: Some(host_snapshot(b"old sbc")),
-                installed_sing_box_version: Some("1.14.3".into()),
+                active_core: Some(core),
+                installed_sing_box_version: Some(
+                    if replace_core { "1.14.2" } else { "1.14.3" }.into(),
+                ),
                 ..Default::default()
             };
             if with_subscription {
-                state.envelope = Some(fixture_envelope("0.3.0", true));
+                state.envelope = Some(fixture_envelope("0.7.0", true));
                 state.etag = (case != "unexpected-304").then(|| "\"previous\"".into());
                 let digest = sha256_hex(b"old rules");
                 state.rule_role_digests = sbm_config::REQUIRED_CLIENT_RULE_TAGS
@@ -856,13 +903,8 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             }
             storage.save_state(&state).unwrap();
             write_file_atomic(&layout.sbc_binary(), b"old sbc", 0o755).unwrap();
-            write_file_atomic(
-                &layout.legacy_sing_box_binary(),
-                b"#!/bin/sh\necho check >> \"$0.calls\"\ngrep . >/dev/null\n",
-                0o755,
-            )
-            .unwrap();
             Self {
+                original_binary,
                 root,
                 storage,
                 server,
@@ -878,14 +920,14 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
                 l.credentials_file(),
                 l.state_file(),
                 l.sbc_binary(),
-                l.legacy_sing_box_binary(),
+                self.original_binary.clone(),
             ]
             .map(|path| fs::read(path).unwrap())
             .into()
         }
 
         fn calls(&self) -> usize {
-            fs::read_to_string(self.storage.layout().bin_dir().join("sing-box.calls"))
+            fs::read_to_string(self.storage.layout().data.join("sing-box.calls"))
                 .unwrap_or_default()
                 .lines()
                 .count()
@@ -1008,7 +1050,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             ScheduledOutcome::Checked {
                 link_id: f.storage.load_state().unwrap().link_id.unwrap(),
                 notice: Some(UpgradeNotice {
-                    sbc_version: Some("0.3.1".into()),
+                    sbc_version: Some("0.8.0".into()),
                     sing_box_version: None
                 }),
             }
@@ -1016,10 +1058,10 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         assert_eq!(f.requests.envelopes.load(Ordering::Relaxed), 0);
         let state = f.storage.load_state().unwrap();
         let notice = state.pending_upgrade.unwrap();
-        assert_eq!(notice.sbc_version.as_deref(), Some("0.3.1"));
+        assert_eq!(notice.sbc_version.as_deref(), Some("0.8.0"));
         assert_eq!(notice.sing_box_version, None);
         assert_eq!(f.committed()[3..], before[3..]);
-        assert!(!layout.store_dir().exists());
+        assert_eq!(fs::read_dir(layout.store_dir()).unwrap().count(), 1);
         let first = update.refresh(None).await.unwrap();
         assert_eq!(first.updated_rules, 1);
         assert_eq!(f.calls(), 1);
@@ -1078,7 +1120,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             let link_id = state.link_id.replace("previous".into()).unwrap();
             state.pending_activation_retry = true;
             if !sbc {
-                state.installed_sbc_version = Some("0.3.1".into());
+                state.installed_sbc_version = Some("0.8.0".into());
                 state.active_host = None;
             }
             if core {
@@ -1086,7 +1128,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             }
             f.storage.save_state(&state).unwrap();
             let notice = (sbc || core).then(|| UpgradeNotice {
-                sbc_version: sbc.then(|| "0.3.1".into()),
+                sbc_version: sbc.then(|| "0.8.0".into()),
                 sing_box_version: core.then(|| "1.14.3".into()),
             });
             let calls = AtomicUsize::new(0);
@@ -1208,7 +1250,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         let initial = f.storage.load_state().unwrap();
         let calls = AtomicUsize::new(0);
         let runner = f.maintenance(|notice| {
-            assert_eq!(notice.sbc_version.as_deref(), Some("0.3.1"));
+            assert_eq!(notice.sbc_version.as_deref(), Some("0.8.0"));
             assert!(notice.sing_box_version.is_none());
             calls.fetch_add(1, Ordering::Relaxed);
             DeliveryOutcome::Accepted
@@ -1360,13 +1402,39 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             }
             assert_eq!(f.requests.envelopes.load(Ordering::Relaxed), 0);
             assert_eq!(f.committed(), before);
-            assert!(!layout.store_dir().exists());
+            assert_eq!(fs::read_dir(layout.store_dir()).unwrap().count(), 1);
             assert!(
                 !fs::read_dir(&layout.data)
                     .unwrap()
                     .flatten()
                     .any(|e| e.file_name().to_string_lossy().starts_with(".stage-"))
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_repairs_invalid_installed_versions_without_a_host_snapshot() {
+        for invalid in ["", "not-a-semver"] {
+            let f = Fixture::new("repair-version", true).await;
+            let mut state = f.storage.load_state().unwrap();
+            state.installed_sbc_version = Some(invalid.into());
+            state.active_host = None;
+            f.storage.save_state(&state).unwrap();
+            let svc = Service::default();
+            let update = executor(&f.storage, &svc, &f.key);
+            let report = update.upgrade().await.unwrap();
+            assert!(report.sbc_updated && report.subscription_verified && !report.sing_box_updated);
+            let repaired = f.storage.load_state().unwrap();
+            assert_eq!(
+                repaired.installed_sbc_version.as_deref(),
+                Some(fixture_version())
+            );
+            assert_eq!(
+                repaired.active_host,
+                Some(host_snapshot(&candidate_bytes()))
+            );
+            assert_eq!(repaired.active_core, state.active_core);
+            assert!(!update.upgrade().await.unwrap().upgraded);
         }
     }
 
@@ -1404,7 +1472,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         assert!(update.upgrade().await.unwrap_err().contains("non-file"));
         assert_eq!(f.storage.load_state().unwrap(), old);
         assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"old sbc");
-        assert_eq!(fs::read_dir(layout.store_dir()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(layout.store_dir()).unwrap().count(), 2);
         fs::remove_dir(&blob).unwrap();
         // Block the entry rename after all objects are published.
         fs::remove_file(layout.sbc_binary()).unwrap();
@@ -1419,7 +1487,6 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         let state = f.storage.load_state().unwrap();
         assert!(f.storage.snapshots_intact(&state));
         f.storage.resolve_active_core_binary(&state).unwrap();
-        assert_eq!(state.installed_sbc_sha256, None);
         assert_eq!(state.active_host, Some(host_snapshot(&candidate_bytes())));
         assert!(!update.upgrade().await.unwrap().upgraded);
         assert_eq!(f.requests.envelopes.load(Ordering::Relaxed), 0);
@@ -1432,7 +1499,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         let mut state = f.storage.load_state().unwrap();
         // Intact but deliberately not runnable. A rolled-back portal cannot
         // supply the interpreter; the entry must not be invoked or replaced.
-        state.installed_sbc_version = Some("0.4.0".into());
+        state.installed_sbc_version = Some("0.9.0".into());
         f.storage.save_state(&state).unwrap();
         let report = executor(&f.storage, &svc, &f.key).upgrade().await.unwrap();
         assert!(report.sing_box_updated && report.subscription_verified && !report.sbc_updated);
@@ -1531,8 +1598,15 @@ fn real_rule_fixture() -> Option<(PathBuf, ClientStorage, Vec<u8>)> {
     ));
     let storage = ClientStorage::new(Layout::in_dir(&dir));
     let layout = storage.layout();
-    fs::create_dir_all(layout.bin_dir()).unwrap();
-    fs::copy(&binary, layout.legacy_sing_box_binary()).unwrap();
+    let name = format!("sing-box{}", std::env::consts::EXE_SUFFIX);
+    let archive = host_zip(&[(&name, &fs::read(&binary).unwrap())]);
+    let core = publish_core(layout, &archive, "fixture.zip");
+    storage
+        .save_state(&ClientState {
+            active_core: Some(core),
+            ..Default::default()
+        })
+        .unwrap();
     let src = dir.join("fixture.json");
     let srs = dir.join("fixture.srs");
     fs::write(
@@ -1577,14 +1651,14 @@ async fn upgrade_heals_cached_bindings_without_requesting_the_raised_floor_subsc
             ..Default::default()
         })
         .unwrap();
-    let mut env = fixture_envelope("0.3.0", false);
+    let mut env = fixture_envelope("0.7.0", false);
     env.routing.rule_sets = default_rule_sets();
     let mut state = ClientState {
         envelope: Some(env),
         link_id: Some(sha256_hex(link.as_bytes())),
-        installed_sbc_version: Some("0.3.0".into()),
+        installed_sbc_version: Some("0.7.0".into()),
         installed_sing_box_version: Some("1.14.4".into()),
-        ..Default::default()
+        ..storage.load_state().unwrap()
     };
     // All seven signed roles share one already published content object.
     state
@@ -1607,12 +1681,13 @@ async fn upgrade_heals_cached_bindings_without_requesting_the_raised_floor_subsc
     assert_eq!(healed.rule_role_digests, expected);
     assert_eq!(healed.envelope, state.envelope);
 
-    // An incomplete v0.4 leaf map must also be repaired, even without a binary change.
+    // Missing role bindings require signed repair even with unchanged binaries.
     healed.rule_role_digests.clear();
-    let first = default_rule_sets().remove(0);
-    healed.rule_digests.insert(
-        sbm_config::rule_snapshot_leaf(&first.path).unwrap().into(),
-        digest,
+    assert!(
+        storage
+            .check_local_rules(&healed)
+            .unwrap_err()
+            .contains("sbc refresh")
     );
     storage.save_state(&healed).unwrap();
     let result = upgrade().await.unwrap();
@@ -1641,7 +1716,7 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
         return;
     };
     let layout = storage.layout();
-    let (link, portal, _) = serve(good.clone(), "first", true).await;
+    let (link, portal, requests) = serve(good.clone(), "first", true).await;
     let key = encode_key_b64(&public_key_from_seed(&SEED));
     let service = Service::default();
     let executor = executor(&storage, &service, &key);
@@ -1657,17 +1732,34 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     storage
         .save_state(&ClientState {
             installed_sing_box_version: Some("1.14.3".into()),
-            ..Default::default()
+            ..storage.load_state().unwrap()
         })
         .unwrap();
     let original_creds = fs::read(layout.credentials_file()).unwrap();
-    let legacy = layout.data.join(&default_rule_sets()[0].path);
+    // Even matching bytes at every old logical path are not a cache hit.
+    let legacy = default_rule_sets()
+        .into_iter()
+        .map(|rule| layout.data.join(rule.path))
+        .collect::<Vec<_>>();
     fs::create_dir_all(layout.rules_dir()).unwrap();
-    fs::write(&legacy, &good).unwrap();
+    for path in &legacy {
+        fs::write(path, &good).unwrap();
+    }
     let summary = refresh().await.unwrap();
-    assert_eq!(fs::read(&legacy).unwrap(), good);
+    assert_eq!(requests.rules.load(Ordering::Relaxed), 1);
+    let blob = layout
+        .rules_dir()
+        .join(format!("{}.srs", sha256_hex(&good)));
+    assert_eq!(fs::read(&blob).unwrap(), good);
     assert_eq!(fs::read(layout.credentials_file()).unwrap(), original_creds);
-    fs::remove_file(legacy).unwrap();
+    fs::remove_file(&blob).unwrap();
+    assert_eq!(refresh().await.unwrap().updated_rules, 1);
+    assert_eq!(requests.rules.load(Ordering::Relaxed), 2);
+    assert_eq!(fs::read(&blob).unwrap(), good);
+    for path in legacy {
+        assert_eq!(fs::read(&path).unwrap(), good);
+        fs::remove_file(path).unwrap();
+    }
     // Seven logical rules share one content object in this fixture.
     assert_eq!(summary.updated_rules, 1);
     assert_eq!(
@@ -1675,6 +1767,7 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
         default_rule_sets().len()
     );
     assert!(!refresh().await.unwrap().updated);
+    assert_eq!(requests.rules.load(Ordering::Relaxed), 2);
 
     // A valid 304 and intact cached files still require comparing the role bindings.
     let mut prior = storage.load_state().unwrap();

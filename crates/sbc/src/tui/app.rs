@@ -300,7 +300,6 @@ impl AppState {
             }
         }
         let changed = self.state.envelope != state.envelope
-            || self.state.rule_digests != state.rule_digests
             || self.state.rule_role_digests != state.rule_role_digests
             || self.config.capture_mode != config.capture_mode
             || self.state.active_tun != state.active_tun;

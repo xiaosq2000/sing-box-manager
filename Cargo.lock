@@ -1675,6 +1675,7 @@ dependencies = [
  "sbm-model",
  "sbm-ui",
  "sbm-web",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",

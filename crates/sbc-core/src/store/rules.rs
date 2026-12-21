@@ -10,7 +10,6 @@ use crate::paths::{Layout, ensure_private_dir, write_file_atomic};
 use crate::portal::PortalClient;
 use crate::storage::rule_blob;
 use crate::trust::{SubscriptionLink, verify_artifact_bytes};
-use sbm_config::rule_snapshot_leaf;
 
 #[derive(Default)]
 pub struct StagedRules {
@@ -34,7 +33,6 @@ impl StagedRules {
         let rules = catalog.resolve_required_rules()?;
         let count = rules.len();
         for (index, (tag, artifact)) in rules.into_iter().enumerate() {
-            let leaf = rule_snapshot_leaf(&artifact.path).map_err(|e| e.to_string())?;
             let digest = artifact.sha256.to_ascii_lowercase();
             let blob = rule_blob(&digest)?;
             staged.digests.insert(tag, digest.clone());
@@ -42,25 +40,16 @@ impl StagedRules {
                 verify_artifact_bytes(&artifact, bytes)?;
                 continue;
             }
-            let verified = |name: &str| {
-                let path = rules_dir.join(name);
-                fs::symlink_metadata(&path).ok()?.is_file().then_some(())?;
-                let bytes = fs::read(path).ok()?;
-                verify_artifact_bytes(&artifact, &bytes).ok()?;
-                Some(bytes)
-            };
-            if verified(&blob).is_some() {
+            let path = rules_dir.join(blob);
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && fs::read(&path)
+                    .is_ok_and(|bytes| verify_artifact_bytes(&artifact, &bytes).is_ok())
+            {
                 continue;
             }
-            // Reuse signed v0.3 bytes without moving a file that an old core may be watching.
-            let bytes = match verified(leaf) {
-                Some(bytes) => bytes,
-                None => {
-                    portal
-                        .download(link, catalog, &artifact.path, Some((index + 1, count)))
-                        .await?
-                }
-            };
+            let bytes = portal
+                .download(link, catalog, &artifact.path, Some((index + 1, count)))
+                .await?;
             staged.updates.insert(digest, bytes);
         }
         Ok(staged)
@@ -226,10 +215,9 @@ mod tests {
             data: dir.join("data"),
             exe_suffix: String::new(),
         };
-        std::fs::create_dir_all(layout.bin_dir()).unwrap();
         std::fs::create_dir_all(layout.rules_dir()).unwrap();
 
-        let fake_sb = layout.legacy_sing_box_binary();
+        let fake_sb = layout.data.join("check-fixture");
         std::fs::write(&fake_sb, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&fake_sb, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(layout.rules_dir().join("existing.srs"), b"live-rule").unwrap();

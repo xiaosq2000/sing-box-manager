@@ -577,7 +577,7 @@ fn offline_check_is_read_only_and_rejects_a_missing_expected_snapshot() {
             .arg("--candidate-dir")
             .arg(&staging)
             .arg("--core")
-            .arg(layout.legacy_sing_box_binary()),
+            .arg(staging.join("sing-box")),
     );
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("subscription changed"));
@@ -876,6 +876,23 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
         client.selected(PROXY_SELECTOR).await.unwrap().0,
         "main:trojan"
     );
+    // A ready controller and the previous receipt do not confirm a damaged subscription.
+    let mut missing = state.clone();
+    missing.rule_role_digests.clear();
+    env.storage.save_state(&missing).unwrap();
+    let status = sbc::commands::collect_status(&env.storage, false)
+        .await
+        .unwrap();
+    assert!(status.core_ready);
+    assert_eq!(
+        status.proxy_snapshot,
+        Some(sbc_core::supervisor::ProxySnapshot::Unknown)
+    );
+    assert!(status.live_route.is_none() && status.lines.live_line.is_none());
+    let lines = parse_json(&env.run(&["node", "--json"]));
+    assert!(lines["live_line"].is_null());
+    assert_eq!(lines["saved_line"]["node"], "main");
+    env.storage.save_state(&state).unwrap();
 
     #[cfg(target_os = "linux")]
     {
@@ -1041,6 +1058,10 @@ async fn node_hot_switch_verifies_the_controller_and_rolls_back_on_write_failure
     assert_eq!(
         parse_json(&env.run(&["route", "gfw", "--json"]))["hot_switched"],
         false
+    );
+    assert_eq!(
+        parse_json(&env.run(&["route", "--json"]))["active"],
+        "ai-only"
     );
     assert_eq!(client.modes().await.unwrap().0, RouteStrategy::AiOnly);
     assert_eq!(

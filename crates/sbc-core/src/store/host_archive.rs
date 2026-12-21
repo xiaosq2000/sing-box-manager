@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn paired_swap_rolls_back_every_boundary_on_fresh_legacy_and_paired_hosts() {
+    fn paired_swap_rolls_back_every_boundary_on_fresh_partial_and_paired_hosts() {
         for existing in [0, 1, 2] {
             for step in ["stage", "retire", "promote", "save_state", "commit"] {
                 let root = Workspace(std::env::temp_dir().join(format!(

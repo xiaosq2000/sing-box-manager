@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 TOKEN = "e2eToken-e2eToken-e2eT"
@@ -111,6 +112,11 @@ def make_envelope(
     }
 
 
+def digest_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def prepare(assets: Path, binary: Path) -> None:
     ports = json.loads((assets / "ports.json").read_text())
     sb_ver = (assets / "sing-box.version").read_text().strip()
@@ -125,10 +131,10 @@ def prepare(assets: Path, binary: Path) -> None:
         "GeoIP-CN": [{"ip_cidr": ["198.18.0.10/32"]}],
     }
 
-    # Keep the signed logical paths separate from the installed v0.4 content store.
+    # Portal filenames are independent of the role bindings in the guest.
     seed_dir = assets / "seed-rules"
     seed_dir.mkdir(exist_ok=True)
-    rule_digests = {}
+    role_digests = {}
     rules_dir = assets / "rules"
     changed_dir = assets / "changed-rules"
     rules_dir.mkdir(exist_ok=True)
@@ -144,7 +150,7 @@ def prepare(assets: Path, binary: Path) -> None:
             check=True,
         )
         digest = hashlib.sha256(target.read_bytes()).hexdigest()
-        rule_digests[target.name] = digest
+        role_digests[tag] = digest
         shutil.copy2(target, seed_dir / f"{digest}.srs")
         if tag == "GFWList":
             changed_src = changed_dir / "gfw.json"
@@ -242,11 +248,31 @@ def prepare(assets: Path, binary: Path) -> None:
         )
         + "\n"
     )
+    seed = assets / "seed-host.tar.gz"
+    with tarfile.open(seed, "w:gz", format=tarfile.USTAR_FORMAT) as bundle:
+        bundle.add(assets / "sbc", arcname="sbc")
+    (archive,) = (assets / "release/sing-box").glob("*.tar.gz")
+    files = {
+        name: digest_file(assets / name)
+        for name in ("sing-box", "libcronet.so")
+        if (assets / name).is_file()
+    }
+    canonical = "".join(f"{name}:{sha}\n" for name, sha in sorted(files.items()))
     (assets / "state.json").write_text(
         json.dumps(
             {
                 "envelope": good_env,
-                "rule_digests": rule_digests,
+                "rule_role_digests": role_digests,
+                "active_host": {
+                    "archive_sha256": digest_file(seed),
+                    "files": {"sbc": digest_file(assets / "sbc")},
+                },
+                "active_core": {
+                    "archive_sha256": digest_file(archive),
+                    "binary_sha256": files["sing-box"],
+                    "content_id": hashlib.sha256(canonical.encode()).hexdigest(),
+                    "files": files,
+                },
                 "etag": None,
                 "usage": usage,
                 "installed_sbc_version": "1.0.0-tun.1",

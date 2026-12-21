@@ -15,8 +15,8 @@ const SOFTWARE: [UpdateIntent; 2] = [Upgrade, ScheduledUpgradeCheck];
 
 fn local() -> LocalObservation {
     LocalObservation {
-        running_sbc_version: "0.4.0".into(),
-        sbc_version: Some("0.4.0".into()),
+        running_sbc_version: "0.7.1".into(),
+        sbc_version: Some("0.7.1".into()),
         sbc_sha256: Some("sbc".into()),
         sing_box_version: Some("1.9.0".into()),
         core_archive_sha256: Some("archive".into()),
@@ -41,7 +41,7 @@ fn local() -> LocalObservation {
 
 fn catalog() -> CatalogMeta {
     CatalogMeta {
-        sbc_version: "0.4.0".into(),
+        sbc_version: "0.7.1".into(),
         sbc_sha256: "sbc".into(),
         sing_box_version: "1.9.0".into(),
         core_archive_sha256: "archive".into(),
@@ -53,7 +53,7 @@ fn catalog() -> CatalogMeta {
 
 fn newer() -> CatalogMeta {
     CatalogMeta {
-        sbc_version: "0.5.0".into(),
+        sbc_version: "0.8.0".into(),
         sbc_sha256: "sbc2".into(),
         sing_box_version: "1.10.0".into(),
         core_archive_sha256: "archive2".into(),
@@ -75,7 +75,7 @@ fn updated(hash: &str) -> SubscriptionFetch {
     SubscriptionFetch::Updated(SubscriptionMeta {
         runtime_hash: hash.into(),
         valid_for_running_sbc: true,
-        minimum_sbc_version: "0.4.0".into(),
+        minimum_sbc_version: "0.7.1".into(),
     })
 }
 
@@ -210,7 +210,7 @@ fn emergency_refresh_requires_a_complete_trusted_compatible_fallback() {
 #[test]
 fn subscription_failures_never_reuse_the_snapshot_or_update_usage() {
     let local = LocalObservation {
-        sbc_version: Some("0.5.0".into()),
+        sbc_version: Some("0.8.0".into()),
         ..local()
     };
     for intent in [
@@ -244,7 +244,7 @@ fn subscription_failures_never_reuse_the_snapshot_or_update_usage() {
                 SubscriptionFetch::Updated(SubscriptionMeta {
                     runtime_hash: "config".into(),
                     valid_for_running_sbc: false,
-                    minimum_sbc_version: "0.4.0".into(),
+                    minimum_sbc_version: "0.7.1".into(),
                 }),
                 UnsupportedSubscription,
             ),
@@ -252,7 +252,7 @@ fn subscription_failures_never_reuse_the_snapshot_or_update_usage() {
                 SubscriptionFetch::Updated(SubscriptionMeta {
                     runtime_hash: "config".into(),
                     valid_for_running_sbc: true,
-                    minimum_sbc_version: "0.5.0".into(),
+                    minimum_sbc_version: "0.8.0".into(),
                 }),
                 MinimumSbcVersionNotMet,
             ),
@@ -280,7 +280,7 @@ fn subscription_failures_never_reuse_the_snapshot_or_update_usage() {
 #[test]
 fn subscription_floor_uses_the_interpreter_even_if_the_disk_version_is_older_or_missing() {
     let remote = remote(updated("config"), catalog());
-    for version in [None, Some("0.3.0".into())] {
+    for version in [None, Some("0.7.0".into())] {
         let local = LocalObservation {
             sbc_version: version,
             ..local()
@@ -530,7 +530,7 @@ fn a_new_subscription_floor_cannot_block_an_offline_upgrade_or_trigger_a_second_
         SubscriptionFetch::Updated(SubscriptionMeta {
             runtime_hash: "future".into(),
             valid_for_running_sbc: false,
-            minimum_sbc_version: "0.5.0".into(),
+            minimum_sbc_version: "0.8.0".into(),
         }),
         newer(),
     );
@@ -715,7 +715,7 @@ fn expect_binary_actions(outcome: PlanOutcome, sbc: bool, core: bool, offline_sn
 }
 
 #[test]
-fn legacy_digests_and_absent_versions_are_distinct_from_missing_signed_artifacts() {
+fn missing_pins_and_absent_versions_are_distinct_from_missing_signed_artifacts() {
     let target = catalog();
     let remote = remote(SubscriptionFetch::Skipped, target.clone());
     for (sbc, core) in [(true, false), (false, true), (true, true)] {
@@ -767,9 +767,9 @@ fn legacy_digests_and_absent_versions_are_distinct_from_missing_signed_artifacts
 }
 
 #[test]
-fn legacy_state_survives_in_place_upgrade_repeat_and_a_later_sbc_only_release() {
-    for (installed, offered) in [("0.4.0", "0.5.0"), ("0.5.0", "0.5.0"), ("0.5.0", "0.5.1")] {
-        // The old installer can write the new sbc version without either digest.
+fn missing_snapshots_allow_repair_repeat_and_a_later_sbc_only_release() {
+    for (installed, offered) in [("0.7.1", "0.8.0"), ("0.8.0", "0.8.0"), ("0.8.0", "0.8.1")] {
+        // A damaged state can retain both version numbers but lose its snapshots.
         let mut local = LocalObservation {
             sbc_version: Some(installed.into()),
             sing_box_version: Some("1.14.3".into()),
@@ -848,7 +848,7 @@ fn missing_local_versions_never_excuse_missing_digests_or_malformed_candidates()
             ),
             (
                 CatalogMeta {
-                    sbc_version: "0.5.0-01".into(),
+                    sbc_version: "0.8.0-01".into(),
                     ..catalog()
                 },
                 InvalidVersion,
@@ -919,7 +919,7 @@ fn repair_exactly_the_damaged_artifacts_and_check_the_combination_once() {
 #[test]
 fn rollback_is_per_binary_and_never_repairs_from_older_artifacts() {
     let old = CatalogMeta {
-        sbc_version: "0.4.0-rc.2".into(),
+        sbc_version: "0.7.1-rc.2".into(),
         sing_box_version: "1.8.9".into(),
         ..newer()
     };
@@ -933,13 +933,13 @@ fn rollback_is_per_binary_and_never_repairs_from_older_artifacts() {
         }
         let remote = remote(SubscriptionFetch::Skipped, target);
         let outcome = plan(&Upgrade, &local(), &remote);
-        let legacy = LocalObservation {
+        let damaged = LocalObservation {
             sbc_sha256: None,
             core_archive_sha256: None,
             core_content_id: None,
             ..local()
         };
-        assert_eq!(plan(&Upgrade, &legacy, &remote), outcome);
+        assert_eq!(plan(&Upgrade, &damaged, &remote), outcome);
         if sbc || core {
             let Execute(plan) = outcome else {
                 panic!("{outcome:?}")
@@ -985,43 +985,43 @@ fn rollback_is_per_binary_and_never_repairs_from_older_artifacts() {
 #[test]
 fn software_versions_use_semver_precedence_not_text_or_the_running_version() {
     let local = LocalObservation {
-        running_sbc_version: "0.3.0".into(),
-        sbc_version: Some("0.5.0-rc.2".into()),
+        running_sbc_version: "0.7.0".into(),
+        sbc_version: Some("0.8.0-rc.2".into()),
         ..local()
     };
     for (version, result) in [
         (
-            "0.5.0-rc.1",
+            "0.8.0-rc.1",
             NoOp {
                 reason: NoOpReason::NoNewerSoftware,
                 warnings: vec![DowngradeSkipped],
             },
         ),
         (
-            "0.5.0-rc.2+metadata",
+            "0.8.0-rc.2+metadata",
             NoOp {
                 reason: NoOpReason::NoNewerSoftware,
                 warnings: vec![],
             },
         ),
         ("invalid", Reject(InvalidVersion)),
-        ("0.5.0-rc.02", Reject(InvalidVersion)),
-        ("v0.5.0", Reject(InvalidVersion)),
+        ("0.8.0-rc.02", Reject(InvalidVersion)),
+        ("v0.8.0", Reject(InvalidVersion)),
     ] {
         let target = CatalogMeta {
             sbc_version: version.into(),
             ..catalog()
         };
         let remote = remote(SubscriptionFetch::Skipped, target);
-        let legacy = LocalObservation {
+        let damaged = LocalObservation {
             sbc_sha256: None,
             ..local.clone()
         };
-        for installation in [&local, &legacy] {
+        for installation in [&local, &damaged] {
             assert_eq!(plan(&ScheduledUpgradeCheck, installation, &remote), result);
         }
     }
-    for version in ["0.5.0-rc.10", "0.5.0"] {
+    for version in ["0.8.0-rc.10", "0.8.0"] {
         let target = CatalogMeta {
             sbc_version: version.into(),
             ..catalog()
@@ -1214,17 +1214,17 @@ fn tun_metadata_commit_does_not_change_reapply_status() {
 #[test]
 fn core_only_upgrade_checks_offline_without_installing_an_older_sbc() {
     let local = LocalObservation {
-        running_sbc_version: "0.5.0".into(),
-        sbc_version: Some("0.4.0".into()),
+        running_sbc_version: "0.8.0".into(),
+        sbc_version: Some("0.7.1".into()),
         ..local()
     };
-    for version in ["0.3.0", "0.4.0"] {
+    for version in ["0.7.0", "0.7.1"] {
         let target = CatalogMeta {
             sbc_version: version.into(),
             sbc_sha256: catalog().sbc_sha256,
             ..newer()
         };
-        let warnings = if version == "0.3.0" {
+        let warnings = if version == "0.7.0" {
             vec![DowngradeSkipped]
         } else {
             vec![]
@@ -1258,7 +1258,7 @@ fn core_only_upgrade_checks_offline_without_installing_an_older_sbc() {
 
 fn notice() -> UpgradeNotice {
     UpgradeNotice {
-        sbc_version: Some("0.5.0".into()),
+        sbc_version: Some("0.8.0".into()),
         sing_box_version: Some("1.10.0".into()),
     }
 }
@@ -1281,13 +1281,13 @@ fn scheduled_check_only_records_newer_versions_even_with_damage_or_pending_activ
         }
         let remote = remote(SubscriptionFetch::Skipped, target);
         let outcome = plan(&ScheduledUpgradeCheck, &local, &remote);
-        let legacy = LocalObservation {
+        let damaged = LocalObservation {
             sbc_sha256: None,
             core_archive_sha256: None,
             core_content_id: None,
             ..local.clone()
         };
-        assert_eq!(plan(&ScheduledUpgradeCheck, &legacy, &remote), outcome);
+        assert_eq!(plan(&ScheduledUpgradeCheck, &damaged, &remote), outcome);
         if sbc || core {
             let pending_upgrade = Some(UpgradeNotice {
                 sbc_version: sbc.then(|| newer().sbc_version),

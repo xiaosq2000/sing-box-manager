@@ -101,7 +101,7 @@ pub(crate) fn publish_fixture(layout: &Layout, bytes: &[u8]) -> CoreSnapshot {
 }
 
 #[test]
-fn migration_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
+fn repair_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
     for (os, suffix, lib) in [
         (ClientOs::Linux, "", "libcronet.so"),
         (ClientOs::Darwin, "", "libcronet.dylib"),
@@ -117,10 +117,7 @@ fn migration_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
         .unwrap();
         let storage = ClientStorage::new(layout.clone());
         let exe = format!("sing-box{suffix}");
-        assert_eq!(
-            layout.legacy_sing_box_binary(),
-            layout.data.join("bin").join(&exe)
-        );
+        let bare = layout.data.join("bin").join(&exe);
         assert_eq!(
             layout.sbc_binary(),
             layout.data.join("cli").join(format!("sbc{suffix}"))
@@ -134,8 +131,8 @@ fn migration_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
         ] {
             assert!(layout.core_snapshot_binary(&bad).is_err());
         }
-        ensure_private_dir(&layout.bin_dir()).unwrap();
-        fs::write(layout.legacy_sing_box_binary(), b"untrusted").unwrap();
+        ensure_private_dir(bare.parent().unwrap()).unwrap();
+        fs::write(&bare, b"untrusted").unwrap();
         let cfg = ClientConfig {
             listen_port: 19234,
             active_node: Some("retired".into()),
@@ -164,9 +161,11 @@ fn migration_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
                 .unwrap()
                 .contains("active_core")
         );
-        assert_eq!(
-            storage.resolve_active_core_binary(&old).unwrap(),
-            layout.legacy_sing_box_binary()
+        assert!(
+            storage
+                .resolve_active_core_binary(&old)
+                .unwrap_err()
+                .contains("sbc upgrade")
         );
         assert!(!layout.store_dir().exists());
 
@@ -193,7 +192,7 @@ fn migration_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
         assert_eq!(core.content_id, sha256_hex(canonical.as_bytes()));
         let path = layout.data.join("store").join(&core.content_id).join(&exe);
         assert_eq!(layout.core_snapshot_binary(&core.content_id).unwrap(), path);
-        // Interruption after publication still selects the unmodified legacy path.
+        assert!(storage.resolve_active_core_binary(&old).is_err());
         assert_eq!(storage.load_state().unwrap(), old);
         let mut next = old.clone();
         next.active_core = Some(core);
@@ -215,10 +214,7 @@ fn migration_selects_only_signed_bytes_at_the_state_commit_on_all_platforms() {
                 .unwrap()
                 .contains("fixture.invalid")
         );
-        assert_eq!(
-            fs::read(layout.legacy_sing_box_binary()).unwrap(),
-            b"untrusted"
-        );
+        assert_eq!(fs::read(&bare).unwrap(), b"untrusted");
         fs::remove_file(path).unwrap();
         assert!(storage.resolve_active_core_dir(&committed).is_err());
     }

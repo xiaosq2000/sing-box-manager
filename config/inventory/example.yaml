@@ -1,6 +1,6 @@
 sing_box_version: 1.14.3
-# Optional hard compatibility floor for `sbc` clients (defaults to built-in floor "0.2.0").
-# minimum_sbc_version: 0.2.0
+# Optional hard compatibility floor for `sbc` clients (defaults to built-in floor "0.7.0").
+# minimum_sbc_version: 0.7.0
 # Omit this field to prefer Snell when snell_port is set on the default node, or Trojan otherwise.
 default_protocol: snell
 default_node: main

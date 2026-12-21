@@ -1,11 +1,10 @@
 //! Bind the signed platform archive to the immutable object store.
-use sbc_core::model::{ArtifactCatalog, BinaryChangeDecision, compare_semver};
+use sbc_core::model::{ArtifactCatalog, BinaryChangeDecision};
 use sbc_core::portal::{PortalClient, TransferEvent};
-use sbc_core::storage::{ClientState, ClientStorage};
+use sbc_core::storage::{ClientState, ClientStorage, valid_installed_version};
 use sbc_core::store::{StagedCore, StagedRules, verify_core_snapshot};
 use sbc_core::trust::SubscriptionLink;
 
-/// Never infer the contents of a legacy bin/ directory from an installed version.
 /// Even on a version match, only a complete, verified immutable snapshot is reusable.
 pub(crate) async fn stage_core(
     storage: &ClientStorage,
@@ -15,21 +14,14 @@ pub(crate) async fn stage_core(
     catalog: &ArtifactCatalog,
     platform: &str,
 ) -> Result<Option<StagedCore>, String> {
-    let installed = state.installed_sing_box_version.as_deref();
-    if state.active_core.is_none()
-        && let Some(version) = installed
-        && compare_semver(&catalog.sing_box_version, version)?.is_lt()
-    {
-        storage.resolve_active_core_binary(state)?;
-        return Ok(None);
-    }
+    let installed = valid_installed_version(state.installed_sing_box_version.as_deref());
     let artifact = catalog.sing_box_archive(platform).ok_or_else(|| {
         format!("signed manifest does not include sing-box for platform {platform}")
     })?;
-    if let Some(core) = &state.active_core {
+    if let (Some(core), Some(installed)) = (&state.active_core, installed) {
         let intact = verify_core_snapshot(storage.layout(), core).is_ok();
         match BinaryChangeDecision::decide(
-            installed.ok_or("missing version for selected sing-box snapshot")?,
+            installed,
             &core.archive_sha256,
             &catalog.sing_box_version,
             &artifact.sha256,

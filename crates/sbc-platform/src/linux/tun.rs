@@ -865,15 +865,13 @@ pub fn apply_root_tun(opts: RootApplyOptions) -> Result<(), String> {
         )?;
         // A sudo prompt can leave time for the user-side object to change.
         // Verify the copied executable and libraries before running even the check.
-        if let Some(id) = opts.staged_bin_dir.file_name().and_then(|n| n.to_str())
-            && id != "bin"
-        {
-            sbc_core::store::verify_tun_core_copy(&next_bin, id)?;
-        }
+        let id = opts
+            .staged_bin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("missing TUN core content ID")?;
+        sbc_core::store::verify_tun_core_copy(&next_bin, id)?;
         let staged_sb = next_bin.join("sing-box");
-        if !staged_sb.is_file() {
-            return Err("staged TUN sing-box binary is missing".to_string());
-        }
 
         ensure_dir_mode_owner(&next_cfg, 0o750, 0, svc_gid, opts.identity.as_ref())?;
         let next_rules = next_cfg.join("rules");
@@ -1682,6 +1680,12 @@ mod tests {
         }
     }
 
+    fn staged_core(stage: &Path) -> PathBuf {
+        let layout = sbc_core::paths::Layout::in_dir(stage);
+        let core = seed_snapshot(&layout, b"sb-v1");
+        layout.core_snapshot_dir(&core.content_id).unwrap()
+    }
+
     #[test]
     fn typestate_transaction_provisions_ownership_commits_and_rolls_back_on_verify_failure() {
         let root = std::env::temp_dir().join(format!("sbc-tun-tx-test-{}", std::process::id()));
@@ -1751,11 +1755,11 @@ mod tests {
         )
         .unwrap();
 
-        let reapply = |verify: TunVerifyFn| {
+        let reapply_from = |dir: &Path, verify: TunVerifyFn| {
             apply_root_tun(RootApplyOptions {
                 paths: paths.clone(),
                 staged_config: stage2.join("config.json"),
-                staged_bin_dir: dir2.clone(),
+                staged_bin_dir: dir.to_owned(),
                 staged_rules_dir: stage2.join("rules"),
                 owner: TunOwner {
                     uid: 1000,
@@ -1768,6 +1772,14 @@ mod tests {
                 verify,
             })
         };
+        let bare = stage2.join("bin");
+        fs::create_dir(&bare).unwrap();
+        fs::copy(dir2.join("sing-box"), bare.join("sing-box")).unwrap();
+        let err = reapply_from(&bare, Arc::new(|_, _| Ok(()))).unwrap_err();
+        assert!(err.contains("changed while staging"), "{err}");
+        assert_eq!(fs::read(&paths.binary).unwrap(), b"sb-v1");
+
+        let reapply = |verify| reapply_from(&dir2, verify);
         let checked = Arc::new(Mutex::new(Vec::new()));
         let calls = checked.clone();
         let err = reapply(Arc::new(move |paths, _| {
@@ -1830,9 +1842,7 @@ mod tests {
         let paths = LinuxTunPaths::in_dir(&root);
 
         let stage = root.join("stage");
-        fs::create_dir_all(stage.join("bin")).unwrap();
         fs::create_dir_all(stage.join("rules")).unwrap();
-        fs::write(stage.join("bin/sing-box"), b"sb-new").unwrap();
         fs::write(stage.join("rules/cn.srs"), b"r").unwrap();
         fs::write(
             stage.join("config.json"),
@@ -1847,7 +1857,7 @@ mod tests {
         let err = apply_root_tun(RootApplyOptions {
             paths: paths.clone(),
             staged_config: stage.join("config.json"),
-            staged_bin_dir: stage.join("bin"),
+            staged_bin_dir: staged_core(&stage),
             staged_rules_dir: stage.join("rules"),
             owner: TunOwner {
                 uid: 1000,
@@ -1874,9 +1884,7 @@ mod tests {
         let paths = LinuxTunPaths::in_dir(&root);
 
         let stage = root.join("stage");
-        fs::create_dir_all(stage.join("bin")).unwrap();
         fs::create_dir_all(stage.join("rules")).unwrap();
-        fs::write(stage.join("bin/sing-box"), b"sb").unwrap();
         fs::write(
             stage.join("config.json"),
             r#"{"route":{"rule_set":[{"type":"remote","tag":"GeoSite-CN","url":"https://example.com/a.srs"}]}}"#,
@@ -1886,7 +1894,7 @@ mod tests {
         let err = apply_root_tun(RootApplyOptions {
             paths: paths.clone(),
             staged_config: stage.join("config.json"),
-            staged_bin_dir: stage.join("bin"),
+            staged_bin_dir: staged_core(&stage),
             staged_rules_dir: stage.join("rules"),
             owner: TunOwner {
                 uid: 1000,
@@ -1946,9 +1954,7 @@ mod tests {
         let paths = LinuxTunPaths::in_dir(&root);
 
         let stage = root.join("stage");
-        fs::create_dir_all(stage.join("bin")).unwrap();
         fs::create_dir_all(stage.join("rules")).unwrap();
-        fs::write(stage.join("bin/sing-box"), b"sb-fresh").unwrap();
         fs::write(stage.join("rules/cn.srs"), b"rules").unwrap();
         fs::write(
             stage.join("config.json"),
@@ -1963,7 +1969,7 @@ mod tests {
         let err = apply_root_tun(RootApplyOptions {
             paths: paths.clone(),
             staged_config: stage.join("config.json"),
-            staged_bin_dir: stage.join("bin"),
+            staged_bin_dir: staged_core(&stage),
             staged_rules_dir: stage.join("rules"),
             owner: TunOwner {
                 uid: 1000,

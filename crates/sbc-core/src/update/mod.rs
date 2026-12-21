@@ -168,7 +168,7 @@ pub struct UpdatePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Stage new, damaged or untrusted legacy objects and verify signed digests.
+    /// Stage new, damaged or missing objects and verify signed digests.
     FetchArtifacts {
         sbc: bool,
         core: bool,
