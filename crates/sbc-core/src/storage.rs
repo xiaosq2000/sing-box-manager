@@ -324,6 +324,12 @@ pub struct ActiveTunState {
     pub tun_update_available: bool,
 }
 
+/// Only a valid local version can establish a downgrade or same-version pin.
+/// Never use this leniency for a candidate supplied by the portal.
+pub fn valid_installed_version(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|version| semver::Version::parse(version).is_ok())
+}
+
 /// Typed client runtime state persisted in `<config>/state.json` (`0600`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClientState {
@@ -337,17 +343,11 @@ pub struct ClientState {
     /// Identifies the active link during an explicit credentials change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_id: Option<String>,
-    /// Signed logical filename -> SHA-256. Blobs live at rules/<digest>.srs.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub rule_digests: std::collections::BTreeMap<String, String>,
     /// Client-defined rule role tag -> verified SHA-256 hex digest.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub rule_role_digests: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_host: Option<HostSnapshot>,
-    /// Legacy bare executable digest; never compare with an archive digest.
-    #[serde(default, skip_serializing)]
-    pub installed_sbc_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,7 +420,7 @@ impl ClientState {
     }
 
     pub fn has_rule_snapshots(&self) -> bool {
-        !self.rule_role_digests.is_empty() || !self.rule_digests.is_empty()
+        !self.rule_role_digests.is_empty()
     }
 
     /// A user-side commit never replaces the last privileged TUN receipt.
@@ -432,29 +432,9 @@ impl ClientState {
         Ok(changed)
     }
 
-    /// Only v0.4 migration consults the envelope's old logical filenames.
     pub fn effective_rule_role_digests(&self) -> Result<BTreeMap<String, String>, String> {
         let mut roles = self.rule_role_digests.clone();
-        if roles.is_empty() && !self.rule_digests.is_empty() {
-            let env = self
-                .envelope
-                .as_ref()
-                .ok_or("missing legacy subscription")?;
-            let mut leaves = BTreeSet::new();
-            for rule in sbm_config::client_rule_sets(env).iter() {
-                let leaf = sbm_config::rule_snapshot_leaf(&rule.path).map_err(|e| e.to_string())?;
-                let digest = self
-                    .rule_digests
-                    .get(leaf)
-                    .ok_or("missing legacy rule digest; run `sbc refresh`")?;
-                if !leaves.insert(leaf.to_ascii_lowercase())
-                    || roles.insert(rule.tag.clone(), digest.clone()).is_some()
-                {
-                    return Err("duplicate legacy rule mapping".into());
-                }
-            }
-        }
-        if roles.is_empty() && self.envelope.is_none() && self.rule_digests.is_empty() {
+        if roles.is_empty() && self.envelope.is_none() {
             return Ok(roles);
         }
         if roles.len() != sbm_config::REQUIRED_CLIENT_RULE_TAGS.len() {
@@ -580,16 +560,41 @@ impl ClientStorage {
         &self.layout
     }
 
-    /// An explicit selection is authoritative, even if the object needs repair.
+    pub(crate) fn verify_active_host(&self, state: &ClientState) -> Result<(), String> {
+        let host = state
+            .active_host
+            .as_ref()
+            .ok_or("missing active_host; run `sbc upgrade`")?;
+        crate::store::verify_host_installed(&self.layout, Layout::current_os(), host)
+            .map_err(|e| format!("{e}; run `sbc upgrade`"))
+    }
+
+    fn verified_core<'a>(
+        &self,
+        state: &'a ClientState,
+    ) -> Result<(&'a CoreSnapshot, PathBuf), String> {
+        let core = state
+            .active_core
+            .as_ref()
+            .ok_or("missing active_core; run `sbc upgrade`")?;
+        let binary = crate::store::verify_core_snapshot(&self.layout, core)
+            .map_err(|e| format!("{e}; run `sbc upgrade`"))?;
+        Ok((core, binary))
+    }
+
+    /// Launch only a complete installation. Repair and staging check components independently.
+    pub(crate) fn verify_runtime<'a>(
+        &self,
+        state: &'a ClientState,
+    ) -> Result<(&'a CoreSnapshot, PathBuf), String> {
+        self.verify_active_host(state)?;
+        let core = self.verified_core(state)?;
+        self.check_local_rules(state)?;
+        Ok(core)
+    }
+
     pub fn resolve_active_core_binary(&self, state: &ClientState) -> Result<PathBuf, String> {
-        if let Some(core) = &state.active_core {
-            return crate::store::verify_core_snapshot(&self.layout, core);
-        }
-        let legacy = self.layout.legacy_sing_box_binary();
-        if !legacy.is_file() {
-            return Err("missing legacy sing-box; run `sbc upgrade`".into());
-        }
-        Ok(legacy)
+        self.verified_core(state).map(|(_, binary)| binary)
     }
 
     pub fn resolve_active_core_dir(&self, state: &ClientState) -> Result<PathBuf, String> {
@@ -898,7 +903,7 @@ mod tests {
                 build_id: "build-1".to_string(),
                 manifest_sha256: "a".repeat(64),
                 sbc_version: "2.0.0".to_string(),
-                minimum_sbc_version: "0.2.0".to_string(),
+                minimum_sbc_version: "0.7.0".to_string(),
                 sing_box_version: "1.14.3".to_string(),
                 minimum_sing_box_version: "1.14.0".to_string(),
             },
@@ -1026,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn v04_bindings_migrate_without_changing_the_runtime_revision() {
+    fn filename_bindings_are_ignored_and_only_roles_determine_runtime_revision() {
         let mut env = sample_envelope();
         env.routing.rule_sets[0].path = "rules/legacy.srs".into();
         let legacy: BTreeMap<_, _> = env
@@ -1045,22 +1050,23 @@ mod tests {
             "envelope": env, "rule_digests": legacy, "installed_sbc_version": "99.0.0"
         }))
         .unwrap();
-        let old = serde_json::to_value(&state).unwrap();
+        assert!(!state.has_rule_snapshots());
+        assert!(state.proxy_revision().unwrap_err().contains("sbc refresh"));
         assert!(
-            old.get("installed_sbc_sha256").is_none() && old.get("rule_role_digests").is_none()
+            serde_json::to_value(&state)
+                .unwrap()
+                .get("rule_digests")
+                .is_none()
         );
+        state.rule_role_digests = sbm_config::REQUIRED_CLIENT_RULE_TAGS
+            .map(|tag| (tag.to_string(), sbm_crypto::sha256_hex(tag.as_bytes())))
+            .into();
         let rev = state.proxy_revision().unwrap();
-        state.rule_role_digests = state.effective_rule_role_digests().unwrap();
-        assert_eq!(
-            state.rule_role_digests[sbm_config::ADGUARD_RULE_SET_TAG],
-            legacy["legacy.srs"]
-        );
-        state.rule_digests.clear();
         state.etag = Some("next".into());
         let env = state.envelope.as_mut().unwrap();
         env.release.build_id = "next".into();
         env.release.sbc_version = "99.0.0".into();
-        env.release.minimum_sbc_version = "0.1.0".into();
+        env.release.minimum_sbc_version = "0.7.0".into();
         env.release.manifest_sha256 = "b".repeat(64);
         env.routing.rule_sets.clear();
         assert_eq!(rev, state.proxy_revision().unwrap());

@@ -392,7 +392,7 @@ mod tests {
         let manifest = ClientManifest {
             version: MANIFEST_VERSION,
             build_id: "fixture".into(),
-            sbc_version: "0.5.0".into(),
+            sbc_version: "0.7.0".into(),
             sing_box_version: "1.14.3".into(),
             minimum_sing_box_version: "1.14.0".into(),
             artifacts: sbm_config::REQUIRED_CLIENT_RULE_TAGS

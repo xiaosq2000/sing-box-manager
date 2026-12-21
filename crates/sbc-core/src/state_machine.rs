@@ -85,7 +85,7 @@ where
         self.storage
             .synthesize_config_with(&config, &creds, &state, &params)?;
 
-        self.storage.check_local_rules(&state)?;
+        self.storage.verify_runtime(&state)?;
 
         // Check desktop scope compatibility before mutating live capture.
         if config.proxy_scopes.desktop
@@ -152,7 +152,8 @@ where
             .ok_or_else(|| "sbc is not installed; run `sbc install` first".to_string())?;
         let mut state = self.storage.load_state()?;
 
-        self.storage.check_local_rules(&state)?;
+        let (core, mut bin_dir) = self.storage.verify_runtime(&state)?;
+        bin_dir.pop();
         let prev_mode = config.capture_mode;
         let local_auth = resolve_local_auth(&config, &creds, self.shared_host)
             .ok()
@@ -181,15 +182,7 @@ where
         // Never hand historical or uncommitted objects to the privileged copier.
         ensure_private_dir(&self.storage.layout().runtime_dir())?;
         let staged = TunRules::stage(&self.storage, &state)?;
-        let bin_dir = self.storage.resolve_active_core_dir(&state)?;
-        let core_id = match &state.active_core {
-            Some(core) => core.content_id.clone(),
-            None => {
-                let legacy = self.storage.layout().legacy_sing_box_binary();
-                sha256_hex(&fs::read(legacy).map_err(|e| format!("read legacy sing-box: {e}"))?)
-            }
-        };
-        let source_hash = compute_tun_source_hash(&tun_bytes, &staged.path, &core_id)?;
+        let source_hash = compute_tun_source_hash(&tun_bytes, &staged.path, &core.content_id)?;
         let staged_cfg = self.storage.layout().runtime_dir().join("tun-staged.json");
         write_file_atomic(&staged_cfg, &tun_bytes, 0o600)?;
 
@@ -713,8 +706,20 @@ pub(crate) mod tests {
 
     pub(crate) fn seeded_storage(dir: &Path) -> ClientStorage {
         let storage = ClientStorage::new(Layout::in_dir(dir));
-        ensure_private_dir(&storage.layout().bin_dir()).unwrap();
-        write_file_atomic(&storage.layout().legacy_sing_box_binary(), b"legacy", 0o755).unwrap();
+        let layout = storage.layout();
+        let active_core = Some(crate::store::tests::publish_fixture(layout, b"initial"));
+        let files = Layout::current_os()
+            .host_members()
+            .iter()
+            .map(|name| {
+                write_file_atomic(&layout.cli_dir().join(name), b"host", 0o755).unwrap();
+                (name.to_string(), sha256_hex(b"host"))
+            })
+            .collect();
+        let active_host = Some(crate::storage::HostSnapshot {
+            archive_sha256: sha256_hex(b"archive"),
+            files,
+        });
         let mut cfg = ClientConfig::default();
         cfg.proxy_scopes.desktop = true;
         let digest = sha256_hex(b"current");
@@ -747,7 +752,7 @@ pub(crate) mod tests {
                         build_id: "b1".to_string(),
                         manifest_sha256: "a".repeat(64),
                         sbc_version: "2.0.0".to_string(),
-                        minimum_sbc_version: "0.3.0".to_string(),
+                        minimum_sbc_version: "0.7.0".to_string(),
                         sing_box_version: "1.14.3".to_string(),
                         minimum_sing_box_version: "1.14.0".to_string(),
                     },
@@ -778,6 +783,8 @@ pub(crate) mod tests {
                         },
                     }],
                 }),
+                active_host,
+                active_core,
                 installed_sbc_version: Some("2.0.0".to_string()),
                 rule_role_digests: sbm_config::REQUIRED_CLIENT_RULE_TAGS
                     .map(|t| (t.into(), digest.clone()))
@@ -902,7 +909,12 @@ pub(crate) mod tests {
         assert_eq!(*ctl.shell_env.0.lock().unwrap(), None);
         assert_eq!(*desktop.enabled_port.lock().unwrap(), None);
 
-        assert_eq!(*tun.applied_dir.lock().unwrap(), storage.layout().bin_dir());
+        assert_eq!(
+            *tun.applied_dir.lock().unwrap(),
+            storage
+                .resolve_active_core_dir(&storage.load_state().unwrap())
+                .unwrap()
+        );
         // The privileged receipt follows explicit successful applies, never a user-side commit.
         let mut state = storage.load_state().unwrap();
         let mut applied = active_tun;

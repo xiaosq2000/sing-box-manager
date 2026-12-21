@@ -15,7 +15,7 @@ use sbc_core::service::ServiceManager;
 use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
 use sbc_core::storage::{
     AuthMode, CaptureMode, ClientState, ClientStorage, CredentialsStore,
-    DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret,
+    DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret, valid_installed_version,
 };
 use sbc_core::store::{HostSwapGuard, StagedHost, StagedRules, probe_windows_host};
 use sbc_core::trust::{
@@ -48,7 +48,7 @@ fn check_reinstall(
 ) -> Result<ClientState, String> {
     // Only explicit reinstall may replace an unreadable subscription cache.
     let previous = storage.load_state().unwrap_or_default();
-    if let Some(installed) = &previous.installed_sbc_version {
+    if let Some(installed) = valid_installed_version(previous.installed_sbc_version.as_deref()) {
         let direction = compare_semver(sbc_version, installed)?;
         if direction.is_lt() {
             return Err("refusing to downgrade installed sbc".into());
@@ -62,7 +62,7 @@ fn check_reinstall(
             ));
         }
     }
-    if let Some(installed) = &previous.installed_sing_box_version
+    if let Some(installed) = valid_installed_version(previous.installed_sing_box_version.as_deref())
         && compare_semver(core_version, installed)?.is_lt()
     {
         return Err("refusing to downgrade installed sing-box".into());
@@ -214,7 +214,7 @@ pub async fn cmd_install(
         None => None,
     };
 
-    // Select and validate against one locked view, including on a v0.4 reinstall.
+    // Select and validate against one locked view, including during repair.
     let mut service_note = None;
     let (shell_rc_note, config_final, service) = {
         let _lock = FileLock::acquire(&layout.lock_file())?;
@@ -695,14 +695,56 @@ mod tests {
     }
 
     #[test]
-    fn explicit_reinstall_repairs_legacy_binaries_but_honors_known_pins() {
+    fn reinstall_ignores_only_the_damaged_version_and_preserves_the_other_pin() {
+        let root =
+            std::env::temp_dir().join(format!("sbc-reinstall-version-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let digest = "a".repeat(64);
+        for invalid in ["", "not-a-semver"] {
+            let mut state = ClientState {
+                installed_sbc_version: Some(invalid.into()),
+                installed_sing_box_version: Some("1.14.3".into()),
+                ..Default::default()
+            };
+            storage.save_state(&state).unwrap();
+            check_reinstall(&storage, "0.8.0", &digest, "1.14.3").unwrap();
+            assert!(
+                check_reinstall(&storage, "0.8.0", &digest, "1.14.2")
+                    .unwrap_err()
+                    .contains("downgrade installed sing-box")
+            );
+
+            state.installed_sbc_version = Some("0.8.0".into());
+            state.installed_sing_box_version = Some(invalid.into());
+            state.active_host = Some(sbc_core::storage::HostSnapshot {
+                archive_sha256: digest.clone(),
+                files: Default::default(),
+            });
+            storage.save_state(&state).unwrap();
+            check_reinstall(&storage, "0.8.0", &digest, "1.14.3").unwrap();
+            assert!(
+                check_reinstall(&storage, "0.7.0", &digest, "1.14.3")
+                    .unwrap_err()
+                    .contains("downgrade installed sbc")
+            );
+            assert!(
+                check_reinstall(&storage, "0.8.0+build", &"b".repeat(64), "1.14.3")
+                    .unwrap_err()
+                    .contains("different digest")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_reinstall_repairs_missing_snapshots_but_honors_known_pins() {
         let root = std::env::temp_dir().join(format!("sbc-reinstall-{}", std::process::id()));
         let storage = ClientStorage::new(Layout::in_dir(&root));
         let layout = storage.layout();
         let archive = core_archive(layout);
         let digest = sbm_crypto::sha256_hex(b"installer");
         let mut previous = ClientState {
-            installed_sbc_version: Some("0.4.0".into()),
+            installed_sbc_version: Some("0.7.1".into()),
             installed_sing_box_version: Some("1.14.3".into()),
             ..Default::default()
         };
@@ -716,7 +758,7 @@ mod tests {
             sha256: sbm_crypto::sha256_hex(&archive),
         };
         let repair = || {
-            let mut state = check_reinstall(&storage, "0.4.0", &digest, "1.14.3").unwrap();
+            let mut state = check_reinstall(&storage, "0.7.1", &digest, "1.14.3").unwrap();
             let core =
                 sbc_core::store::StagedCore::from_archive(layout, &artifact, &archive).unwrap();
             state.active_core = Some(core.publish(layout).unwrap());
@@ -726,8 +768,7 @@ mod tests {
             assert_eq!(fs::read(layout.sbc_binary()).unwrap(), b"installer");
             binary
         };
-        // Interrupted v0.4 replacement: no installed digest and neither entry exists.
-        assert!(!layout.sbc_binary().exists() && !layout.legacy_sing_box_binary().exists());
+        assert!(!layout.sbc_binary().exists() && previous.active_core.is_none());
         let binary = repair();
         fs::write(&binary, b"truncated").unwrap();
         fs::write(layout.sbc_binary(), b"damaged").unwrap();
@@ -743,18 +784,18 @@ mod tests {
 
         for (sbc, sha, core, reason) in [
             (
-                "0.3.9",
+                "0.7.0",
                 digest.as_str(),
                 "1.14.3",
                 "downgrade installed sbc",
             ),
             (
-                "0.4.1",
+                "0.7.2",
                 digest.as_str(),
                 "1.14.2",
                 "downgrade installed sing-box",
             ),
-            ("0.4.0+other", &"b".repeat(64), "1.14.3", "different digest"),
+            ("0.7.1+other", &"b".repeat(64), "1.14.3", "different digest"),
         ] {
             assert!(
                 check_reinstall(&storage, sbc, sha, core)
@@ -785,7 +826,7 @@ mod tests {
             fs::write(layout.state_file(), broken).unwrap();
             assert!(storage.load_state().is_err());
             assert!(storage.load_credentials().is_err());
-            check_reinstall(&storage, "0.4.0", &"a".repeat(64), "1.14.3").unwrap();
+            check_reinstall(&storage, "0.7.1", &"a".repeat(64), "1.14.3").unwrap();
             let creds = storage.load_credentials_for_install().unwrap().unwrap();
             assert_eq!(creds.clash_api_port, 19091);
             assert_eq!(creds.clash_api_secret.expose_secret(), "fixture");

@@ -44,31 +44,29 @@ def main() -> None:
     canonical = "".join(f"{name}:{sha}\n" for name, sha in sorted(files.items()))
     content_id = hashlib.sha256(canonical.encode()).hexdigest()
     store = data / "store" / content_id
-    legacy = data / "bin"
-    for name, sha in files.items():
-        assert digest(legacy / name) == sha
-    if phase == "legacy":
-        assert state.get("active_core") is None
-    else:
-        host = state["active_host"]
-        package = ASSETS / "release/sbc/linux-amd64/sbc.tar.gz"
-        assert host["archive_sha256"] == digest(package)
-        with tarfile.open(package) as bundle:
-            member = bundle.extractfile("sbc")
-            assert member is not None
-            cli = hashlib.sha256(member.read()).hexdigest()
-        assert host["files"]["sbc"] == cli == digest(data / "cli/sbc")
-        (archive,) = (ASSETS / "release/sing-box").glob("*.tar.gz")
-        assert state["active_core"] == {
-            "archive_sha256": digest(archive),
-            "binary_sha256": files["sing-box"],
-            "files": files,
-            "content_id": content_id,
-        }
-        assert stat.S_ISDIR(store.lstat().st_mode)
-        assert {f.name: digest(f) for f in store.iterdir()} == files
-    legacy_applied = phase in {"legacy", "migration-pending"}
-    check_files(ROOT_BIN, files, legacy if legacy_applied else store)
+    assert not (data / "bin").exists()
+    host = state["active_host"]
+    package = (
+        ASSETS / "seed-host.tar.gz"
+        if phase == "initial"
+        else ASSETS / "release/sbc/linux-amd64/sbc.tar.gz"
+    )
+    assert host["archive_sha256"] == digest(package)
+    with tarfile.open(package) as bundle:
+        member = bundle.extractfile("sbc")
+        assert member is not None
+        cli = hashlib.sha256(member.read()).hexdigest()
+    assert host["files"]["sbc"] == cli == digest(data / "cli/sbc")
+    (archive,) = (ASSETS / "release/sing-box").glob("*.tar.gz")
+    assert state["active_core"] == {
+        "archive_sha256": digest(archive),
+        "binary_sha256": files["sing-box"],
+        "files": files,
+        "content_id": content_id,
+    }
+    assert stat.S_ISDIR(store.lstat().st_mode)
+    assert {f.name: digest(f) for f in store.iterdir()} == files
+    check_files(ROOT_BIN, files, store)
 
     # Use the immutable guest fixture, not the portal's mutable release directory.
     specs = json.loads((ASSETS / "good-sub.json").read_text())["routing"]["rule_sets"]
@@ -79,10 +77,7 @@ def main() -> None:
         tag: digest(ASSETS / "changed-rules" / leaf) for tag, leaf in leaves.items()
     }
     selected = changed if phase in {"rules-pending", "changed"} else good
-    if phase == "legacy":
-        assert state["rule_digests"] == {leaves[tag]: sha for tag, sha in good.items()}
-    else:
-        assert state["rule_role_digests"] == selected
+    assert state["rule_role_digests"] == selected
     for sha in selected.values():
         assert digest(data / "rules" / f"{sha}.srs") == sha
     live = changed if phase == "changed" else good
@@ -90,8 +85,7 @@ def main() -> None:
     check_files(ROOT_CFG / "rules", rules, data / "rules")
 
     # Recompute the receipt from the privileged bytes, including the config.
-    core_id = files["sing-box"] if legacy_applied else content_id
-    receipt = hashlib.sha256(f"core:{core_id}\nconfig:\n".encode())
+    receipt = hashlib.sha256(f"core:{content_id}\nconfig:\n".encode())
     receipt.update((ROOT_CFG / "config.json").read_bytes())
     for name, sha in sorted(rules.items()):
         receipt.update(f"\nrule:{name}:{sha}".encode())

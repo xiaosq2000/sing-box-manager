@@ -546,7 +546,7 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
     );
     let mut s = ServerSettings {
         sing_box_version: "1.14.3".to_string(),
-        minimum_sbc_version: "0.2.0".to_string(),
+        minimum_sbc_version: "0.7.0".to_string(),
         default_protocol: Protocol::Trojan,
         default_node: Some("main".to_string()),
         config_root: dir.join("config"),

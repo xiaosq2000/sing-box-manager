@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sbm_config::ServerTlsConfig;
-use sbm_model::{Protocol, parse_version, validate_node_id};
+use sbm_model::{Protocol, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -23,7 +23,7 @@ pub const DEFAULT_SERVER_CONFIG_PATH: &str = "/usr/local/etc/sing-box/config.jso
 pub const DEFAULT_SING_BOX_BINARY: &str = "/usr/local/bin/sing-box";
 pub const DEFAULT_SING_BOX_SERVICE: &str = "sing-box.service";
 /// Explicit `sbc` compatibility floor (bumped ONLY on breaking Envelope/client changes).
-pub const DEFAULT_MINIMUM_SBC_VERSION: &str = "0.2.0";
+pub const DEFAULT_MINIMUM_SBC_VERSION: &str = "0.7.0";
 /// Default installed runtime config search order when `--config` and `SBM_CONFIG` are omitted.
 pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
     "/opt/sing-box-manager/config/inventory/runtime.yaml",
@@ -1020,10 +1020,12 @@ impl ServerSettings {
 
         // Validate minimum_sbc_version compatibility floor.
         self.minimum_sbc_version = self.minimum_sbc_version.trim().to_string();
-        if parse_version(&self.minimum_sbc_version).is_none() {
+        let minimum = semver::Version::parse(&self.minimum_sbc_version)
+            .map_err(|e| format!("invalid minimum_sbc_version SemVer: {e}"))?;
+        let floor = semver::Version::parse(DEFAULT_MINIMUM_SBC_VERSION).expect("valid sbc floor");
+        if minimum < floor {
             return Err(format!(
-                "invalid minimum_sbc_version SemVer: '{}'",
-                self.minimum_sbc_version
+                "minimum_sbc_version must be >= {DEFAULT_MINIMUM_SBC_VERSION}"
             ));
         }
 

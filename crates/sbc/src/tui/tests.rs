@@ -300,6 +300,10 @@ fn diagnostic_actions_require_both_recovery_and_a_live_receipt() {
     assert!(resolve_clash(&storage, true).is_ok());
     drop(owner);
     assert!(resolve_clash(&storage, true).is_err());
+    state.rule_role_digests.clear();
+    storage.save_state(&state).unwrap();
+    assert!(resolve_clash(&storage, true).is_err());
+    assert!(resolve_clash(&storage, false).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -657,13 +661,13 @@ fn material_changes_cancel_upgrade_but_telemetry_preserves_confirmation() {
 fn upgrade_confirmation_uses_the_installed_client_as_source() {
     let mut a = populated_state();
     let status = a.status.as_mut().unwrap();
-    status.sbc_version = "0.6.0".into();
-    status.installed_sbc_version = Some("0.7.0".into());
-    status.pending_upgrade.as_mut().unwrap().sbc_version = Some("0.7.1".into());
+    status.sbc_version = "0.7.0".into();
+    status.installed_sbc_version = Some("0.7.1".into());
+    status.pending_upgrade.as_mut().unwrap().sbc_version = Some("0.8.0".into());
     press(&mut a, 'u');
     for (w, h) in [(32, 10), (76, 15)] {
         let view = screen(&mut a, w, h);
-        assert!(view.contains("sbc 0.7.0 → 0.7.1"), "{view}");
+        assert!(view.contains("sbc 0.7.1 → 0.8.0"), "{view}");
     }
 }
 

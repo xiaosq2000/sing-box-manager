@@ -31,6 +31,12 @@ fn receipt(subscription: bool) -> &'static str {
     }
 }
 
+#[test]
+fn v070_updater_receipts_are_stable() {
+    assert_eq!(receipt(true), "sbc-check-v1:subscription");
+    assert_eq!(receipt(false), "sbc-check-v1:software");
+}
+
 pub(super) async fn run(
     layout: &Layout,
     executable: &Path,
@@ -94,7 +100,6 @@ pub fn verify_candidate(
         return Err("committed subscription changed during verification".into());
     }
     let json = if let Some(roles) = roles {
-        state.rule_digests.clear();
         state.rule_role_digests = roles;
         let mut staged = storage.layout().clone();
         staged.data = candidate_dir.to_owned();

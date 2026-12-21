@@ -36,9 +36,9 @@ use zip::write::SimpleFileOptions;
 
 const E2E_TOKEN: &str = "e2eToken-e2eToken-e2eT";
 const SECOND_TOKEN: &str = "e2eToken-e2eToken-e2eB";
-const LEGACY: &str = "0.5.1";
-const E2E_VER_OLD: &str = "0.6.0-rc.1";
-const E2E_VER_NEW: &str = "0.6.0-rc.2";
+const BASELINE: &str = "0.7.0";
+const E2E_VER_OLD: &str = "0.8.0-rc.1";
+const E2E_VER_NEW: &str = "0.8.0";
 const E2E_SEED: [u8; 32] = [0x5au8; 32];
 
 fn repo_root() -> PathBuf {
@@ -120,13 +120,8 @@ fn extension() -> &'static str {
     if cfg!(windows) { "zip" } else { "tar.gz" }
 }
 
-fn host_path(version: &str) -> String {
-    let platform = current_platform_tag();
-    if version == LEGACY {
-        format!("sbc/{platform}/sbc")
-    } else {
-        format!("sbc/{platform}/sbc.{}", extension())
-    }
+fn host_path() -> String {
+    Layout::current_os().host_archive_portal_path(current_platform_tag())
 }
 
 struct HostPackage {
@@ -154,7 +149,7 @@ impl HostPackage {
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("SBC_E2E_TRUSTED_PUBLIC_KEY", key)
             .env("SBC_VERSION", version);
-        let paired = cfg!(windows) && version != LEGACY;
+        let paired = cfg!(windows);
         if paired {
             cargo.args(["--bin", "sbc-host"]);
         }
@@ -164,12 +159,6 @@ impl HostPackage {
         );
         let read = |name: &str| fs::read(target.join("debug").join(name)).unwrap();
         let cli = read(if cfg!(windows) { "sbc.exe" } else { "sbc" });
-        if version == LEGACY {
-            return Self {
-                bytes: cli,
-                hashes: HashMap::new(),
-            };
-        }
         let host = paired.then(|| read("sbc-host.exe"));
         Self::archive(&cli, host.as_deref())
     }
@@ -197,7 +186,7 @@ impl HostPackage {
         for (name, digest) in &self.hashes {
             assert_eq!(&file_hash(layout.cli_dir().join(name)), digest);
         }
-        check_service(layout, false);
+        check_service(layout);
     }
 }
 
@@ -385,7 +374,7 @@ fn build_signed_manifest(
             kind: ArtifactKind::Sbc,
             platform: Some(platform.to_string()),
             tag: None,
-            path: host_path(sbc_ver),
+            path: host_path(),
             size: sbc_bytes.len() as u64,
             sha256: sha256_hex(sbc_bytes),
         },
@@ -409,11 +398,7 @@ fn build_signed_manifest(
         });
     }
     let manifest = ClientManifest {
-        version: if sbc_ver == LEGACY {
-            1
-        } else {
-            MANIFEST_VERSION
-        },
+        version: MANIFEST_VERSION,
         build_id: format!("e2e-{sbc_ver}"),
         sbc_version: sbc_ver.to_string(),
         sing_box_version: sb_ver.to_string(),
@@ -786,7 +771,7 @@ fn check_host_toast(storage: &sbc_core::storage::ClientStorage, version: &str) {
 }
 
 #[cfg(windows)]
-fn check_service(_layout: &Layout, legacy: bool) {
+fn check_service(_layout: &Layout) {
     let task = powershell(
         r#"
         [xml]$xml = Export-ScheduledTask -TaskName sbc
@@ -796,9 +781,7 @@ fn check_service(_layout: &Layout, legacy: bool) {
         $action = $xml.Task.Actions.Exec
         $cli = Join-Path $env:LOCALAPPDATA 'sbc\cli'
         if (@($action).Count -ne 1) { throw 'Unexpected task actions' }
-        if ($action.Command -eq (Join-Path $cli 'sbc.exe') -and $action.Arguments -eq 'run') {
-            'legacy'
-        } elseif ($action.Command -eq (Join-Path $cli 'sbc-host.exe') -and !$action.Arguments) {
+        if ($action.Command -eq (Join-Path $cli 'sbc-host.exe') -and !$action.Arguments) {
             $key = 'HKCU:\Software\Classes\AppUserModelId\io.sbc.client'
             if (!(Get-ItemProperty $key).DisplayName) { throw 'Missing AUMID DisplayName' }
             if (([Environment]::GetEnvironmentVariable('Path','User') -split ';') -notcontains $cli) { throw 'Missing CLI PATH' }
@@ -808,16 +791,8 @@ fn check_service(_layout: &Layout, legacy: bool) {
     "#,
     );
     let mut lines = task.lines();
-    assert_eq!(lines.next(), Some(if legacy { "legacy" } else { "host" }));
+    assert_eq!(lines.next(), Some("host"));
     let logon = lines.next();
-    if legacy {
-        assert!(
-            matches!(logon, Some("S4U" | "InteractiveToken")),
-            "unexpected legacy principal {logon:?}"
-        );
-        eprintln!("Legacy {LEGACY} CLI task: {logon:?}; no desktop host coverage");
-        return;
-    }
     let session = sbc_platform::windows::session::task_session();
     eprintln!("Windows runner desktop: {session:?}");
     match logon {
@@ -848,7 +823,7 @@ fn service_path(layout: &Layout) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn check_service(layout: &Layout, _legacy: bool) {
+fn check_service(layout: &Layout) {
     let definition = fs::read_to_string(service_path(layout)).unwrap();
     assert!(
         definition.contains(layout.sbc_binary().to_str().unwrap()) && definition.contains("run")
@@ -1003,26 +978,19 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     let pub_b64 = encode_key_b64(&public_key_from_seed(&E2E_SEED));
     let target_dir = root.join("target").join("e2e-sbc-build");
     assert_eq!(MANIFEST_VERSION, 2, "archive lifecycle requires schema 2");
-    let explicit = env::var_os("SBC_E2E_LEGACY_V051_SRC");
-    let legacy_root = explicit
-        .as_ref()
+    let baseline_root = env::var_os("SBC_E2E_V070_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".v051-src"));
-    let legacy = if legacy_root.join("Cargo.toml").is_file() {
-        Some(HostPackage::build(
-            &legacy_root,
-            &root.join("target/e2e-legacy-build"),
-            &pub_b64,
-            LEGACY,
-        ))
-    } else {
-        assert!(
-            explicit.is_none() && env::var("CI").as_deref() != Ok("true"),
-            "missing v0.5.1 source: set SBC_E2E_LEGACY_V051_SRC or check out .v051-src"
-        );
-        eprintln!("No legacy checkout; skipping migration and rollback");
-        None
-    };
+        .unwrap_or_else(|| root.join(".v070-src"));
+    assert!(
+        baseline_root.join("Cargo.toml").is_file(),
+        "set SBC_E2E_V070_SRC to a v0.7.0 (337fd51) checkout"
+    );
+    let baseline = HostPackage::build(
+        &baseline_root,
+        &root.join("target/e2e-v070-build"),
+        &pub_b64,
+        BASELINE,
+    );
     let sbc_old = HostPackage::build(&root, &target_dir, &pub_b64, E2E_VER_OLD);
     let sbc_new = HostPackage::build(&root, &target_dir, &pub_b64, E2E_VER_NEW);
 
@@ -1048,7 +1016,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             build_id: format!("e2e-{sbc_ver}"),
             manifest_sha256: digest.to_string(),
             sbc_version: sbc_ver.to_string(),
-            minimum_sbc_version: LEGACY.to_string(),
+            minimum_sbc_version: BASELINE.to_string(),
             sing_box_version: sb_version.clone(),
             minimum_sing_box_version: minimum_sing_box_version(&sb_version).unwrap(),
         },
@@ -1134,8 +1102,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             &sb_archive_bytes,
             &compiled_rules,
         );
-        let source = if version == LEGACY {
-            &legacy_root
+        let source = if version == BASELINE {
+            &baseline_root
         } else {
             &root
         };
@@ -1146,7 +1114,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         g.manifest_bytes = manifest;
         g.manifest_sig = sig;
         g.files.retain(|path, _| !path.starts_with("sbc/"));
-        g.files.insert(host_path(version), package.bytes.clone());
+        g.files.insert(host_path(), package.bytes.clone());
         g.envelope = make_envelope(version, &digest);
         g.etag = format!("\"{digest}\"");
     };
@@ -1206,27 +1174,6 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         assert_removed(&layout, &scopes);
     };
     let host_requests = || portal_state.lock().unwrap().host_requests;
-    let check_fallback = || {
-        let before = storage.load_state().unwrap();
-        let report = run_sbc_json(&sbc_bin, &["refresh", "--json"]);
-        assert_eq!(report["rules_not_updated"], true);
-        assert!(
-            report["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|w| w == "rules_not_updated_kept_local_trusted")
-        );
-        let state = storage.load_state().unwrap();
-        assert_eq!(state.active_core, before.active_core);
-        assert_eq!(
-            state.effective_rule_role_digests().unwrap(),
-            before.effective_rule_role_digests().unwrap()
-        );
-        assert!(storage.snapshots_intact(&state));
-        sbc_core::store::verify_core_snapshot(&layout, state.active_core.as_ref().unwrap())
-            .unwrap();
-    };
 
     let set_link = |token, link: &str, extra_args: &[&str]| {
         portal_state.lock().unwrap().token = token;
@@ -1248,111 +1195,164 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         assert!(read_json(layout.credentials_file())["subscription_link"] == link);
     };
 
-    if let Some(legacy) = &legacy {
-        for off in [true, false] {
-            portal_state.lock().unwrap().token = E2E_TOKEN;
-            publish(LEGACY, legacy);
-            install(&sub_link);
-            assert_eq!(file_hash(sbc_bin.clone()), sha256_hex(&legacy.bytes));
-            let live = wait_for_applied_snapshot(&sbc_bin);
-            check_service(&layout, true);
-            let port = live["listen_port"].as_u64().unwrap() as u16;
-            wait_for_proxy_page(port, "reached-trojan");
+    for off in [true, false] {
+        portal_state.lock().unwrap().token = E2E_TOKEN;
+        publish(BASELINE, &baseline);
+        install(&sub_link);
+        baseline.verify(&layout);
+        let original = storage.load_state().unwrap();
+        assert_eq!(original.installed_sbc_version.as_deref(), Some(BASELINE));
+        storage.resolve_active_core_binary(&original).unwrap();
+        assert!(storage.snapshots_intact(&original));
+        let live = wait_for_applied_snapshot(&sbc_bin);
+        let port = live["listen_port"].as_u64().unwrap() as u16;
+        wait_for_proxy_page(port, "reached-trojan");
 
-            // Recreate the committed window before optional credential compaction.
-            set_link(SECOND_TOKEN, &second_link, &[]);
-            let stage_committed_link = || {
-                let mut creds = read_json(layout.credentials_file());
-                assert!(creds["subscription_link"] == second_link);
-                assert_eq!(
-                    read_json(layout.state_file())["link_id"],
-                    sha256_hex(second_link.as_bytes())
-                );
-                creds["subscription_link"] = json!(sub_link);
-                creds["pending_link"] = json!(second_link);
-                fs::write(
-                    layout.credentials_file(),
-                    serde_json::to_vec(&creds).unwrap(),
-                )
-                .unwrap();
-            };
-            stage_committed_link();
+        // Recreate the committed window before optional credential compaction.
+        set_link(SECOND_TOKEN, &second_link, &[]);
+        let stage_committed_link = || {
+            let mut creds = read_json(layout.credentials_file());
+            assert!(creds["subscription_link"] == second_link);
+            assert_eq!(
+                read_json(layout.state_file())["link_id"],
+                sha256_hex(second_link.as_bytes())
+            );
+            creds["subscription_link"] = json!(sub_link);
+            creds["pending_link"] = json!(second_link);
+            fs::write(
+                layout.credentials_file(),
+                serde_json::to_vec(&creds).unwrap(),
+            )
+            .unwrap();
+        };
+        stage_committed_link();
+        run_sbc_json(&sbc_bin, &["refresh", "--json"]);
+        wait_for_applied_snapshot(&sbc_bin);
+        wait_for_proxy_page(port, "reached-trojan");
+
+        if off {
+            assert_eq!(
+                run_sbc_json(&sbc_bin, &["upgrade", "--json"])["upgraded"],
+                false
+            );
             run_sbc_json(&sbc_bin, &["refresh", "--json"]);
+            wait_for_proxy_page(port, "reached-trojan");
+            run_sbc_json(&sbc_bin, &["route", "gfw", "--json"]);
+            run_sbc_json(&sbc_bin, &["protocol", "snell", "--json"]);
+            run_sbc_json(
+                &sbc_bin,
+                &[
+                    "config",
+                    "schedule",
+                    "refresh",
+                    "off",
+                    "--interval",
+                    "30m",
+                    "--json",
+                ],
+            );
+            run_sbc_json(&sbc_bin, &["off", "--json"]);
+            run_sbc_json(&sbc_bin, &["config", "auth", "on", "--json"]);
+            stage_committed_link();
+        } else {
+            assert_eq!(wait_for_applied_snapshot(&sbc_bin)["service_active"], true);
+        }
+        let settings = storage.load_config().unwrap();
+        let saved = storage.load_credentials().unwrap().unwrap();
+        if off {
+            assert!(saved.local_proxy_auth.is_some());
+        }
+        assert!(read_json(layout.credentials_file())["pending_link"] == second_link);
+        publish(E2E_VER_NEW, &sbc_new);
+        // Run the real 0.7.0 updater against the new archive and its candidate receipt.
+        let requests = portal_state.lock().unwrap().envelope_requests;
+        let report = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
+        assert_eq!(report["sbc_updated"], true);
+        assert_eq!(report["subscription_verified"], true);
+        assert_eq!(report["sbc_version"], E2E_VER_NEW);
+        assert_eq!(portal_state.lock().unwrap().envelope_requests, requests);
+        sbc_new.verify(&layout);
+        assert_eq!(
+            storage.load_state().unwrap().active_core,
+            original.active_core
+        );
+        if off {
+            // No running service can mask a missing snapshot or race this fixture.
+            let mut damaged = storage.load_state().unwrap();
+            damaged.active_core = None;
+            damaged.rule_role_digests.clear();
+            storage.save_state(&damaged).unwrap();
+            let repair = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
+            assert_eq!(repair["sing_box_updated"], true);
+            assert_eq!(repair["subscription_verified"], true);
+            let repaired = storage.load_state().unwrap();
+            assert_eq!(repaired.active_core, original.active_core);
+            storage.resolve_active_core_binary(&repaired).unwrap();
+            assert!(storage.snapshots_intact(&repaired));
+        } else {
             wait_for_applied_snapshot(&sbc_bin);
             wait_for_proxy_page(port, "reached-trojan");
-
-            if off {
-                publish(E2E_VER_OLD, &sbc_old);
-                let requests = host_requests();
-                let error = reject_upgrade(&layout);
-                assert!(
-                    error.contains("download manifest version 2 is not supported; upgrade sbc"),
-                    "{error}"
-                );
-                assert_eq!(host_requests(), requests);
-                wait_for_proxy_page(port, "reached-trojan");
-                check_fallback();
-                publish(LEGACY, legacy);
-                assert_eq!(
-                    run_sbc_json(&sbc_bin, &["upgrade", "--json"])["upgraded"],
-                    false
-                );
-                run_sbc_json(&sbc_bin, &["refresh", "--json"]);
-                wait_for_proxy_page(port, "reached-trojan");
-                run_sbc_json(&sbc_bin, &["route", "gfw", "--json"]);
-                run_sbc_json(&sbc_bin, &["protocol", "snell", "--json"]);
-                run_sbc_json(
-                    &sbc_bin,
-                    &[
-                        "config",
-                        "schedule",
-                        "refresh",
-                        "off",
-                        "--interval",
-                        "30m",
-                        "--json",
-                    ],
-                );
-                run_sbc_json(&sbc_bin, &["off", "--json"]);
-                run_sbc_json(&sbc_bin, &["config", "auth", "on", "--json"]);
-                stage_committed_link();
-            } else {
-                assert_eq!(wait_for_applied_snapshot(&sbc_bin)["service_active"], true);
-                check_service(&layout, true);
-            }
-            let settings = storage.load_config().unwrap();
-            let saved = storage.load_credentials().unwrap().unwrap();
-            if off {
-                assert!(saved.local_proxy_auth.is_some());
-            }
-            assert!(read_json(layout.credentials_file())["pending_link"] == second_link);
-            publish(E2E_VER_OLD, &sbc_old);
-            // Windows must recover the committed link without a prompt.
-            install(if cfg!(windows) { "" } else { &second_link });
-            sbc_old.verify(&layout);
-            assert_eq!(settings, storage.load_config().unwrap());
-            assert!(storage.load_credentials().unwrap().unwrap() == saved);
-            assert!(read_json(layout.credentials_file())["subscription_link"] == second_link);
-            if off {
-                let status = run_sbc_json(&sbc_bin, &["status", "--json"]);
-                assert_eq!(status["capture_mode"], "off");
-                assert_eq!(status["service_active"], false);
-                #[cfg(windows)]
-                powershell(
-                    "if (Get-Process -Name sbc-host -ErrorAction SilentlyContinue) { throw 'Host started while off' }",
-                );
-                #[cfg(unix)]
-                assert!(read_pid(&layout).is_none());
-                assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
-            } else {
-                assert_eq!(wait_for_applied_snapshot(&sbc_bin)["service_active"], true);
-                wait_for_proxy_page(port, "reached-trojan");
-            }
-            uninstall();
         }
+        // Windows must recover the committed link without a prompt.
+        install(if cfg!(windows) { "" } else { &second_link });
+        sbc_new.verify(&layout);
+        assert_eq!(settings, storage.load_config().unwrap());
+        assert!(storage.load_credentials().unwrap().unwrap() == saved);
+        assert!(read_json(layout.credentials_file())["subscription_link"] == second_link);
+        if off {
+            let status = run_sbc_json(&sbc_bin, &["status", "--json"]);
+            assert_eq!(status["capture_mode"], "off");
+            assert_eq!(status["service_active"], false);
+            #[cfg(windows)]
+            powershell(
+                "if (Get-Process -Name sbc-host -ErrorAction SilentlyContinue) { throw 'Host started while off' }",
+            );
+            #[cfg(unix)]
+            assert!(read_pid(&layout).is_none());
+            assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        } else {
+            assert_eq!(wait_for_applied_snapshot(&sbc_bin)["service_active"], true);
+            wait_for_proxy_page(port, "reached-trojan");
+        }
+        uninstall();
     }
 
+    // Independent recovery: no upgrade runs between the baseline install and reinstall.
     portal_state.lock().unwrap().token = E2E_TOKEN;
+    publish(BASELINE, &baseline);
+    install(&sub_link);
+    baseline.verify(&layout);
+    wait_for_applied_snapshot(&sbc_bin);
+    run_sbc_json(&sbc_bin, &["off", "--json"]);
+    let mut damaged = storage.load_state().unwrap();
+    let original_core = damaged.active_core.clone();
+    let original_roles = damaged.rule_role_digests.clone();
+    let core_binary = storage.resolve_active_core_binary(&damaged).unwrap();
+    let rule = original_roles.values().next().unwrap();
+    fs::remove_file(core_binary).unwrap();
+    fs::remove_file(layout.rules_dir().join(format!("{rule}.srs"))).unwrap();
+    damaged.installed_sbc_version = Some("not-a-semver".into());
+    damaged.active_host = None;
+    damaged.active_core = None;
+    damaged.rule_role_digests.clear();
+    storage.save_state(&damaged).unwrap();
+    publish(E2E_VER_NEW, &sbc_new);
+    install(&sub_link);
+    sbc_new.verify(&layout);
+    let restored = storage.load_state().unwrap();
+    assert_eq!(restored.installed_sbc_version.as_deref(), Some(E2E_VER_NEW));
+    assert_eq!(restored.active_core, original_core);
+    assert_eq!(restored.rule_role_digests, original_roles);
+    storage.resolve_active_core_binary(&restored).unwrap();
+    assert!(storage.snapshots_intact(&restored));
+    run_sbc_json(&sbc_bin, &["on", "--json"]);
+    let live = wait_for_applied_snapshot(&sbc_bin);
+    wait_for_proxy_page(
+        live["listen_port"].as_u64().unwrap() as u16,
+        "reached-trojan",
+    );
+    uninstall();
+
     publish(E2E_VER_OLD, &sbc_old);
     install(&sub_link);
     sbc_old.verify(&layout);
@@ -1370,7 +1370,6 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         storage.resolve_active_core_binary(&initial).unwrap(),
         layout.core_snapshot_binary(&core.content_id).unwrap()
     );
-    assert!(!layout.legacy_sing_box_binary().exists());
 
     // 2. Verify version, status, and real proxied traffic over Trojan.
     let ver_out = run_sbc(&sbc_bin, &["version"]);
@@ -1392,7 +1391,6 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     let proxy_port = st["listen_port"].as_u64().unwrap() as u16;
     wait_for_proxy_page(proxy_port, "reached-trojan");
 
-    // Exercise the current CLI even when the legacy fixture is unavailable.
     for (token, link) in [(SECOND_TOKEN, &second_link), (E2E_TOKEN, &sub_link)] {
         set_link(token, link, &[]);
         assert_eq!(
@@ -1460,7 +1458,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         .lock()
         .unwrap()
         .files
-        .get_mut(&host_path(E2E_VER_NEW))
+        .get_mut(&host_path())
         .unwrap()[0] ^= 1;
     let downloads = host_requests();
     reject_upgrade(&layout);
@@ -1546,7 +1544,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     if interactive {
         // Only the signed catalog is consulted; the next archive must never be fetched.
         let downloads = host_requests();
-        let next = "0.6.0-rc.3";
+        let next = "0.8.1";
         publish(next, &sbc_new);
         check_host_toast(&storage, next);
         assert_eq!(host_requests(), downloads);
@@ -1619,21 +1617,20 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         }
     }
 
-    if let Some(legacy) = &legacy {
-        publish(LEGACY, legacy);
-        let downloads = host_requests();
-        let error = reject_upgrade(&layout);
-        assert!(error.contains("manifest version 1"), "{error}");
-        assert_eq!(host_requests(), downloads);
-        sbc_new.verify(&layout);
-        let previous = portal_state.lock().unwrap().not_modified;
-        for expected in [previous, previous + 1] {
-            check_fallback();
-            assert_eq!(portal_state.lock().unwrap().not_modified, expected);
-            wait_for_proxy_page(proxy_port, "reached-snell");
-        }
-        publish(E2E_VER_NEW, &sbc_new);
+    // A valid older archive is a downgrade, not a manifest error.
+    publish(BASELINE, &baseline);
+    let downloads = host_requests();
+    let skipped = run_sbc_json(&sbc_bin, &["upgrade", "--json"]);
+    assert_eq!(skipped["upgraded"], false);
+    assert_eq!(host_requests(), downloads);
+    sbc_new.verify(&layout);
+    let previous = portal_state.lock().unwrap().not_modified;
+    for expected in [previous, previous + 1] {
+        run_sbc_json(&sbc_bin, &["refresh", "--json"]);
+        assert_eq!(portal_state.lock().unwrap().not_modified, expected);
+        wait_for_proxy_page(proxy_port, "reached-snell");
     }
+    publish(E2E_VER_NEW, &sbc_new);
 
     uninstall();
 

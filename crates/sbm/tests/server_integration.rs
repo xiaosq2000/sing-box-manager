@@ -1518,12 +1518,40 @@ fn default_minimum_sbc_version_uses_explicit_floor_and_rejects_removed_client_up
         sbm::config::DEFAULT_MINIMUM_SBC_VERSION
     );
 
+    assert_eq!(parsed.minimum_sbc_version, "0.7.0");
+    for (version, accepted) in [
+        ("0.2.0", false),
+        ("0.6.9", false),
+        ("0.7.0-rc.1", false),
+        ("0.7.0-rc.1+build", false),
+        ("0.7.0", true),
+        ("0.7.0+build", true),
+        ("0.8.0", true),
+        ("  0.7.0  ", true),
+        ("  0.6.9  ", false),
+        ("", false),
+        ("not-a-semver", false),
+        ("0.7", false),
+        ("0.07.0", false),
+        ("0.7.0+", false),
+    ] {
+        let yaml = format!(
+            "minimum_sbc_version: \"{version}\"\nportal:\n  host: vpn.example.com\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 203.0.113.10\n"
+        );
+        let result = ServerSettings::load_from_yaml_str(&yaml, "floor.yaml", None);
+        if accepted {
+            assert_eq!(result.unwrap().minimum_sbc_version, version.trim());
+        } else {
+            assert!(result.unwrap_err().contains("minimum_sbc_version"));
+        }
+    }
+
     // Custom minimum_sbc_version propagates cleanly into derived remote runtime.yaml.
     let mut custom = parsed;
-    custom.minimum_sbc_version = "0.3.0".to_string();
+    custom.minimum_sbc_version = "0.8.0".to_string();
     let derived = custom.to_remote_runtime_yaml().unwrap();
     let reloaded = ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();
-    assert_eq!(reloaded.minimum_sbc_version, "0.3.0");
+    assert_eq!(reloaded.minimum_sbc_version, "0.8.0");
 
     // Removed legacy `client_upgrade:` block is rejected cleanly.
     let with_legacy = "client_upgrade:\n  policy: suggested\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 203.0.113.10\n";

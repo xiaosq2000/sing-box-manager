@@ -13,9 +13,7 @@ use crate::storage::{
     ClientConfig, ClientState, ClientStorage, CredentialsStore, PendingUpgrade, SelectionFallback,
     UpgradeMode,
 };
-use crate::store::{
-    HostSwapGuard, StagedCore, StagedHost, StagedRules, probe_windows_host, verify_host_installed,
-};
+use crate::store::{HostSwapGuard, StagedCore, StagedHost, StagedRules, probe_windows_host};
 use crate::supervisor::{ProxySnapshot, proxy_pid, proxy_snapshot, wait_proxy_applied};
 use crate::trust::{SubscriptionLink, trusted_public_keys};
 
@@ -493,9 +491,7 @@ impl<'a> UpdateExecutor<'a> {
                 .as_ref()
                 .map(|c| c.archive_sha256.clone()),
             sbc_intact: *intent != UpdateIntent::Upgrade
-                || original.active_host.as_ref().is_some_and(|host| {
-                    verify_host_installed(layout, Layout::current_os(), host).is_ok()
-                }),
+                || storage.verify_active_host(original).is_ok(),
             core_intact: core.is_ok(),
             rules_hash: hash(roles)?,
             rules_intact: storage.snapshots_intact(original),
@@ -567,7 +563,6 @@ impl<'a> UpdateExecutor<'a> {
                 }
                 next.installed_sbc_version = Some(catalog.sbc_version.clone());
                 next.active_host = staged.sbc.as_ref().map(|host| host.snapshot().clone());
-                next.installed_sbc_sha256 = None;
             }
             if core {
                 let artifact = catalog
@@ -595,15 +590,7 @@ impl<'a> UpdateExecutor<'a> {
                 .await?;
             }
         }
-        // Migrate the v0.4 leaf map using the old envelope before a changed
-        // subscription can reinterpret those filenames. A notice never migrates.
-        let binds_rules = actions.iter().any(|a| match a {
-            Action::VerifyCandidate(_) => true,
-            Action::CommitState(c) => c.subscription != SubscriptionCommit::Preserve,
-            _ => false,
-        });
-        if next.envelope.is_some() && binds_rules {
-            next.rule_digests.clear();
+        if fetch_rules {
             next.rule_role_digests.clone_from(&rules.digests);
         }
         staged.rules = rules;
