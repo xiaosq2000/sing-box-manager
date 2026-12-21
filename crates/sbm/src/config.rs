@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sbm_config::ServerTlsConfig;
-use sbm_model::{Protocol, validate_node_id};
+use sbm_model::{Protocol, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -1490,25 +1490,8 @@ fn normalize_port_range(raw: &str) -> Result<String, String> {
 }
 
 fn version_at_least(raw: &str, min: (u64, u64, u64)) -> bool {
-    let clean = raw.trim().trim_start_matches('v');
-    let mut parts = clean.split('.');
-    let Some(maj) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return false;
-    };
-    let Some(min_v) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-        return false;
-    };
-    let Some(pat) = parts
-        .next()
-        .and_then(|s| s.split(['-', '+']).next())
-        .and_then(|s| s.parse::<u64>().ok())
-    else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    (maj, min_v, pat) >= min
+    let floor = sbm_model::Version::new(min.0, min.1, min.2);
+    parse_version(raw).is_some_and(|v| !v.cmp_precedence(&floor).is_lt())
 }
 
 /// Return true if `host` is a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
@@ -1662,6 +1645,16 @@ nodes:
             .expect_err("syntax error");
         assert!(syntax_err.contains("Invalid YAML syntax in prod.sops.yaml"));
         assert!(!syntax_err.contains("unterminated-super-secret-value"));
+    }
+
+    #[test]
+    fn snell_floor_uses_semver_precedence() {
+        for tag in ["vv1.14.3", "1.14.0-rc1", "1.14.0-rc.1+build.1", "1.14.03"] {
+            assert!(!version_at_least(tag, (1, 14, 0)), "{tag}");
+        }
+        for tag in ["1.14.0", "v1.14.0", "1.14.3+build.1", "v1.14.1-rc.1"] {
+            assert!(version_at_least(tag, (1, 14, 0)), "{tag}");
+        }
     }
 
     #[test]

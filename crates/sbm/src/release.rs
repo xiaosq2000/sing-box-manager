@@ -2049,39 +2049,22 @@ fn validate_release_repo(repo: &str) -> Result<(&str, &str), String> {
 
 /// Validate a release SemVer without build metadata and return its numeric core.
 pub fn validate_release_semver_strict(ver: &str) -> Result<[u64; 3], String> {
-    if ver.is_empty() || ver.starts_with('v') || ver.contains('+') {
-        return Err(format!("invalid release version {ver:?}"));
+    let version =
+        sbm_model::Version::parse(ver).map_err(|_| format!("invalid release version {ver:?}"))?;
+    if !version.build.is_empty() {
+        return Err(format!(
+            "invalid release version {ver:?}: build metadata not allowed"
+        ));
     }
-    let (core, pre) = match ver.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (ver, None),
-    };
-    let mut parts = core.split('.');
-    let invalid = || format!("invalid release version {ver:?}");
-    let mut numbers = [0; 3];
-    for number in &mut numbers {
-        let part = parts.next().ok_or_else(invalid)?;
-        if (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        *number = part.parse().map_err(|_| invalid())?;
+    Ok([version.major, version.minor, version.patch])
+}
+
+#[test]
+fn strict_release_version_policy() {
+    assert_eq!(validate_release_semver_strict("1.2.3-rc.1"), Ok([1, 2, 3]));
+    for bad in ["v1.2.3", "1.2.3+sha", "1.2.3-rc.01"] {
+        assert!(validate_release_semver_strict(bad).is_err());
     }
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
-    if let Some(pre) = pre
-        && (pre.is_empty()
-            || pre.split('.').any(|id| {
-                id.is_empty()
-                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || (id.bytes().all(|b| b.is_ascii_digit())
-                        && id.len() > 1
-                        && id.starts_with('0'))
-            }))
-    {
-        return Err(format!("invalid release prerelease version {ver:?}"));
-    }
-    Ok(numbers)
 }
 
 struct GithubPrebuilt {

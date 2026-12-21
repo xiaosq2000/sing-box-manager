@@ -276,6 +276,10 @@ mod tests {
             assert!(compare_semver("1.0.0", bad).is_err(), "{bad}");
         }
         assert_eq!(
+            compare_semver("1.0.0-rc.1+one", "1.0.0-rc.1+two"),
+            Ok(Ordering::Equal)
+        );
+        assert_eq!(
             compare_semver("1.0.0+001", "1.0.0+002"),
             Ok(Ordering::Equal)
         );

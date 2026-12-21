@@ -1,27 +1,10 @@
-//! Pure-Rust atomic VPS deployment (`sbm deploy [host]`) with sequential immutable deployment
-//! generations (`deployments/dep-<seq>/`), referenced-only content-addressed `store/payload/`
-//! synchronization, pre-deploy SQLite hot backups, and automatic cutover rollback.
+//! Deploy immutable generations, verifying local artifacts and probing the live
+//! runtime and target binary's database compatibility before provisioning.
 //!
-//! Strict safety & ordering invariants:
-//! 1. Local preflight: resolve target `rel-<id[:12]>` (`--release` or `releases/latest`), verify
-//!    `manifest.json` (`ReleaseManifest::load_and_verify`), verify `server/sbm` & `server/sing-box`
-//!    and every member's size/SHA-256 on disk, and constrain symlinks to `releases/store/payload/`.
-//! 2. Optional `--bootstrap` provisioning (Ubuntu/Debian check, `sbm` user, initial `runtime.yaml`, UFW).
-//! 3. Remote preflight (`rsync`, `systemctl`, `sudo`, plus `--rsync-path=sudo rsync` fallback for
-//!    non-root sudo-capable SSH users — never executing unprivileged `cd <remote_root>` before `sudo`).
-//! 4. Probe live state (`deployments/current`, highest `dep-<seq>`, `releases/current`, `sbm` binary,
-//!    `runtime.yaml`) and take a WAL-safe pre-deploy SQLite hot backup as `sudo -u sbm`.
-//! 5. Sync ONLY the `store/payload/<digest>` entries referenced by `manifest.payload_digests` plus
-//!    `rel-<id[:12]>/`, and lock down `<remote_root>` (`root:sbm 0750`).
-//! 6. Transactional live cutover (with automatic self-healing rollback on failure):
-//!    - Back up `/usr/local/bin/sbm` -> `sbm.prev` and install verified `rel-<id[:12]>/server/sbm`.
-//!    - Back up `runtime.yaml` -> `runtime.yaml.prev` and install zero-secret `runtime.yaml` (`0640`).
-//!    - Install hardened systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
-//!    - Restart `sbm.service` and poll loopback `/health/` (`tls_ready: true` when HTTPS is enabled
-//!      so ACME certificates exist on disk before `sing-box check`).
-//!    - Apply dataplane via pure-Rust `sudo /usr/local/bin/sbm --config <cfg> _apply-node`.
-//! 7. Commit immutable generation `deployments/dep-<seq>/` (`runtime.yaml` + `meta.json`) and
-//!    atomically flip `releases/current`, `deployments/previous`, and `deployments/current`.
+//! Same-schema cutovers start sbm first for ACME and may automatically roll back.
+//! A migration stops the dataplane before writers and verifies the offline hot backup.
+//! From the migration request onward, preserve recovery material even on a lost
+//! SSH reply. Start the new dataplane before sbm; publish only after health checks.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,7 +27,7 @@ use crate::release::{
 use crate::ssh::{SshSession, shell_quote};
 
 pub const REMOTE_SBM_BINARY: &str = "/usr/local/bin/sbm";
-pub const REMOTE_SBM_BINARY_PREV: &str = "/usr/local/bin/sbm.prev";
+
 pub const DEPLOYMENTS_DIR_NAME: &str = "deployments";
 pub const GENERATION_DIR_PREFIX: &str = "dep-";
 pub const REMOTE_RUNTIME_PREV_NAME: &str = "runtime.yaml.prev";
@@ -100,6 +83,7 @@ pub struct DeploymentGenerationMeta {
 /// Options controlling [`deploy_remote`].
 #[derive(Debug, Clone)]
 pub struct DeployOptions {
+    pub migrate: bool,
     pub remote_root: String,
     /// Optional explicit local release (`rel-<12hex>` or `<12hex>`); defaults to `releases/latest`.
     pub release: Option<String>,
@@ -116,6 +100,7 @@ impl DeployOptions {
             remote_root: DEFAULT_REMOTE_ROOT.to_string(),
             release: None,
             bootstrap: false,
+            migrate: false,
             acme_staging: false,
             dry_run: false,
             project_root,
@@ -181,25 +166,77 @@ pub fn deploy_remote(
     // 2. Probe live VPS state BEFORE optional `--bootstrap` provisioning so a failed first-ever
     //    bootstrap deploy never misclassifies `provision_remote`'s newly created `runtime.yaml`
     //    as an existing healthy deployment.
-    let live_before = if opts.dry_run {
-        probe_remote_live_state(
-            session,
-            &remote_root,
-            &remote_releases_root,
-            &remote_deployments_root,
-        )
-        .unwrap_or_default()
-    } else {
-        probe_remote_live_state(
-            session,
-            &remote_root,
-            &remote_releases_root,
-            &remote_deployments_root,
-        )?
-    };
+    let live_before = probe_remote_live_state(
+        session,
+        &remote_root,
+        &remote_releases_root,
+        &remote_deployments_root,
+    )?;
     let next_seq = live_before.max_generation_seq.saturating_add(1);
     let generation_id = format_generation_id(next_seq);
 
+    let db_path = resolve_remote_db_path(settings, &remote_root);
+    if let Some(live) = &live_before.previous_settings
+        && resolve_remote_db_path(live, &remote_root) != db_path
+    {
+        return Err("refusing to change live database_path during deploy".into());
+    }
+    let pending = !opts.dry_run && migration_pending(session, &db_path)?;
+    let maintenance_from = if !opts.dry_run
+        && (live_before.has_sbm || pending || live_before.current_release.is_some())
+    {
+        if pending && !opts.migrate {
+            return Err(RESUME.into());
+        }
+        let binary = fs::read(
+            local_release_dir
+                .join(SERVER_DIR_NAME)
+                .join(SERVER_SBM_FILENAME),
+        )
+        .map_err(|e| format!("read target sbm: {e}"))?;
+        let status = probe_schema(session, &db_path, Candidate::Upload(&binary))?;
+        match (status.user_version, status.schema_version) {
+            (1, 2) if !live_before.has_sbm => {
+                return Err(
+                    "restore the missing v1 sbm for hot backup before retrying --migrate".into(),
+                );
+            }
+            (1, 2) if opts.migrate => Some(1),
+            (1, 2) => {
+                return Err(
+                    "database v1 requires a maintenance window: use sbm deploy --migrate".into(),
+                );
+            }
+            (2, 2) => {
+                // A manual migration or an interrupted older deploy may lack a marker.
+                // The installed binary may already be new while current is still v1.
+                let current = format!(
+                    "{remote_releases_root}/current/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}"
+                );
+                let resume = pending
+                    || !live_before.has_sbm
+                    || require_matching_schema(session, &db_path, &current).is_err();
+                if resume {
+                    if !opts.migrate {
+                        return Err(RESUME.into());
+                    }
+                    Some(2)
+                } else {
+                    None
+                }
+            }
+            (db, target) if db == target && !pending => None,
+            _ => return Err(format!("unsupported schema transition; {RECOVERY}")),
+        }
+    } else {
+        if !opts.dry_run {
+            session
+                .run_remote(&format!("sudo test ! -e {}", shell_quote(&db_path)), None)
+                .map_err(|_| format!("existing database without a live sbm; {RECOVERY}"))?;
+        }
+        None
+    };
+    let migrating = maintenance_from.is_some();
     // 3. Optional bootstrap provisioning.
     if opts.bootstrap {
         provision_remote(
@@ -223,10 +260,13 @@ pub fn deploy_remote(
         opts.dry_run,
     )?;
 
-    if !opts.dry_run && live_before.has_sbm {
-        let effective_live_settings = live_before.previous_settings.as_ref().unwrap_or(settings);
-        let db_path = resolve_remote_db_path(effective_live_settings, &remote_root);
-        backup_remote_db_if_present(session, &remote_root, &db_path, &generation_id)?;
+    if !opts.dry_run && live_before.has_sbm && !migrating {
+        backup_remote_db(
+            session,
+            &remote_root,
+            &db_path,
+            BackupKind::Ordinary(&generation_id),
+        )?;
     }
 
     // 5. Sync ONLY referenced `store/payload/<digest>` directories + `rel-<id[:12]>/`,
@@ -262,8 +302,39 @@ pub fn deploy_remote(
         opts.dry_run,
     )?;
 
-    // 6. Transactional live cutover + symlink publication with automatic self-healing rollback on failure.
+    // No automatic cleanup or downgrade once a migration may have committed.
+    if let Some(from) = maintenance_from {
+        migrate_remote(
+            session,
+            &remote_root,
+            &remote_release_dir,
+            &db_path,
+            from,
+            pending,
+        )
+        .map_err(|e| {
+            format!("{e}; retained {generation_id}; check database status and retry with --migrate")
+        })?;
+    }
     let mut mutated = CutoverMutations::default();
+    if !opts.dry_run && live_before.has_sbm {
+        mutated.backup_sbm(session).map_err(|e| {
+            if migrating {
+                format!("{e}; retained {generation_id}; {RESUME}")
+            } else {
+                e
+            }
+        })?;
+    }
+    if !opts.dry_run && live_before.has_runtime {
+        mutated.backup_runtime(session, &remote_root).map_err(|e| {
+            if migrating {
+                format!("{e}; retained {generation_id}; {RESUME}")
+            } else {
+                e
+            }
+        })?;
+    }
     let cutover_res = run_live_cutover(
         session,
         settings,
@@ -276,8 +347,14 @@ pub fn deploy_remote(
         opts.dry_run,
         rsync_path.as_deref(),
         &mut mutated,
+        migrating,
     );
     if let Err(deploy_err) = cutover_res {
+        if migrating {
+            return Err(format!(
+                "{deploy_err}; migration committed, retained {generation_id}; {RESUME}; {RECOVERY}"
+            ));
+        }
         if !opts.dry_run {
             let staged_gen_dir = format!("{remote_deployments_root}/{generation_id}");
             let _ = session.run_remote(
@@ -310,6 +387,19 @@ pub fn deploy_remote(
         return Err(deploy_err);
     }
 
+    if migrating {
+        session
+            .run_remote(
+                &format!("sudo -u {SERVICE_USER} rm -f {}", marker_path(&db_path)),
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "generation published but failed to clear maintenance marker: {e}; {RESUME}"
+                )
+            })?;
+    }
+    mutated.discard_backup(session);
     Ok(DeployResult {
         hostname: session.hostname().to_string(),
         remote_root,
@@ -572,9 +662,10 @@ impl RemoteLiveState {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 pub(crate) struct CutoverMutations {
-    pub sbm_binary: bool,
+    sbm_backup: Option<String>,
+    runtime_backup: Option<String>,
     pub runtime_yaml: bool,
     pub sing_box: bool,
     pub units: bool,
@@ -582,8 +673,64 @@ pub(crate) struct CutoverMutations {
 }
 
 impl CutoverMutations {
+    // A hard link pins the exact installed inode across the atomic rename. ln
+    // fails on any collision. Do not arm recovery until SSH confirms success.
+    pub(crate) fn backup_sbm(&mut self, session: &SshSession) -> Result<(), String> {
+        let path = format!(
+            "{REMOTE_SBM_BINARY}.prev.{}",
+            crate::config::generate_hex_secret(16)?
+        );
+        session.run_remote(
+            &format!(
+                "sudo ln -LT {} {}",
+                shell_quote(REMOTE_SBM_BINARY),
+                shell_quote(&path)
+            ),
+            None,
+        )?;
+        self.sbm_backup = Some(path);
+        Ok(())
+    }
+
+    pub(crate) fn backup_runtime(
+        &mut self,
+        session: &SshSession,
+        remote_root: &str,
+    ) -> Result<(), String> {
+        let target = format!("{remote_root}/config/inventory/runtime.yaml");
+        let path = format!("{target}.prev.{}", crate::config::generate_hex_secret(16)?);
+        session.run_remote(
+            &format!(
+                "sudo ln -LT {} {}",
+                shell_quote(&target),
+                shell_quote(&path)
+            ),
+            None,
+        )?;
+        self.runtime_backup = Some(path);
+        Ok(())
+    }
+
+    pub(crate) fn discard_backup(&self, session: &SshSession) {
+        for (label, backup) in [
+            ("sbm", self.sbm_backup.as_deref()),
+            ("runtime.yaml", self.runtime_backup.as_deref()),
+        ] {
+            if let Some(path) = backup
+                && let Err(e) =
+                    session.run_remote(&format!("sudo rm -f {}", shell_quote(path)), None)
+            {
+                eprintln!("could not remove temporary {label} backup {path}: {e}");
+            }
+        }
+    }
+
     pub fn any(&self) -> bool {
-        self.sbm_binary || self.runtime_yaml || self.sing_box || self.units || self.symlinks
+        self.sbm_backup.is_some()
+            || self.runtime_yaml
+            || self.sing_box
+            || self.units
+            || self.symlinks
     }
 }
 
@@ -657,13 +804,172 @@ fn probe_remote_live_state(
             state.has_runtime = val.trim() == "1";
         }
     }
-    if let Some(yaml) = runtime_part
-        && !yaml.trim().is_empty()
-        && let Ok(parsed) = ServerSettings::load_from_yaml_str(yaml, "remote:runtime.yaml", None)
+    if state.has_runtime
+        || state.has_sbm
+        || state.current_release.is_some()
+        || state.current_generation.is_some()
     {
-        state.previous_settings = Some(parsed);
+        let yaml = runtime_part.ok_or("missing live runtime.yaml")?;
+        state.previous_settings = Some(ServerSettings::load_from_yaml_str(
+            yaml,
+            "remote:runtime.yaml",
+            None,
+        )?);
     }
     Ok(state)
+}
+
+pub(crate) const RECOVERY: &str = "refusing automatic schema downgrade; stop all writers and sing-box, explicitly restore backups/sbm-migration-v1-to-v2-*.db (or a verified pre-migration backups/sbm-pre-*.db) with matching binaries, clear stale -wal/-shm files and restart the dataplane and collector";
+
+enum Candidate<'a> {
+    Upload(&'a [u8]),
+    Remote(&'a str),
+}
+
+/// Run the actual candidate (not its manifest version) as the database owner.
+/// Deploy probes a disposable copy before provisioning or touching the live tree.
+fn probe_schema(
+    session: &SshSession,
+    db_path: &str,
+    candidate: Candidate<'_>,
+) -> Result<crate::store::DbStatus, String> {
+    let args = format!("db status --json --database-path {}", shell_quote(db_path));
+    let (cmd, upload) = match candidate {
+        Candidate::Upload(bytes) => {
+            let script = format!(
+                r#"tmp=$(mktemp /var/tmp/sbm-probe.XXXXXXXX); trap 'rm -f "$tmp"' EXIT; cat > "$tmp"; chmod 755 "$tmp"; sudo -u {SERVICE_USER} "$tmp" {args}"#
+            );
+            (
+                format!("sudo sh -eu -c {}", shell_quote(&script)),
+                Some(bytes),
+            )
+        }
+        Candidate::Remote(path) => (
+            format!("sudo -u {SERVICE_USER} {} {args}", shell_quote(path)),
+            None,
+        ),
+    };
+    let out = session
+        .run_remote(&cmd, upload)
+        .map_err(|e| format!("target db status unavailable: {e}; {RECOVERY}"))?;
+    let status: crate::store::DbStatus = serde_json::from_str(&out.stdout)
+        .map_err(|_| format!("invalid target db status; {RECOVERY}"))?;
+    if status.user_version <= 0 || status.user_version > status.schema_version {
+        return Err(format!(
+            "database v{} vs target v{}; {RECOVERY}",
+            status.user_version, status.schema_version
+        ));
+    }
+    Ok(status)
+}
+
+pub(crate) fn require_matching_schema(
+    session: &SshSession,
+    db: &str,
+    binary: &str,
+) -> Result<(), String> {
+    let status = probe_schema(session, db, Candidate::Remote(binary))?;
+    if status.user_version != status.schema_version {
+        return Err(format!("recovery requires matching schemas; {RECOVERY}"));
+    }
+    Ok(())
+}
+
+pub(crate) const RESUME: &str = "unfinished migration or incompatible current release; resume maintenance with sbm deploy --migrate";
+
+fn marker_path(db: &str) -> String {
+    shell_quote(
+        &Path::new(db)
+            .with_file_name(".sbm-migration-in-progress")
+            .to_string_lossy(),
+    )
+}
+
+pub(crate) fn migration_pending(session: &SshSession, db: &str) -> Result<bool, String> {
+    let script = format!(
+        "if test -e {}; then echo PENDING; else echo CLEAR; fi",
+        marker_path(db)
+    );
+    let out = session.run_remote(&format!("sudo sh -eu -c {}", shell_quote(&script)), None)?;
+    match out.stdout.trim() {
+        "PENDING" => Ok(true),
+        "CLEAR" => Ok(false),
+        _ => Err("invalid migration marker probe response".into()),
+    }
+}
+
+fn migrate_remote(
+    session: &SshSession,
+    root: &str,
+    release: &str,
+    db: &str,
+    from: i64,
+    already_pending: bool,
+) -> Result<(), String> {
+    let candidate = format!("{release}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+    let status = probe_schema(session, db, Candidate::Remote(&candidate))?;
+    if (status.user_version, status.schema_version) != (from, 2) {
+        return Err("unexpected schema change before maintenance".into());
+    }
+    let marker = marker_path(db);
+    let mark = || {
+        session
+            .run_remote(&format!("sudo -u {SERVICE_USER} touch {marker}"), None)
+            .map(|_| ())
+    };
+    // On a retry v2 is already irreversible, even if no marker survived.
+    if from == 2 {
+        mark()?;
+    }
+    let prepare = || -> Result<(), String> {
+        session.run_remote("sudo systemctl stop sbm-sync.path sbm-sync.service", None)?;
+        session.run_remote(
+            "set -eu; sudo systemctl stop sing-box.service; ! sudo systemctl is-active --quiet sing-box.service",
+            None,
+        )?;
+        session.run_remote("sudo systemctl stop sbm.service", None)?;
+        if from == 1 {
+            backup_remote_db(session, root, db, BackupKind::Migration)?;
+            mark()?;
+        }
+        Ok(())
+    };
+    if let Err(err) = prepare() {
+        // If a prior migration marker existed, an earlier db migrate may still be running or
+        // have committed after our read probe; never restart old services in that case.
+        if from == 2 || already_pending {
+            return Err(err);
+        }
+        // Nothing irreversible was requested. Bring the collector up before accepting traffic.
+        let restart = "sudo systemctl start sbm.service sbm-sync.path && sudo systemctl start sing-box.service";
+        session.run_remote(restart, None).map_err(|restore| {
+            format!("{err}; failed to restart pre-migration services: {restore}")
+        })?;
+        return Err(format!("{err}; restarted pre-migration services"));
+    }
+    if from == 2 {
+        return Ok(());
+    }
+    // A lost SSH reply is indistinguishable from a committed migration.
+    let cmd = format!(
+        "sudo -u {SERVICE_USER} {} db migrate --json --database-path {}",
+        shell_quote(&candidate),
+        shell_quote(db)
+    );
+    let report = session
+        .run_remote(&cmd, None)
+        .map_err(|e| format!("migration outcome uncertain: {e}; {RESUME}"))?;
+    eprintln!("db migrate: {}", report.stdout.trim());
+    let after = probe_schema(session, db, Candidate::Remote(&candidate))?;
+    if after.user_version != 2 || after.schema_version != 2 {
+        return Err(format!("migration verification failed; {RECOVERY}"));
+    }
+    Ok(())
+}
+
+pub(crate) enum BackupKind<'a> {
+    Ordinary(&'a str),
+    Migration,
 }
 
 /// Take a WAL-safe SQLite hot backup strictly as `sudo -u sbm` into `<db_parent>/backups/`,
@@ -671,11 +977,11 @@ fn probe_remote_live_state(
 ///
 /// Never runs `cd <remote_root>` before `sudo` (so non-root `sudo` SSH users outside the `sbm`
 /// group never hit `Permission denied` on `0750 root:sbm` `<remote_root>`).
-pub(crate) fn backup_remote_db_if_present(
+pub(crate) fn backup_remote_db(
     session: &SshSession,
     remote_root: &str,
     db_path: &str,
-    label: &str,
+    kind: BackupKind<'_>,
 ) -> Result<(), String> {
     let runtime_cfg = format!("{remote_root}/config/inventory/runtime.yaml");
     let db_parent = Path::new(db_path)
@@ -684,12 +990,18 @@ pub(crate) fn backup_remote_db_if_present(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/var/lib/sing-box-manager".to_string());
     let backup_dir = format!("{}/backups", db_parent.trim_end_matches('/'));
-    let safe_label: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
-    let backup_path = format!("{backup_dir}/sbm-pre-{safe_label}-{ts}.db");
+    let prefix = match kind {
+        BackupKind::Ordinary(label) => {
+            let safe_label: String = label
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            format!("sbm-pre-{safe_label}")
+        }
+        BackupKind::Migration => "sbm-migration-v1-to-v2".to_string(),
+    };
+    let ts = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    let backup_path = format!("{backup_dir}/{prefix}-{ts}.db");
     let inner_as_sbm = format!(
         "cd {root} && exec {bin} --config {cfg} _backup-db --output {out} --keep {keep}",
         root = shell_quote(remote_root),
@@ -700,9 +1012,9 @@ pub(crate) fn backup_remote_db_if_present(
     );
     let cmd = format!(
         "set -eu; \
-         if sudo test -f {db} && sudo test -x {bin} && sudo test -f {cfg}; then \
-           sudo -u {u} sh -eu -c {inner}; \
-         fi",
+         sudo test -s {db}; sudo test -x {bin}; sudo test -f {cfg}; sudo test ! -e {out}; \
+         sudo -u {u} sh -eu -c {inner}",
+        out = shell_quote(&backup_path),
         db = shell_quote(db_path),
         bin = shell_quote(REMOTE_SBM_BINARY),
         cfg = shell_quote(&runtime_cfg),
@@ -710,6 +1022,14 @@ pub(crate) fn backup_remote_db_if_present(
         inner = shell_quote(&inner_as_sbm),
     );
     session.run_remote(&cmd, None)?;
+    let verify = format!(
+        "set -eu; sudo -u {u} test -f {out}; sudo -u {u} test -s {out}; sudo -u {u} test -r {out}",
+        u = shell_quote(SERVICE_USER),
+        out = shell_quote(&backup_path)
+    );
+    session
+        .run_remote(&verify, None)
+        .map_err(|e| format!("missing, unreadable or empty backup {backup_path}: {e}"))?;
     Ok(())
 }
 
@@ -809,20 +1129,19 @@ fn lock_down_remote_root(
     Ok(())
 }
 
-fn install_sbm_binary_for_cutover(
+pub(crate) fn install_sbm_binary_for_cutover(
     session: &SshSession,
     remote_release_dir: &str,
     dry_run: bool,
 ) -> Result<(), String> {
     let bundled = format!("{remote_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
-    let staged_new = format!("{REMOTE_SBM_BINARY}.new");
+    let staged_new = format!(
+        "{REMOTE_SBM_BINARY}.new.{}",
+        crate::config::generate_hex_secret(16)?
+    );
     let cmd = format!(
-        "set -eu; \
-         if sudo test -f {bin}; then sudo cp -p {bin} {prev}; fi; \
-         sudo install -o root -g root -m 0755 {src} {new_bin}; \
-         sudo mv -f {new_bin} {bin}",
+        "set -eu; sudo install -o root -g root -m 0755 {src} {new_bin}; sudo mv -f {new_bin} {bin}",
         bin = shell_quote(REMOTE_SBM_BINARY),
-        prev = shell_quote(REMOTE_SBM_BINARY_PREV),
         src = shell_quote(&bundled),
         new_bin = shell_quote(&staged_new),
     );
@@ -840,10 +1159,10 @@ fn sync_remote_runtime_config(
     remote_root: &str,
     dry_run: bool,
     rsync_path: Option<&str>,
+    mutated: &mut CutoverMutations,
 ) -> Result<(), String> {
     let remote_inv_dir = format!("{remote_root}/config/inventory");
     let remote_target = format!("{remote_inv_dir}/runtime.yaml");
-    let remote_prev = format!("{remote_inv_dir}/{REMOTE_RUNTIME_PREV_NAME}");
     let remote_staged = format!(
         "{remote_inv_dir}/.runtime.yaml.{}.deploy.tmp",
         std::process::id()
@@ -884,14 +1203,13 @@ fn sync_remote_runtime_config(
     let _ = fs::remove_file(&local_tmp);
     rsync_res?;
 
+    mutated.runtime_yaml = true;
     let install_cmd = format!(
         "set -eu; \
-         if sudo test -f {dst}; then sudo install -o root -g {u} -m 0640 {dst} {prev}; fi; \
          sudo chown root:{u} {src}; \
          sudo chmod 0640 {src}; \
          sudo mv -f {src} {dst}",
         u = shell_quote(SERVICE_USER),
-        prev = shell_quote(&remote_prev),
         src = shell_quote(&remote_staged),
         dst = shell_quote(&remote_target),
     );
@@ -939,19 +1257,29 @@ fn run_live_cutover(
     dry_run: bool,
     rsync_path: Option<&str>,
     mutated: &mut CutoverMutations,
+    migrating: bool,
 ) -> Result<(), String> {
-    mutated.sbm_binary = true;
     install_sbm_binary_for_cutover(session, remote_release_dir, dry_run)?;
 
-    mutated.runtime_yaml = true;
     sync_remote_runtime_config(
         session,
         derived_runtime_yaml,
         remote_root,
         dry_run,
         rsync_path,
+        mutated,
     )?;
 
+    if migrating {
+        mutated.sing_box = true;
+        session.run_remote(
+            &format!(
+                "{} --after-migration",
+                build_node_apply_command(remote_root, remote_release_dir)
+            ),
+            None,
+        )?;
+    }
     // Start & verify `sbm.service` (including TLS readiness) BEFORE `sing-box` so cold-boot ACME
     // issues `/var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem` before `sing-box check`.
     mutated.units = true;
@@ -959,8 +1287,10 @@ fn run_live_cutover(
 
     restart_and_verify_sbm(session, settings, dry_run)?;
 
-    mutated.sing_box = true;
-    apply_and_verify_sing_box(session, remote_root, remote_release_dir, dry_run)?;
+    if !migrating {
+        mutated.sing_box = true;
+        apply_and_verify_sing_box(session, remote_root, remote_release_dir, dry_run)?;
+    }
 
     mutated.symlinks = true;
     if dry_run {
@@ -1038,43 +1368,45 @@ pub(crate) fn auto_rollback_live_cutover(
 ) -> Result<String, String> {
     let mut notes = Vec::new();
     let runtime_target = format!("{remote_root}/config/inventory/runtime.yaml");
-    let runtime_prev = format!("{remote_root}/config/inventory/{REMOTE_RUNTIME_PREV_NAME}");
 
-    if mutated.sbm_binary && live_before.has_sbm {
+    let restore_settings = live_before
+        .previous_settings
+        .as_ref()
+        .unwrap_or(fallback_settings);
+    if let Some(backup) = &mutated.sbm_backup {
+        let db = resolve_remote_db_path(restore_settings, remote_root);
+        if migration_pending(session, &db)? {
+            return Err(RESUME.into());
+        }
+        require_matching_schema(session, &db, backup)?;
         let cmd = format!(
-            "set -eu; \
-             if sudo test -f {prev}; then \
-               sudo install -o root -g root -m 0755 {prev} {bin}.rb; \
-               sudo mv -f {bin}.rb {bin}; \
-             fi",
-            prev = shell_quote(REMOTE_SBM_BINARY_PREV),
+            "set -eu; sudo install -o root -g root -m 0755 {prev} {prev}.rb; sudo mv -f {prev}.rb {bin}",
+            prev = shell_quote(backup),
             bin = shell_quote(REMOTE_SBM_BINARY),
         );
         session.run_remote(&cmd, None)?;
         notes.push("restored sbm binary");
     }
 
-    if mutated.runtime_yaml && live_before.has_runtime {
+    if mutated.runtime_yaml
+        && live_before.has_runtime
+        && let Some(prev) = &mutated.runtime_backup
+    {
         let cmd = format!(
             "set -eu; \
-             if sudo test -f {prev}; then \
-               sudo install -o root -g {u} -m 0640 {prev} {dst}.rb; \
-               sudo mv -f {dst}.rb {dst}; \
-             fi",
+             sudo install -o root -g {u} -m 0640 {prev} {dst}.rb; \
+             sudo mv -f {dst}.rb {dst}",
             u = shell_quote(SERVICE_USER),
-            prev = shell_quote(&runtime_prev),
+            prev = shell_quote(prev),
             dst = shell_quote(&runtime_target),
         );
         session.run_remote(&cmd, None)?;
         notes.push("restored runtime.yaml");
     }
 
-    let restore_settings = live_before
-        .previous_settings
-        .as_ref()
-        .unwrap_or(fallback_settings);
-
-    if (mutated.units || mutated.sbm_binary || mutated.runtime_yaml) && live_before.has_sbm {
+    if (mutated.units || mutated.sbm_backup.is_some() || mutated.runtime_yaml)
+        && live_before.has_sbm
+    {
         install_managed_units(session, restore_settings, remote_root, false)?;
         restart_and_verify_sbm(session, restore_settings, false)?;
         notes.push("restarted healthy sbm.service");
@@ -1105,6 +1437,7 @@ pub(crate) fn auto_rollback_live_cutover(
         notes.push("restored generation symlinks");
     }
 
+    mutated.discard_backup(session);
     if let Some(ref prev_gen) = live_before.current_generation {
         Ok(format!("{prev_gen}: {}", notes.join(", ")))
     } else if let Some(ref prev_rel) = live_before.current_release {
@@ -1222,6 +1555,11 @@ mod tests {
         current_generation: Option<String>,
         max_seq: u64,
         has_live_sbm: bool,
+        schema: (i64, i64),
+        fail_backup: bool,
+        marker: std::sync::atomic::AtomicBool,
+        fail_once: Mutex<Option<&'static str>>,
+        old_binary: Option<&'static str>,
         fail_health_once: std::sync::atomic::AtomicBool,
         writable_root: bool,
         calls: Mutex<Vec<String>>,
@@ -1235,6 +1573,11 @@ mod tests {
                 current_generation: None,
                 max_seq: 0,
                 has_live_sbm: false,
+                schema: (2, 2),
+                fail_backup: false,
+                marker: Default::default(),
+                fail_once: Mutex::default(),
+                old_binary: None,
                 fail_health_once: std::sync::atomic::AtomicBool::new(false),
                 writable_root,
                 calls: Mutex::new(Vec::new()),
@@ -1252,12 +1595,79 @@ mod tests {
             let line = format!("{program} {}", args.join(" "));
             self.calls.lock().unwrap().push(line.clone());
 
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut fail = self.fail_once.lock().unwrap();
+            let after_migration = self
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("db migrate --json"));
+            if fail.is_some_and(|s| {
+                line.contains(s)
+                    || (s == "recovery status"
+                        && line.contains("/sbm.prev.")
+                        && line.contains("db status --json"))
+                    || (s == "post-commit status"
+                        && after_migration
+                        && line.contains("db status --json"))
+            }) {
+                fail.take();
+                return Err("lost SSH reply".into());
+            }
+            if line.contains(".sbm-migration-in-progress") {
+                if line.contains("echo PENDING") {
+                    return Ok(CmdOutput {
+                        stdout: if self.marker.load(SeqCst) {
+                            "PENDING"
+                        } else {
+                            "CLEAR"
+                        }
+                        .into(),
+                        ..Default::default()
+                    });
+                }
+                self.marker.store(line.contains("touch "), SeqCst);
+            }
+            if line.contains("db status --json") {
+                let (mut schema_version, original) = self.schema;
+                let user_version = if after_migration {
+                    schema_version
+                } else {
+                    original
+                };
+                if self.old_binary.is_some_and(|needle| line.contains(needle)) {
+                    schema_version = 1;
+                }
+                return Ok(CmdOutput {
+                    stdout: serde_json::to_string(&crate::store::DbStatus {
+                        schema_version,
+                        user_version,
+                    })
+                    .unwrap(),
+                    ..Default::default()
+                });
+            }
+            if self.fail_backup
+                && !line.contains("_backup-db")
+                && line.contains("test -s")
+                && line.contains("/backups/sbm-migration-v1-to-v2-")
+            {
+                return Err("empty backup".into());
+            }
             if line.contains("CURRENT_REL=%s") {
                 let mut stdout = format!(
                     "CURRENT_REL={}\nCURRENT_GEN={}\nMAX_SEQ={}\nHAS_SBM={}\nHAS_RUNTIME={}\n",
                     self.current_release.as_deref().unwrap_or(""),
                     self.current_generation.as_deref().unwrap_or(""),
-                    self.max_seq,
+                    self.max_seq
+                        + self
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|c| c.contains("sudo mkdir ") && c.contains("deployments/dep-"))
+                            .count() as u64,
                     u8::from(self.has_live_sbm),
                     u8::from(self.existing_remote_yaml.is_some()),
                 );
@@ -1366,6 +1776,355 @@ nodes:
         (settings, rel_name)
     }
 
+    fn live_runner(settings: &ServerSettings, schema: (i64, i64)) -> ScriptedDeployRunner {
+        let mut runner =
+            ScriptedDeployRunner::new(Some(settings.to_remote_runtime_yaml().unwrap()), false);
+        runner.has_live_sbm = true;
+        runner.current_release = Some("rel-111111111111".into());
+        runner.current_generation = Some("dep-000003".into());
+        runner.max_seq = 3;
+        runner.schema = schema;
+        runner
+    }
+
+    #[test]
+    fn recovery_only_installs_this_operations_confirmed_compatible_backup() {
+        let dir = std::env::temp_dir().join(format!("sbm-recovery-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        for fault in ["sudo ln -LT", "incompatible backup", "recovery status"] {
+            let mut runner = live_runner(&settings, (2, 2));
+            if fault == "incompatible backup" {
+                runner.old_binary = Some("/sbm.prev.");
+            } else {
+                *runner.fail_once.lock().unwrap() = Some(fault);
+            }
+            runner.fail_health_once = std::sync::atomic::AtomicBool::new(true);
+            let runner = Arc::new(runner);
+            let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+            let err = deploy_remote(&session, &settings, &opts).unwrap_err();
+            let calls = runner.calls.lock().unwrap();
+            let save = calls.iter().find(|c| c.contains("sudo ln -LT")).unwrap();
+            let backup = save.split_whitespace().last().unwrap();
+            assert!(backup.contains("/sbm.prev."));
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("/sbm.prev'") || c.contains(".rb;"))
+            );
+            if fault == "sudo ln -LT" {
+                assert!(err.contains("lost SSH reply"));
+                assert_eq!(calls.last(), Some(save));
+            } else {
+                assert!(
+                    err.contains("automatic rollback ALSO failed")
+                        && err.contains("refusing automatic schema downgrade"),
+                    "{err}"
+                );
+                let last = calls.last().unwrap();
+                assert!(
+                    last.contains(backup) && last.contains("db status --json"),
+                    "{last}"
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_retry_never_repeats_a_commit_or_downgrades() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = std::env::temp_dir().join(format!("sbm-resume-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        for fault in [
+            "db migrate --json",
+            "post-commit status",
+            "sudo ln -LT",
+            "_apply-node",
+        ] {
+            let runner = Arc::new(live_runner(&settings, (2, 1)));
+            *runner.fail_once.lock().unwrap() = Some(fault);
+            let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+            opts.migrate = true;
+            let err = deploy_remote(&session, &settings, &opts).unwrap_err();
+            assert!(
+                err.contains("lost SSH reply") && err.contains("--migrate"),
+                "{err}"
+            );
+            assert!(runner.marker.load(SeqCst));
+            let before = runner.calls.lock().unwrap().len();
+            opts.migrate = false;
+            assert!(
+                deploy_remote(&session, &settings, &opts)
+                    .unwrap_err()
+                    .contains("--migrate")
+            );
+            {
+                let calls = runner.calls.lock().unwrap();
+                assert!(
+                    calls[before..]
+                        .iter()
+                        .all(|c| c.contains("CURRENT_REL=%s") || c.contains("echo PENDING"))
+                );
+            }
+            opts.migrate = true;
+            *runner.fail_once.lock().unwrap() = Some("_apply-node");
+            assert!(
+                deploy_remote(&session, &settings, &opts)
+                    .unwrap_err()
+                    .contains("migration committed")
+            );
+            assert!(runner.marker.load(SeqCst));
+            {
+                let calls = runner.calls.lock().unwrap();
+                assert!(!calls.iter().any(|c| c.contains("rm -rf")
+                    || c.contains(".rb;")
+                    || c.contains("ln -sfn")
+                    || c.contains("systemctl start ")
+                    || c.contains(" rm -f ")));
+            }
+            let res = deploy_remote(&session, &settings, &opts).unwrap();
+            assert_eq!(res.generation_id, "dep-000006");
+            assert!(!runner.marker.load(SeqCst));
+            let calls = runner.calls.lock().unwrap();
+            for needle in ["db migrate --json", "_backup-db"] {
+                assert_eq!(calls.iter().filter(|c| c.contains(needle)).count(), 1);
+            }
+            let last = |needle: &str| calls.iter().rposition(|c| c.contains(needle)).unwrap();
+            assert!(calls[last("_apply-node")].contains("--after-migration"));
+            assert!(last("_apply-node") < last("/health/") && last("/health/") < last("ln -sfn"));
+            assert!(last("ln -sfn") < last(".sbm-migration-in-progress"));
+            assert!(calls[last(".sbm-migration-in-progress")].contains("rm -f"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn current_v1_with_v2_database_requires_maintenance_even_without_marker() {
+        let dir = std::env::temp_dir().join(format!("sbm-stale-current-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let mut runner = live_runner(&settings, (2, 2));
+        runner.old_binary = Some("/current/server/sbm");
+        let runner = Arc::new(runner);
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        assert!(
+            deploy_remote(&session, &settings, &opts)
+                .unwrap_err()
+                .contains("--migrate")
+        );
+        assert!(
+            !runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("systemctl") || c.contains("install -d"))
+        );
+        opts.migrate = true;
+        deploy_remote(&session, &settings, &opts).unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("--after-migration")));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("db migrate --json") || c.contains("_backup-db"))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_backup_command_restarts_services_before_migration() {
+        let dir = std::env::temp_dir().join(format!("sbm-backup-failure-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let runner = Arc::new(live_runner(&settings, (2, 1)));
+        *runner.fail_once.lock().unwrap() = Some("_backup-db");
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        opts.migrate = true;
+        let err = deploy_remote(&session, &settings, &opts).unwrap_err();
+        assert!(err.contains("restarted pre-migration services"));
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("db migrate --json") || c.contains(" touch "))
+        );
+        assert!(
+            calls.last().unwrap().contains(
+                "start sbm.service sbm-sync.path && sudo systemctl start sing-box.service"
+            )
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_marker_with_v1_read_never_restarts_old_services_on_backup_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("sbm-pending-v1-backup-fail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let runner = Arc::new(live_runner(&settings, (2, 1)));
+        runner
+            .marker
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *runner.fail_once.lock().unwrap() = Some("_backup-db");
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        opts.migrate = true;
+        let err = deploy_remote(&session, &settings, &opts).unwrap_err();
+        assert!(!err.contains("restarted pre-migration services"));
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|c| c.contains("systemctl start")),
+            "must never restart old services when a prior migration marker existed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_runtime_rsync_never_restores_stale_runtime_prev() {
+        let dir =
+            std::env::temp_dir().join(format!("sbm-runtime-rsync-fail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let runner = Arc::new(live_runner(&settings, (2, 2)));
+        *runner.fail_once.lock().unwrap() = Some(".runtime.yaml.");
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        let opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        let err = deploy_remote(&session, &settings, &opts).unwrap_err();
+        assert!(err.contains("automatically rolled back"));
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("ln -LT") && c.contains("runtime.yaml.prev.")),
+            "must create exclusive hard-link runtime backup before cutover"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("runtime.yaml'.rb") || c.contains("runtime.yaml.rb")),
+            "must not overwrite runtime.yaml during rollback when rsync failed before mv"
+        );
+        // Positive control: once runtime.yaml rsync succeeds and health fails, rollback restores it.
+        let runner_ok_rsync = Arc::new(live_runner(&settings, (2, 2)));
+        runner_ok_rsync
+            .fail_health_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let session_ok =
+            SshSession::with_runner("fixture.example.com", runner_ok_rsync.clone()).unwrap();
+        let err_ok = deploy_remote(&session_ok, &settings, &opts).unwrap_err();
+        assert!(err_ok.contains("automatically rolled back"));
+        assert!(
+            runner_ok_rsync
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("runtime.yaml'.rb")),
+            "positive control: rollback after successful runtime rsync must restore backed-up yaml"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_preflight_maintenance_order_and_irreversible_boundary() {
+        let dir = std::env::temp_dir().join(format!("sbm-migrate-deploy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let run = |schema, migrate, fail_backup, fail_health, bad_yaml| {
+            let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+            opts.migrate = migrate;
+            let mut runner = live_runner(&settings, schema);
+            if bad_yaml {
+                runner.existing_remote_yaml = Some("broken: [".into());
+            }
+            runner.fail_backup = fail_backup;
+            runner.fail_health_once = std::sync::atomic::AtomicBool::new(fail_health);
+            let runner = Arc::new(runner);
+            let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+            let result = deploy_remote(&session, &settings, &opts);
+            let calls = runner.calls.lock().unwrap().clone();
+            (result, calls)
+        };
+        for (schema, migrate, bad_yaml, hint) in [
+            ((1, 2), true, false, "sbm-pre-"),
+            ((2, 1), false, false, "--migrate"),
+            ((2, 1), true, true, "runtime.yaml"),
+        ] {
+            let (res, calls) = run(schema, migrate, false, false, bad_yaml);
+            assert!(res.unwrap_err().contains(hint));
+            assert!(calls.iter().all(|c| c.contains("CURRENT_REL=%s")
+                || c.contains("db status --json")
+                || c.contains("echo PENDING")));
+        }
+        let (res, calls) = run((2, 1), true, true, false, false);
+        assert!(res.unwrap_err().contains("empty backup"));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("db migrate --json") || c.contains(" touch "))
+        );
+        assert!(
+            calls.last().unwrap().contains(
+                "start sbm.service sbm-sync.path && sudo systemctl start sing-box.service"
+            )
+        );
+        for fail in [false, true] {
+            let (res, calls) = run((2, 1), true, false, fail, false);
+            let pos = |needle: &str| {
+                calls
+                    .iter()
+                    .position(|c| c.contains(needle))
+                    .unwrap_or_else(|| panic!("missing {needle}"))
+            };
+            let order = [
+                "db status --json",
+                "stop sbm-sync.path",
+                "stop sing-box.service",
+                "stop sbm.service",
+                "_backup-db",
+                "test -r",
+                "touch ",
+                "db migrate --json",
+                "_apply-node",
+                "enable --now sbm.service",
+                "/health/",
+            ]
+            .map(pos);
+            assert!(order.windows(2).all(|p| p[0] < p[1]));
+            assert!(
+                calls[pos("stop sing-box.service")].contains("is-active --quiet sing-box.service")
+            );
+            assert!(
+                calls[pos("test -r")].contains("test -s")
+                    && calls[pos("test -r")].contains("test -f")
+                    && calls[pos("test -r")].contains("/backups/sbm-migration-v1-to-v2-")
+            );
+            assert!(calls[pos("db migrate --json")].contains("/server/sbm"));
+            assert!(calls[pos("_apply-node")].contains("--after-migration"));
+            if fail {
+                assert!(res.unwrap_err().contains("migration committed"));
+                assert!(
+                    !calls
+                        .iter()
+                        .any(|c| c.contains("rm -rf") || c.contains("ln -sfn"))
+                );
+                assert!(calls[pos("/health/") + 1..].is_empty());
+            } else {
+                res.unwrap();
+                assert!(pos("/health/") < pos("ln -sfn"));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn pure_rust_deploy_commits_sequential_generation_without_shell_scripts_or_unprivileged_cd() {
         let dir = std::env::temp_dir().join(format!("sbm-deploy-gen-test-{}", std::process::id()));
@@ -1424,7 +2183,7 @@ nodes:
         let idx_store = pos("--files-from=");
         let idx_chown = pos("chown -R root:'sbm'");
         let idx_gen_stage = pos("deployments/dep-000004/meta.json");
-        let idx_sbm = pos("/server/sbm");
+        let idx_sbm = pos("sudo install -o root -g root -m 0755");
         let idx_runtime = pos(".deploy.tmp");
         let idx_units = pos("systemctl enable --now sbm.service");
         let idx_health = pos("/health/");
@@ -1460,6 +2219,13 @@ nodes:
         assert!(rb_err.contains("automatically rolled back"));
         let fail_calls = fail_runner.calls.lock().unwrap();
         assert!(fail_calls.iter().all(|c| !c.contains("ln -sfn")));
+        let probe = fail_calls
+            .iter()
+            .position(|c| c.contains("/sbm.prev.") && c.contains("db status --json"))
+            .unwrap();
+        assert!(
+            fail_calls[probe + 1].contains("/sbm.prev.") && fail_calls[probe + 1].contains(".rb;")
+        );
 
         // Tampered packaged file fails local preflight before opening SSH.
         fs::write(

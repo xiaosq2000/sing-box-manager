@@ -19,7 +19,7 @@
       "type": "trojan",
       "users": [
         {
-          "name": "trojan:alice",
+          "name": "trojan:u.1",
           "password": "change-me"
         }
       ]
@@ -41,7 +41,7 @@
       "type": "hysteria2",
       "users": [
         {
-          "name": "hysteria2:alice",
+          "name": "hysteria2:u.1",
           "password": "change-me"
         }
       ]
@@ -61,7 +61,7 @@
       "users": [
         {
           "password": "change-me",
-          "username": "alice"
+          "username": "u.1"
         }
       ]
     }

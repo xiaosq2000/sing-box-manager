@@ -12,7 +12,7 @@
       "listen_port": 8443,
       "users": [
         {
-          "name": "trojan:alice",
+          "name": "trojan:u.1",
           "password": "change-me"
         }
       ],
@@ -33,7 +33,7 @@
       "listen_port": 58080,
       "users": [
         {
-          "name": "hysteria2:alice",
+          "name": "hysteria2:u.1",
           "password": "change-me"
         }
       ],
@@ -55,7 +55,7 @@
       "listen_port": 9443,
       "users": [
         {
-          "username": "alice",
+          "username": "u.1",
           "password": "change-me"
         }
       ],
@@ -77,11 +77,11 @@
       "mode": "default",
       "users": [
         {
-          "name": "snell:alice",
+          "name": "snell:u.1",
           "userkey": "synthetic-snell-alice"
         },
         {
-          "name": "snell:bob",
+          "name": "snell:u.2",
           "userkey": "synthetic-snell-bob"
         }
       ]

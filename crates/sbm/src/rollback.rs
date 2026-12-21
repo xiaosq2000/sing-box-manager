@@ -11,11 +11,12 @@ use serde::Serialize;
 
 use crate::config::{SERVICE_USER, ServerSettings};
 use crate::deploy::{
-    CutoverMutations, DEPLOYMENTS_DIR_NAME, DeploymentGenerationMeta, REMOTE_RUNTIME_PREV_NAME,
-    REMOTE_SBM_BINARY, REMOTE_SBM_BINARY_PREV, RemoteLiveState, apply_and_verify_sing_box,
-    auto_rollback_live_cutover, backup_remote_db_if_present, flip_active_generation_symlinks,
-    format_generation_id, normalize_release_dir_arg, parse_generation_sequence,
-    resolve_remote_db_path, restart_and_verify_sbm, validate_generation_dir_name,
+    BackupKind, CutoverMutations, DEPLOYMENTS_DIR_NAME, DeploymentGenerationMeta, RECOVERY, RESUME,
+    RemoteLiveState, apply_and_verify_sing_box, auto_rollback_live_cutover, backup_remote_db,
+    flip_active_generation_symlinks, format_generation_id, install_sbm_binary_for_cutover,
+    migration_pending, normalize_release_dir_arg, parse_generation_sequence,
+    require_matching_schema, resolve_remote_db_path, restart_and_verify_sbm,
+    validate_generation_dir_name,
 };
 use crate::provision::{DEFAULT_REMOTE_ROOT, install_managed_units, validate_remote_root};
 use crate::release::{
@@ -169,7 +170,34 @@ pub fn list_remote_generations(
     );
     let cmd = format!("sudo sh -eu -c {}", shell_quote(&inner_script));
     let out = session.run_remote(&cmd, None)?;
-    parse_remote_generations(session.hostname(), &remote_root, &out.stdout)
+    let mut inventory = parse_remote_generations(session.hostname(), &remote_root, &out.stdout)?;
+    if inventory.generations.iter().any(|g| g.rollback_ready) {
+        let raw = read_remote_required_file(
+            session,
+            &format!("{remote_root}/config/inventory/runtime.yaml"),
+        )?;
+        let live = ServerSettings::load_from_yaml_str(&raw, "remote:runtime.yaml", None)?;
+        let db = resolve_remote_db_path(&live, &remote_root);
+        let mut checked = std::collections::HashMap::new();
+        for g in &mut inventory.generations {
+            if g.rollback_ready {
+                g.rollback_ready =
+                    *checked
+                        .entry(g.release_dir_name.clone())
+                        .or_insert_with(|| {
+                            let dir = format!("{releases_root}/{}", g.release_dir_name);
+                            verify_remote_target_release_integrity(
+                                session,
+                                &dir,
+                                &g.release_dir_name,
+                            )
+                            .and_then(|()| check_rollback_schema(session, &dir, &db))
+                            .is_ok()
+                        });
+            }
+        }
+    }
+    Ok(inventory)
 }
 
 fn parse_remote_generations(
@@ -345,8 +373,13 @@ pub fn select_rollback_generation<'a>(
         && let Some(entry) = inventory
             .generations
             .iter()
-            .find(|g| g.generation_id == *prev_id && g.rollback_ready)
+            .find(|g| g.generation_id == *prev_id)
     {
+        if !entry.rollback_ready {
+            return Err(format!(
+                "previous generation is incomplete or incompatible; {RECOVERY}"
+            ));
+        }
         return Ok(entry);
     }
 
@@ -361,7 +394,7 @@ pub fn select_rollback_generation<'a>(
         && let Some(entry) = inventory
             .generations
             .iter()
-            .find(|g| g.generation_id == *prev_id && g.rollback_ready)
+            .find(|g| g.generation_id == *prev_id)
     {
         return Ok(entry);
     }
@@ -376,10 +409,28 @@ pub fn select_rollback_generation<'a>(
         })
         .ok_or_else(|| {
             format!(
-                "no prior rollback-ready deployment generation found on {} under {}/{DEPLOYMENTS_DIR_NAME}",
+                "no prior rollback-ready deployment generation found on {} under {}/{DEPLOYMENTS_DIR_NAME}; {RECOVERY}",
                 inventory.hostname, inventory.remote_root
             )
         })
+}
+
+fn check_rollback_schema(session: &SshSession, dir: &str, db: &str) -> Result<(), String> {
+    let binary = format!("{dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+    require_matching_schema(session, db, &binary)
+}
+
+fn patch_database_path(raw: &str, db: &str) -> Result<String, String> {
+    use serde_yaml_ng::Value;
+    let mut value: Value = serde_yaml_ng::from_str(raw).map_err(|_| "invalid snapshot YAML")?;
+    value
+        .as_mapping_mut()
+        .ok_or("expected a snapshot mapping")?
+        .insert(
+            Value::String("database_path".into()),
+            Value::String(db.into()),
+        );
+    serde_yaml_ng::to_string(&value).map_err(|_| "cannot serialize patched snapshot".into())
 }
 
 /// Execute a one-click atomic generation rollback on the remote VPS.
@@ -393,7 +444,7 @@ pub fn rollback_remote(
 
     if !target.rollback_ready {
         return Err(format!(
-            "generation {} ({}) on {} is incomplete (runtime.yaml={}, manifest={}, server/sbm={}, server/sing-box={}); refusing rollback",
+            "generation {} ({}) on {} is incomplete or incompatible (runtime.yaml={}, manifest={}, server/sbm={}, server/sing-box={}); {RECOVERY}",
             target.generation_id,
             target.release_dir_name,
             session.hostname(),
@@ -439,25 +490,23 @@ pub fn rollback_remote(
     let live_settings =
         ServerSettings::load_from_yaml_str(&live_yaml, "remote:runtime.yaml", None)?;
 
-    // 3. Take a WAL-safe pre-rollback SQLite hot backup (`sudo -u sbm`).
     let db_path = resolve_remote_db_path(&live_settings, &remote_root);
-    backup_remote_db_if_present(
-        session,
-        &remote_root,
-        &db_path,
-        &format!("rollback-to-{}", target.generation_id),
-    )?;
-
-    // 4. Load target generation's immutable `runtime.yaml` while preserving live `database_path`.
+    if migration_pending(session, &db_path)? {
+        return Err(RESUME.into());
+    }
+    check_rollback_schema(session, &target_release_dir, &db_path)?;
     let snap_yaml = read_remote_required_file(session, &format!("{target_gen_dir}/runtime.yaml"))?;
-    let mut target_settings =
-        ServerSettings::load_from_yaml_str(&snap_yaml, "remote:generation/runtime.yaml", None)?;
-    target_settings.database_path = live_settings.database_path.clone();
-    let merged_runtime_yaml = target_settings.to_remote_runtime_yaml_for_root(&remote_root)?;
+    let merged_runtime_yaml = patch_database_path(&snap_yaml, &db_path)?;
     let target_settings = ServerSettings::load_from_yaml_str(
         &merged_runtime_yaml,
         "remote:merged-rollback-runtime.yaml",
         None,
+    )?;
+    backup_remote_db(
+        session,
+        &remote_root,
+        &db_path,
+        BackupKind::Ordinary(&format!("rollback-to-{}", target.generation_id)),
     )?;
 
     // 5. Transactional live cutover with automatic self-healing recovery on failure.
@@ -470,24 +519,13 @@ pub fn rollback_remote(
         previous_settings: Some(live_settings.clone()),
     };
     let mut mutated = CutoverMutations::default();
+    mutated.backup_sbm(session)?;
+    mutated.backup_runtime(session, &remote_root)?;
     let cutover_res: Result<(), String> = (|| {
         mutated.runtime_yaml = true;
         install_remote_runtime_yaml_with_backup(session, &remote_root, &merged_runtime_yaml)?;
 
-        let bundled_sbm = format!("{target_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
-        let staged_new = format!("{REMOTE_SBM_BINARY}.new");
-        let install_sbm_cmd = format!(
-            "set -eu; \
-             if sudo test -f {bin}; then sudo cp -p {bin} {prev}; fi; \
-             sudo install -o root -g root -m 0755 {src} {new_bin}; \
-             sudo mv -f {new_bin} {bin}",
-            bin = shell_quote(REMOTE_SBM_BINARY),
-            prev = shell_quote(REMOTE_SBM_BINARY_PREV),
-            src = shell_quote(&bundled_sbm),
-            new_bin = shell_quote(&staged_new),
-        );
-        mutated.sbm_binary = true;
-        session.run_remote(&install_sbm_cmd, None)?;
+        install_sbm_binary_for_cutover(session, &target_release_dir, false)?;
 
         mutated.units = true;
         install_managed_units(session, &target_settings, &remote_root, false)?;
@@ -538,6 +576,7 @@ pub fn rollback_remote(
         return Err(rb_cutover_err);
     }
 
+    mutated.discard_backup(session);
     Ok(RollbackResult {
         hostname: session.hostname().to_string(),
         remote_root,
@@ -588,6 +627,9 @@ fn verify_remote_target_release_integrity(
         } else {
             member.src.clone()
         };
+        if rel_path != format!("{SERVER_DIR_NAME}/{required_member}") {
+            return Err("noncanonical server member path".into());
+        }
         let remote_file = format!("{target_release_dir}/{rel_path}");
         checks.push(format!("{}  {remote_file}", member.sha256));
     }
@@ -620,13 +662,11 @@ fn install_remote_runtime_yaml_with_backup(
 ) -> Result<(), String> {
     let inv_dir = format!("{remote_root}/config/inventory");
     let dst = format!("{inv_dir}/runtime.yaml");
-    let prev = format!("{inv_dir}/{REMOTE_RUNTIME_PREV_NAME}");
     let tmp = format!("{inv_dir}/.runtime.yaml.rollback.tmp");
 
     let cmd = format!(
         "set -eu; \
          sudo install -d -o root -g {u} -m 0750 {dir}; \
-         if sudo test -f {dst}; then sudo install -o root -g {u} -m 0640 {dst} {prev}; fi; \
          sudo tee {tmp} >/dev/null; \
          sudo chown root:{u} {tmp}; \
          sudo chmod 0640 {tmp}; \
@@ -634,7 +674,6 @@ fn install_remote_runtime_yaml_with_backup(
         u = shell_quote(SERVICE_USER),
         dir = shell_quote(&inv_dir),
         dst = shell_quote(&dst),
-        prev = shell_quote(&prev),
         tmp = shell_quote(&tmp),
     );
     session.run_remote(&cmd, Some(yaml_content.as_bytes()))?;
@@ -650,6 +689,8 @@ mod tests {
 
     struct ScriptedRollbackRunner {
         inventory_stdout: String,
+        target_schema: i64,
+        fail_binary_backup: std::sync::atomic::AtomicBool,
         target_manifest_json: String,
         live_runtime_yaml: String,
         snap_runtime_yaml: String,
@@ -673,6 +714,27 @@ mod tests {
                     .push(String::from_utf8_lossy(bytes).to_string());
             }
 
+            if line.contains("sudo ln -LT")
+                && self
+                    .fail_binary_backup
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("SSH failed before binary backup".into());
+            }
+            if line.contains("echo PENDING") {
+                return Ok(CmdOutput {
+                    stdout: "CLEAR".into(),
+                    ..Default::default()
+                });
+            }
+            if line.contains("db status --json") {
+                return Ok(CmdOutput {
+                    stdout:
+                        serde_json::json!({"schema_version":self.target_schema,"user_version":2})
+                            .to_string(),
+                    ..Default::default()
+                });
+            }
             if line.contains("CURRENT_GEN=%s") {
                 return Ok(CmdOutput {
                     exit_code: 0,
@@ -705,6 +767,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn raw_patch_preserves_historical_fields_without_defaults() {
+        let raw = format!(
+            "{}database_path: /old/db\nhistorical: {{nested: 42}}\n",
+            sample_runtime_yaml(47071)
+        );
+        let mut expected: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).unwrap();
+        expected["database_path"] = serde_yaml_ng::Value::String("/new/db".into());
+        let actual: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&patch_database_path(&raw, "/new/db").unwrap()).unwrap();
+        assert_eq!(expected, actual);
+        assert!(actual.get("minimum_sbc_version").is_none());
+    }
     fn sample_runtime_yaml(port: u16) -> String {
         format!(
             "sing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: {port}\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
@@ -773,7 +848,41 @@ mod tests {
              REL\t{same_rel}\t1\t1\t1\n"
         );
 
+        let old_runner = Arc::new(ScriptedRollbackRunner {
+            target_schema: 1,
+            fail_binary_backup: Default::default(),
+            inventory_stdout: inv_stdout.clone(),
+            target_manifest_json: manifest_json.clone(),
+            live_runtime_yaml: sample_runtime_yaml(47072),
+            snap_runtime_yaml: sample_runtime_yaml(47071),
+            calls: Mutex::default(),
+            stdin_payloads: Mutex::default(),
+        });
+        let old_session = SshSession::with_runner("vps.example.com", old_runner.clone()).unwrap();
+        assert!(
+            !list_remote_generations(&old_session, DEFAULT_REMOTE_ROOT)
+                .unwrap()
+                .generations[1]
+                .rollback_ready
+        );
+        assert!(
+            rollback_remote(&old_session, &RollbackOptions::default())
+                .unwrap_err()
+                .contains("sbm-pre-")
+        );
+        assert!(
+            !old_runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("_backup-db")
+                    || c.contains("systemctl")
+                    || c.contains("sudo mv"))
+        );
         let runner = Arc::new(ScriptedRollbackRunner {
+            target_schema: 2,
+            fail_binary_backup: std::sync::atomic::AtomicBool::new(true),
             inventory_stdout: inv_stdout,
             target_manifest_json: manifest_json,
             live_runtime_yaml: sample_runtime_yaml(47072),
@@ -789,6 +898,19 @@ mod tests {
         assert_eq!(inv.generations.len(), 2);
         assert!(inv.generations[0].active);
         assert!(inv.generations[1].is_previous);
+
+        let err = rollback_remote(&session, &RollbackOptions::default()).unwrap_err();
+        assert!(err.contains("SSH failed before binary backup"));
+        {
+            let mut calls = runner.calls.lock().unwrap();
+            assert!(calls.last().unwrap().contains("sudo ln -LT"));
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| !c.contains("sudo mv") && !c.contains("systemctl"))
+            );
+            calls.clear();
+        }
 
         let res = rollback_remote(&session, &RollbackOptions::default()).unwrap();
         assert_eq!(res.from_generation.as_deref(), Some("dep-000002"));
@@ -818,12 +940,16 @@ mod tests {
         let idx_verify = pos("sha256sum -c -");
         let idx_backup = pos("_backup-db");
         let idx_rt = pos(".runtime.yaml.rollback.tmp");
-        let idx_sbm = pos(&format!("{same_rel}/server/sbm"));
+        let idx_sbm = pos("sudo install -o root -g root -m 0755");
         let idx_health = pos("127.0.0.1:47071/health/");
         let idx_apply = pos("_apply-node");
         let idx_flip = pos("ln -sfn 'dep-000001'");
 
         assert!(idx_verify < idx_backup);
+        let backup = pos("sudo ln -LT");
+        assert!(idx_backup < backup && backup < idx_rt);
+        assert!(calls[backup].contains("/sbm.prev."));
+        assert!(idx_flip < pos("sudo rm -f '/usr/local/bin/sbm.prev."));
         assert!(idx_backup < idx_rt);
         assert!(idx_rt < idx_sbm);
         assert!(idx_sbm < idx_health);

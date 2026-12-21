@@ -184,7 +184,7 @@
         "server_name": "vpn.example.com"
       },
       "type": "naive",
-      "username": "alice"
+      "username": "u.1"
     },
     {
       "domain_resolver": {

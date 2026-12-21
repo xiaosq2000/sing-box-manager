@@ -158,13 +158,18 @@ pub fn direct_exceptions_from_host(host: &str, suffixes: &[String]) -> DirectExc
     direct_exceptions_from_hosts(&[host], suffixes)
 }
 
+/// Non-reusable wire identity, outside the human username alphabet.
+pub fn principal(account_id: i64) -> String {
+    format!("u.{account_id}")
+}
+
 /// Format the internal `sing-box` inbound user name used for traffic attribution.
 ///
-/// Naive preserves the bare wire username; other protocols qualify with `<protocol>:<username>`.
-pub fn counter_username(protocol: Protocol, username: &str) -> String {
+/// Naive preserves the bare wire principal; other protocols qualify with `<protocol>:<principal>`.
+pub fn counter_username(protocol: Protocol, principal: &str) -> String {
     match protocol {
-        Protocol::Naive => username.to_string(),
-        _ => format!("{}:{username}", protocol.as_str()),
+        Protocol::Naive => principal.to_string(),
+        _ => format!("{}:{principal}", protocol.as_str()),
     }
 }
 
@@ -264,6 +269,8 @@ pub struct ServerTlsConfig {
 /// One enabled/disabled user credential in a server protocol roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerUserCredential {
+    pub account_id: i64,
+    pub principal: String,
     pub username: String,
     pub secret: Secret<String>,
     pub enabled: bool,
@@ -1613,6 +1620,20 @@ fn server_tls(tls: &ServerTlsConfig) -> Result<TlsConfig, ConfigError> {
 /// and deliberately omits `experimental.v2ray_api` so official upstream
 /// prebuilt `sing-box` binaries run unmodified on the VPS.
 pub fn synthesize_server(input: &ServerConfigInput) -> Result<SingBoxConfig, ConfigError> {
+    let roster = &input.roster;
+    for user in [
+        &roster.trojan,
+        &roster.hysteria2,
+        &roster.naive,
+        &roster.snell,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if user.account_id <= 0 || user.principal != principal(user.account_id) {
+            return Err(ConfigError("invalid server account principal".into()));
+        }
+    }
     let mut inbounds = Vec::new();
 
     let trojan_users: Vec<NamedPasswordUser> = input
@@ -1621,7 +1642,7 @@ pub fn synthesize_server(input: &ServerConfigInput) -> Result<SingBoxConfig, Con
         .iter()
         .filter(|u| u.enabled)
         .map(|u| NamedPasswordUser {
-            name: counter_username(Protocol::Trojan, &u.username),
+            name: counter_username(Protocol::Trojan, &u.principal),
             password: u.secret.clone(),
         })
         .collect();
@@ -1640,7 +1661,7 @@ pub fn synthesize_server(input: &ServerConfigInput) -> Result<SingBoxConfig, Con
         .iter()
         .filter(|u| u.enabled)
         .map(|u| NamedPasswordUser {
-            name: counter_username(Protocol::Hysteria2, &u.username),
+            name: counter_username(Protocol::Hysteria2, &u.principal),
             password: u.secret.clone(),
         })
         .collect();
@@ -1662,7 +1683,7 @@ pub fn synthesize_server(input: &ServerConfigInput) -> Result<SingBoxConfig, Con
         .iter()
         .filter(|u| u.enabled)
         .map(|u| NaiveInboundUser {
-            username: counter_username(Protocol::Naive, &u.username),
+            username: counter_username(Protocol::Naive, &u.principal),
             password: u.secret.clone(),
         })
         .collect();
@@ -1684,7 +1705,7 @@ pub fn synthesize_server(input: &ServerConfigInput) -> Result<SingBoxConfig, Con
         .iter()
         .filter(|u| u.enabled)
         .map(|u| SnellInboundUser {
-            name: counter_username(Protocol::Snell, &u.username),
+            name: counter_username(Protocol::Snell, &u.principal),
             userkey: u.secret.clone(),
         })
         .collect();
