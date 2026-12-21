@@ -1,0 +1,521 @@
+mod account;
+mod check;
+mod db;
+mod deploy;
+mod live;
+mod operator;
+mod secret;
+mod serve;
+mod tls;
+mod traffic;
+
+use account::AccountAction;
+use clap::{Parser, Subcommand};
+use db::DbAction;
+use operator::{ConfigAction, KeyAction};
+use sbm::config::{
+    DEFAULT_CONFIG_PATHS, SERVICE_USER, ServerSettings, load_local_env, resolve_project_root,
+};
+use sbm::operator::{
+    OPERATOR_LOCAL_GUARD_ENV, default_operator_dir, filter_forwarded_args, load_signing_key,
+    resolve_command_remote_with, validate_remote_host,
+};
+use sbm::provision::DEFAULT_REMOTE_ROOT;
+use sbm::release::{DEFAULT_RELEASE_REPO, ReleaseBuilderOptions};
+use sbm::store::Store;
+use sbm::sync::{
+    ApplyNodeOptions, SyncOptions, apply_node, export_roster_json, redact_server_config_json,
+    request_node_sync, sync_node_from_settings,
+};
+use sbm::systemd::{UnitRenderParams, render_systemd_units};
+use sbm_ui::{ColorPolicy, ThemeChoice, Ui, safe_text};
+use secret::SecretAction;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use tls::TlsAction;
+use traffic::TrafficAction;
+
+fn build_version() -> &'static str {
+    option_env!("SBM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+#[derive(Parser)]
+#[command(
+    name = "sbm",
+    about = "sing-box-manager single-binary VPS server and operator CLI",
+    disable_version_flag = true
+)]
+struct Cli {
+    /// Path to runtime YAML configuration (falls back to SBM_CONFIG).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Execute operator commands remotely over SSH (`sudo -u sbm /usr/local/bin/sbm`;
+    /// falls back to SBM_REMOTE and ~/.config/sbm/config.toml).
+    #[arg(long, global = true)]
+    remote: Option<String>,
+
+    /// Force local execution even when SBM_REMOTE or ~/.config/sbm/config.toml is configured.
+    #[arg(long, global = true)]
+    local: bool,
+
+    /// Print version and exit.
+    #[arg(short = 'V', long = "version")]
+    version_flag: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(clap::Args)]
+struct ReleaseInputs {
+    /// Directory containing release assets and SHA256SUMS.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "prebuilt_version",
+        conflicts_with = "from_release"
+    )]
+    prebuilt_dir: Option<PathBuf>,
+    /// Exact local asset version without a v prefix or build metadata.
+    #[arg(long, value_name = "SEMVER", requires = "prebuilt_dir", value_parser = parse_prebuilt_version)]
+    prebuilt_version: Option<String>,
+    /// Fetch & SHA-256 verify prebuilt `sbm`/`sbc` binaries from a GitHub Release tag (e.g. `v1.0.0` or `latest`).
+    #[arg(long)]
+    from_release: Option<String>,
+    /// GitHub `owner/repo` hosting prebuilt releases when `--from-release` is set.
+    #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
+    release_repo: String,
+    /// Optional path to offline Ed25519 manifest signing key (`~/.config/sbm/signing.key` by default).
+    #[arg(long)]
+    signing_key: Option<PathBuf>,
+}
+
+fn parse_prebuilt_version(value: &str) -> Result<String, String> {
+    sbm::release::validate_release_semver_strict(value)?;
+    Ok(value.to_owned())
+}
+
+impl ReleaseInputs {
+    fn configure(self, mut opts: ReleaseBuilderOptions) -> Result<ReleaseBuilderOptions, String> {
+        opts.signing_key = load_signing_key(
+            self.signing_key.as_deref(),
+            &opts.dotenv,
+            default_operator_dir().as_deref(),
+        )?;
+        opts.from_release = self.from_release;
+        opts.prebuilt_dir = self.prebuilt_dir;
+        opts.prebuilt_version = self.prebuilt_version;
+        opts.release_repo = self.release_repo;
+        Ok(opts)
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Print binary version.
+    Version,
+
+    /// Validate inventory/runtime YAML schema, port conflicts, signing key, and server config synthesis.
+    Check {
+        /// Optional path to offline Ed25519 manifest signing key file (`~/.config/sbm/signing.key` by default).
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+        /// Emit machine-readable JSON summary (strictly secret-free).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Internal roster snapshot helper invoked via `runuser -u sbm`.
+    #[command(name = "_export-roster", hide = true)]
+    ExportRoster {
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Internal pure-Rust VPS dataplane installer invoked by `sbm deploy` / `sbm rollback`.
+    #[command(name = "_apply-node", hide = true)]
+    ApplyNode {
+        #[arg(long)]
+        after_migration: bool,
+        #[arg(long)]
+        package_dir: PathBuf,
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+    },
+
+    /// Inspect or explicitly migrate the local database.
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
+    /// Internal WAL-safe SQLite hot backup helper invoked as `sudo -u sbm` before deploy/rollback.
+    #[command(name = "_backup-db", hide = true)]
+    BackupDb {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+    },
+
+    /// Run the strictly GET-only HTTP portal and in-process gRPC traffic collector.
+    Serve {
+        /// Override bind host (default from config portal.health_host).
+        #[arg(long)]
+        host: Option<String>,
+        /// Override bind port (default from config portal.health_port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Disable background SubscribeConnections collector task.
+        #[arg(long)]
+        no_collector: bool,
+    },
+
+    /// Bind, inspect, or clear the workstation default inventory file (`~/.config/sbm/config.toml`).
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+
+    /// Manage the offline Ed25519 client manifest signing key (`~/.config/sbm/signing.key`).
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+
+    /// List or rotate server-owned node secrets persisted in `sbm.db` (`connection_api`, `hysteria2_obfs`, `snell_psk`).
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+
+    /// Manage proxy accounts and credentials in sbm.db.
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+
+    /// Query billing-cycle traffic statistics and top domains.
+    Traffic {
+        #[command(subcommand)]
+        action: TrafficAction,
+    },
+
+    /// Stream live connections directly from sing-box's local gRPC API service.
+    Live {
+        /// Filter by bare username.
+        #[arg(long)]
+        user: Option<String>,
+        /// Print the first snapshot frame and exit.
+        #[arg(long)]
+        once: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Render, validate (`sing-box check`), atomically install, and reload server config.
+    Sync {
+        /// Print redacted synthesized server JSON to stdout without writing or reloading.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override output path (default from config server_config_path).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Override sing-box binary used for `sing-box check`.
+        #[arg(long)]
+        sing_box: Option<PathBuf>,
+        /// Skip `systemctl reload-or-restart` after atomic swap.
+        #[arg(long)]
+        no_reload: bool,
+    },
+
+    /// Build a deterministic content-addressed release (`releases/rel-<id[:12]>/`) and signed client downloads.
+    Release(deploy::ReleaseArgs),
+
+    /// Prune old releases and unreferenced store payloads (local by default; pass `--remote <host>` for VPS GC).
+    Gc(deploy::GcArgs),
+
+    /// Idempotently bootstrap an Ubuntu/Debian VPS (user, UFW, initial runtime.yaml; zero Nginx/Certbot).
+    Provision(deploy::ProvisionArgs),
+
+    /// Atomically deploy a release (or build & deploy from prebuilt assets) and commit a sequential generation.
+    Deploy(deploy::DeployArgs),
+
+    /// Inspect or issue built-in ACME TLS certificates (`sbm tls status|ensure`).
+    Tls {
+        #[command(subcommand)]
+        action: TlsAction,
+    },
+
+    /// Atomically roll back a deployed VPS to `deployments/previous` or a chosen generation/release.
+    Rollback(deploy::RollbackArgs),
+
+    /// Render the 4 hardened systemd units (`sing-box.service`, `sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+    Units {
+        #[arg(long, default_value = "/usr/local/bin/sbm")]
+        binary: String,
+        #[arg(long, default_value = DEFAULT_CONFIG_PATHS[0])]
+        runtime_config: String,
+        #[arg(long, default_value = DEFAULT_REMOTE_ROOT)]
+        working_directory: String,
+        #[arg(long, default_value = "/var/lib/sing-box-manager")]
+        state_dir: String,
+        /// Write rendered unit files into this directory instead of printing to stdout.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+}
+
+/// Forward a remote CLI command over SSH as unprivileged `SERVICE_USER` so SQLite
+/// `-wal`/`-shm` sidecars never become root-owned.
+fn forward_over_ssh(remote_host: &str, forwarded_args: &[String]) -> Result<(), String> {
+    let host = validate_remote_host(remote_host)?;
+    let mut remote_cmd = vec![
+        "sudo".to_string(),
+        "-u".to_string(),
+        SERVICE_USER.to_string(),
+        "env".to_string(),
+        format!("{OPERATOR_LOCAL_GUARD_ENV}=1"),
+    ];
+    if ColorPolicy::detect() == ColorPolicy::Disabled {
+        remote_cmd.push("NO_COLOR=1".to_string());
+    }
+    remote_cmd.push("/usr/local/bin/sbm".to_string());
+    remote_cmd.extend(forwarded_args.iter().cloned());
+    let quoted = remote_cmd
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let status = Command::new("ssh")
+        .args(["--", &host, &quoted])
+        .status()
+        .map_err(|err| format!("spawn ssh to {host}: {err}"))?;
+    if !status.success() {
+        return Err(format!("remote sbm exited with status {status}"));
+    }
+    Ok(())
+}
+
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+fn forward_args_without_remote() -> Vec<String> {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    filter_forwarded_args(&raw)
+}
+
+fn trigger_sync_or_err(trigger_path: &std::path::Path, action_desc: &str) -> Result<(), String> {
+    request_node_sync(trigger_path).map_err(|err| {
+        format!(
+            "{action_desc} in database, but failed to request node sync ({err}); run `sudo /usr/local/bin/sbm sync` to apply on sing-box"
+        )
+    })
+}
+
+/// Forward an operator command over SSH when `--remote`, `SBM_REMOTE`, or inventory
+/// `portal_node().ssh_target` is configured (unless `--local` or `SBM_LOCAL=1`).
+/// Returns `Ok(None)` when the command was already executed remotely over SSH, or
+/// `Ok(Some(settings))` when it should execute locally.
+fn forward_or_load_local_settings(cli: &Cli) -> Result<Option<ServerSettings>, String> {
+    if cli.local && cli.remote.is_some() {
+        return Err("cannot combine --local and --remote".to_string());
+    }
+    if let Some((host, _)) =
+        resolve_command_remote_with(cli.remote.as_deref(), cli.local, None, |k| env::var(k).ok())?
+    {
+        forward_over_ssh(&host, &forward_args_without_remote())?;
+        return Ok(None);
+    }
+    let settings = ServerSettings::load(cli.config.as_deref())?;
+    if let Some((host, _)) =
+        resolve_command_remote_with(cli.remote.as_deref(), cli.local, Some(&settings), |k| {
+            env::var(k).ok()
+        })?
+    {
+        forward_over_ssh(&host, &forward_args_without_remote())?;
+        return Ok(None);
+    }
+    Ok(Some(settings))
+}
+
+pub(super) fn run() -> Result<(), String> {
+    let mut cli = Cli::parse();
+    let ui = Ui::detect(ThemeChoice::Auto);
+
+    if cli.version_flag || cli.command.is_none() {
+        println!("sbm {}", safe_text(build_version()));
+        return Ok(());
+    }
+
+    match cli.command.take().unwrap() {
+        Commands::Version => {
+            println!("sbm {}", safe_text(build_version()));
+            Ok(())
+        }
+        Commands::Check { signing_key, json } => {
+            if let Some(ref remote_host) = cli.remote {
+                if cli.local {
+                    return Err("cannot combine --local and --remote on `sbm check`".to_string());
+                }
+                return forward_over_ssh(remote_host, &forward_args_without_remote());
+            }
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let loaded_key = load_signing_key(
+                signing_key.as_deref(),
+                &dotenv,
+                default_operator_dir().as_deref(),
+            )?;
+            check::run_check_command(&settings, loaded_key.as_ref(), json, &ui)
+        }
+        Commands::ExportRoster { dry_run } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let json = export_roster_json(&settings, dry_run)?;
+            println!("{json}");
+            Ok(())
+        }
+        Commands::ApplyNode {
+            after_migration,
+            package_dir,
+            sysroot,
+        } => {
+            let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
+            let settings = ServerSettings::load(Some(&resolved_cfg))?;
+            apply_node(
+                &settings,
+                &ApplyNodeOptions {
+                    after_migration,
+                    package_dir: &package_dir,
+                    config_path: Some(&resolved_cfg),
+                    sysroot: sysroot.as_deref(),
+                },
+            )
+        }
+        Commands::Db { action } => db::run(&cli, action),
+        Commands::BackupDb { output, keep } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            Store::backup_database_file(&settings.database_path, &output, Some(keep))
+        }
+        Commands::Serve {
+            host,
+            port,
+            no_collector,
+        } => {
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            serve::run_serve(settings, host, port, no_collector)
+        }
+        Commands::Config { action } => operator::config(&cli, action, &ui),
+        Commands::Key { action } => operator::key(action, &ui),
+        Commands::Secret { action } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            secret::run_secret_command(&settings, action, &ui)
+        }
+        Commands::Account { action } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            account::run_account_command(&settings, action, &ui)
+        }
+        Commands::Traffic { action } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            traffic::run_traffic_command(&settings, action, &ui)
+        }
+        Commands::Live { user, once, json } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            live::run_live_command(&settings, user, once, json, &ui)
+        }
+        Commands::Sync {
+            dry_run,
+            output,
+            sing_box,
+            no_reload,
+        } => {
+            let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
+            let settings = ServerSettings::load(Some(&resolved_cfg))?;
+            let out_path = output.unwrap_or_else(|| settings.server_config_path.clone());
+            let sb_bin = sing_box.unwrap_or_else(|| settings.sing_box_binary.clone());
+            let rendered = sync_node_from_settings(
+                &settings,
+                Some(&resolved_cfg),
+                &SyncOptions {
+                    output_path: &out_path,
+                    sing_box_binary: &sb_bin,
+                    systemd_service: &settings.sing_box_service,
+                    dry_run,
+                    reload_service: !no_reload,
+                },
+            )?;
+            if dry_run {
+                let redacted = redact_server_config_json(&rendered)?;
+                println!("{redacted}");
+            } else {
+                println!("{}", ui.ok(&format!("synchronized {}", out_path.display())));
+            }
+            Ok(())
+        }
+        Commands::Release(args) => args.run(&cli, &ui),
+        Commands::Gc(args) => args.run(&cli, &ui),
+        Commands::Provision(args) => args.run(&cli, &ui),
+        Commands::Deploy(args) => args.run(&cli, &ui),
+        Commands::Tls { action } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            tls::run_tls_command(&settings, action, &ui)
+        }
+        Commands::Rollback(args) => args.run(&cli, &ui),
+        Commands::Units {
+            binary,
+            runtime_config,
+            working_directory,
+            state_dir,
+            out_dir,
+        } => {
+            let trigger_path = format!("{}/node-sync.trigger", state_dir.trim_end_matches('/'));
+            let units = render_systemd_units(&UnitRenderParams {
+                binary_path: binary,
+                config_path: runtime_config,
+                working_directory,
+                state_dir,
+                trigger_path,
+                service_user: SERVICE_USER.to_string(),
+                extra_read_write_paths: Vec::new(),
+            });
+            if let Some(dir) = out_dir {
+                fs::create_dir_all(&dir)
+                    .map_err(|err| format!("create {}: {err}", dir.display()))?;
+                fs::write(dir.join("sing-box.service"), &units.sing_box_service)
+                    .map_err(|err| format!("write sing-box.service: {err}"))?;
+                fs::write(dir.join("sbm.service"), &units.sbm_service)
+                    .map_err(|err| format!("write sbm.service: {err}"))?;
+                fs::write(dir.join("sbm-sync.path"), &units.sync_path)
+                    .map_err(|err| format!("write sbm-sync.path: {err}"))?;
+                fs::write(dir.join("sbm-sync.service"), &units.sync_service)
+                    .map_err(|err| format!("write sbm-sync.service: {err}"))?;
+                println!(
+                    "{}",
+                    ui.ok(&format!("wrote systemd units to {}", dir.display()))
+                );
+            } else {
+                println!("# --- sing-box.service ---\n{}", units.sing_box_service);
+                println!("# --- sbm.service ---\n{}", units.sbm_service);
+                println!("# --- sbm-sync.path ---\n{}", units.sync_path);
+                println!("# --- sbm-sync.service ---\n{}", units.sync_service);
+            }
+            Ok(())
+        }
+    }
+}

@@ -234,6 +234,13 @@ pub struct CredentialRecord {
     pub enabled: bool,
 }
 
+/// Authentication and roster projection consume the same credential rows
+/// used to populate the account's enabled protocol list.
+pub(crate) struct AccountWithCredentials {
+    pub account: AccountRecord,
+    pub credentials: Vec<CredentialRecord>,
+}
+
 /// Persisted checkpoint for one connection in the `sing-box` replay ring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionCheckpoint {
@@ -270,6 +277,38 @@ pub struct TrafficBatch {
     pub record_domains: bool,
     pub recorded_at: String,
 }
+
+/// Only a pre-commit SQLite lock conflict is safe to replay.
+#[derive(Debug)]
+pub enum TrafficCommitError {
+    Transient(String),
+    Permanent(String),
+    Uncertain(String),
+}
+
+impl TrafficCommitError {
+    fn before_commit(context: &str, err: rusqlite::Error) -> Self {
+        let message = format!("{context}: {err}");
+        match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Self::Transient(message)
+            }
+            _ => Self::Permanent(message),
+        }
+    }
+}
+
+impl std::fmt::Display for TrafficCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(msg) => write!(f, "transient lock conflict: {msg}"),
+            Self::Permanent(msg) => write!(f, "permanent failure: {msg}"),
+            Self::Uncertain(msg) => write!(f, "uncertain commit: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for TrafficCommitError {}
 
 /// Aggregated billing-cycle traffic totals for one user (operator CLI summary).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -318,6 +357,8 @@ pub fn assert_safe_sqlite_version(conn: &Connection) -> Result<String, String> {
 /// Unified SQLite WAL store handle.
 pub struct Store {
     conn: Connection,
+    #[cfg(test)]
+    pub(crate) before_credentials: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -413,6 +454,14 @@ DROP INDEX idx_daily_domains_user_date;",
 }
 
 impl Store {
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn,
+            #[cfg(test)]
+            before_credentials: Default::default(),
+        }
+    }
+
     pub fn status(path: &Path) -> Result<DbStatus, String> {
         Self::check_service_user(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -451,7 +500,7 @@ impl Store {
             "sbm-migration-v{version}-to-v{SCHEMA_VERSION}-{}.db",
             Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
         ));
-        Self { conn: open()? }.hot_backup_to(&backup, None)?;
+        Self::from_connection(open()?).hot_backup_to(&backup, None)?;
         let saved = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("open backup: {e}"))?;
         if !backup.is_file()
@@ -488,9 +537,15 @@ impl Store {
 
     fn check_service_user(path: &Path) -> Result<(), String> {
         #[cfg(unix)]
-        if rustix::process::geteuid().is_root()
-            && path.starts_with(crate::config::DEFAULT_STATE_DIR)
-        {
+        Self::check_service_owner(path, rustix::process::geteuid().is_root())?;
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_service_owner(path: &Path, is_root: bool) -> Result<(), String> {
+        if is_root && path.starts_with(crate::config::DEFAULT_STATE_DIR) {
             return Err(format!(
                 "refusing to open service database {} as root (would create root-owned WAL files); run as `{}` (`sudo -u {} sbm ...`)",
                 path.display(),
@@ -511,7 +566,7 @@ impl Store {
         let conn = Connection::open(path)
             .map_err(|err| format!("open sqlite {}: {err}", path.display()))?;
         assert_safe_sqlite_version(&conn)?;
-        let store = Self { conn };
+        let store = Self::from_connection(conn);
         store.configure_or_initialize(true)?;
         #[cfg(unix)]
         {
@@ -521,9 +576,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Open an existing `sbm.db` strictly read-only without creating files, running DDL,
-    /// changing journal mode, or altering filesystem permissions.
+    /// SQLite may still need writable WAL sidecars; never bypass them with immutable=1.
     pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        Self::check_service_user(path)?;
         if !path.is_file() {
             return Err(format!("database file does not exist: {}", path.display()));
         }
@@ -533,10 +588,12 @@ impl Store {
         )
         .map_err(|err| format!("open sqlite read-only {}: {err}", path.display()))?;
         assert_safe_sqlite_version(&conn)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
-            .map_err(|err| format!("configure read-only sqlite pragmas: {err}"))?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(|err| format!("configure read-only sqlite pragmas: {err}"))?;
         require_current(user_version(&conn)?)?;
-        Ok(Self { conn })
+        Ok(Self::from_connection(conn))
     }
 
     /// Open an in-memory SQLite database (for isolated unit/integration tests).
@@ -544,7 +601,7 @@ impl Store {
         let conn =
             Connection::open_in_memory().map_err(|err| format!("open memory sqlite: {err}"))?;
         assert_safe_sqlite_version(&conn)?;
-        let store = Self { conn };
+        let store = Self::from_connection(conn);
         store.configure_or_initialize(false)?;
         Ok(store)
     }
@@ -846,6 +903,14 @@ impl Store {
 
     /// List all accounts ordered by ID.
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        Ok(self
+            .accounts_with_credentials()?
+            .into_iter()
+            .map(|row| row.account)
+            .collect())
+    }
+
+    fn accounts_with_credentials(&self) -> Result<Vec<AccountWithCredentials>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -874,19 +939,22 @@ impl Store {
                 item.map_err(|err| format!("read account row: {err}"))?;
             let creds = self.account_credentials(id)?;
             let protocols = creds
-                .into_iter()
+                .iter()
                 .filter(|c| enabled && c.enabled)
                 .map(|c| c.protocol)
                 .collect();
-            out.push(AccountRecord {
-                id,
-                username,
-                enabled,
-                subscription_token: Secret::new(sub_token),
-                node_policy: parse_node_policy(&policy_raw)?,
-                created_at,
-                updated_at,
-                protocols,
+            out.push(AccountWithCredentials {
+                credentials: creds,
+                account: AccountRecord {
+                    id,
+                    username,
+                    enabled,
+                    subscription_token: Secret::new(sub_token),
+                    node_policy: parse_node_policy(&policy_raw)?,
+                    created_at,
+                    updated_at,
+                    protocols,
+                },
             });
         }
         Ok(out)
@@ -952,6 +1020,10 @@ impl Store {
 
     /// Return all credentials for `account_id` in canonical protocol order.
     pub fn account_credentials(&self, account_id: i64) -> Result<Vec<CredentialRecord>, String> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_credentials.take() {
+            hook();
+        }
         Self::credentials_for(&self.conn, account_id)
     }
     fn credentials_for(
@@ -1092,6 +1164,15 @@ impl Store {
     /// Find the enabled account matching `token` in constant time across all enabled accounts
     /// without loading unrelated credentials.
     pub fn find_account_by_token(&self, token: &str) -> Result<Option<AccountRecord>, String> {
+        Ok(self
+            .find_account_by_token_with_credentials(token)?
+            .map(|row| row.account))
+    }
+
+    pub(crate) fn find_account_by_token_with_credentials(
+        &self,
+        token: &str,
+    ) -> Result<Option<AccountWithCredentials>, String> {
         if !is_valid_subscription_token(token) {
             return Ok(None);
         }
@@ -1131,19 +1212,22 @@ impl Store {
         };
         let creds = self.account_credentials(id)?;
         let protocols = creds
-            .into_iter()
+            .iter()
             .filter(|c| enabled && c.enabled)
             .map(|c| c.protocol)
             .collect();
-        Ok(Some(AccountRecord {
-            id,
-            username,
-            enabled,
-            subscription_token: Secret::new(sub_token),
-            node_policy: parse_node_policy(&policy_raw)?,
-            created_at,
-            updated_at,
-            protocols,
+        Ok(Some(AccountWithCredentials {
+            credentials: creds,
+            account: AccountRecord {
+                id,
+                username,
+                enabled,
+                subscription_token: Secret::new(sub_token),
+                node_policy: parse_node_policy(&policy_raw)?,
+                created_at,
+                updated_at,
+                protocols,
+            },
         }))
     }
 
@@ -1154,14 +1238,17 @@ impl Store {
         node_id: &str,
         snell_enabled: bool,
     ) -> Result<ServerRoster, String> {
-        let accounts = self.list_accounts()?;
+        let accounts = self.read_snapshot(Self::accounts_with_credentials)?;
         let mut roster = ServerRoster::default();
-        for account in accounts {
+        for AccountWithCredentials {
+            account,
+            credentials,
+        } in accounts
+        {
             if !account.node_policy.allows_node(node_id) {
                 continue;
             }
-            let creds = self.account_credentials(account.id)?;
-            for cred in creds {
+            for cred in credentials {
                 let derived = derive_node_credential(
                     cred.secret.expose_secret(),
                     node_id,
@@ -1186,19 +1273,30 @@ impl Store {
         Ok(roster)
     }
 
+    /// rusqlite's default transaction is BEGIN DEFERRED. An early return rolls it back.
+    pub(crate) fn read_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("begin read snapshot: {err}"))?;
+        let result = read(self)?;
+        tx.commit()
+            .map_err(|err| format!("finish read snapshot: {err}"))?;
+        Ok(result)
+    }
+
     /// Project one enabled account's per-node HMAC-derived credentials into `NodeProtocols`
     /// for `node_id` / `node` inside `Envelope`.
-    pub fn build_node_protocols(
-        &self,
+    pub(crate) fn build_node_protocols(
+        creds: &[CredentialRecord],
         account: &AccountRecord,
         node_id: &str,
         node: &NodeSettings,
         secrets: &NodeSecretSet,
-    ) -> Result<NodeProtocols, String> {
-        if !account.enabled || !account.node_policy.allows_node(node_id) {
-            return Ok(NodeProtocols::default());
-        }
-        let creds = self.account_credentials(account.id)?;
+    ) -> NodeProtocols {
         let mut out = NodeProtocols::default();
         for cred in creds {
             if !cred.enabled {
@@ -1250,7 +1348,7 @@ impl Store {
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     /// Load all persisted connection replay checkpoints for `node_id`.
@@ -1289,8 +1387,18 @@ impl Store {
         Ok(map)
     }
 
+    // Waiting five seconds on every busy result would defeat the drain budget.
+    pub(crate) fn set_traffic_busy_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        self.conn
+            .busy_timeout(timeout)
+            .map_err(|err| format!("set traffic busy timeout: {err}"))
+    }
+
     /// Atomically persist one traffic collector batch (usage deltas + replay checkpoints).
-    pub fn apply_traffic_batch(&mut self, batch: &TrafficBatch) -> Result<(), String> {
+    pub fn apply_traffic_batch(&mut self, batch: &TrafficBatch) -> Result<(), TrafficCommitError> {
         if batch.deltas.is_empty()
             && batch.upsert_checkpoints.is_empty()
             && batch.remove_checkpoints.is_empty()
@@ -1298,29 +1406,31 @@ impl Store {
             return Ok(());
         }
         if batch.node_id.trim().is_empty() {
-            return Err("traffic batch node_id must not be empty".to_string());
+            return Err(TrafficCommitError::Permanent(
+                "traffic batch node_id must not be empty".into(),
+            ));
         }
         for delta in &batch.deltas {
             if !delta.node_id.is_empty() && delta.node_id != batch.node_id {
-                return Err(format!(
+                return Err(TrafficCommitError::Permanent(format!(
                     "traffic batch node_id mismatch: batch={}, delta={}",
                     batch.node_id, delta.node_id
-                ));
+                )));
             }
         }
         for cp in &batch.upsert_checkpoints {
             if !cp.node_id.is_empty() && cp.node_id != batch.node_id {
-                return Err(format!(
+                return Err(TrafficCommitError::Permanent(format!(
                     "traffic batch node_id mismatch: batch={}, checkpoint={}",
                     batch.node_id, cp.node_id
-                ));
+                )));
             }
         }
 
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| format!("begin traffic batch tx: {err}"))?;
+            .map_err(|err| TrafficCommitError::before_commit("begin traffic batch tx", err))?;
 
         let missing = |id: i64| {
             tx.query_row(
@@ -1328,7 +1438,7 @@ impl Store {
                 [id],
                 |r| r.get::<_, bool>(0),
             )
-            .map_err(|e| format!("check account {id}: {e}"))
+            .map_err(|e| TrafficCommitError::before_commit(&format!("check account {id}"), e))
         };
 
         for delta in &batch.deltas {
@@ -1357,7 +1467,7 @@ impl Store {
                     &batch.recorded_at
                 ],
             )
-            .map_err(|err| format!("upsert daily_usage: {err}"))?;
+            .map_err(|err| TrafficCommitError::before_commit("upsert daily_usage", err))?;
 
             if batch.record_domains
                 && let Some(domain) = &delta.domain
@@ -1383,7 +1493,7 @@ impl Store {
                         &batch.recorded_at
                     ],
                 )
-                .map_err(|err| format!("upsert daily_domains: {err}"))?;
+                .map_err(|err| TrafficCommitError::before_commit("upsert daily_domains", err))?;
             }
         }
 
@@ -1419,7 +1529,7 @@ impl Store {
                     &batch.recorded_at
                 ],
             )
-            .map_err(|err| format!("upsert checkpoint {}: {err}", cp.connection_id))?;
+            .map_err(|err| TrafficCommitError::before_commit("upsert checkpoint",err))?;
         }
 
         for conn_id in &batch.remove_checkpoints {
@@ -1427,12 +1537,27 @@ impl Store {
                 "DELETE FROM connection_checkpoints WHERE node_id = ?1 AND connection_id = ?2",
                 params![&batch.node_id, conn_id],
             )
-            .map_err(|err| format!("delete checkpoint {conn_id}: {err}"))?;
+            .map_err(|err| {
+                TrafficCommitError::before_commit(&format!("delete checkpoint {conn_id}"), err)
+            })?;
         }
 
         tx.commit()
-            .map_err(|err| format!("commit traffic batch: {err}"))?;
+            .map_err(|err| TrafficCommitError::Uncertain(err.to_string()))?;
         Ok(())
+    }
+
+    /// Resolve once for CLI reports. A missing name binds SQL NULL and preserves
+    /// the empty report without looking up credentials or re-associating a name.
+    pub fn account_id_by_username(&self, username: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT id FROM accounts WHERE username = ?1",
+                [username],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("lookup account id: {err}"))
     }
 
     /// Compute structured `Usage` for `username` in the current billing cycle, aggregating
@@ -1443,6 +1568,17 @@ impl Store {
         settings: &ServerSettings,
         now_utc: DateTime<Utc>,
     ) -> Result<Usage, String> {
+        let id = self.account_id_by_username(username)?;
+        self.user_usage_by_id(id, settings, now_utc)
+    }
+
+    pub fn user_usage_by_id(
+        &self,
+        account_id: impl Into<Option<i64>>,
+        settings: &ServerSettings,
+        now_utc: DateTime<Utc>,
+    ) -> Result<Usage, String> {
+        let account_id = account_id.into();
         let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
         let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
 
@@ -1450,15 +1586,15 @@ impl Store {
             .conn
             .prepare(
                 "SELECT node_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(daily_usage.updated_at)
-                 FROM daily_usage JOIN accounts a ON a.id=account_id
-                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
+                 FROM daily_usage
+                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
                  GROUP BY node_id
                  ORDER BY node_id ASC",
             )
-            .map_err(|err| format!("prepare user_usage {username}: {err}"))?;
+            .map_err(|err| format!("prepare user_usage {account_id:?}: {err}"))?;
         let rows = stmt
             .query_map(
-                params![username, cycle.start.to_string(), cycle.end.to_string()],
+                params![account_id, cycle.start.to_string(), cycle.end.to_string()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1468,7 +1604,7 @@ impl Store {
                     ))
                 },
             )
-            .map_err(|err| format!("query user_usage {username}: {err}"))?;
+            .map_err(|err| format!("query user_usage {account_id:?}: {err}"))?;
 
         let mut upload_bytes: u64 = 0;
         let mut download_bytes: u64 = 0;
@@ -1478,7 +1614,7 @@ impl Store {
 
         for row in rows {
             let (node_id, up, down, updated) =
-                row.map_err(|err| format!("read user_usage row {username}: {err}"))?;
+                row.map_err(|err| format!("read user_usage row {account_id:?}: {err}"))?;
             let total = up.saturating_add(down);
             let multiplier = settings
                 .node(&node_id)
@@ -1535,6 +1671,17 @@ impl Store {
         today: NaiveDate,
         days: usize,
     ) -> Result<Vec<DailyTrafficPoint>, String> {
+        let id = self.account_id_by_username(username)?;
+        self.user_daily_series_by_id(id, today, days)
+    }
+
+    pub fn user_daily_series_by_id(
+        &self,
+        account_id: impl Into<Option<i64>>,
+        today: NaiveDate,
+        days: usize,
+    ) -> Result<Vec<DailyTrafficPoint>, String> {
+        let account_id = account_id.into();
         let dates = trailing_dates(today, days);
         let Some(first) = dates.first() else {
             return Ok(Vec::new());
@@ -1543,14 +1690,14 @@ impl Store {
             .conn
             .prepare(
                 "SELECT usage_date, SUM(upload_bytes), SUM(download_bytes)
-                 FROM daily_usage JOIN accounts a ON a.id=account_id
-                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
+                 FROM daily_usage
+                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
                  GROUP BY usage_date",
             )
             .map_err(|err| format!("prepare user_daily_series: {err}"))?;
         let rows = stmt
             .query_map(
-                params![username, first.to_string(), today.to_string()],
+                params![account_id, first.to_string(), today.to_string()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1589,12 +1736,24 @@ impl Store {
         end: NaiveDate,
         limit: usize,
     ) -> Result<Vec<DomainTrafficRow>, String> {
+        let id = self.account_id_by_username(username)?;
+        self.user_top_domains_by_id(id, start, end, limit)
+    }
+
+    pub fn user_top_domains_by_id(
+        &self,
+        account_id: impl Into<Option<i64>>,
+        start: NaiveDate,
+        end: NaiveDate,
+        limit: usize,
+    ) -> Result<Vec<DomainTrafficRow>, String> {
+        let account_id = account_id.into();
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
-                 FROM daily_domains JOIN accounts a ON a.id=account_id
-                 WHERE username = ?1 AND usage_date >= ?2 AND usage_date <= ?3
+                 FROM daily_domains
+                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
                  GROUP BY domain
                  ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
                  LIMIT ?4",
@@ -1602,7 +1761,7 @@ impl Store {
             .map_err(|err| format!("prepare user_top_domains: {err}"))?;
         let rows = stmt
             .query_map(
-                params![username, start.to_string(), end.to_string(), limit as i64],
+                params![account_id, start.to_string(), end.to_string(), limit as i64],
                 |r| {
                     Ok(DomainTrafficRow {
                         domain: r.get(0)?,
@@ -1833,6 +1992,54 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         dir.join("sbm.db")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_root_for_service_wal_even_on_read_only_open() {
+        let path = Path::new(crate::config::DEFAULT_STATE_DIR).join("sbm.db");
+        assert!(
+            Store::check_service_owner(&path, true)
+                .unwrap_err()
+                .contains("root-owned WAL")
+        );
+        Store::check_service_owner(&path, false).unwrap();
+        Store::check_service_owner(Path::new("/tmp/fixture.db"), true).unwrap();
+        if rustix::process::geteuid().is_root() {
+            assert!(
+                Store::open_read_only(&path)
+                    .err()
+                    .unwrap()
+                    .contains("root-owned WAL")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_read_only_wal_needs_sidecars_and_uses_memory_for_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = fixture_db("cold-wal");
+        let dir = path.parent().unwrap();
+        drop(Store::open(&path).unwrap());
+        assert!(!dir.join("sbm.db-shm").exists());
+        if !rustix::process::geteuid().is_root() {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let cold = Store::open_read_only(&path);
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(cold.is_err());
+            assert!(!dir.join("sbm.db-shm").exists());
+            assert!(!dir.join("sbm.db-wal").exists());
+        }
+        let ro = Store::open_read_only(&path).unwrap();
+        assert_eq!(
+            ro.conn
+                .query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop(ro);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
