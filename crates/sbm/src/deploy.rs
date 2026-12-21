@@ -810,10 +810,9 @@ fn probe_remote_live_state(
         || state.current_generation.is_some()
     {
         let yaml = runtime_part.ok_or("missing live runtime.yaml")?;
-        state.previous_settings = Some(ServerSettings::load_from_yaml_str(
+        state.previous_settings = Some(ServerSettings::load_existing_remote_yaml_str(
             yaml,
             "remote:runtime.yaml",
-            None,
         )?);
     }
     Ok(state)
@@ -2242,6 +2241,27 @@ nodes:
         assert!(deploy_remote(&session_tampered, &settings, &opts).is_err());
         assert!(tampered_runner.calls.lock().unwrap().is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deploy_migrate_accepts_pre_0_8_0_remote_runtime_floor() {
+        let dir =
+            std::env::temp_dir().join(format!("sbm-migrate-legacy-floor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let mut raw = live_runner(&settings, (2, 1));
+        raw.existing_remote_yaml = Some(
+            "minimum_sbc_version: 0.2.0\nsing_box_version: 1.14.3\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: 47070\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+                .into(),
+        );
+        let runner = Arc::new(raw);
+        let session = SshSession::with_runner("fixture.example.com", runner).unwrap();
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        opts.migrate = true;
+        let res = deploy_remote(&session, &settings, &opts).unwrap();
+        assert_eq!(res.generation_id, "dep-000004");
         let _ = fs::remove_dir_all(&dir);
     }
 }
