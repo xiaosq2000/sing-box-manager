@@ -176,7 +176,7 @@ pub fn list_remote_generations(
             session,
             &format!("{remote_root}/config/inventory/runtime.yaml"),
         )?;
-        let live = ServerSettings::load_from_yaml_str(&raw, "remote:runtime.yaml", None)?;
+        let live = ServerSettings::load_existing_remote_yaml_str(&raw, "remote:runtime.yaml")?;
         let db = resolve_remote_db_path(&live, &remote_root);
         let mut checked = std::collections::HashMap::new();
         for g in &mut inventory.generations {
@@ -488,7 +488,7 @@ pub fn rollback_remote(
     let live_runtime_path = format!("{remote_root}/config/inventory/runtime.yaml");
     let live_yaml = read_remote_required_file(session, &live_runtime_path)?;
     let live_settings =
-        ServerSettings::load_from_yaml_str(&live_yaml, "remote:runtime.yaml", None)?;
+        ServerSettings::load_existing_remote_yaml_str(&live_yaml, "remote:runtime.yaml")?;
 
     let db_path = resolve_remote_db_path(&live_settings, &remote_root);
     if migration_pending(session, &db_path)? {
@@ -497,10 +497,9 @@ pub fn rollback_remote(
     check_rollback_schema(session, &target_release_dir, &db_path)?;
     let snap_yaml = read_remote_required_file(session, &format!("{target_gen_dir}/runtime.yaml"))?;
     let merged_runtime_yaml = patch_database_path(&snap_yaml, &db_path)?;
-    let target_settings = ServerSettings::load_from_yaml_str(
+    let target_settings = ServerSettings::load_existing_remote_yaml_str(
         &merged_runtime_yaml,
         "remote:merged-rollback-runtime.yaml",
-        None,
     )?;
     backup_remote_db(
         session,

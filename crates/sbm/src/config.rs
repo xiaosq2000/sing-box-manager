@@ -801,6 +801,21 @@ impl ServerSettings {
         source_name: &str,
         source_path: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::load_from_yaml_str_with_floor(raw, source_name, source_path, true)
+    }
+
+    /// Parse an already-deployed remote `runtime.yaml` (e.g. written by `v0.7.0` before the
+    /// `0.7.0` `minimum_sbc_version` floor existed) without weakening validation for new configs.
+    pub fn load_existing_remote_yaml_str(raw: &str, source_name: &str) -> Result<Self, String> {
+        Self::load_from_yaml_str_with_floor(raw, source_name, None, false)
+    }
+
+    fn load_from_yaml_str_with_floor(
+        raw: &str,
+        source_name: &str,
+        source_path: Option<PathBuf>,
+        enforce_sbc_floor: bool,
+    ) -> Result<Self, String> {
         let value: Value = serde_yaml_ng::from_str(raw).map_err(|err| {
             let loc = err
                 .location()
@@ -848,7 +863,7 @@ impl ServerSettings {
             };
         }
 
-        settings.validate()?;
+        settings.validate_with_floor(enforce_sbc_floor)?;
         Ok(settings)
     }
 
@@ -861,6 +876,10 @@ impl ServerSettings {
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
+        self.validate_with_floor(true)
+    }
+
+    fn validate_with_floor(&mut self, enforce_sbc_floor: bool) -> Result<(), String> {
         self.sing_box_version = self.sing_box_version.trim().to_string();
         if self.sing_box_version.is_empty() {
             return Err("sing_box_version must not be empty".to_string());
@@ -1023,7 +1042,7 @@ impl ServerSettings {
         let minimum = semver::Version::parse(&self.minimum_sbc_version)
             .map_err(|e| format!("invalid minimum_sbc_version SemVer: {e}"))?;
         let floor = semver::Version::parse(DEFAULT_MINIMUM_SBC_VERSION).expect("valid sbc floor");
-        if minimum < floor {
+        if enforce_sbc_floor && minimum < floor {
             return Err(format!(
                 "minimum_sbc_version must be >= {DEFAULT_MINIMUM_SBC_VERSION}"
             ));
@@ -1887,5 +1906,35 @@ nodes:
       enabled: false
 "#;
         assert!(ServerSettings::load_from_yaml_str(zero_yaml, "test.yaml", None).is_err());
+    }
+
+    #[test]
+    fn existing_remote_runtime_yaml_tolerates_pre_0_8_0_sbc_floor_only() {
+        let legacy_remote = r#"
+minimum_sbc_version: 0.2.0
+portal:
+  host: vpn.example.com
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+"#;
+        assert!(
+            ServerSettings::load_from_yaml_str(legacy_remote, "new.yaml", None)
+                .unwrap_err()
+                .contains("minimum_sbc_version must be >=")
+        );
+        let loaded =
+            ServerSettings::load_existing_remote_yaml_str(legacy_remote, "remote:runtime.yaml")
+                .expect("existing v0.7.0 remote runtime.yaml must parse during upgrade");
+        assert_eq!(loaded.minimum_sbc_version, "0.2.0");
+
+        let invalid_semver = legacy_remote.replace("0.2.0", "not-semver");
+        assert!(
+            ServerSettings::load_existing_remote_yaml_str(&invalid_semver, "remote:runtime.yaml")
+                .is_err()
+        );
     }
 }
