@@ -1,15 +1,14 @@
 # sing-box-manager 未来路线图
 
-> 2026-12-21 · 基线 `v0.7.0`（已落地结构化升级检查、独立提醒回执、Linux `zbus` / Windows WinRT 原生桌面提醒、Windows Task Scheduler 全迁 COM 与原生 Token SID，以及三端终端 24h 提示与 TUI 首页升级入口）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
+> 2026-12-21 · 基线 `v0.8.1`（已落地账户显示名与数据面主体 `u.<account_id>` 分离、`sbm.db v2` 线性迁移器与维护窗口 `deploy --migrate`、跨 schema 禁止自动降级与独占硬链接回滚、`sbm serve` WAL 读写隔离与单写线程、`main.rs` 按域拆薄至 `cmd/` 与只读 CLI 严格 `open_read_only`，以及客户端 `0.7.0` 硬下限 Clean Break 与 `v0.8.1` 预 `0.8.0` 远端配置升级修复）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                                                 | 排期依据                                                                     |
-| ------ | --------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| P0     | `v0.8.0`  | 统一账户主体、WAL 读写隔离与可信状态基线         | 服务端分离账户显示名与不可复用数据面主体并升级至 `sbm.db v2`（消除串户与 WAL 写锁阻塞 HTTP），客户端切除 `v0.4`/`v0.5` 旧兼容路径收口到唯一运行快照。 | 趁小规模用户协调一次 Clean Break，彻底清零结构债，为后续三版铺平下三角地基。 |
-| P1     | `v0.9.0`  | 全端设备、版本与来源 IP 可观测                   | 管理员可只读查询各账户自报的 `sbc` 安装实例、移动端客户端线索，以及门户节点上的代理来源 IP、网段与 15 分钟单桶多样性，并支持本机离线解析地区/ASN。    | 直接建立在 `v0.8.0` 主体标识、线性迁移器与 WAL 单写者之上，实现极简。        |
-| P2     | `v0.10.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。                                                                   | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.11.0` `sbm` TUI 返工。      |
-| P3     | `v0.11.0` | `sbm` 共享运维层与运维 TUI                       | 管理员可在现代 `sbm` TUI 中安全管理账户、查看设备分布，并执行门户部署与回滚。                                                                         | 直接复用 `v0.8.0` 账户主体、`v0.9.0` 可观测与 `v0.10.0` `sbm-ui`，一次成形。 |
+| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                                              | 排期依据                                                                     |
+| ------ | --------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| P0     | `v0.9.0`  | 全端设备、版本与来源 IP 可观测                   | 管理员可只读查询各账户自报的 `sbc` 安装实例、移动端客户端线索，以及门户节点上的代理来源 IP、网段与 15 分钟单桶多样性，并支持本机离线解析地区/ASN。 | 直接建立在 `v0.8.0` 主体标识、线性迁移器与 WAL 单写者之上，实现极简。        |
+| P1     | `v0.10.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。                                                                | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.11.0` `sbm` TUI 返工。      |
+| P2     | `v0.11.0` | `sbm` 共享运维层、运维 TUI 与运维端安装/自升级   | 管理员可在现代 `sbm` TUI 中安全管理账户、查看设备分布并执行门户部署与回滚，且可在管理机通过独立脚本一键安装并用 `sbm upgrade` 原位自升级。         | 直接复用 `v0.8.0` 账户主体、`v0.9.0` 可观测与 `v0.10.0` `sbm-ui`，一次成形。 |
 
 ## 2. 敏感配置与凭据分层边界
 
@@ -25,54 +24,7 @@
 
 ---
 
-## 3. v0.8.0 · 统一账户主体、WAL 读写隔离与可信状态基线（当前推进）
-
-**TL;DR：** 服务端分离账户显示名与不可复用数据面主体并升级至 `sbm.db v2`（彻底消除删号重建串户与 WAL 写锁阻塞 HTTP），客户端清理 `v0.4`/`v0.5` 旧兼容分支并收口到唯一不可变运行快照。
-
-### 架构原则与公理设计边界
-
-按 MIT 独立公理与信息公理建立下三角依赖（主体/快照 → 线性迁移 → WAL 读写隔离 → 运维只读分派），消灭历史反向耦合且不为尚不存在的未来功能预建空壳抽象：
-
-- **身份三分离与防碰撞命名空间**：彻底拆开人类显示名 `username`（允许未来改名与复用）、数据库主键 `account_id`（`AUTOINCREMENT`）与不可复用非秘密数据面主体 `principal`（固定格式 `u.<account_id>`——`.` 不在旧 `validate_username` 语法内、无冒号冲突且合法兼容 Naive HTTP Basic Auth，根除与旧用户名如 `u_123` 碰撞）。Trojan / Hysteria2 / Snell 仅变更服务端内部 `users[].name`，Naive 同步更新 `NaiveEndpoint.username`。
-- **正式线性迁移器与显式跨 schema 恢复契约**：建立极简顺序迁移器（`match user_version` + 有序迁移函数 + 事务内递增 `PRAGMA user_version`）。新空库直建 `v2`；存量 `v1` 库拒绝静默破坏性迁移，改由显式 `sbm db migrate` 或维护窗口 `sbm deploy --migrate` 在停写并验证实际热备后原子升级。同 schema 代次回滚保持无损（`rollback.rs` 定点补丁原始 YAML `database_path`）；跨 schema 禁止自动降级，须按预备份显式停写恢复（清理 `-wal`/`-shm` 并重启数据面与采集会话）。
-- **SQLite WAL 读写隔离与一致读快照**：撤掉 `sbm serve` 共享的 `Arc<Mutex<Store>>`。HTTP 读路径使用独立有界只读连接，单次请求在**同一短读事务**内完成鉴权、凭据与用量快照读取并释放连接；消除 `GET` 路径中的隐式 `ensure_node_secrets` 写调用（收口到启动与配置变更期）。后台起单一专属写线程，本版只承接真实消费者（带批次级 ACK 的高优账务 `TrafficBatch`，限制单个 in-flight 批次，绝不为 `v0.9.0` 预建空观测队列或通用数据库 Actor）。
-- **唯一可信客户端状态基线（Clean Break）**：将 `minimum_sbc_version` 硬下限与默认值抬升至 `0.7.0`，彻底切除 `sbc-core` 中的 `v0.4`/`v0.5` 遗留路径，确立“已提交可运行安装只有经过验证的 `HostSnapshot`、`CoreSnapshot` 与 `rule_role_digests`”单一真理（保留未安装与损坏待修复语义，并完整保留 `v0.7.0` 升级至 `v0.8.0` 所需的 `_verify-candidate` / `sbc-check-v1:*` 接口）。
-- **按消费者渐进拆解**：将 2777 行的 `crates/sbm/src/main.rs` 按域拆入 `cmd/` 子模块并强制只读命令走 `Store::open_read_only`；不提前造无消费者的全量 SSH 写 RPC 框架或通用 `OperatorConfig` 编辑器。
-
-### PR 1 · 账户主体分离、`sbm.db v2` 线性迁移器与跨 schema 恢复契约
-
-- **SemVer 解析器收口**：统一仓库现存 3 套 SemVer 解析实现（[sbm-model](../crates/sbm-model/src/lib.rs)、[sbc-core/model.rs](../crates/sbc-core/src/model.rs)、[release.rs](../crates/sbm/src/release.rs)）到 workspace 已有 `semver::Version`，保留不同业务策略（发布版禁 build metadata、升级比较忽略 build metadata、Git tag 剥离 `v`）。
-- **数据面 `principal` 切换**：集中改造 [sbm-config](../crates/sbm-config/src/lib.rs) 的 `counter_username()` 与 [store.rs](../crates/sbm/src/store.rs) 的 `NaiveEndpoint.username` 及服务端 roster，统一产出 `u.<account_id>`；[collector.rs](../crates/sbm/src/collector.rs) 改为严格解析 `u.<account_id>`（拒绝旧裸用户名与协议前缀冲突，不再宽松回退）。`sbm live --user <name>` 继续接受人类用户名，内部解析 `account_id` 并在展示时映射回显示名。
-- **线性迁移器与 `sbm.db v2`**：在 [store.rs](../crates/sbm/src/store.rs) 递增 `SCHEMA_VERSION` 至 `2`：将 `daily_usage`、`daily_domains`、`connection_checkpoints` 全部迁挂 `account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE`，**彻底删除 `deleted_accounts` 墓碑表**与手工多表删除循环；迁移时隔离并报告无法证实归属的孤立旧行（不静默伪造归属）；将 `rotate_credentials` 的依赖查询移入 `BEGIN IMMEDIATE` 事务。新增显式 `sbm db migrate` 子命令（检查旧版本、校验非空热备、在 `BEGIN IMMEDIATE` 内完成迁移并跑 `PRAGMA foreign_key_check`）。
-- **维护窗口迁移部署与回滚修正**：在 [rollback.rs](../crates/sbm/src/rollback.rs) 改为在目标快照原始 `serde_yaml_ng::Value` 上定点替换 `database_path` 后走 schema 校验，保证同 schema 回滚无损；在 [deploy.rs](../crates/sbm/src/deploy.rs) 与 [rollback.rs](../crates/sbm/src/rollback.rs) 的任意 live 变更前校验目标二进制支持的 schema 版本，跨 schema 拒绝自动降级并要求显式预备份恢复；`deploy --migrate` 走清晰维护窗口（停写与旧服务 → 校验实际备份文件落盘可读，不再静默跳过 → 停 `sing-box` 并用目标二进制执行 `db migrate` → 应用新 `sing-box` 配置并启动 → 启动新 `sbm` 验证健康 → 切换 `releases/current`；迁移提交后失败禁止自动删暂存材料或盲目回滚旧二进制）。
-
-**验收**：单测覆盖 3 套 SemVer 策略一致性、`u.<id>` 与旧用户名 `u_123` 隔离、严格 `collector` 解析、`live --user` 显示名映射、`rotate_credentials` 事务内读改写、原始 YAML `database_path` 补丁、同 schema 回滚与跨 schema 拒绝自动降级；`v1 → v2` 迁移必须断言三守恒（`PRAGMA foreign_key_check` 为空、账务总量等于迁移量加隔离孤立量、checkpoint 累计值守恒）与 `delete_account` 级联零残留。
-
-### PR 2 · `sbm serve` SQLite WAL 读写隔离、一致读快照与 `main.rs` 按域拆薄
-
-- **消除共享 `Arc<Mutex<Store>>` 与 `GET` 隐式写**：彻底移除 [server.rs](../crates/sbm/src/server.rs) 的共享 `Mutex<Store>` 及 `GET` 路径里的 `ensure_node_secrets`（节点秘密初始化严格收口在启动与配置变更阶段，运行期缺失报不完整状态）。HTTP 读路径改用独立有界只读连接（放阻塞边界），单次 `/sub/{token}`、`/sub/{token}/`、`/sub/{token}/usage` 请求在**同一短只读事务**内完成鉴权、凭据与用量快照读取，释放连接后再合成并发送响应（同步加固 `build_server_roster` 一致读）。
-- **`serve` 专属单写线程**：后台起单一专属写线程接收具体账务 `TrafficBatch`，限制单个 in-flight 批次并按批次明确 ACK（消除异步化后旧 ACK 误清新增量或不确定提交重放累加），不预建空观测队列或通用数据库 Actor。
-- **`main.rs` 按域拆薄与严格 RO/RW 分派**：将 [main.rs](../crates/sbm/src/main.rs) 拆分为清晰的 `cmd/` 子模块（`account` / `traffic` / `live` / `serve` / `deploy` / `db` 等），先分派子命令再决定打开只读或可写库——`account list/show`、`traffic` 与 `live` 严格走 `Store::open_read_only`（移除 `live` 的 `ensure_node_secrets` 隐式写）。
-
-**验收**：WAL 并发测试验证另一连接持写锁时 `/sub/*` 与 `/health/` 读延迟不阻塞；单请求快照测试验证并发删号/轮换凭据不会导致鉴权与用量/凭据撕裂；账务异步单写线程覆盖单 in-flight ACK 与提交失败重试不丢不重；只读 CLI 验证以服务用户只读打开零写盘、零秘密生成。
-
-### PR 3 · 客户端 `v0.4`/`v0.5` Clean Break 与唯一不可变快照真理
-
-- **硬版本门槛**：在 [config.rs](../crates/sbm/src/config.rs) 将 `DEFAULT_MINIMUM_SBC_VERSION` 抬升至 `0.7.0`，并在配置校验层把 `0.7.0` 设为硬下限（防止显式旧配置绕过）。
-- **切除 `v0.4`/`v0.5` 双轨状态**：删除 [storage.rs](../crates/sbc-core/src/storage.rs) 的 `rule_digests` 映射与 `effective_rule_role_digests` 旧分支、`installed_sbc_sha256`、`legacy_sing_box_binary()` 回退，清理 [state_machine.rs](../crates/sbc-core/src/state_machine.rs)、[supervisor.rs](../crates/sbc-core/src/supervisor.rs)、[executor.rs](../crates/sbc-core/src/update/executor.rs)、[candidate.rs](../crates/sbc-core/src/update/candidate.rs) 与 [tui/app.rs](../crates/sbc/src/tui/app.rs) 的对应引用。完整保留 `_verify-candidate` 与 `sbc-check-v1:*` 回执接口，以及未安装/损坏待修复状态，确保 `v0.7.0` 平滑升级与损坏可重装。
-- **E2E 基线切换**：将 [e2e_lifecycle.rs](../crates/sbc/tests/e2e_lifecycle.rs) 与 `sbc.yml` 的 `v0.5.1` 裸二进制/清单 v1 迁移门禁替换为真实 `v0.7.0`（`337fd51`）归档基线升级与修复门禁，同步更新低于 `0.7.0` 的旧测试夹具版本。
-
-**验收**：三端单测与 `sbc.yml` 覆盖真实 `v0.7.0 → v0.8.0` 归档升级、无旧路径静默回退、损坏状态可通过 `sbc upgrade`/重装恢复，以及服务端拒绝 `< 0.7.0` 门户配置。
-
-### 合并、升级切换与发版门禁
-
-- 每个实现 PR 通过 `SBM_REQUIRE_SING_BOX=1 pixi run check`、`ci.yml` 与 `sbc.yml`（Linux 补跑 `pixi run check-cross-rust` 验证静态 musl 与 `--repro-check`；PR 3 涉及三端 `sbc` 补跑 `ci:macos`）。
-- **生产切换手册（供后续授权发布时遵循）**：① 维护窗口执行 `sbm deploy --migrate` 完成 `v1 → v2` 迁移与 `sing-box` 新 `principal` 切换；② `v0.7.0` 客户端先 `sbc refresh`（拉取新 Naive 用户名，外部移动端同刷新订阅）→ `sbc upgrade`（切换软件）→ Linux TUN 用户按提示执行 `sbc mode tun`；③ 零星停留在 `v0.5.x` 的老设备一次性重跑 `install.sh` / `install.ps1`。
-- 正式 `v0.8.0` 仅发布 GitHub Release；生产门户 `sbm release` / `deploy` / `install` / `gc` 保持不动，需单独授权。
-
----
-
-## 4. v0.9.0 · 全端设备、版本与来源 IP 可观测（草案）
+## 3. v0.9.0 · 全端设备、版本与来源 IP 可观测（草案）
 
 **TL;DR：** 管理员可通过 `sbm devices`、`sbm account devices` 与 `sbm live` 只读查看各账户自报的 `sbc` 安装实例、移动端客户端线索，以及门户节点上的代理来源 IP、网段与每 15 分钟单桶最多独立来源数，并可按需在本机离线解析地区与 ASN（零外部网络请求、门户网页不暴露）。
 
@@ -92,7 +44,7 @@
 
 ---
 
-## 5. v0.10.0 · `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏（草案）
+## 4. v0.10.0 · `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏（草案）
 
 **TL;DR：** `sbc` TUI 升级为对齐 dotfiles 的细线语义风格与 `ipcheck.ing` 风格诊断仪表盘，并补齐共享隐私遮罩、默认输出脱敏与按需展示的管理员联系方式。
 
@@ -102,9 +54,9 @@
 
 ---
 
-## 6. v0.11.0 · `sbm` 共享运维层与运维 TUI（草案）
+## 5. v0.11.0 · `sbm` 共享运维层、运维 TUI 与运维端安装/自升级（草案）
 
-**TL;DR：** 管理员可以在现代 `sbm` TUI 中管理账户、查看设备分布和门户部署，并分清哪些变更已经保存、哪些节点已确认生效。
+**TL;DR：** 管理员可以在现代 `sbm` TUI 中管理账户、查看设备分布和门户部署（分清哪些变更已保存、哪些节点已确认生效），并可通过独立安装脚本与 `sbm upgrade` 在运维机上安全安装和自升级 `sbm`。
 
 > 交互原型见[原型走查](tui-preview.md)。直接复用 `v0.8.0` 的稳定 `account_id` 与拆薄后的 `cmd/` 结构、`v0.9.0` 的自报安装实例/客户端线索、代理来源 IP 客观统计与本机离线 GeoIP 丰富，以及 `v0.10.0` 的共享 `sbm-ui`（含隐私遮罩）。CLI 和 TUI 调用同一运维层，允许向后兼容地扩展 SSH JSON，不引入常驻集群控制器或节点 agent，部署与回滚仍只针对 `portal.node`。
 
@@ -115,8 +67,9 @@
 - **条件写入**：编辑开始时记录稳定账户身份和原策略。提交时在同一个 SQLite `IMMEDIATE` 事务内核对身份、原策略和目标约束，再写入。账户被删后同名重建或策略已变时拒绝覆盖，保留草稿供重新比较。保存前单独读取不能代替事务检查。
 - **可核实的生效状态**：分别报告门户保存结果、各节点同步结果和最后确认生效的策略。节点只有在应用并验证服务后才能确认对应版本。超时是未知，不是停服或成功。撤权未确认时明确提示访问可能仍有效；重开 TUI 后仍能通过持久化记录或重新比对发现差异，并可主动核实、补同步。
 - **兼容与保密**：保留旧调用和 CLI 输出；新调用先确认能力。旧端不支持条件写入时禁用依赖该保证的保存，不静默退化为覆盖；无法证明生效时显示未知。核实标识不得暴露凭据。秘密不进入列表、历史、错误、快照或日志。
+- **运维端工具一键安装与自升级**：提供独立于 Web Portal 的 POSIX 安装脚本 `install-sbm.sh`（随 GitHub Release 与 `SHA256SUMS` 一并发布，Web 门户继续坚持零 `/admin/`、零管理员角色）及 `sbm upgrade` 原位原子自升级。保持 `linux-amd64` 单目标，仅管理纯二进制并严格校验 `SHA256SUMS`，不触碰凭据与配置（继续由 `sbm config use` 与 `chezmoi`/`sops` 管理）；`sbm upgrade` 内建安全红线，检测到 VPS 托管路径（如 `/usr/local/bin/sbm` 或服务态运行环境）时明确拒绝执行，避免绕过 `sbm deploy`/`rollback` 代次管理。
 
-**验收**：隔离测试并发编辑、删除重建、旧端能力不足、保存成功但部分节点离线、撤权后重开 TUI、失序响应、恢复后补同步及脱敏。不要用真实 VPS 验证。
+**验收**：隔离测试并发编辑、删除重建、旧端能力不足、保存成功但部分节点离线、撤权后重开 TUI、失序响应、恢复后补同步、脱敏，以及 `install-sbm.sh` 校验失败拒绝安装与 `sbm upgrade` 拒绝在 VPS 托管路径执行。不要用真实 VPS 验证。
 
 ### PR 2 · 节点与账户 TUI
 
@@ -140,7 +93,7 @@
 
 ---
 
-## 7. 延后与后续议题
+## 6. 延后与后续议题
 
 - **macOS `.app` bundle、原生通知中心、轻量系统托盘与商业签名扩展**：在需要 macOS 原生桌面通知（`UNUserNotificationCenter`）、菜单栏/系统托盘（如独立 `tray-icon` crate）或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时，再引入 macOS `.app` bundle、跨端托盘快捷控制与预留的 CI 商业签名挂钩，并按需扩展 `windows-arm64` 原生构建。
 - **客户端不可变对象安全 GC**：为 `store/<sha256>/sing-box` 与 `rules/<sha256>.srs` 设计不误删已提交状态、运行实例或 Linux TUN 特权快照引用对象的安全回收策略。
