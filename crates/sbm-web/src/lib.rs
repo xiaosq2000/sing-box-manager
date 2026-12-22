@@ -89,19 +89,19 @@ fn protocol_card(proto: Protocol, is_default: bool) -> ProtocolCardView {
     let (title, guidance) = match proto {
         Protocol::Snell => (
             "Snell v6",
-            "默认首选协议，握手轻量、抗干扰能力强，适合大多数桌面与移动网络环境。",
+            "均衡主力。轻量私有加密协议，握手开销小、延迟低、长连接稳定，速度与隐蔽性均衡，日常浏览与开发直接首选。",
         ),
         Protocol::Trojan => (
             "Trojan",
-            "基于标准 TLS + 多路复用，兼容性最好，适合企业内网或严格防火墙环境。",
+            "老牌兼容备用。对各类网络环境兼容性好，但协议特征较易被识别、隐蔽性弱于 Naive 与 Snell，仅建议在其他协议不可用时临时兜底。",
         ),
         Protocol::Hysteria2 => (
             "Hysteria2 + Brutal",
-            "基于 QUIC / UDP，高丢包 Wi-Fi 或蜂窝网络下吞吐表现最佳；桌面端可用 sbc config brutal 微调带宽。",
+            "弱网与高峰最快。基于 QUIC / UDP，在晚间网络高峰、高丢包或拥堵线路下吞吐优势明显；但可能遭遇运营商 UDP QoS 限速或阻断，且协议开销使流量消耗相对更大（桌面端可用 sbc config brutal 微调带宽）。",
         ),
         Protocol::Naive => (
             "Naive",
-            "复用浏览器 TLS 栈特征，伪装度极高，适合对流量特征敏感的严格审查网络。",
+            "隐蔽性最强。直接复用浏览器原生 HTTPS/TLS 协议栈，最不易被流量特征识别；适合严苛网络或敏感时段主力使用，稳定性高，极端弱网下速度略逊于 UDP 协议。",
         ),
     };
     ProtocolCardView {

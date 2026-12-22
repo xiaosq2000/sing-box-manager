@@ -386,7 +386,7 @@ echo ready
             backdate(86400);
             script(&env, shell, true);
             let zh = tty(&env, "zh", &[sbc_bin(), "logs"]);
-            assert!(String::from_utf8_lossy(&zh.stderr).contains("sbc 有新版：sbc 0.7.1"));
+            assert!(String::from_utf8_lossy(&zh.stderr).contains("发现可用更新：sbc 0.7.1"));
             assert!(!zh.stderr.contains(&27));
             backdate(86400);
             pane(&env, shell, "fail");

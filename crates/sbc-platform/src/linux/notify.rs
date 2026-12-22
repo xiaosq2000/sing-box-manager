@@ -189,8 +189,8 @@ mod tests {
 
     fn message() -> DesktopUpgradeMessage {
         DesktopUpgradeMessage {
-            summary: "sbc 有新版".into(),
-            body: "sbc 0.7.1。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。".into(),
+            summary: "发现可用更新".into(),
+            body: "sbc 0.7.1。请在终端运行 `sbc upgrade` 更新，连接可能短暂中断。".into(),
         }
     }
 

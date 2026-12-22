@@ -390,7 +390,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
                 )
             ) {
                 app.notify(app.t(
-                    "请等待写入完成后再退出",
+                    "正在保存，请稍后再退出",
                     "Wait for the change before quitting",
                 ));
                 continue;
@@ -536,7 +536,7 @@ async fn run_action(
             None
         } else {
             Some(Feedback::Message(
-                "已保存，尚未热切换",
+                "设置已保存，尚未立即生效",
                 "Saved, not hot-switched",
             ))
         }
@@ -562,12 +562,12 @@ async fn run_action(
                     ("订阅已保存，规则未更新", "Saved; kept existing rules")
                 } else {
                     (
-                        "订阅未变，规则未更新",
+                        "订阅无变化，规则未更新",
                         "Subscription unchanged; kept existing rules",
                     )
                 }
             } else if result.pending_activation_retry || result.activation_error.is_some() {
-                ("已保存，请重试激活", "Saved; retry activation")
+                ("已保存，请重试启用", "Saved; retry activation")
             } else if result.updated {
                 ("订阅已保存", "Subscription saved")
             } else {

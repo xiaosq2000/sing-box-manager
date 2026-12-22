@@ -684,7 +684,7 @@ impl AppState {
             },
         }?;
         if self.busy.is_some() {
-            self.notify(self.t("请等待当前任务完成", "Wait for the current task"));
+            self.notify(self.t("任务进行中，请稍候", "Wait for the current task"));
             return None;
         }
         if matches!(
@@ -696,7 +696,7 @@ impl AppState {
                 self.t("代理已关闭", "Proxy is off")
             } else {
                 self.t(
-                    "当前连接未确认，请先检查代理状态",
+                    "当前线路状态未确认，请先检查代理状态",
                     "No verified live connection",
                 )
             });

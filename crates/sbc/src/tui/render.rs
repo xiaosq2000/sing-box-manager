@@ -32,52 +32,139 @@ fn route(ui: &Ui, r: RouteStrategy) -> &'static str {
     }
 }
 
-fn guide(ui: &Ui, protocol: Protocol, tls: bool) -> [&'static str; 4] {
+fn route_info(ui: &Ui, route: RouteStrategy, width: u16, height: u16) -> Vec<Row> {
+    let t = |z, e| ui.t(z, e);
+    // Five choices leave one info row at 32×10. Modal padding takes six columns.
+    if height < 11 || width < 53 {
+        return vec![
+            match route {
+                RouteStrategy::Direct => t("全部直连，含 AI", "All direct, including AI"),
+                RouteStrategy::AiOnly => t("仅受限 AI 走代理", "Proxy region-locked AI"),
+                RouteStrategy::GfwProxy => t("仅被封站点与 AI 走代理", "Proxy blocked sites & AI"),
+                RouteStrategy::ChinaDirect => {
+                    t("国内直连，海外与 AI 走代理", "China direct, proxy rest")
+                }
+                RouteStrategy::Global => {
+                    t("局域网和例外直连，其余代理", "Proxy except LAN & bypass")
+                }
+            }
+            .into(),
+        ];
+    }
+    let lines = match route {
+        RouteStrategy::ChinaDirect => [
+            t(
+                "白名单直连：仅国内网站直连，",
+                "Allowlist direct: China sites direct;",
+            ),
+            t(
+                "海外网站与 AI 自动走代理，日常最省心。",
+                "overseas sites & AI via proxy.",
+            ),
+        ],
+        RouteStrategy::GfwProxy => [
+            t(
+                "黑名单代理：仅常见被封站点与 AI 走代理，",
+                "Blocklist proxy: blocked sites & AI via proxy;",
+            ),
+            t(
+                "其余海外镜像和下载站直连，更省流量。",
+                "other overseas downloads go direct.",
+            ),
+        ],
+        RouteStrategy::AiOnly => [
+            t(
+                "适合港澳地区、服务器与科研下载：",
+                "For HK/MO, servers & datasets:",
+            ),
+            t(
+                "仅受限 AI 走代理，HF/GitHub/数据集直连。",
+                "region-locked AI via proxy; HF & GitHub direct.",
+            ),
+        ],
+        RouteStrategy::Global => [
+            t(
+                "除局域网与直连例外外全部走代理，",
+                "Proxy all traffic except LAN and bypasses;",
+            ),
+            t(
+                "适合临时排查访问异常。",
+                "useful for temporary troubleshooting.",
+            ),
+        ],
+        RouteStrategy::Direct => [
+            t(
+                "暂停分流，所有流量（含 AI）直接连接，",
+                "Bypasses proxy for all traffic (incl. AI);",
+            ),
+            t("适合排障对照。", "useful for baseline checks."),
+        ],
+    };
+    lines.into_iter().map(Line::from).collect()
+}
+
+pub(super) fn guide(ui: &Ui, protocol: Protocol, tls: bool) -> [&'static str; 4] {
     let t = |z, e| ui.t(z, e);
     match protocol {
+        Protocol::Snell => [
+            "Snell v6",
+            t(
+                "均衡主力，日常浏览与开发首选。",
+                "Balanced default for daily use.",
+            ),
+            t(
+                "轻量私有协议，握手快、延迟低。",
+                "Lightweight, low-latency link.",
+            ),
+            t(
+                "长连接稳定，速度与隐蔽性均衡。",
+                "Stable with solid stealth.",
+            ),
+        ],
+        Protocol::Naive => [
+            "HTTPS / TLS",
+            t(
+                "隐蔽性最强，适合严苛或敏感网络。",
+                "Strongest stealth on strict nets.",
+            ),
+            t(
+                "复用浏览器原生 TLS，极难被识别。",
+                "Mimics native browser HTTPS.",
+            ),
+            t(
+                "稳定性高；极端弱网略慢于 UDP。",
+                "Very stable; slower than UDP.",
+            ),
+        ],
         Protocol::Hysteria2 => [
             "QUIC / UDP",
+            t("晚高峰与弱网下速度最快。", "Fastest at peak & lossy Wi-Fi."),
             t(
-                "适合并行下载，需要 UDP 支持。",
-                "Parallel downloads. Needs UDP.",
+                "抗丢包强，适合拥堵线路和大流量。",
+                "High throughput on lossy links.",
             ),
             t(
-                "多条数据流共享一条 QUIC 连接。",
-                "Streams share a QUIC connection.",
-            ),
-            t(
-                "一条流丢包时，其他流仍可继续。",
-                "Loss need not stall other streams.",
+                "UDP 可能受限，流量消耗略高。",
+                "May hit UDP QoS; extra overhead.",
             ),
         ],
         Protocol::Trojan => [
             if tls { "TCP + TLS" } else { "TCP" },
-            t("网络限制 UDP 时可选。", "Try this if UDP is blocked."),
-            t("TCP 按顺序交付数据。", "TCP delivers data in order."),
+            t("老牌兼容备用，不建议长期首选。", "Legacy fallback option."),
+            if tls {
+                t(
+                    "走标准 TLS，各类网络兼容性好。",
+                    "Standard TLS fits strict walls.",
+                )
+            } else {
+                t(
+                    "走普通 TCP，未启用节点 TLS。",
+                    "Plain TCP (node TLS disabled).",
+                )
+            },
             t(
-                "丢包时，后续数据要等重传完成。",
-                "Lost packets can delay later data.",
-            ),
-        ],
-        Protocol::Naive => [
-            "HTTPS",
-            t("适合允许 HTTPS 的网络。", "For networks that allow HTTPS."),
-            t(
-                "通过 HTTPS 代理转发连接。",
-                "Tunnels connections over HTTPS.",
-            ),
-            t(
-                "TCP 丢包时可能出现等待。",
-                "TCP packet loss may cause delays.",
-            ),
-        ],
-        Protocol::Snell => [
-            "Snell v6",
-            t("适合使用 Snell 的设备。", "For devices with Snell support."),
-            t("使用预共享密钥验证连接。", "Uses a pre-shared key."),
-            t(
-                "两端都需要支持相同版本。",
-                "Both ends need matching versions.",
+                "比 Snell/Naive 更容易被识别。",
+                "Easier to detect than Snell/Naive.",
             ),
         ],
     }
@@ -97,7 +184,7 @@ fn power(a: &AppState) -> Row {
     Line::from(format!("{icon} {state}  [o {action}]")).bold()
 }
 
-fn status(a: &AppState) -> Row {
+fn status(a: &AppState, width: usize) -> Row {
     if a.status.is_none() {
         return if a.notice.is_some() {
             a.t("状态未知", "Status unknown")
@@ -119,13 +206,21 @@ fn status(a: &AppState) -> Row {
             .as_ref()
             .is_none_or(|s| !s.core_ready || s.live_route.is_none())
     {
-        a.t("路由未知", "Route unknown")
+        a.t("分流未知", "Route unknown")
     } else {
         route(&a.ui, a.route())
     };
+    // Reserve the live route before shortening a long node or protocol label.
+    let suffix = format!("{mode} · {route}");
+    let available = width.saturating_sub(sbm_ui::display_width(&suffix));
+    let gap = if sbm_ui::display_width(&label) + 3 <= available {
+        "   "
+    } else {
+        " "
+    };
     Line::from(vec![
-        label.into(),
-        Span::raw(format!("   {mode} · {route}")).dim(),
+        truncate_display(&label, available.saturating_sub(gap.len())).into(),
+        Span::raw(format!("{gap}{suffix}")).dim(),
     ])
 }
 
@@ -135,30 +230,33 @@ fn warning(a: &AppState) -> Option<String> {
     let msg = if !s.installed {
         t("尚未安装 · sbc install", "Not installed · sbc install")
     } else if s.pending_activation_retry {
-        t("已保存 · 请重试激活", "Saved · Retry activation")
+        t("已保存 · 请重试启用", "Saved · Retry activation")
     } else if s.lines.tun_reapply_needed {
-        t("TUN 使用旧快照 · m 重新应用", "TUN outdated · m Reapply")
+        t("TUN 配置待更新 · m 重新应用", "TUN outdated · m Reapply")
     } else if a.nodes.is_empty() {
         t("无可用线路 · 请刷新订阅", "No lines · Refresh subscription")
     } else if s.proxy_snapshot == Some(ProxySnapshot::Failed) {
-        t("代理应用失败 · 查看日志", "Apply failed · Check logs")
+        t("代理启动失败 · 查看日志", "Apply failed · Check logs")
     } else if s.proxy_snapshot == Some(ProxySnapshot::Pending) {
-        t("已保存 · 等待代理应用", "Saved · Apply pending")
+        t("设置已保存 · 正在生效", "Saved · Apply pending")
     } else if s.proxy_snapshot == Some(ProxySnapshot::Unknown) {
-        t("代理快照未确认", "Proxy snapshot unconfirmed")
+        t("代理状态未确认", "Proxy snapshot unconfirmed")
     } else if a.enabled() && a.live().is_none() {
-        t("无法确认当前连接", "Live connection unconfirmed")
+        t("当前线路状态未确认", "Live connection unconfirmed")
     } else if let Some(reason) = s.lines.selection_fallback {
         match reason {
-            SelectionFallback::NodeRemoved => {
-                t("原节点不可用 · 已回退", "Node removed · Using default")
-            }
-            SelectionFallback::ProtocolRemoved => {
-                t("原协议不可用 · 已回退", "Protocol removed · Using default")
-            }
-            SelectionFallback::PolicyChanged => {
-                t("策略变更 · 已回退", "Policy changed · Using default")
-            }
+            SelectionFallback::NodeRemoved => t(
+                "原节点不可用 · 已用默认设置",
+                "Node removed · Using default",
+            ),
+            SelectionFallback::ProtocolRemoved => t(
+                "原协议不可用 · 已用默认设置",
+                "Protocol removed · Using default",
+            ),
+            SelectionFallback::PolicyChanged => t(
+                "规则已变更 · 已用默认设置",
+                "Policy changed · Using default",
+            ),
         }
     } else if a.enabled() && s.lines.saved_line != s.lines.live_line {
         return s
@@ -363,7 +461,7 @@ fn diagnostic(a: &AppState) -> (Vec<Row>, [Row; 2]) {
 fn upgrade_banner(a: &AppState, width: usize) -> Option<Row> {
     if a.needs_reopen() {
         return Some(
-            a.t("升级已保存 · 请重新打开 sbc", "Update saved · Reopen sbc")
+            a.t("新版本已就绪 · 请重新打开 sbc", "Update saved · Reopen sbc")
                 .into(),
         );
     }
@@ -372,8 +470,8 @@ fn upgrade_banner(a: &AppState, width: usize) -> Option<Row> {
         .map(|(name, v)| format!("{name} {v}"))
         .collect();
     let components = labels.join(a.t("、", ", "));
-    let hint = a.t(" · u 升级", " · u Upgrade");
-    let full = format!("{}{components}{hint}", a.t("有新版：", "Update: "));
+    let hint = a.t(" · u 更新", " · u Upgrade");
+    let full = format!("{}{components}{hint}", a.t("发现新版本：", "Update: "));
     if sbm_ui::display_width(&full) <= width {
         return Some(full.into());
     }
@@ -389,8 +487,8 @@ fn upgrade_banner(a: &AppState, width: usize) -> Option<Row> {
 fn upgrade_progress(a: &AppState) -> String {
     use UpgradeProgress as P;
     match &a.upgrade_progress {
-        None => a.t("升级", "Upgrading").into(),
-        Some(P::FetchingManifest) => a.t("获取清单", "Fetching manifest").into(),
+        None => a.t("正在更新", "Upgrading").into(),
+        Some(P::FetchingManifest) => a.t("检查更新", "Fetching manifest").into(),
         Some(P::Downloading {
             received, total, ..
         }) => {
@@ -406,8 +504,8 @@ fn upgrade_progress(a: &AppState) -> String {
             max_attempts,
             ..
         }) => format!("{} {attempt}/{max_attempts}", a.t("重试", "Retry")),
-        Some(P::Verifying) => a.t("验证中", "Verifying").into(),
-        Some(P::Activating) => a.t("激活中", "Activating").into(),
+        Some(P::Verifying) => a.t("校验中", "Verifying").into(),
+        Some(P::Activating) => a.t("正在生效", "Activating").into(),
     }
 }
 
@@ -418,14 +516,14 @@ fn upgrade_outcome(a: &AppState, report: &UpdateReport, screen: &mut Screen) {
         || report.activation == ActivationStatus::Failed;
     let summary = if retry {
         if report.disk_committed || report.upgraded {
-            t("已保存，请重试激活", "Saved; retry activation")
+            t("已保存，请重试启用", "Saved; retry activation")
         } else {
-            t("请重试激活", "Retry activation")
+            t("请重试启用", "Retry activation")
         }
     } else if report.upgraded {
-        t("升级已保存", "Update saved")
+        t("更新已完成", "Update saved")
     } else if report.activation == ActivationStatus::Applied {
-        t("服务已激活", "Service activated")
+        t("服务已生效", "Service activated")
     } else {
         t("已是最新版本", "Already up to date")
     };
@@ -434,7 +532,7 @@ fn upgrade_outcome(a: &AppState, report: &UpdateReport, screen: &mut Screen) {
         actions.push(t("请重新应用 TUN", "Reapply TUN"));
     }
     if report.software_only {
-        actions.push(t("仅软件", "Software only"));
+        actions.push(t("仅更新程序", "Software only"));
     }
     // Home already has a persistent reopen banner.
     if report.sbc_updated && a.page != Page::Home {
@@ -456,7 +554,7 @@ fn upgrade_outcome(a: &AppState, report: &UpdateReport, screen: &mut Screen) {
     }
 }
 
-fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
+fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
     let ui = &a.ui;
     let t = |z, e| ui.t(z, e);
     let mut info = vec![];
@@ -468,43 +566,50 @@ fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
                 t("诊断当前连接", "Check live connection").into(),
                 t("连接与日志", "Connections & logs").into(),
                 t("订阅与更新", "Subscription & updates").into(),
-                t("捕获模式", "Capture mode").into(),
-                t("代理范围", "Proxy scopes").into(),
+                t("工作模式", "Capture mode").into(),
+                t("生效范围", "Proxy scopes").into(),
                 t("快捷键", "Shortcuts").into(),
             ],
         ),
-        Popup::Route => (
-            t("路由", "Route"),
-            ROUTE_STRATEGIES
-                .into_iter()
-                .map(|r| {
-                    marker(
-                        route(ui, r),
-                        if a.enabled() {
-                            a.status.as_ref().and_then(|s| s.live_route) == Some(r)
-                        } else {
-                            a.route() == r
-                        },
-                    )
-                })
-                .collect(),
-        ),
+        Popup::Route => {
+            if let Some(&route) = ROUTE_STRATEGIES.get(a.choice) {
+                info = route_info(ui, route, width, height);
+            }
+            (
+                t("分流", "Route"),
+                ROUTE_STRATEGIES
+                    .into_iter()
+                    .map(|r| {
+                        marker(
+                            route(ui, r),
+                            if a.enabled() {
+                                a.status.as_ref().and_then(|s| s.live_route) == Some(r)
+                            } else {
+                                a.route() == r
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        }
         Popup::Mode => {
             let active = a.config.capture_mode;
-            let mut modes = vec![marker(t("普通代理", "Proxy"), active == CaptureMode::Proxy)];
+            let mut modes = vec![marker(t("常规代理", "Proxy"), active == CaptureMode::Proxy)];
             if cfg!(target_os = "linux") {
-                modes.push(marker("Linux TUN", active == CaptureMode::Tun));
+                modes.push(marker(
+                    t("Linux TUN 全局接管", "Linux TUN"),
+                    active == CaptureMode::Tun,
+                ));
             }
             if let Some(tun) = &a.state.active_tun {
-                info.push(ui.field(t("已应用于", "Applied"), &clean(&tun.since)));
+                info.push(ui.field(t("生效时间", "Applied"), &clean(&tun.since)));
                 if tun.tun_update_available {
-                    info.push(
-                        t(
-                            "仍在使用旧快照，选择 TUN 重新应用。",
-                            "Old snapshot in use. Choose TUN to reapply.",
-                        )
-                        .into(),
-                    );
+                    let action = if width < 33 {
+                        "Choose TUN to update"
+                    } else {
+                        "Choose TUN to update config"
+                    };
+                    info.push(t("重选 TUN 可更新配置", action).into());
                 }
             }
             if let Some(s) = &a.status
@@ -512,12 +617,12 @@ fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
             {
                 info.push(ui.field(t("已保存", "Saved"), &l.label()));
             }
-            (t("捕获模式", "Capture mode"), modes)
+            (t("工作模式", "Capture mode"), modes)
         }
         Popup::Subscription => {
             if let Some(s) = &a.status {
                 info.push(ui.field(
-                    t("账户", "Account"),
+                    t("账号", "Account"),
                     &clean(s.account.as_deref().unwrap_or("—")),
                 ));
                 if let Some(u) = &s.usage {
@@ -526,7 +631,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
                         .map(|v| format!(" / {}", format_bytes(v)))
                         .unwrap_or_default();
                     info.push(ui.field(
-                        t("本期用量", "Usage"),
+                        t("本期流量", "Usage"),
                         &format!("{}{total}", format_bytes(u.billed_bytes())),
                     ));
                 }
@@ -549,27 +654,27 @@ fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
                 t("订阅与更新", "Subscription & updates"),
                 vec![
                     t("刷新订阅与规则", "Refresh subscription & rules").into(),
-                    t("升级客户端与内核…", "Upgrade client & core…").into(),
+                    t("更新客户端与内核…", "Upgrade client & core…").into(),
                 ],
             )
         }
         Popup::Scopes => {
             let cfg = &a.config.proxy_scopes;
             let items = vec![
-                marker("Shell", cfg.shell),
-                marker(t("桌面", "Desktop"), cfg.desktop),
+                marker(t("终端 Shell", "Shell"), cfg.shell),
+                marker(t("桌面应用", "Desktop"), cfg.desktop),
             ];
-            info.push(t("已保存的普通代理设置", "Saved proxy preferences").into());
+            info.push(t("常规代理下自动生效的范围", "Saved proxy preferences").into());
             if let Some(s) = &a.status {
-                info.push(ui.field(t("桌面状态", "Desktop now"), &clean(&s.desktop_scope_state)));
+                info.push(ui.field(t("桌面代理", "Desktop now"), &clean(&s.desktop_scope_state)));
             }
-            (t("代理范围", "Proxy scopes"), items)
+            (t("生效范围", "Proxy scopes"), items)
         }
         Popup::ConfirmUpgrade => {
             // At 32×10 the dialog has 26 columns and four information rows.
             let columns = usize::from(width.min(62).saturating_sub(6));
             let compact = columns < 42;
-            let mut title = t("升级客户端与内核？", "Upgrade client and core?");
+            let mut title = t("更新客户端与内核？", "Upgrade client and core?");
             if let Some(status) = &a.status
                 && let Some(pending) = &status.pending_upgrade
             {
@@ -587,7 +692,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
                     .and_then(sanitize_version_text)
                     .unwrap_or_else(|| "—".into());
                     let label = if compact {
-                        title = t("升级？上次检查：", "Upgrade? Last check:");
+                        title = t("更新？上次检查：", "Upgrade? Last check:");
                         ""
                     } else if info.is_empty() {
                         t("上次检查：", "Last check: ")
@@ -638,20 +743,20 @@ fn dialog(a: &AppState, popup: Popup, width: u16) -> Dialog {
                         "← / h      Back      ↵ / Space   Select",
                     ),
                     t(
-                        "o   开关       r   路由       m   菜单",
+                        "o   开关       r   分流       m   菜单",
                         "o   Power     r   Route     m   Menu",
                     ),
-                    t("u   升级客户端与内核", "u   Upgrade client & core"),
+                    t("u   更新客户端与内核", "u   Upgrade client & core"),
                     t(
                         "p   比较可选线路延迟，不切换",
                         "p   Compare line latency without switching",
                     ),
                     t(
-                        "d   诊断当前连接     s   当前连接下载测速",
+                        "d   诊断当前连接     s   测当前下载速度",
                         "d   Check live path   s   Test live download",
                     ),
                     t(
-                        "v   诊断详情         R   更新状态与用量",
+                        "v   诊断详情         R   刷新状态与用量",
                         "v   Diagnostics      R   Update status & usage",
                     ),
                     t(
@@ -672,8 +777,13 @@ fn page(a: &AppState, width: u16) -> Screen {
     let ui = &a.ui;
     let t = |z, e| ui.t(z, e);
     let back = ("Esc", t("返回", "Back"));
+    let content_width = usize::from(
+        width
+            .saturating_sub(if width >= 60 { 6 } else { 2 })
+            .min(100),
+    );
     let mut s = Screen {
-        status: status(a),
+        status: status(a, content_width),
         banner: None,
         heading: Line::default(),
         rows: vec![],
@@ -684,14 +794,7 @@ fn page(a: &AppState, width: u16) -> Screen {
     };
     match a.page {
         Page::Home => {
-            s.banner = upgrade_banner(
-                a,
-                usize::from(
-                    width
-                        .saturating_sub(if width >= 60 { 6 } else { 2 })
-                        .min(100),
-                ),
-            );
+            s.banner = upgrade_banner(a, content_width);
             s.heading = if a.nodes.len() == 1 {
                 t("协议", "Protocols")
             } else {
@@ -717,15 +820,15 @@ fn page(a: &AppState, width: u16) -> Screen {
             };
             s.keys = vec![
                 (t("↵/空格", "↵/Space"), action),
-                ("r", t("路由", "Route")),
+                ("r", t("分流", "Route")),
                 ("p", t("延迟", "Probe")),
                 ("d", t("诊断", "Check")),
-                ("s", t("下载", "Speed")),
+                ("s", t("测速", "Speed")),
                 ("m", t("菜单", "Menu")),
                 ("q", t("退出", "Quit")),
             ];
             if s.banner.is_some() && !a.needs_reopen() {
-                s.keys.insert(0, ("u", t("升级", "Upgrade")));
+                s.keys.insert(0, ("u", t("更新", "Upgrade")));
             }
         }
         Page::Diagnostics => {
@@ -740,11 +843,11 @@ fn page(a: &AppState, width: u16) -> Screen {
             (s.detail, s.compact) = diagnostic(a);
             s.keys = vec![
                 ("d", t("当前连接", "Live")),
-                ("s", t("下载", "Speed")),
+                ("s", t("测速", "Speed")),
                 ("i", "IP"),
                 ("v", "IPv6"),
-                ("m", t("分组", "Preset")),
-                ("c", t("检查", "Sites")),
+                ("m", t("测试组", "Preset")),
+                ("c", t("测连通", "Sites")),
                 back,
             ];
         }
@@ -795,7 +898,7 @@ fn page(a: &AppState, width: u16) -> Screen {
         }
         Page::Logs => {
             s.heading = if a.logs_follow {
-                t("日志 · 跟随", "Logs · Following")
+                t("日志 · 实时", "Logs · Following")
             } else {
                 t("日志", "Logs")
             }
@@ -817,7 +920,7 @@ fn page(a: &AppState, width: u16) -> Screen {
                 }
             }
             s.keys = vec![
-                ("f", t("跟随", "Follow")),
+                ("f", t("实时", "Follow")),
                 ("t", t("连接", "Connections")),
                 back,
             ];
@@ -845,7 +948,7 @@ fn page(a: &AppState, width: u16) -> Screen {
                 a.delays.len(),
                 a.nodes.iter().map(|n| n.protocols.len()).sum::<usize>()
             ),
-            E::Speed => t("当前连接下载", "Live download").into(),
+            E::Speed => t("正在测下载速度", "Live download").into(),
             E::Diagnose | E::Sites(_) | E::Ip(_) => t("诊断当前连接", "Checking live path").into(),
             E::Refresh => t("刷新订阅", "Refreshing").into(),
             E::Upgrade => upgrade_progress(a),
@@ -863,7 +966,8 @@ pub fn draw(f: &mut Frame, a: &mut AppState) {
         &a.ui,
         Header::Sbc(power(a)),
         page(a, f.area().width),
-        a.popup.map(|p| (dialog(a, p, f.area().width), a.choice)),
+        a.popup
+            .map(|p| (dialog(a, p, f.area().width, f.area().height), a.choice)),
         "sbc",
     );
 }
