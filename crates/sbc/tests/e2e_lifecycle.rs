@@ -629,7 +629,14 @@ fn run_installer_unix(port: u16, work_dir: &Path, link: &str, fresh: bool) {
             .success()
     );
     let mut command = Command::new("sh");
-    command.arg(&installer).args(["--no-rc", "--shell", "bash"]);
+    // Exercise the headless Linux path even on a GNOME developer machine.
+    // The lifecycle test must not persist settings in the user's dconf database.
+    command
+        .env_remove("GNOME_DESKTOP_SESSION_ID")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .env_remove("DESKTOP_SESSION")
+        .arg(&installer)
+        .args(["--no-rc", "--shell", "bash"]);
     if fresh {
         command.args(["--auth", "off"]);
     }
@@ -830,6 +837,79 @@ fn check_service(layout: &Layout) {
     );
 }
 
+// WinInet disable turns off the proxy but retains the inactive server and
+// bypass list. Verify teardown before restoring the runner's exact typed values.
+#[cfg(windows)]
+mod wininet {
+    use sbc_platform::windows::win32::{
+        INTERNET_SETTINGS_KEY, NotifyKind, RegValue, WindowsRegistry, native::NativeWindowsRegistry,
+    };
+    use std::collections::BTreeMap;
+
+    const KEYS: [&str; 4] = [
+        "ProxyEnable",
+        "ProxyServer",
+        "ProxyOverride",
+        "AutoConfigURL",
+    ];
+
+    pub struct Backup(BTreeMap<String, RegValue>);
+
+    impl Backup {
+        fn read() -> BTreeMap<String, RegValue> {
+            NativeWindowsRegistry
+                .read_values(INTERNET_SETTINGS_KEY, &KEYS)
+                .unwrap()
+        }
+
+        pub fn capture() -> Self {
+            Self(Self::read())
+        }
+
+        pub fn has_foreign_proxy(&self) -> bool {
+            self.0
+                .get("AutoConfigURL")
+                .is_some_and(|v| !v.text.trim().is_empty())
+                || self.0.get("ProxyEnable").is_some_and(|v| v.text == "1")
+        }
+
+        fn restore(&self) -> Result<(), String> {
+            // PAC is observed for conflicts, never written by sbc or the fixture.
+            let changes = KEYS
+                .into_iter()
+                .filter(|key| *key != "AutoConfigURL")
+                .map(|key| (key.to_owned(), self.0.get(key).cloned()))
+                .collect();
+            NativeWindowsRegistry.apply_values(
+                INTERNET_SETTINGS_KEY,
+                &changes,
+                NotifyKind::DesktopWinInet,
+            )
+        }
+
+        pub fn verify_and_restore(&self) {
+            let current = Self::read();
+            if current == self.0 {
+                return;
+            }
+            assert!(!self.has_foreign_proxy(), "foreign proxy changed");
+            assert!(
+                current.get("ProxyEnable").is_none_or(|v| v.text != "1"),
+                "uninstall left WinInet enabled"
+            );
+            self.restore().unwrap();
+        }
+    }
+
+    impl Drop for Backup {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.restore();
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn scope_snapshot() -> String {
     powershell(
@@ -837,6 +917,8 @@ fn scope_snapshot() -> String {
         $internet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
         $internet.ProxyEnable
         $internet.ProxyServer
+        $internet.ProxyOverride
+        $internet.AutoConfigURL
         foreach ($key in 'Path','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY') {
             [Environment]::GetEnvironmentVariable($key,'User')
         }
@@ -1157,6 +1239,9 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             }
         }
     }
+    // Drop after UninstallGuard on panic.
+    #[cfg(windows)]
+    let wininet = wininet::Backup::capture();
     let mut cleanup = UninstallGuard {
         layout: layout.clone(),
         armed: false,
@@ -1171,6 +1256,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             run_sbc_json(&sbc_bin, &["uninstall", "--yes", "--json"])["uninstalled"],
             true
         );
+        #[cfg(windows)]
+        wininet.verify_and_restore();
         assert_removed(&layout, &scopes);
     };
     let host_requests = || portal_state.lock().unwrap().host_requests;
@@ -1383,6 +1470,16 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(st["schema_version"], 1);
     assert_eq!(st["installed"], true);
     assert_eq!(st["capture_mode"], "proxy");
+    #[cfg(windows)]
+    if wininet.has_foreign_proxy() {
+        assert_eq!(st["desktop_scope_state"], "other");
+        assert_eq!(st["desktop_scope_saved"], false);
+    } else {
+        assert_eq!(st["desktop_scope_saved"], true);
+        assert_eq!(st["desktop_scope_state"], "on");
+    }
+    #[cfg(unix)]
+    assert_eq!(st["desktop_scope_saved"], false);
     assert_eq!(st["service_active"], true);
     assert_eq!(st["core_ready"], true);
     assert_eq!(st["route"], "china-direct");
