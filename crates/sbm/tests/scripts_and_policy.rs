@@ -973,7 +973,10 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
     let script = root.join("scripts/dev/ci-macos-scope.py");
     assert!(script.is_file(), "missing {}", script.display());
 
-    let run_scope = |event: &str, has_label: bool, paths: &[&str]| -> (String, String, String) {
+    let run_scope = |event: &str,
+                     has_label: bool,
+                     paths: &[&str]|
+     -> (String, String, String, String) {
         let out_file = std::env::temp_dir().join(format!(
             "sbm-macos-scope-{}-{}.out",
             std::process::id(),
@@ -1007,6 +1010,11 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
             .find_map(|line| line.strip_prefix("run_macos="))
             .expect("missing run_macos= output")
             .to_string();
+        let run_macos_e2e = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("run_macos_e2e="))
+            .expect("missing run_macos_e2e= output")
+            .to_string();
         let run_e2e = raw
             .lines()
             .find_map(|line| line.strip_prefix("run_e2e="))
@@ -1014,74 +1022,125 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
             .to_string();
         assert_eq!(
             raw.lines().count(),
-            2,
-            "GITHUB_OUTPUT must emit only fixed run_macos/run_e2e booleans: {raw:?}"
+            3,
+            "GITHUB_OUTPUT must emit only fixed run_macos/run_macos_e2e/run_e2e booleans: {raw:?}"
         );
-        (run_macos, run_e2e, stdout)
+        (run_macos, run_macos_e2e, run_e2e, stdout)
     };
 
-    // 1. Non-PR events always run both macOS and sbc E2E jobs.
+    // 1. Manual workflow_dispatch always runs all three scopes; push events are path-scoped.
+    let (m, me, e, _) = run_scope("workflow_dispatch", false, &["README.md"]);
     assert_eq!(
-        run_scope("push", false, &["README.md"]).0,
-        "true",
-        "push must run macOS"
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("true", "true", "true")
     );
+    let (m, me, e, _) = run_scope("push", false, &["README.md"]);
     assert_eq!(
-        run_scope("push", false, &["README.md"]).1,
-        "true",
-        "push must run sbc E2E"
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("false", "false", "false")
     );
+    let (m, me, e, _) = run_scope("push", false, &["crates/sbc-platform/src/macos/desktop.rs"]);
     assert_eq!(
-        run_scope("workflow_dispatch", false, &["README.md"]).0,
-        "true"
-    );
-    assert_eq!(
-        run_scope("workflow_dispatch", false, &["README.md"]).1,
-        "true"
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("true", "true", "true")
     );
 
-    // 2. Unrelated PRs skip both macOS and sbc E2E; ci:macos label forces macOS even on docs PRs.
-    let (m, e, _) = run_scope("pull_request", false, &["README.md", "docs/spec-v0.4.0.md"]);
-    assert_eq!((m.as_str(), e.as_str()), ("false", "false"));
-    let (m, e, _) = run_scope("pull_request", true, &["README.md"]);
-    assert_eq!((m.as_str(), e.as_str()), ("true", "false"));
+    // 2. Unrelated PRs (and pixi-only PRs, since macOS jobs do not use pixi) skip macOS; ci:macos forces it.
+    let (m, me, e, _) = run_scope("pull_request", false, &["README.md", "docs/roadmap.md"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("false", "false", "false")
+    );
+    let (m, me, e, _) = run_scope("pull_request", false, &["pixi.toml", "pixi.lock"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("false", "false", "false")
+    );
+    let (m, me, e, _) = run_scope("pull_request", true, &["README.md"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("true", "true", "false")
+    );
 
-    // 3. Non-macOS sbc PRs run Linux/Windows E2E without queuing macOS unless labeled.
-    let (m, e, _) = run_scope("pull_request", false, &["crates/sbc/src/tui/app.rs"]);
-    assert_eq!((m.as_str(), e.as_str()), ("false", "true"));
-    let (m, e, _) = run_scope("pull_request", true, &["crates/sbc/src/tui/app.rs"]);
-    assert_eq!((m.as_str(), e.as_str()), ("true", "true"));
+    // 3. Non-macOS sbc PRs run Linux/Windows E2E without queuing macOS unless labeled;
+    //    macOS build-only paths run CI/build-macos without queuing the heavy 11-min e2e-macos job.
+    let (m, me, e, _) = run_scope("pull_request", false, &["crates/sbc/src/tui/app.rs"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("false", "false", "true")
+    );
+    let (m, me, e, _) = run_scope("pull_request", true, &["crates/sbc/src/tui/app.rs"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("true", "true", "true")
+    );
 
-    let (m, e, _) = run_scope("pull_request", false, &["crates/sbc-platform/src/host.rs"]);
-    assert_eq!((m.as_str(), e.as_str()), ("true", "true"));
+    for build_only_path in [
+        "crates/sbm-config/src/lib.rs",
+        "crates/sbc/src/tui/mod.rs",
+        "crates/sbc-platform/src/linux/desktop.rs",
+        "crates/sbc-platform/src/windows/win32.rs",
+        "xtask/src/main.rs",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+    ] {
+        let (m, me, _, _) = run_scope("pull_request", false, &[build_only_path]);
+        assert_eq!(
+            (m.as_str(), me.as_str()),
+            ("true", "false"),
+            "expected macOS build-only match for {build_only_path}"
+        );
+    }
 
-    // 4. macOS-scoped runtime, cross-toolchain, dependency, and workflow files trigger macOS.
+    let (m, me, e, _) = run_scope("pull_request", false, &["crates/sbc-platform/src/host.rs"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str()),
+        ("true", "true", "true")
+    );
+
+    // 4. macOS runtime, installer, dependency, and workflow files trigger both macOS build and E2E.
     for path in [
         "Cargo.toml",
         "Cargo.lock",
-        "pixi.toml",
-        "pixi.lock",
         "rust-toolchain.toml",
         "crates/sbc-core/src/service.rs",
         "crates/sbc-core/src/scopes.rs",
         "crates/sbc-core/src/shell.rs",
+        "crates/sbc-core/src/state_machine.rs",
+        "crates/sbc/src/commands.rs",
+        "crates/sbc/src/install_ops.rs",
         "crates/sbc/src/platform.rs",
         "crates/sbc/src/snapshots.rs",
-        "crates/sbc/src/tui/mod.rs",
-        "crates/sbm-config/src/lib.rs",
+        "crates/sbc/tests/cli_and_tui.rs",
+        "crates/sbc/tests/e2e_lifecycle.rs",
+        "crates/sbc-platform/src/macos/desktop.rs",
         "scripts/client/install.sh",
-        "xtask/src/main.rs",
         ".cargo/config.toml",
-        ".github/workflows/ci.yml",
         ".github/workflows/sbc.yml",
-        ".github/workflows/release.yml",
     ] {
-        let (m, _, _) = run_scope("pull_request", false, &[path]);
-        assert_eq!(m, "true", "expected macOS scope match for {path}");
+        let (m, me, _, _) = run_scope("pull_request", false, &[path]);
+        assert_eq!(
+            (m.as_str(), me.as_str()),
+            ("true", "true"),
+            "expected full macOS scope match for {path}"
+        );
+    }
+    for dep_manifest in [
+        "crates/sbm-config/Cargo.toml",
+        "crates/sbm-crypto/Cargo.toml",
+        "crates/sbm-model/Cargo.toml",
+        "crates/sbm-ui/Cargo.toml",
+    ] {
+        let (m, me, _, _) = run_scope("pull_request", false, &[dep_manifest]);
+        assert_eq!(
+            (m.as_str(), me.as_str()),
+            ("true", "false"),
+            "expected macOS build-only match for {dep_manifest}"
+        );
     }
 
     // 5. Untrusted PR filenames containing legacy runner commands must never echo to stdout.
-    let (m, _, stdout) = run_scope("pull_request", false, &["xtask/##[add-mask]true"]);
+    let (m, _, _, stdout) = run_scope("pull_request", false, &["xtask/##[add-mask]true"]);
     assert_eq!(m, "true");
     assert!(
         !stdout.contains("##["),
@@ -1125,8 +1184,146 @@ with tempfile.TemporaryDirectory(prefix="sbm-ci-scope-") as td:
         cwd=td,
         text=True,
     )
-    assert "run_macos=true" in out and "run_e2e=true" in out, out
+    assert "run_macos=true" in out and "run_macos_e2e=true" in out and "run_e2e=true" in out, out
     assert "docs_moved_install.sh" not in out and "install.sh" not in out, out
+
+    # Branch 1b: pure workspace version bump skips macOS & E2E on both pull_request and push,
+    # unless overridden by ci:macos; any dependency/source/checksum edit triggers full CI.
+    git("checkout", "-q", "main")
+    Path(td, "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["a"]\n\n[workspace.package]\nversion = "0.8.1"\n',
+        encoding="utf-8",
+    )
+    Path(td, "pixi.toml").write_text(
+        '[workspace]\nname = "demo"\nversion = "0.8.1"\n',
+        encoding="utf-8",
+    )
+    Path(td, "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "a"\nversion = "0.8.1"\n\n'
+        '[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = "registry+https://example"\nchecksum = "abcd"\n',
+        encoding="utf-8",
+    )
+    git("add", "Cargo.toml", "pixi.toml", "Cargo.lock")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "seed manifests")
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+    Path(td, "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["a"]\n\n[workspace.package]\nversion = "0.8.2"\n',
+        encoding="utf-8",
+    )
+    Path(td, "pixi.toml").write_text(
+        '[workspace]\nname = "demo"\nversion = "0.8.2"\n',
+        encoding="utf-8",
+    )
+    Path(td, "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "a"\nversion = "0.8.2"\n\n'
+        '[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = "registry+https://example"\nchecksum = "abcd"\n',
+        encoding="utf-8",
+    )
+    git("add", "Cargo.toml", "pixi.toml", "Cargo.lock")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "chore(release): set version to 0.8.2")
+    bump_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+    out_push_bump = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", base_sha, "--push-after", bump_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=false" in out_push_bump and "run_macos_e2e=false" in out_push_bump and "run_e2e=false" in out_push_bump, out_push_bump
+    assert "reason=version_bump_only" in out_push_bump, out_push_bump
+
+    out_pr_bump = subprocess.check_output(
+        ["python3", str(script), "--event", "pull_request", "--base-sha", base_sha, "--head-sha", bump_sha, "--has-label", "false", "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=false" in out_pr_bump and "run_macos_e2e=false" in out_pr_bump and "run_e2e=false" in out_pr_bump, out_pr_bump
+
+    out_pr_bump_labeled = subprocess.check_output(
+        ["python3", str(script), "--event", "pull_request", "--base-sha", base_sha, "--head-sha", bump_sha, "--has-label", "true", "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=true" in out_pr_bump_labeled and "run_macos_e2e=true" in out_pr_bump_labeled and "run_e2e=false" in out_pr_bump_labeled, out_pr_bump_labeled
+
+    # Fail safe on all-zero before SHA (new branch push).
+    out_push_zero = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", "0" * 40, "--push-after", bump_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=true" in out_push_zero and "run_macos_e2e=true" in out_push_zero and "run_e2e=true" in out_push_zero, out_push_zero
+
+    # Prerelease RC version bump (Pixi '-' -> '.' normalization matching xtask).
+    Path(td, "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["a"]\n\n[workspace.package]\nversion = "0.9.0-rc.1"\n',
+        encoding="utf-8",
+    )
+    Path(td, "pixi.toml").write_text(
+        '[workspace]\nname = "demo"\nversion = "0.9.0.rc.1"\n',
+        encoding="utf-8",
+    )
+    Path(td, "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "a"\nversion = "0.9.0-rc.1"\n\n'
+        '[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = "registry+https://example"\nchecksum = "abcd"\n',
+        encoding="utf-8",
+    )
+    git("add", "Cargo.toml", "pixi.toml", "Cargo.lock")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "chore(release): set version to 0.9.0-rc.1")
+    rc_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+    out_rc = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", bump_sha, "--push-after", rc_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=false" in out_rc and "run_macos_e2e=false" in out_rc and "run_e2e=false" in out_rc, out_rc
+
+    # Mode change (100644 -> 100755) alongside a bump must NOT qualify as version-only.
+    Path(td, "Cargo.toml").chmod(0o755)
+    git("add", "Cargo.toml")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "chmod cargo toml")
+    mode_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+    out_mode = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", bump_sha, "--push-after", mode_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=true" in out_mode and "run_macos_e2e=true" in out_mode and "run_e2e=true" in out_mode, out_mode
+    Path(td, "Cargo.toml").chmod(0o644)
+    git("add", "Cargo.toml")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "restore cargo toml mode")
+
+    # TOML type change (int 4 -> float 4.0) must NOT qualify as version-only.
+    Path(td, "Cargo.lock").write_text(
+        'version = 4.0\n\n[[package]]\nname = "a"\nversion = "0.9.0-rc.1"\n\n'
+        '[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = "registry+https://example"\nchecksum = "abcd"\n',
+        encoding="utf-8",
+    )
+    git("add", "Cargo.lock")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "tamper lock type")
+    type_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+    out_type = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", bump_sha, "--push-after", type_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=true" in out_type and "run_macos_e2e=true" in out_type and "run_e2e=true" in out_type, out_type
+
+    # Dependency/checksum edit alongside version bump must NOT be treated as version-only.
+    Path(td, "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "a"\nversion = "0.8.2"\n\n'
+        '[[package]]\nname = "dep"\nversion = "1.0.1"\nsource = "registry+https://example"\nchecksum = "ef01"\n',
+        encoding="utf-8",
+    )
+    git("add", "Cargo.lock")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "tamper dep")
+    dep_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+    out_dep = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", base_sha, "--push-after", dep_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert "run_macos=true" in out_dep and "run_macos_e2e=true" in out_dep and "run_e2e=true" in out_dep, out_dep
 
     # Branch 2: non-UTF-8 path in git diff must fail safe to true instead of crashing.
     spec = importlib.util.spec_from_file_location("scope", str(script))
@@ -1144,6 +1341,7 @@ with tempfile.TemporaryDirectory(prefix="sbm-ci-scope-") as td:
     mod.subprocess.run = fake_run
     assert mod.git_changed_paths("", "") is None
     assert mod.decide_macos("pull_request", False, None)[0] is True
+    assert mod.decide_macos_e2e("pull_request", False, None)[0] is True
     assert mod.decide_sbc_e2e("pull_request", None)[0] is True
     mod.subprocess.run = orig_run
 "##,
@@ -1170,10 +1368,13 @@ spec.loader.exec_module(mod)
 
 missing = [
     p
-    for p in sorted(mod.MACOS_EXACT_PATHS | mod.SBC_E2E_EXACT_PATHS)
+    for p in sorted(mod.MACOS_EXACT_PATHS | mod.MACOS_E2E_EXACT_PATHS | mod.SBC_E2E_EXACT_PATHS)
     if not pathlib.Path(p).exists()
 ]
 assert not missing, f"stale exact paths in ci-macos-scope.py: {missing}"
+assert mod.MACOS_E2E_EXACT_PATHS <= mod.MACOS_EXACT_PATHS | {
+    p for p in mod.MACOS_E2E_EXACT_PATHS if p.startswith(mod.MACOS_PREFIXES)
+}, "MACOS_E2E_EXACT_PATHS must be covered by MACOS_EXACT_PATHS or MACOS_PREFIXES"
 
 uncovered = []
 for base in ("crates/sbc/src", "crates/sbc-core/src", "crates/sbc-platform/src", "crates/sbm-config/src"):
@@ -1421,6 +1622,58 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
     let mac = &jobs["build-macos"];
     assert_eq!(mac["needs"], "scope");
     assert_eq!(mac["if"], "needs.scope.outputs.run_macos != 'false'");
+    // Workflow-level concurrency cancels only pull_request runs; push runs keep unique
+    // run groups (with no job-level push cancellation) so out-of-order pushes can never
+    // cancel verification of a newer commit.
+    assert_eq!(
+        ci["concurrency"]["cancel-in-progress"],
+        "${{ github.event_name == 'pull_request' }}"
+    );
+    assert_eq!(
+        sbc_doc["concurrency"]["cancel-in-progress"],
+        "${{ github.event_name == 'pull_request' }}"
+    );
+    assert!(mac.get("concurrency").is_none());
+    assert!(sbc_doc["jobs"]["e2e"].get("concurrency").is_none());
+    assert!(sbc_doc["jobs"]["e2e-macos"].get("concurrency").is_none());
+    assert!(
+        sbc_doc["jobs"]["e2e-macos"]["if"]
+            .as_str()
+            .unwrap()
+            .contains("needs.scope.outputs.run_macos_e2e != 'false'")
+    );
+    assert_eq!(
+        ci["jobs"]["scope"]["outputs"]["run_macos"],
+        "${{ steps.macos-scope.outputs.run_macos }}"
+    );
+    assert_eq!(
+        sbc_doc["jobs"]["scope"]["outputs"]["run_macos_e2e"],
+        "${{ steps.macos-scope.outputs.run_macos_e2e }}"
+    );
+    assert_eq!(
+        sbc_doc["jobs"]["scope"]["outputs"]["run_e2e"],
+        "${{ steps.macos-scope.outputs.run_e2e }}"
+    );
+    for doc in [&ci, &sbc_doc] {
+        let scope_step = steps(&doc["jobs"]["scope"])
+            .iter()
+            .find(|s| s["id"].as_str() == Some("macos-scope"))
+            .expect("macos-scope step");
+        assert_eq!(
+            scope_step["env"]["PUSH_BEFORE_SHA"],
+            "${{ github.event.before }}"
+        );
+        assert_eq!(scope_step["env"]["PUSH_AFTER_SHA"], "${{ github.sha }}");
+        let checkout = steps(&doc["jobs"]["scope"])
+            .iter()
+            .find(|s| {
+                s["uses"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("actions/checkout@"))
+            })
+            .expect("scope checkout step");
+        assert_eq!(checkout["with"]["fetch-depth"], 0);
+    }
     require(
         &scripts(mac),
         &[

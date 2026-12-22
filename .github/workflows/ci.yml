@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   # Cancel superseded PR runs on the same ref (ignoring unrelated PR labels).
-  # Every push to main gets a unique group so rapid pushes never skip commits.
+  # Every push to main gets a unique group so rapid pushes never cancel newer
+  # commits out of order; path & version-bump scoping prevents redundant macOS runs.
   group: >-
     ${{
       github.event_name == 'pull_request' &&
@@ -42,6 +43,8 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
           HAS_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
         run: python3 scripts/dev/ci-macos-scope.py
 
