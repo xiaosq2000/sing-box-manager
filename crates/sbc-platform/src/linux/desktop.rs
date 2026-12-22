@@ -4,7 +4,6 @@ use sbc_core::shell::NO_PROXY;
 const LOCAL_HOST: &str = "127.0.0.1";
 const GNOME_SCHEMA: &str = "org.gnome.system.proxy";
 const GNOME_SCHEMES: [&str; 4] = ["http", "https", "ftp", "socks"];
-const GNOME_CHECK_SCHEMES: [&str; 3] = ["http", "https", "socks"];
 
 /// Check whether the current Linux desktop session is GNOME.
 pub fn is_gnome_session<F>(mut getenv: F) -> bool
@@ -55,7 +54,7 @@ impl<R: CommandRunner> DesktopProxy for GnomeDesktopProxy<R> {
         }
         let port_str = port.to_string();
         let mut ours = false;
-        for scheme in GNOME_CHECK_SCHEMES {
+        for scheme in GNOME_SCHEMES {
             let sub = format!("{GNOME_SCHEMA}.{scheme}");
             let host = self.get(&sub, "host")?;
             if host.is_empty() {
@@ -133,6 +132,21 @@ mod tests {
                 other => Err(format!("unexpected {other}")),
             }
         }
+    }
+
+    #[test]
+    fn ftp_only_manual_proxy_is_foreign() {
+        let gnome = GnomeDesktopProxy {
+            runner: FakeGsettings::default(),
+        };
+        gnome.set(GNOME_SCHEMA, "mode", "'manual'").unwrap();
+        gnome
+            .set("org.gnome.system.proxy.ftp", "host", "'proxy.example'")
+            .unwrap();
+        gnome
+            .set("org.gnome.system.proxy.ftp", "port", "3128")
+            .unwrap();
+        assert_eq!(gnome.state(1080).unwrap(), ScopeState::Other);
     }
 
     #[test]

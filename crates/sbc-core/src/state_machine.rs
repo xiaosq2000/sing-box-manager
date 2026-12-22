@@ -640,6 +640,7 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     struct FakeDesktop {
         state_override: Arc<Mutex<Option<ScopeState>>>,
+        fail_enable: bool,
         enabled_port: Arc<Mutex<Option<u16>>>,
     }
 
@@ -658,6 +659,9 @@ pub(crate) mod tests {
             })
         }
         fn enable(&self, port: u16) -> Result<(), String> {
+            if self.fail_enable {
+                return Err("desktop write denied".into());
+            }
             *self.enabled_port.lock().unwrap() = Some(port);
             Ok(())
         }
@@ -873,6 +877,26 @@ pub(crate) mod tests {
         assert!(service.is_active());
         assert_eq!(*ctl.shell_env.0.lock().unwrap(), Some(1080));
         assert_eq!(*desktop.enabled_port.lock().unwrap(), Some(1080));
+
+        // Fresh installs opt in only after the shell proxy is ready. A late
+        // conflict or failed desktop write must leave that proxy running.
+        ctl.set_desktop_scope(false).unwrap();
+        assert_eq!(desktop.state(1080).unwrap(), ScopeState::Off);
+        *desktop.state_override.lock().unwrap() = Some(ScopeState::Other);
+        assert!(ctl.set_desktop_scope(true).unwrap_err().contains("PAC"));
+        *desktop.state_override.lock().unwrap() = None;
+        ctl.desktop.as_mut().unwrap().fail_enable = true;
+        assert_eq!(
+            ctl.set_desktop_scope(true).unwrap_err(),
+            "desktop write denied"
+        );
+        let cfg = storage.load_config().unwrap();
+        assert!(!cfg.proxy_scopes.desktop);
+        assert_eq!(cfg.capture_mode, CaptureMode::Proxy);
+        assert!(service.is_active());
+        assert_eq!(*ctl.shell_env.0.lock().unwrap(), Some(1080));
+        ctl.desktop.as_mut().unwrap().fail_enable = false;
+        ctl.set_desktop_scope(true).unwrap();
 
         // 2. Foreign desktop proxy (`Other`) is never disabled on `sbc off`.
         *desktop.state_override.lock().unwrap() = Some(ScopeState::Other);

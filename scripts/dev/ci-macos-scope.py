@@ -31,6 +31,7 @@ MACOS_EXACT_PATHS = frozenset(
         "crates/sbc-core/src/store.rs",
         "crates/sbc-core/src/supervisor.rs",
         "crates/sbc-core/src/trust.rs",
+        "crates/sbc/src/install_ops.rs",
         "crates/sbc/src/platform.rs",
         "crates/sbc/src/snapshots.rs",
         "crates/sbc/src/tui/mod.rs",

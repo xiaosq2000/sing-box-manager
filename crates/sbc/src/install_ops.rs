@@ -10,12 +10,15 @@ use sbc_core::paths::{
     ensure_private_dir, now_utc_rfc3339,
 };
 use sbc_core::portal::{PortalClient, TransferEvent};
+use sbc_core::scopes::{DesktopProxy, ScopeState};
 use sbc_core::service::ServiceManager;
 #[cfg(not(windows))]
 use sbc_core::shell::{add_rc_block, detect_shell, rc_file_for, remove_rc_block};
+use sbc_core::state_machine::ScopeToggleOutcome;
 use sbc_core::storage::{
-    AuthMode, CaptureMode, ClientState, ClientStorage, CredentialsStore,
-    DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret, valid_installed_version,
+    AuthMode, CaptureMode, ClientConfig, ClientState, ClientStorage, CredentialsStore,
+    DEFAULT_LOCAL_PROXY_USERNAME, StoredProxyAuth, random_hex_secret, resolve_local_auth,
+    valid_installed_version,
 };
 use sbc_core::store::{HostSwapGuard, StagedHost, StagedRules, probe_windows_host};
 use sbc_core::trust::{
@@ -117,6 +120,62 @@ fn save_install_files(
     Ok(())
 }
 
+fn is_fresh_install(layout: &Layout, needs_initial_config: bool) -> bool {
+    needs_initial_config
+        && !layout.state_file().is_file()
+        && !layout.credentials_file().is_file()
+        && !layout.sbc_binary().is_file()
+}
+
+/// Check the effective credentials (including retained auth under Auto) before
+/// stopping a working listener or publishing any replacement files.
+fn preflight_install_auth(
+    cfg: &ClientConfig,
+    creds: &CredentialsStore,
+    shared: bool,
+) -> Result<bool, String> {
+    let effective_local_auth = resolve_local_auth(cfg, creds, shared)?;
+    if cfg.proxy_scopes.desktop && effective_local_auth.is_some() {
+        return Err(
+            "disable desktop scope (`sbc scope desktop off`) before enabling local proxy authentication"
+                .into(),
+        );
+    }
+    Ok(effective_local_auth.is_some())
+}
+
+/// Only a new installation may opt in automatically. Keep the probe lazy:
+/// neither an authenticated proxy nor macOS needs a desktop settings read.
+fn resolve_fresh_install_desktop_scope(
+    fresh: bool,
+    saved: bool,
+    os: ClientOs,
+    shared_or_authenticated: bool,
+    probe: impl FnOnce() -> Option<Result<ScopeState, String>>,
+) -> (bool, Option<String>) {
+    if !fresh {
+        return (saved, None);
+    }
+    if shared_or_authenticated {
+        return (false, None);
+    }
+    match os {
+        ClientOs::Darwin => (false, Some(
+            "macOS system proxy stays off by default (requires sudo). Enable it with `sbc scope desktop on`.".into(),
+        )),
+        ClientOs::Windows | ClientOs::Linux => match probe() {
+            None => (false, None),
+            Some(Ok(ScopeState::Off | ScopeState::On)) => (true, None),
+            Some(Ok(ScopeState::Other)) => (false, Some(
+                "Another system proxy or PAC was detected. Desktop proxy left off; clear it and run `sbc scope desktop on` to enable.".into(),
+            )),
+            Some(Err(err)) => (false, Some(format!(
+                "Could not check desktop proxy; left it off: {err}"
+            ))),
+        },
+    }
+}
+
 fn foreground_guidance(error: &str) -> String {
     format!(
         "user service manager unavailable ({error}); start foreground proxy with `sbc run` and activate shell env with `eval \"$(sbc env on)\"`"
@@ -216,7 +275,7 @@ pub async fn cmd_install(
 
     // Select and validate against one locked view, including during repair.
     let mut service_note = None;
-    let (shell_rc_note, config_final, service) = {
+    let (shell_rc_note, mut config_final, service, fresh_install, shared_or_authenticated) = {
         let _lock = FileLock::acquire(&layout.lock_file())?;
         ensure_private_dir(&layout.config)?;
         ensure_private_dir(&layout.data)?;
@@ -260,7 +319,9 @@ pub async fn cmd_install(
             None => None,
         };
 
-        let saved = layout.config_file().is_file().then_some(cfg.listen_port);
+        let needs_initial_config = !layout.config_file().is_file();
+        let fresh_install = is_fresh_install(layout, needs_initial_config);
+        let saved = (!needs_initial_config).then_some(cfg.listen_port);
         let (listen_port, clash_api_port) =
             install_ports(saved, existing_creds.map(|c| c.clash_api_port))?;
         let clash_api_secret = existing_creds
@@ -282,11 +343,12 @@ pub async fn cmd_install(
 
         cfg.listen_port = listen_port;
         cfg.auth_mode = auth_mode;
+        let auth_active = preflight_install_auth(&cfg, &creds, shared)?;
         let same_link = committed.as_ref().map_or_else(
             || previous.link_id.as_ref() == Some(&link.link_id()),
             |c| c.subscription_link == creds.subscription_link,
         );
-        if !layout.config_file().is_file() {
+        if needs_initial_config {
             cfg.capture_mode = CaptureMode::Proxy;
         }
         if !same_link {
@@ -411,22 +473,66 @@ pub async fn cmd_install(
             return Err(e);
         }
         let rc_note = configure_shell_integration(layout, args)?;
-        (rc_note, cfg, service)
+        (rc_note, cfg, service, fresh_install, shared || auth_active)
     };
 
     // Activation takes its own lock after the install transaction commits.
     let service_installed = service.is_some();
+    let mut desktop_note = None;
     if let Some(svc) = service {
         portal.emit(TransferEvent::Activating);
         match config_final.capture_mode {
-            CaptureMode::Off => {},
+            CaptureMode::Off => {}
             CaptureMode::Tun => svc.restart()?,
-            CaptureMode::Proxy => build_controller(storage)?.enable_proxy().map_err(|err| {
-                format!(
-                    "{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`",
-                    config_final.listen_port
-                )
-            })?,
+            CaptureMode::Proxy => {
+                let controller = build_controller(storage)?;
+                controller.enable_proxy().map_err(|err| {
+                    format!(
+                        "{err}; if port {} is busy, run `sbc off`, `sbc config port auto`, then `sbc on`",
+                        config_final.listen_port
+                    )
+                })?;
+
+                // Only opt in after service readiness. Foreground fallback never
+                // redirects desktop apps, and a late conflict or write failure
+                // cannot roll back the working shell proxy.
+                let (desktop, note) = resolve_fresh_install_desktop_scope(
+                    fresh_install,
+                    config_final.proxy_scopes.desktop,
+                    controller.os,
+                    shared_or_authenticated,
+                    || {
+                        if controller.os == ClientOs::Linux
+                            && sbc_platform::detect_desktop_session()
+                                != sbc_platform::DesktopSession::Interactive
+                        {
+                            return None;
+                        }
+                        controller
+                            .desktop
+                            .as_ref()
+                            .map(|d| d.state(config_final.listen_port))
+                    },
+                );
+                desktop_note = note;
+                if desktop && !config_final.proxy_scopes.desktop {
+                    // Revalidates ownership under lock and rolls back the
+                    // preference if the platform write fails.
+                    match controller.set_desktop_scope(true) {
+                        Ok(ScopeToggleOutcome::AppliedNow) => {
+                            config_final.proxy_scopes.desktop = true
+                        }
+                        Ok(_) => {
+                            desktop_note = Some(
+                                "Desktop scope saved but not active; capture mode changed.".into(),
+                            );
+                        }
+                        Err(err) => {
+                            desktop_note = Some(format!("Could not enable desktop proxy: {err}"));
+                        }
+                    }
+                }
+            }
         }
     }
     drop(portal);
@@ -438,6 +544,8 @@ pub async fn cmd_install(
                 "installed": true,
                 "service_installed": service_installed,
                 "service_note": service_note,
+                "proxy_scopes": config_final.proxy_scopes,
+                "desktop_note": desktop_note,
                 "sbc_version": local_version,
                 "sing_box_version": catalog.sing_box_version,
                 "capture_mode": config_final.capture_mode.as_str(),
@@ -468,12 +576,23 @@ pub async fn cmd_install(
                 12
             )
         );
+        let scopes = config_final.proxy_scopes;
+        let label = match (scopes.shell, scopes.desktop) {
+            (true, true) => "shell, desktop",
+            (true, false) => "shell",
+            (false, true) => "desktop",
+            (false, false) => "none",
+        };
+        println!("{}", ui.kv("Scopes", label, 12));
         println!("{}", ui.kv("Route", config_final.active_route.as_str(), 12));
         if let Some(proto) = config_final.active_protocol {
             println!("{}", ui.kv("Protocol", proto.display_name(), 12));
         }
         if let Some(note) = shell_rc_note {
             println!("{}", ui.kv("Shell", &note, 12));
+        }
+        if let Some(note) = desktop_note {
+            println!("{}", ui.warn(&note));
         }
         if let Some(note) = service_note {
             println!("{}", ui.warn(&note));
@@ -682,6 +801,110 @@ fn spawn_windows_detached_cleanup(_layout: &Layout, _sentinel: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_config_with_any_install_artifact_is_a_repair() {
+        let root =
+            std::env::temp_dir().join(format!("sbc-install-artifacts-{}", std::process::id()));
+        let layout = Layout::in_dir(&root);
+        assert!(is_fresh_install(&layout, true));
+        assert!(!is_fresh_install(&layout, false));
+        for path in [
+            layout.state_file(),
+            layout.credentials_file(),
+            layout.sbc_binary(),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "fixture").unwrap();
+            let fresh = is_fresh_install(&layout, !layout.config_file().is_file());
+            assert!(!fresh);
+            assert_eq!(
+                resolve_fresh_install_desktop_scope(
+                    fresh,
+                    false,
+                    ClientOs::Windows,
+                    false,
+                    || panic!("repair probed desktop")
+                ),
+                (false, None)
+            );
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_preflight_rejects_desktop_with_explicit_or_retained_auth() {
+        let creds: CredentialsStore = serde_json::from_value(json!({
+            "subscription_link": "fixture",
+            "local_proxy_auth": {"username": "fixture", "password": "fixture"}
+        }))
+        .unwrap();
+        let mut cfg = ClientConfig::default();
+        for mode in [AuthMode::On, AuthMode::Auto] {
+            cfg.auth_mode = mode;
+            cfg.proxy_scopes.desktop = false;
+            assert!(preflight_install_auth(&cfg, &creds, false).unwrap());
+            cfg.proxy_scopes.desktop = true;
+            assert!(
+                preflight_install_auth(&cfg, &creds, false)
+                    .unwrap_err()
+                    .contains("sbc scope desktop off")
+            );
+        }
+        cfg.auth_mode = AuthMode::Off;
+        assert!(!preflight_install_auth(&cfg, &creds, false).unwrap());
+    }
+
+    #[test]
+    fn fresh_desktop_scope_requires_an_available_uncontested_backend() {
+        for os in [ClientOs::Windows, ClientOs::Linux] {
+            let decide =
+                |state| resolve_fresh_install_desktop_scope(true, false, os, false, || state);
+            assert_eq!(decide(None), (false, None));
+            for state in [ScopeState::Off, ScopeState::On] {
+                assert_eq!(decide(Some(Ok(state))), (true, None));
+            }
+            let (enabled, note) = decide(Some(Ok(ScopeState::Other)));
+            assert!(!enabled);
+            let note = note.unwrap();
+            assert!(note.contains("proxy or PAC"));
+            assert!(note.contains("sbc scope desktop on"));
+
+            let (enabled, note) = decide(Some(Err("access denied".into())));
+            assert!(!enabled);
+            assert!(note.unwrap().contains("access denied"));
+        }
+    }
+
+    #[test]
+    fn shared_authenticated_and_existing_installs_never_probe_for_defaults() {
+        for os in [ClientOs::Windows, ClientOs::Linux, ClientOs::Darwin] {
+            let decide = |fresh, saved, blocked| {
+                resolve_fresh_install_desktop_scope(fresh, saved, os, blocked, || {
+                    panic!("unexpected probe")
+                })
+            };
+            assert_eq!(decide(true, false, true), (false, None));
+            for saved in [false, true] {
+                for blocked in [false, true] {
+                    assert_eq!(decide(false, saved, blocked), (saved, None));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_macos_install_only_suggests_opt_in() {
+        let (enabled, note) =
+            resolve_fresh_install_desktop_scope(true, false, ClientOs::Darwin, false, || {
+                panic!("unexpected probe")
+            });
+        assert!(!enabled);
+        let note = note.unwrap();
+        assert!(note.contains("sudo"));
+        assert!(note.contains("sbc scope desktop on"));
+    }
 
     fn core_archive(layout: &Layout) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
