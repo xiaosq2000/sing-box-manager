@@ -45,6 +45,28 @@
         "server": "aliyun"
       },
       {
+        "clash_mode": "ai-only",
+        "domain_suffix": [
+          "huggingface.co",
+          "hf.co",
+          "hf.space",
+          "ollama.com",
+          "lmstudio.ai"
+        ],
+        "server": "system"
+      },
+      {
+        "clash_mode": "ai",
+        "domain_suffix": [
+          "huggingface.co",
+          "hf.co",
+          "hf.space",
+          "ollama.com",
+          "lmstudio.ai"
+        ],
+        "server": "system"
+      },
+      {
         "rule_set": ["AI-Anthropic", "AI-Geosite"],
         "server": "google"
       },
@@ -328,6 +350,28 @@
       },
       {
         "clash_mode": "direct",
+        "outbound": "direct-system"
+      },
+      {
+        "clash_mode": "ai-only",
+        "domain_suffix": [
+          "huggingface.co",
+          "hf.co",
+          "hf.space",
+          "ollama.com",
+          "lmstudio.ai"
+        ],
+        "outbound": "direct-system"
+      },
+      {
+        "clash_mode": "ai",
+        "domain_suffix": [
+          "huggingface.co",
+          "hf.co",
+          "hf.space",
+          "ollama.com",
+          "lmstudio.ai"
+        ],
         "outbound": "direct-system"
       },
       {

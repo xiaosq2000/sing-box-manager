@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sbm_config::{
-    BrutalBandwidth, ClashApiConfig, LocalClientOptions, LocalProxyAuth, ServerApiServiceConfig,
-    ServerConfigInput, ServerRoster, ServerTlsConfig, ServerUserCredential, default_rule_sets,
-    direct_exceptions_from_host, synthesize_desktop_mixed, synthesize_desktop_tun,
-    synthesize_mobile_tun, synthesize_server,
+    AI_ONLY_DIRECT_DOMAIN_SUFFIXES, BrutalBandwidth, ClashApiConfig, LocalClientOptions,
+    LocalProxyAuth, ServerApiServiceConfig, ServerConfigInput, ServerRoster, ServerTlsConfig,
+    ServerUserCredential, default_rule_sets, direct_exceptions_from_host, synthesize_desktop_mixed,
+    synthesize_desktop_tun, synthesize_mobile_tun, synthesize_server,
 };
 use sbm_model::{
     AccountSummary, ClientOs, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NaiveEndpoint,
@@ -240,6 +240,70 @@ fn desktop_and_mobile_configs_match_all_golden_fixtures() {
             "mismatch for {mobile_name}"
         );
     }
+}
+
+fn assert_ai_only_bypass(config: Value, modes: &[&str], dns: &str, outbound: &str) {
+    let ai_sets = serde_json::json!(["AI-Anthropic", "AI-Geosite"]);
+    let suffixes = serde_json::json!(AI_ONLY_DIRECT_DOMAIN_SUFFIXES);
+    for (section, key, direct, proxy) in [
+        ("dns", "server", dns, "google"),
+        ("route", "outbound", outbound, "proxy"),
+    ] {
+        let rules = config[section]["rules"].as_array().unwrap();
+        let ai_index = rules
+            .iter()
+            .position(|rule| rule.get("clash_mode").is_none() && rule["rule_set"] == ai_sets)
+            .expect("unconditional AI rule");
+        assert_eq!(rules[ai_index][key], proxy);
+
+        // Collect every bypass, including any accidentally emitted for other modes.
+        let mut bypass_modes = Vec::new();
+        for (index, rule) in rules.iter().enumerate() {
+            if rule["domain_suffix"].as_array().is_some_and(|domains| {
+                domains
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| AI_ONLY_DIRECT_DOMAIN_SUFFIXES.contains(&s))
+            }) {
+                assert_eq!(rule["domain_suffix"], suffixes);
+                assert!(index < ai_index, "{section} bypass must precede AI rule");
+                assert_eq!(rule[key], direct);
+                bypass_modes.push(rule["clash_mode"].as_str().expect("mode-scoped bypass"));
+            }
+        }
+        assert_eq!(bypass_modes, modes, "{section} bypass modes");
+        for mode in ["gfw-proxy", "china-direct", "global", "direct"] {
+            assert!(rules.iter().any(|rule| rule["clash_mode"] == mode));
+        }
+    }
+}
+
+#[test]
+fn ai_only_hosting_bypass_precedes_ai_rules_across_client_profiles() {
+    let env = sample_envelope(false);
+    let desktop_modes = &["ai-only", "ai"];
+    for os in [ClientOs::Linux, ClientOs::Darwin, ClientOs::Windows] {
+        let opts = LocalClientOptions::defaults_for(os);
+        let mixed = synthesize_desktop_mixed(&env, &opts).unwrap();
+        assert_ai_only_bypass(
+            mixed.to_value().unwrap(),
+            desktop_modes,
+            "system",
+            "direct-system",
+        );
+    }
+
+    let opts = LocalClientOptions::defaults_for(ClientOs::Linux);
+    let tun = synthesize_desktop_tun(&env, &opts).unwrap();
+    assert_ai_only_bypass(tun.to_value().unwrap(), desktop_modes, "aliyun", "direct");
+
+    let mobile = synthesize_mobile_tun(&env).unwrap();
+    assert_ai_only_bypass(
+        mobile.to_value().unwrap(),
+        &["ai-only"],
+        "system",
+        "direct-system",
+    );
 }
 
 #[test]

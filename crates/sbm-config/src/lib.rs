@@ -30,6 +30,14 @@ pub const API_SERVICE_TAG: &str = "connection-api";
 pub const ADGUARD_RULE_SET_TAG: &str = "AdGuard-DNS-Filter";
 pub const AI_ANTHROPIC_RULE_SET_TAG: &str = "AI-Anthropic";
 pub const AI_GEOSITE_RULE_SET_TAG: &str = "AI-Geosite";
+/// Model and dataset hosts included in the upstream AI category.
+pub const AI_ONLY_DIRECT_DOMAIN_SUFFIXES: [&str; 5] = [
+    "huggingface.co",
+    "hf.co",
+    "hf.space",
+    "ollama.com",
+    "lmstudio.ai",
+];
 pub const GFWLIST_TAG: &str = "GFWList";
 pub const GEOSITE_CN_TAG: &str = "GeoSite-CN";
 pub const GEOSITE_APPLE_CN_TAG: &str = "GeoSite-Apple-CN";
@@ -1231,6 +1239,19 @@ fn build_client_dns(
         });
     }
 
+    for mode in mode_names(RouteStrategy::AiOnly, include_aliases) {
+        rules.push(DnsRule {
+            clash_mode: Some(mode),
+            domain: Vec::new(),
+            domain_suffix: AI_ONLY_DIRECT_DOMAIN_SUFFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            rule_set: Vec::new(),
+            server: direct_sys_dns,
+        });
+    }
+
     rules.push(DnsRule {
         clash_mode: None,
         domain: Vec::new(),
@@ -1479,6 +1500,18 @@ fn build_client_route(
         outbound: Some(direct_sys_outbound),
         ..RouteRule::default()
     });
+
+    for mode in mode_names(RouteStrategy::AiOnly, include_aliases) {
+        rules.push(RouteRule {
+            clash_mode: Some(mode),
+            domain_suffix: AI_ONLY_DIRECT_DOMAIN_SUFFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            outbound: Some(direct_sys_outbound),
+            ..RouteRule::default()
+        });
+    }
 
     rules.push(RouteRule {
         rule_set: vec![AI_ANTHROPIC_RULE_SET_TAG, AI_GEOSITE_RULE_SET_TAG],
