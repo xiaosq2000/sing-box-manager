@@ -161,7 +161,12 @@ pub fn draw(
     let client = matches!(header, Header::Sbc(_));
     if area.width < 32 || area.height < 10 {
         line(f, area, 0, tag.into());
-        line(f, area, 1, ui.t("请扩大终端", "Enlarge terminal").into());
+        line(
+            f,
+            area,
+            1,
+            ui.t("请放大终端窗口", "Enlarge terminal").into(),
+        );
         return ListArea::default();
     }
     let x = ((area.width.saturating_sub(100)) / 2).max(if area.width >= 60 { 3 } else { 1 });

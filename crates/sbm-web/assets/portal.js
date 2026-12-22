@@ -71,7 +71,7 @@
       const shown = eye.getAttribute("aria-pressed") === "true";
       eye.setAttribute("aria-pressed", String(!shown));
       cred.textContent = shown ? cred.dataset.masked : cred.dataset.full;
-      eye.textContent = shown ? "显示链接" : "隐藏链接";
+      eye.textContent = shown ? "显示订阅链接" : "隐藏订阅链接";
     });
   }
 

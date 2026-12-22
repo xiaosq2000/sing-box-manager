@@ -74,7 +74,8 @@ fn credential_is_masked_by_default_and_qr_is_privacy_blurred() {
     let html = render_portal_html(&base_model()).expect("render portal");
     assert!(html.contains(">https://portal.example.com/sub/Gs7N••••••••ky8w</span>"));
     assert!(html.contains(r#"data-blurred="true""#));
-    assert!(html.contains("点击显示凭据二维码"));
+    assert!(html.contains("点击查看订阅二维码"));
+    assert!(html.contains("订阅二维码，默认已模糊防窥"));
     assert!(html.contains(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
 }
 
@@ -100,6 +101,7 @@ fn ssr_preselects_detected_os_tab_and_filters_enabled_protocols() {
     let html = render_portal_html(&base_model()).expect("render");
     assert!(html.contains("<strong>Snell v6</strong>"));
     assert!(html.contains("<strong>Trojan</strong>"));
+    assert!(html.contains("老牌兼容备用。对各类网络环境兼容性好"));
     assert!(!html.contains("<strong>Hysteria2 + Brutal</strong>"));
     assert!(!html.contains("<strong>Naive</strong>"));
 }
@@ -128,7 +130,34 @@ fn empty_daily_series_renders_graceful_empty_chart_svg() {
     let mut model = base_model();
     model.daily_series.clear();
     let html = render_portal_html(&model).expect("render empty chart");
-    assert!(html.contains("当前周期暂无可展示的每日流量数据"));
+    assert!(html.contains("暂无每日流量记录"));
+}
+
+#[test]
+fn mobile_config_links_are_distinct_from_desktop_install_links() {
+    let html = render_portal_html(&base_model()).unwrap();
+    let buttons: Vec<_> = html
+        .lines()
+        .filter(|line| line.contains("data-copy-text=") && line.contains("?format=mobile"))
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    assert!(
+        buttons
+            .iter()
+            .all(|line| line.contains(">复制手机版配置链接</button>"))
+    );
+    let windows = html
+        .split_once(r#"<div class="os-panel" data-panel="windows">"#)
+        .unwrap()
+        .1
+        .split_once("</ol>")
+        .unwrap()
+        .0;
+    assert!(windows.contains(">复制订阅链接</button>"));
+    assert!(!windows.contains("?format=mobile"));
+    assert!(
+        windows.contains("终端提示为英文；粘贴订阅链接时会隐藏显示，粘贴一次后直接按回车即可。")
+    );
 }
 
 #[test]
@@ -136,7 +165,12 @@ fn quickstart_commands_match_sbc_cli_syntax() {
     let mut model = base_model();
     model.enabled_protocols.push(Protocol::Hysteria2);
     let html = render_portal_html(&model).expect("render portal");
+    assert!(html.contains("安装完成后浏览器等桌面应用与终端默认都会走代理"));
+    assert!(html.contains("个人 GNOME 桌面安装后默认同时接管桌面应用与终端"));
+    assert!(html.contains("服务器或共享环境仅作用于终端"));
+    assert!(html.contains("默认作用于终端；重新打开终端"));
     assert!(html.contains("sbc scope desktop on"));
+    assert!(html.contains("需要输入管理员密码"));
     assert!(html.contains("sbc mode tun"));
     assert!(html.contains("sbc config brutal"));
 }

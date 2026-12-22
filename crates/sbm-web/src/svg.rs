@@ -63,7 +63,7 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
     let mut svg = String::with_capacity(width * width * 24);
     let _ = write!(
         svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" role="img" aria-label="导入 sing-box 远程配置二维码" shape-rendering="geometricPrecision"><rect width="{total}" height="{total}" rx="2" fill="#fffaf3"/>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" role="img" aria-label="sing-box 订阅二维码" shape-rendering="geometricPrecision"><rect width="{total}" height="{total}" rx="2" fill="#fffaf3"/>"##
     );
 
     // Draw smooth finder patterns (7x7 outer ring + 3x3 inner eye) at three corners.
@@ -172,7 +172,7 @@ pub fn render_daily_chart_svg(series: &[DailyTrafficPoint]) -> String {
         .max()
         .unwrap_or(0);
     if series.is_empty() || max_bytes == 0 {
-        return r#"<svg class="chart-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 120" role="img" aria-label="暂无近期流量记录"><rect x="1" y="1" width="718" height="118" rx="10" fill="var(--surface-2)" stroke="var(--border)"/><text x="360" y="65" text-anchor="middle" fill="var(--muted)" font-size="13">当前周期暂无可展示的每日流量数据</text></svg>"#.to_string();
+        return r#"<svg class="chart-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 120" role="img" aria-label="暂无近期流量记录"><rect x="1" y="1" width="718" height="118" rx="10" fill="var(--surface-2)" stroke="var(--border)"/><text x="360" y="65" text-anchor="middle" fill="var(--muted)" font-size="13">暂无每日流量记录</text></svg>"#.to_string();
     }
 
     let left = 64.0f64;
@@ -184,7 +184,7 @@ pub fn render_daily_chart_svg(series: &[DailyTrafficPoint]) -> String {
 
     let mut svg = String::with_capacity(series.len() * 240 + 512);
     svg.push_str(
-        r#"<svg class="chart-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 218" role="img" aria-label="近 30 天每日流量堆叠柱状图">"#,
+        r#"<svg class="chart-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 218" role="img" aria-label="近 30 天每日上传和下载流量">"#,
     );
 
     // 4 horizontal gridlines (0%, 33%, 66%, 100%) with human-readable Y labels.

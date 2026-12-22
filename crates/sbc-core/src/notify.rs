@@ -128,7 +128,7 @@ fn component_labels(notice: &UpgradeNotice, locale: Locale) -> Option<String> {
 pub fn format_terminal_upgrade_hint(notice: &UpgradeNotice, locale: Locale) -> Option<String> {
     let components = component_labels(notice, locale)?;
     Some(match locale {
-        Locale::Zh => format!("sbc 有新版：{components}（运行 `sbc upgrade` 升级）"),
+        Locale::Zh => format!("发现可用更新：{components}（运行 `sbc upgrade` 更新）"),
         Locale::En => format!("sbc update available: {components} (run `sbc upgrade`)"),
     })
 }
@@ -140,8 +140,8 @@ pub fn format_desktop_upgrade_message(
     let components = component_labels(notice, locale)?;
     let (summary, body) = match locale {
         Locale::Zh => (
-            "sbc 有新版",
-            format!("{components}。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。"),
+            "发现可用更新",
+            format!("{components}。请在终端运行 `sbc upgrade` 更新，连接可能短暂中断。"),
         ),
         Locale::En => (
             "sbc update available",
@@ -477,14 +477,14 @@ mod tests {
         };
         assert_eq!(
             message(&notice, Locale::Zh).body,
-            "sbc 0.7.1。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。"
+            "sbc 0.7.1。请在终端运行 `sbc upgrade` 更新，连接可能短暂中断。"
         );
         notice.sing_box_version = Some("1.14.4".into());
         let zh = message(&notice, Locale::Zh);
-        assert_eq!(zh.summary, "sbc 有新版");
+        assert_eq!(zh.summary, "发现可用更新");
         assert_eq!(
             zh.body,
-            "sbc 0.7.1、sing-box 1.14.4。请在终端运行 `sbc upgrade`，升级时网络可能短暂中断。"
+            "sbc 0.7.1、sing-box 1.14.4。请在终端运行 `sbc upgrade` 更新，连接可能短暂中断。"
         );
         let en = message(&notice, Locale::En);
         assert_eq!(en.summary, "sbc update available");
@@ -558,11 +558,26 @@ mod tests {
     }
 
     #[test]
+    fn chinese_core_only_update_names_only_sing_box() {
+        let notice = target(false, true);
+        assert_eq!(
+            format_terminal_upgrade_hint(&notice, Locale::Zh).unwrap(),
+            "发现可用更新：sing-box 1.14.4（运行 `sbc upgrade` 更新）"
+        );
+        let message = format_desktop_upgrade_message(&notice, Locale::Zh).unwrap();
+        assert_eq!(message.summary, "发现可用更新");
+        assert_eq!(
+            message.body,
+            "sing-box 1.14.4。请在终端运行 `sbc upgrade` 更新，连接可能短暂中断。"
+        );
+    }
+
+    #[test]
     fn terminal_hint_uses_only_safe_components() {
         let mut notice = target(true, true);
         assert_eq!(
             format_terminal_upgrade_hint(&notice, Locale::Zh).unwrap(),
-            "sbc 有新版：sbc 0.7.1、sing-box 1.14.4（运行 `sbc upgrade` 升级）"
+            "发现可用更新：sbc 0.7.1、sing-box 1.14.4（运行 `sbc upgrade` 更新）"
         );
         notice.sbc_version = Some("\x1b[31m\u{202e}\n".into());
         notice.sing_box_version = Some("1.14.4\n".into());

@@ -181,6 +181,98 @@ fn multi() -> AppState {
 }
 
 #[test]
+fn narrow_home_keeps_the_live_route_visible() {
+    let mut a = populated_state();
+    a.ui.zh = true;
+    for protocol in [Protocol::Hysteria2, Protocol::Snell] {
+        for (route, name) in [
+            (RouteStrategy::Direct, "直连"),
+            (RouteStrategy::ChinaDirect, "国内直连"),
+            (RouteStrategy::Global, "全局代理"),
+            (RouteStrategy::AiOnly, "仅 AI"),
+            (RouteStrategy::GfwProxy, "GFW 代理"),
+        ] {
+            for node in ["main", "很长的节点名称用于检查截断"] {
+                let status = a.status.as_mut().unwrap();
+                status.live_route = Some(route);
+                status.lines.live_line = Some(line(node, protocol));
+                let view = screen(&mut a, 32, 10);
+                let header = view.lines().nth(1).unwrap();
+                assert!(header.ends_with(&format!("代理 · {name}")), "{view}");
+            }
+        }
+    }
+}
+
+#[test]
+fn protocol_guides_fit_the_preview_in_both_languages() {
+    let mut a = populated_state();
+    for zh in [true, false] {
+        a.ui.zh = zh;
+        for protocol in [
+            Protocol::Snell,
+            Protocol::Naive,
+            Protocol::Hysteria2,
+            Protocol::Trojan,
+        ] {
+            for tls in [true, false] {
+                for line in render::guide(&a.ui, protocol, tls) {
+                    assert!(
+                        sbm_ui::display_width(line) <= if zh { 34 } else { 36 },
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn trojan_preview_matches_node_tls_in_both_languages() {
+    let mut a = populated_state();
+    press(&mut a, 'k');
+    assert_eq!(a.focused_line(), Some(line("main", Protocol::Trojan)));
+    for zh in [true, false] {
+        a.ui.zh = zh;
+        let secure = a.t(
+            "走标准 TLS，各类网络兼容性好。",
+            "Standard TLS fits strict walls.",
+        );
+        let plain = a.t(
+            "走普通 TCP，未启用节点 TLS。",
+            "Plain TCP (node TLS disabled).",
+        );
+        for tls in [true, false] {
+            a.nodes[0].tls = tls;
+            let view = screen(&mut a, 80, 24);
+            assert_eq!(view.contains("TCP + TLS"), tls, "{view}");
+            assert_eq!(view.contains(secure), tls, "{view}");
+            assert_eq!(view.contains(plain), !tls, "{view}");
+        }
+    }
+}
+
+#[test]
+fn stale_tun_action_fits_small_dialogs() {
+    let mut a = populated_state();
+    a.popup = Some(Popup::Mode);
+    for zh in [true, false] {
+        a.ui.zh = zh;
+        for (w, h, en) in [
+            (32, 10, "Choose TUN to update"),
+            (40, 12, "Choose TUN to update config"),
+        ] {
+            let view = screen(&mut a, w, h);
+            assert!(
+                view.lines()
+                    .any(|line| line.trim() == a.t("重选 TUN 可更新配置", en)),
+                "{view}"
+            );
+        }
+    }
+}
+
+#[test]
 fn single_node_does_not_diagnose_the_browsing_cursor() {
     let mut a = populated_state();
     assert_eq!(a.focus.protocol, Some(1));
@@ -249,13 +341,13 @@ fn activation_retry_is_visible_even_when_the_old_service_survived() {
     let mut a = populated_state();
     a.status.as_mut().unwrap().pending_activation_retry = true;
     let view = screen(&mut a, 80, 24);
-    assert!(view.contains("重试激活"), "{view}");
+    assert!(view.contains("重试启用"), "{view}");
     let mut recovered = a.status.clone().unwrap();
     recovered.pending_activation_retry = false;
     recovered.proxy_snapshot = Some(sbc_core::supervisor::ProxySnapshot::Applied);
     a.apply_snapshot(recovered, a.config.clone(), a.state.clone());
     let view = screen(&mut a, 80, 24);
-    assert!(!view.contains("重试激活"), "{view}");
+    assert!(!view.contains("重试启用"), "{view}");
     assert!(view.contains("main / hysteria2"), "{view}");
 }
 
@@ -319,7 +411,7 @@ fn pending_tun_and_unknown_route_do_not_claim_saved_values_are_live() {
     a.apply_snapshot(s, cfg, a.state.clone());
     let view = screen(&mut a, 80, 24);
     assert!(
-        view.contains("线路未知") && view.contains("路由未知") && view.contains("旧快照"),
+        view.contains("线路未知") && view.contains("分流未知") && view.contains("TUN 配置待更新"),
         "{view}"
     );
     assert!(press(&mut a, 'd').is_none() && press(&mut a, 's').is_none());
@@ -351,7 +443,7 @@ fn policy_filter_and_saved_selection_recover_from_revocation() {
     assert_eq!(a.focused_line(), Some(line("main", Protocol::Hysteria2)));
     let view = screen(&mut a, 60, 20);
     assert!(
-        view.contains("已保存") && view.contains("策略变更"),
+        view.contains("已保存") && view.contains("规则已变更"),
         "{view}"
     );
     if cfg!(target_os = "linux") {
@@ -500,6 +592,66 @@ fn every_popup_row_dispatches_the_action_it_displays() {
 }
 
 #[test]
+fn route_description_follows_the_cursor_without_changing_the_live_route() {
+    for zh in [true, false] {
+        let mut a = populated_state();
+        a.ui.zh = zh;
+        press(&mut a, 'r');
+        assert_eq!(a.popup, Some(Popup::Route));
+        for (key, short, first, second) in [
+            (
+                'j',
+                a.t("局域网和例外直连，其余代理", "Proxy except LAN & bypass"),
+                a.t(
+                    "除局域网与直连例外外全部走代理，",
+                    "Proxy all traffic except LAN and bypasses;",
+                ),
+                a.t(
+                    "适合临时排查访问异常。",
+                    "useful for temporary troubleshooting.",
+                ),
+            ),
+            (
+                'k',
+                a.t("国内直连，海外与 AI 走代理", "China direct, proxy rest"),
+                a.t("白名单直连", "Allowlist direct"),
+                a.t("日常最省心。", "overseas sites & AI via proxy."),
+            ),
+            (
+                'k',
+                a.t("仅被封站点与 AI 走代理", "Proxy blocked sites & AI"),
+                a.t("黑名单代理", "Blocklist proxy"),
+                a.t("更省流量。", "other overseas downloads go direct."),
+            ),
+            (
+                'k',
+                a.t("仅受限 AI 走代理", "Proxy region-locked AI"),
+                a.t("港澳地区", "HK/MO"),
+                a.t("HF/GitHub/数据集直连。", "HF & GitHub direct."),
+            ),
+            (
+                'k',
+                a.t("全部直连，含 AI", "All direct, including AI"),
+                a.t("暂停分流", "Bypasses proxy"),
+                a.t("适合排障对照。", "useful for baseline checks."),
+            ),
+        ] {
+            assert_eq!(press(&mut a, key), None);
+            assert_eq!(a.route(), RouteStrategy::ChinaDirect);
+            for (w, h) in [(32, 10), (40, 12), (53, 11), (80, 24)] {
+                let view = screen(&mut a, w, h);
+                assert_eq!(a.list.rect.height, 5, "{view}");
+                if w < 53 {
+                    assert!(view.contains(short), "{view}");
+                } else {
+                    assert!(view.contains(first) && view.contains(second), "{view}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn upgrade_defaults_to_cancel_and_route_opens_on_the_live_strategy() {
     let mut a = populated_state();
     press(&mut a, 'm');
@@ -535,15 +687,15 @@ fn home_banner_and_upgrade_dialog_fit_with_warnings_in_both_languages() {
             let view = screen(&mut a, w, h);
             for needle in [
                 "sing-box",
-                a.t("u 升级", "u Upgrade"),
-                a.t("请重试激活", "Retry activation"),
+                a.t("u 更新", "u Upgrade"),
+                a.t("请重试启用", "Retry activation"),
                 "feedback",
             ] {
                 assert!(view.contains(needle), "{needle}: {view}");
             }
             assert!(
                 view.lines()
-                    .filter(|s| s.contains(a.t("u 升级", "u Upgrade")))
+                    .filter(|s| s.contains(a.t("u 更新", "u Upgrade")))
                     .count()
                     >= 2,
                 "{view}"
@@ -551,7 +703,7 @@ fn home_banner_and_upgrade_dialog_fit_with_warnings_in_both_languages() {
             if w >= 76 {
                 assert!(
                     view.contains(a.t(
-                        "有新版：sbc 2.0.1、sing-box 1.14.4",
+                        "发现新版本：sbc 2.0.1、sing-box 1.14.4",
                         "Update: sbc 2.0.1, sing-box 1.14.4"
                     )),
                     "{view}"
@@ -688,7 +840,7 @@ fn successful_activation_retry_is_not_a_noop() {
         );
         let view = screen(&mut a, 32, 10);
         assert!(
-            view.contains(a.t("服务已激活", "Service activated")),
+            view.contains(a.t("服务已生效", "Service activated")),
             "{view}"
         );
         assert!(
@@ -722,7 +874,7 @@ fn coalesced_upgrade_progress_is_generation_scoped_and_cleared_on_completion() {
         }
     };
     send(T::FetchingManifest);
-    check(&mut a, "获取清单", "Fetching manifest");
+    check(&mut a, "检查更新", "Fetching manifest");
     send(T::Started {
         resource: "sbc".into(),
         total_bytes: Some(8192),
@@ -753,9 +905,9 @@ fn coalesced_upgrade_progress_is_generation_scoped_and_cleared_on_completion() {
     });
     check(&mut a, "下载 42 B", "Download 42 B");
     send(T::Verifying);
-    check(&mut a, "验证中", "Verifying");
+    check(&mut a, "校验中", "Verifying");
     send(T::Activating);
-    check(&mut a, "激活中", "Activating");
+    check(&mut a, "正在生效", "Activating");
     receive(&mut a, 1, Update::Unavailable("offline".into()));
     assert!(a.upgrade_progress.is_none());
     send(T::Activating);
@@ -829,7 +981,10 @@ fn disk_version_must_be_strictly_newer_to_hide_pending_updates() {
         a.status.as_mut().unwrap().installed_sbc_version = Some(installed.into());
         assert_eq!(a.needs_reopen(), newer);
         assert_eq!(a.visible_pending_upgrade().is_none(), newer);
-        assert_eq!(screen(&mut a, 76, 15).contains("请重新打开 sbc"), newer);
+        assert_eq!(
+            screen(&mut a, 76, 15).contains("新版本已就绪 · 请重新打开 sbc"),
+            newer
+        );
     }
     let status = a.status.as_mut().unwrap();
     status.installed_sbc_version = None;
