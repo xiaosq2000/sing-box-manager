@@ -1,8 +1,9 @@
 name: sbc
 
-# Cross-platform Rust sbc E2E tests (unconditional on main pushes and manual
-# runs; scoped on PRs by scripts/dev/ci-macos-scope.py with `ci:macos` label
-# override) plus manual QEMU Linux TUN VM acceptance via workflow_dispatch.
+# Cross-platform Rust sbc E2E tests (scoped on PRs and main pushes by
+# scripts/dev/ci-macos-scope.py, unconditional on manual workflow_dispatch,
+# with `ci:macos` label override on PRs) plus manual QEMU Linux TUN VM
+# acceptance via workflow_dispatch.
 on:
   workflow_dispatch:
   push:
@@ -16,7 +17,8 @@ permissions:
 
 concurrency:
   # Cancel superseded PR runs on the same ref (ignoring unrelated PR labels).
-  # Main pushes and manual dispatches get unique groups so no run is dropped.
+  # Main pushes and manual dispatches keep unique groups so pushes never cancel
+  # newer commits out of order; path & version-bump scoping avoids redundant runs.
   group: >-
     ${{
       github.event_name == 'pull_request' &&
@@ -37,6 +39,7 @@ jobs:
     outputs:
       run_e2e: ${{ steps.macos-scope.outputs.run_e2e }}
       run_macos: ${{ steps.macos-scope.outputs.run_macos }}
+      run_macos_e2e: ${{ steps.macos-scope.outputs.run_macos_e2e }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -47,6 +50,8 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
           HAS_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
         run: python3 scripts/dev/ci-macos-scope.py
 
@@ -148,13 +153,13 @@ jobs:
         run: cargo test -p sbc --test e2e_lifecycle --locked -- --nocapture
 
   e2e-macos:
-    # Drives launchd and native macOS sbc unit/E2E tests. Runs on main pushes,
-    # manual workflow_dispatch, PRs touching macOS-scoped paths, or PRs carrying
-    # the `ci:macos` label.
+    # Drives launchd and native macOS sbc unit/E2E tests. Runs on manual
+    # workflow_dispatch, PRs carrying `ci:macos`, or PRs/main pushes touching
+    # macOS runtime/installer/E2E paths (skipping pure version bumps).
     needs: scope
     if: >-
       needs.scope.result == 'success' &&
-      needs.scope.outputs.run_macos != 'false'
+      needs.scope.outputs.run_macos_e2e != 'false'
     runs-on: macos-latest
     timeout-minutes: 25
     env:
