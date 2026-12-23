@@ -4,6 +4,7 @@ use clap::Subcommand;
 use sbm::config::ServerSettings;
 use sbm::operator::render_terminal_qr;
 use sbm::store::{AccountNodePolicy, Store};
+use sbm::telemetry::{TelemetryStore, telemetry_db_path};
 use sbm_model::{
     NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
 };
@@ -44,7 +45,7 @@ pub(super) enum AccountAction {
     Enable { username: String },
     /// Disable an existing account and trigger node sync.
     Disable { username: String },
-    /// Permanently delete an account, its credentials, and all associated traffic/domain/checkpoint rows.
+    /// Permanently delete an account and its credentials (historical telemetry is hidden immediately; domain records expire after 90 days; aggregate usage is retained).
     Delete { username: String },
     /// Rotate per-protocol credentials for an account and trigger node sync.
     Rotate {
@@ -195,7 +196,14 @@ pub(super) fn run_account_command(
                 acc.subscription_token.expose_secret(),
             );
             let usage = if settings.traffic_stats.enabled {
-                Some(store.user_usage_by_id(acc.id, settings, Utc::now())?)
+                let now = Utc::now();
+                let telemetry =
+                    TelemetryStore::open_read_only(&telemetry_db_path(&settings.database_path))?;
+                let u = match telemetry {
+                    Some(t) => t.user_usage_by_id(acc.id, settings, now)?,
+                    None => TelemetryStore::empty_usage(settings, now)?,
+                };
+                Some(u)
             } else {
                 None
             };
@@ -366,7 +374,7 @@ pub(super) fn run_account_command(
             println!(
                 "{}",
                 ui.ok(&format!(
-                    "deleted {username} (purged credentials and telemetry) and requested node sync"
+                    "deleted {username} (credentials deleted; historical telemetry hidden immediately; domain records expire after 90 days; aggregate usage is retained) and requested node sync"
                 ))
             );
             Ok(())

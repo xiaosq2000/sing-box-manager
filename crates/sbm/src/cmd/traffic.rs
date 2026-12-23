@@ -2,6 +2,7 @@ use chrono::Utc;
 use clap::Subcommand;
 use sbm::config::ServerSettings;
 use sbm::store::Store;
+use sbm::telemetry::{TelemetryStore, intersect_domain_window, telemetry_db_path};
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
 use sbm_ui::{Ui, format_bytes};
 
@@ -37,6 +38,7 @@ pub(super) fn run_traffic_command(
     ui: &Ui,
 ) -> Result<(), String> {
     let store = Store::open_read_only(&settings.database_path)?;
+    let telemetry = TelemetryStore::open_read_only(&telemetry_db_path(&settings.database_path))?;
     let now = Utc::now();
     let today = local_date(now, &settings.traffic_stats.timezone)?;
 
@@ -46,7 +48,11 @@ pub(super) fn run_traffic_command(
                 Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
                 None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
             };
-            let list = store.operator_traffic_summary_for_cycle(&bounds)?;
+            let active = store.account_names()?;
+            let list = match &telemetry {
+                Some(t) => t.operator_traffic_summary_for_cycle(&active, &bounds)?,
+                None => Vec::new(),
+            };
             if json {
                 println!(
                     "{}",
@@ -86,8 +92,18 @@ pub(super) fn run_traffic_command(
         }
         TrafficAction::User { username, json } => {
             let id = store.account_id_by_username(&username)?;
-            let usage = store.user_usage_by_id(id, settings, now)?;
-            let series = store.user_daily_series_by_id(id, today, 30)?;
+            let (usage, series) = match (&telemetry, id) {
+                (Some(t), Some(aid)) => t.read_snapshot(|t| {
+                    Ok((
+                        t.user_usage_by_id(aid, settings, now)?,
+                        t.user_daily_series_by_id(aid, today, 30)?,
+                    ))
+                })?,
+                _ => (
+                    TelemetryStore::empty_usage(settings, now)?,
+                    TelemetryStore::empty_daily_series(today, 30),
+                ),
+            };
             if json {
                 println!(
                     "{}",
@@ -127,7 +143,20 @@ pub(super) fn run_traffic_command(
                 Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
                 None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
             };
-            let rows = store.operator_top_domains(bounds.start, bounds.end, limit)?;
+            let (window, truncated) = intersect_domain_window(bounds.start, bounds.end, today);
+            if truncated {
+                eprintln!(
+                    "note: domain telemetry is retained for 90 days; results for {} .. {} are truncated to the active retention window",
+                    bounds.start, bounds.end
+                );
+            }
+            let active = store.account_names()?;
+            let rows = match (&telemetry, window) {
+                (Some(t), Some((start, end))) => {
+                    t.operator_top_domains(&active, start, end, limit)?
+                }
+                _ => Vec::new(),
+            };
             if json {
                 println!(
                     "{}",

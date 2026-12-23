@@ -1,7 +1,7 @@
 //! Native Rust integration tests for `sbm`:
-//! - Unified SQLite WAL store & account/credential constraints
+//! - Split SQLite WAL credentials (`sbm.db v3`) & telemetry (`telemetry.db`) constraints
 //! - Strictly read-only `sbm serve` HTTP lifecycle (envelope, /usage ETag isolation, mobile, portal, files)
-//! - Real upstream `sing-box 1.14.3` `sbm sync` + live HTTP/2 gRPC `SubscribeConnections` stream test
+//! - Real upstream `sing-box 1.14.10` `sbm sync` + live HTTP/2 gRPC `SubscribeConnections` stream test
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -16,15 +16,19 @@ use chrono::Utc;
 use http_body_util::{BodyExt, Empty};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use sbm::collector::ConnectionStream;
+use sbm::collector::{
+    CollectorConfig, ConnectionStream, ConnectionTracker, LiveTracker, TelemetryWriterConfig,
+    run_telemetry_service,
+};
 use sbm::config::{
     HttpsSettings, Hysteria2Settings, NodeSettings, PortalSettings, RoutingSettings,
     ServerSettings, TlsSettings, TrafficStatsSettings,
 };
-use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
-use sbm::server::{AppState, build_router};
-use sbm::store::{AccountNodePolicy, Store, TrafficBatch, UsageDelta};
+use sbm::proto::{DEFAULT_STREAM_INTERVAL_NS, EVENT_CLOSED, EVENT_NEW, EVENT_UPDATE};
+use sbm::server::{AppState, ReadOnlyStorePool, ReadOnlyTelemetryPool, build_router};
+use sbm::store::{AccountNodePolicy, Store};
 use sbm::sync::{SyncOptions, sync_node};
+use sbm::telemetry::{DomainRowDelta, TelemetryStore, UsageRowDelta, telemetry_db_path};
 use sbm::time::local_date;
 use sbm_model::{ENVELOPE_VERSION, Envelope, MANIFEST_VERSION, NodeSelectionMode, Protocol, Usage};
 use tokio::net::{TcpListener, TcpStream};
@@ -156,7 +160,8 @@ async fn http_request(
 async fn wal_server(settings: &ServerSettings) -> (u16, tokio::task::JoinHandle<()>) {
     let app = build_router(AppState {
         settings: Arc::new(settings.clone()),
-        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
         tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -215,23 +220,20 @@ async fn wal_gets_never_generate_secrets_or_wait_for_the_writer() {
         .execute_batch("BEGIN IMMEDIATE; DELETE FROM node_secrets;")
         .unwrap();
 
-    // EOF submits the first real batch. A reconnect proves the collector has
-    // processed the frame; shutdown then drains that batch under the held lock.
+    // Opening reset=true baselines 100 B (not backfilled); the subsequent UPDATE adds 120 B
+    // which flushes to sibling telemetry.db even while an external writer holds sbm.db!
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cfg = sbm::collector::CollectorConfig {
+    let cfg = CollectorConfig {
         node_id: "main".into(),
         timezone: "UTC".into(),
         record_domains: true,
         secret: String::new(),
         listen_addr: api.local_addr().unwrap().to_string(),
     };
+    let tpath = telemetry_db_path(&settings.database_path);
+    let writer_cfg = TelemetryWriterConfig::new(tpath.clone(), "UTC".into());
     let (stop, rx) = tokio::sync::watch::channel(false);
-    let mut collector = tokio::spawn(sbm::collector::run_collector_loop(
-        cfg,
-        store,
-        settings.database_path.clone(),
-        rx,
-    ));
+    let collector = tokio::spawn(run_telemetry_service(Some(cfg), writer_cfg, rx));
     let (socket, _) = tokio::time::timeout(Duration::from_secs(3), api.accept())
         .await
         .unwrap()
@@ -239,23 +241,35 @@ async fn wal_gets_never_generate_secrets_or_wait_for_the_writer() {
     let grpc = tokio::spawn(async move {
         use sbm::proto::{Connection, ConnectionEvent, ConnectionEvents, encode_grpc_frame};
         let service = hyper::service::service_fn(|_| async {
-            let frame = ConnectionEvents {
+            let baseline = ConnectionEvents {
                 reset: true,
                 events: vec![ConnectionEvent {
+                    r#type: EVENT_NEW,
                     id: "held".into(),
                     connection: Some(Connection {
                         id: "held".into(),
                         user: "u.1".into(),
                         inbound_type: "trojan".into(),
-                        uplink: 120,
-                        uplink_total: 120,
+                        uplink: 100,
+                        uplink_total: 100,
                         ..Default::default()
                     }),
                     ..Default::default()
                 }],
             };
+            let delta = ConnectionEvents {
+                reset: false,
+                events: vec![ConnectionEvent {
+                    r#type: EVENT_UPDATE,
+                    id: "held".into(),
+                    uplink_delta: 120,
+                    ..Default::default()
+                }],
+            };
+            let mut payload = encode_grpc_frame(&baseline);
+            payload.extend_from_slice(&encode_grpc_frame(&delta));
             Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
-                bytes::Bytes::from(encode_grpc_frame(&frame)),
+                bytes::Bytes::from(payload),
             )))
         });
         let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
@@ -266,12 +280,6 @@ async fn wal_gets_never_generate_secrets_or_wait_for_the_writer() {
         .await
         .unwrap()
         .unwrap();
-    stop.send(true).unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), &mut collector)
-            .await
-            .is_err()
-    );
     let start = std::time::Instant::now();
     let page = format!("{sub}/");
 
@@ -297,20 +305,21 @@ async fn wal_gets_never_generate_secrets_or_wait_for_the_writer() {
         ],
         [200; 5]
     );
-    assert!(!collector.is_finished());
-    other.execute_batch("ROLLBACK").unwrap();
-    tokio::time::timeout(Duration::from_secs(2), collector)
+    // Collector flushes to telemetry.db completely unblocked by the write lock held on sbm.db!
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), collector)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
+    other.execute_batch("ROLLBACK").unwrap();
+    let tdb = rusqlite::Connection::open(&tpath).unwrap();
     assert_eq!(
-        other
-            .query_row("SELECT sum(upload_bytes) FROM daily_usage", [], |r| r
-                .get::<_, i64>(0))
+        tdb.query_row("SELECT sum(upload_bytes) FROM daily_usage", [], |r| r
+            .get::<_, i64>(0))
             .unwrap(),
         120
     );
+    drop(tdb);
     grpc.abort();
     server.abort();
     let _ = server.await;
@@ -336,7 +345,32 @@ async fn wal_auth_usage_credentials_and_roster_follow_one_generation() {
     let usage_path = format!("/sub/{}/usage", alice.subscription_token.expose_secret());
     let mut db = rusqlite::Connection::open(&settings.database_path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    let today = local_date(Utc::now(), "Asia/Shanghai").unwrap().to_string();
+    let today = local_date(Utc::now(), "Asia/Shanghai").unwrap();
+    let mut tstore = TelemetryStore::open(&telemetry_db_path(&settings.database_path)).unwrap();
+    tstore
+        .apply_usage_deltas(
+            &[
+                UsageRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 2,
+                    protocol: "naive".into(),
+                    upload_bytes: 2,
+                    download_bytes: 0,
+                },
+                UsageRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 3,
+                    protocol: "naive".into(),
+                    upload_bytes: 3,
+                    download_bytes: 0,
+                },
+            ],
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    drop(tstore);
     // Two atomic generations: replace Alice (same name, distinct id/token/usage)
     // and rotate Bob's credential together with a visible generation marker.
     let mut switch = move |old: bool| {
@@ -352,11 +386,6 @@ async fn wal_auth_usage_credentials_and_roster_follow_one_generation() {
         tx.execute(
             "INSERT INTO credentials(account_id,protocol,secret) VALUES (?1,'naive','fixture')",
             [id],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO daily_usage VALUES ('main',?1,?2,'naive',?2,0,'2026-01-01T00:00:00Z')",
-            rusqlite::params![today, id],
         )
         .unwrap();
         tx.execute("UPDATE accounts SET username=?1 WHERE id=1", [name])
@@ -493,7 +522,8 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
 
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
-        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
         tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -553,25 +583,35 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     {
         let now = Utc::now();
         let today = local_date(now, "Asia/Shanghai").unwrap();
-        let guard = &mut store;
-        guard
-            .apply_traffic_batch(&TrafficBatch {
-                node_id: "main".to_string(),
-                deltas: vec![UsageDelta {
+        let ts = now.to_rfc3339();
+        let mut telemetry =
+            TelemetryStore::open(&telemetry_db_path(&settings.database_path)).unwrap();
+        telemetry
+            .apply_usage_deltas(
+                &[UsageRowDelta {
                     node_id: "main".to_string(),
                     usage_date: today,
                     account_id: acc.id,
                     protocol: "snell".to_string(),
-                    domain: Some("api.anthropic.com".to_string()),
+                    upload_bytes: 1024,
+                    download_bytes: 4096,
+                }],
+                &ts,
+            )
+            .unwrap();
+        telemetry
+            .apply_domain_deltas(
+                &[DomainRowDelta {
+                    node_id: "main".to_string(),
+                    usage_date: today,
+                    account_id: acc.id,
+                    domain: "api.anthropic.com".to_string(),
                     upload_bytes: 1024,
                     download_bytes: 4096,
                     connections: 2,
                 }],
-                upsert_checkpoints: Vec::new(),
-                remove_checkpoints: Vec::new(),
-                record_domains: true,
-                recorded_at: now.to_rfc3339(),
-            })
+                &ts,
+            )
             .unwrap();
     }
 
@@ -805,14 +845,116 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         .expect("node_secrets seeded by sync_node")
         .connection_api;
 
-    // Launch real upstream `sing-box` 1.14.3 server!
-    let mut child = Command::new(&binary)
-        .args(["run", "-c"])
-        .arg(&settings.server_config_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn sing-box server");
+    // Verify pinned sing-box version when SBM_REQUIRE_SING_BOX=1.
+    let ver_out = Command::new(&binary)
+        .arg("version")
+        .output()
+        .expect("run sing-box version");
+    assert!(ver_out.status.success());
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+    if env::var("SBM_REQUIRE_SING_BOX").as_deref() == Ok("1") {
+        let example = sbm::config::ServerSettings::load(Some(
+            &workspace_root().join("config/inventory/example.yaml"),
+        ))
+        .expect("load example.yaml");
+        assert!(
+            ver_stdout.contains(&example.sing_box_version),
+            "cached sing-box ({ver_stdout}) must match pinned example version {}",
+            example.sing_box_version
+        );
+    }
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Start a tiny local TCP echo origin that stays open until EOF so we observe the full
+    // active -> update -> closed -> reconnect lifecycle on the real gRPC stream.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 256];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Keep the real synthesized server config (already validated by `sing-box check`),
+    // adding only a test-only `hosts` resolver + `override_port` route for `echo.invalid`
+    // so `Destination` preserves `echo.invalid` (matching real domain traffic).
+    let mut run_cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings.server_config_path).unwrap()).unwrap();
+    if let Some(servers) = run_cfg
+        .get_mut("dns")
+        .and_then(|d| d.get_mut("servers"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        servers.push(serde_json::json!({
+            "type": "hosts",
+            "tag": "test-hosts",
+            "predefined": {
+                "echo.invalid": ["127.0.0.1"]
+            }
+        }));
+    }
+    if let Some(route) = run_cfg
+        .get_mut("route")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        route.insert(
+            "default_domain_resolver".to_string(),
+            serde_json::json!("test-hosts"),
+        );
+    }
+    if let Some(rules) = run_cfg
+        .get_mut("route")
+        .and_then(|r| r.get_mut("rules"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        rules.insert(
+            0,
+            serde_json::json!({
+                "domain": ["echo.invalid"],
+                "action": "route",
+                "outbound": "direct"
+            }),
+        );
+        rules.insert(
+            0,
+            serde_json::json!({
+                "domain": ["echo.invalid"],
+                "action": "route-options",
+                "override_port": echo_port
+            }),
+        );
+    }
+    let run_cfg_path = dir.join("server-echo.json");
+    fs::write(&run_cfg_path, serde_json::to_vec(&run_cfg).unwrap()).unwrap();
+
+    // Launch real upstream `sing-box` 1.14.10 server (guarded against panics via ChildGuard).
+    let _server_guard = ChildGuard(
+        Command::new(&binary)
+            .args(["run", "-c"])
+            .arg(&run_cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sing-box server"),
+    );
 
     let listen_addr = format!("127.0.0.1:{api_port}");
     let mut connected = None;
@@ -820,7 +962,7 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         if let Ok(stream) = ConnectionStream::connect(
             &listen_addr,
             live_api_secret.expose_secret(),
-            DEFAULT_STREAM_INTERVAL_NS,
+            200_000_000, // 200ms stream interval for fast active->closed test
         )
         .await
         {
@@ -830,16 +972,9 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let mut stream = match connected {
-        Some(s) => s,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "failed to connect to real sing-box services:api gRPC listener on {listen_addr}"
-            );
-        }
-    };
+    let mut stream = connected.unwrap_or_else(|| {
+        panic!("failed to connect to real sing-box services:api gRPC listener on {listen_addr}")
+    });
 
     let first_frame = tokio::time::timeout(Duration::from_secs(5), stream.next_frame())
         .await
@@ -851,7 +986,218 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         "opening SubscribeConnections frame from real sing-box 1.14 must have reset=true"
     );
 
-    // Wrong bearer secret must be rejected (initial headers or gRPC status trailer).
+    let mut tracker = ConnectionTracker::new("main".into(), "UTC".into(), true);
+    let mut live = LiveTracker::new();
+    let names = store.account_names().unwrap();
+    tracker.apply_frame(&first_frame, Utc::now());
+    live.apply_frame(&first_frame);
+
+    // Exercise a real proxied connection (sing-box client -> Trojan server -> echo.invalid)
+    // and verify active -> live view -> update -> closed -> reconnect replay on the real stream.
+    let roster = store.build_server_roster("main", false).unwrap();
+    let trojan_pw = roster.trojan[0].secret.expose_secret().clone();
+    let client_socks_port = free_loopback_port();
+    let client_cfg_path = dir.join("client.json");
+    let client_cfg = serde_json::json!({
+        "log": { "level": "error" },
+        "inbounds": [{
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "listen_port": client_socks_port
+        }],
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "proxy",
+            "server": "127.0.0.1",
+            "server_port": trojan_port,
+            "password": trojan_pw,
+            "tls": {
+                "enabled": true,
+                "server_name": "vpn.example.com",
+                "insecure": true
+            }
+        }]
+    });
+    fs::write(
+        &client_cfg_path,
+        serde_json::to_vec_pretty(&client_cfg).unwrap(),
+    )
+    .unwrap();
+    let _client_guard = ChildGuard(
+        Command::new(&binary)
+            .args(["run", "-c"])
+            .arg(&client_cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sing-box test client"),
+    );
+
+    // 1. Open SOCKS5 tunnel to echo.invalid:80, send first payload, and KEEP socket open.
+    let mut socks = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = None;
+        for _ in 0..40 {
+            if let Ok(conn) = TcpStream::connect(("127.0.0.1", client_socks_port)).await {
+                s = Some(conn);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut s = s.expect("connect to local test client socks5");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greeting = [0u8; 2];
+            s.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x00]);
+            let host = b"echo.invalid";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+            req.extend_from_slice(host);
+            req.extend_from_slice(&80u16.to_be_bytes());
+            s.write_all(&req).await.unwrap();
+            let mut resp = [0u8; 10];
+            s.read_exact(&mut resp).await.unwrap();
+            assert_eq!(
+                resp[1], 0x00,
+                "SOCKS5 connect via real Trojan server failed"
+            );
+            let msg1 = b"hello-sing-box-1.14.10-active";
+            s.write_all(msg1).await.unwrap();
+            let mut echoed = vec![0u8; msg1.len()];
+            s.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, msg1);
+        })
+        .await
+        .expect("SOCKS5 handshake / initial echo timed out");
+        s
+    };
+
+    // 2. While socket is open, assert LiveTracker observes the active connection with non-empty source.
+    let mut saw_active_with_source = false;
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < active_deadline {
+        let Ok(Ok(Some(frame))) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next_frame()).await
+        else {
+            continue;
+        };
+        for ev in &frame.events {
+            if let Some(c) = &ev.connection
+                && c.closed_at == 0
+                && !c.source.is_empty()
+            {
+                saw_active_with_source = true;
+            }
+        }
+        tracker.apply_frame(&frame, Utc::now());
+        live.apply_frame(&frame);
+        let views = live.live_connections(&names, None);
+        if saw_active_with_source && !views.is_empty() {
+            assert_eq!(views[0].username, "alice");
+            assert_eq!(views[0].protocol, "trojan");
+            assert!(
+                views[0].domain == "echo.invalid" || views[0].destination.contains("echo.invalid"),
+                "expected live view to reflect echo.invalid, got {:?}",
+                views[0]
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_active_with_source && !live.live_connections(&names, None).is_empty(),
+        "expected LiveTracker to observe active proxied connection with non-empty source"
+    );
+
+    // 3. Send a second payload, then close the socket and observe EVENT_CLOSED + LiveTracker emptying.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let msg2 = b"second-payload-before-close";
+            socks.write_all(msg2).await.unwrap();
+            let mut echoed = vec![0u8; msg2.len()];
+            socks.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, msg2);
+        })
+        .await
+        .expect("second echo payload timed out");
+        drop(socks);
+    }
+
+    let mut saw_closed = false;
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < close_deadline {
+        let Ok(Ok(Some(frame))) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next_frame()).await
+        else {
+            continue;
+        };
+        if frame.events.iter().any(|ev| {
+            ev.r#type == EVENT_CLOSED || ev.connection.as_ref().is_some_and(|c| c.closed_at > 0)
+        }) {
+            saw_closed = true;
+        }
+        tracker.apply_frame(&frame, Utc::now());
+        live.apply_frame(&frame);
+        if saw_closed && live.live_connections(&names, None).is_empty() {
+            break;
+        }
+    }
+    assert!(
+        saw_closed && live.live_connections(&names, None).is_empty(),
+        "expected closed connection event and empty LiveTracker after socket close"
+    );
+
+    let first_rollup = tracker.drain_rollups();
+    assert!(
+        !first_rollup.usage.is_empty(),
+        "expected non-zero real proxied usage delta"
+    );
+    let total_bytes: u64 = first_rollup
+        .usage
+        .iter()
+        .map(|u| u.upload_bytes + u.download_bytes)
+        .sum();
+    assert!(total_bytes > 0);
+    let echo_dom = first_rollup
+        .domains
+        .iter()
+        .find(|d| d.domain == "echo.invalid")
+        .expect("expected echo.invalid domain delta");
+    assert_eq!(echo_dom.connections, 1);
+
+    // 4. Reconnect a second stream -> reset=true replays closed ring with source;
+    //    same tracker must NOT duplicate usage OR domain connection counts!
+    drop(stream);
+    let mut stream2 = ConnectionStream::connect(
+        &listen_addr,
+        live_api_secret.expose_secret(),
+        DEFAULT_STREAM_INTERVAL_NS,
+    )
+    .await
+    .expect("reconnect SubscribeConnections");
+    let reconnect_frame = tokio::time::timeout(Duration::from_secs(5), stream2.next_frame())
+        .await
+        .expect("reconnect frame timed out")
+        .expect("decode reconnect frame")
+        .expect("expected reconnect ConnectionEvents");
+    assert!(reconnect_frame.reset);
+    assert!(
+        reconnect_frame.events.iter().any(|ev| {
+            ev.connection
+                .as_ref()
+                .is_some_and(|c| c.closed_at > 0 && !c.source.is_empty())
+        }),
+        "reconnect reset frame from real sing-box must include closed connection with source"
+    );
+    tracker.apply_frame(&reconnect_frame, Utc::now());
+    assert!(
+        tracker.drain_rollups().is_empty(),
+        "reconnecting and replaying closed ring must not duplicate usage or domain counts"
+    );
+    drop(stream2);
+
+    // 5. Wrong bearer secret must be rejected (initial headers or gRPC status trailer).
     let bad_rejected =
         match ConnectionStream::connect(&listen_addr, "wrong-secret", DEFAULT_STREAM_INTERVAL_NS)
             .await
@@ -864,8 +1210,9 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         "real sing-box services:api must reject invalid bearer secret"
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
+    echo_srv.abort();
+    drop(_client_guard);
+    drop(_server_guard);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -930,7 +1277,8 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
     store.ensure_all_nodes_secrets(&settings).unwrap();
     let app = build_router(AppState {
         settings: Arc::clone(&settings),
-        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
         tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1240,7 +1588,7 @@ fn cli_db_status_and_explicit_migration() {
     };
     assert_eq!(
         invoke("status"),
-        serde_json::json!({"schema_version":2,"user_version":1})
+        serde_json::json!({"schema_version":3,"user_version":1})
     );
     let report = invoke("migrate");
     assert_eq!(
@@ -1249,12 +1597,13 @@ fn cli_db_status_and_explicit_migration() {
             .user_version,
         1
     );
-    assert_eq!(invoke("status")["user_version"], 2);
+    assert!(Path::new(report["telemetry_db"].as_str().unwrap()).is_file());
+    assert_eq!(invoke("status")["user_version"], 3);
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("PRAGMA user_version=3")
+        .execute_batch("PRAGMA user_version=4")
         .unwrap();
-    assert_eq!(invoke("status")["user_version"], 3);
+    assert_eq!(invoke("status")["user_version"], 4);
     assert!(Store::open_read_only(&db).err().unwrap().contains("future"));
     assert!(Store::open(&db).is_err());
     assert!(Store::migrate_file(&db).is_err());
@@ -1286,31 +1635,27 @@ fn store_read_only_rotate_guard_and_purge_traffic() {
         vec![Protocol::Trojan]
     );
 
-    // Seed daily_usage rows across a historical cycle to verify cycle summary & purge_traffic.
+    // Seed daily_usage rows across a historical cycle in sibling telemetry.db.
     let hist_date = chrono::NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
-    store
-        .apply_traffic_batch(&TrafficBatch {
-            node_id: "main".to_string(),
-            deltas: vec![UsageDelta {
+    let mut telemetry = TelemetryStore::open(&telemetry_db_path(&db_path)).unwrap();
+    telemetry
+        .apply_usage_deltas(
+            &[UsageRowDelta {
                 node_id: "main".to_string(),
                 usage_date: hist_date,
                 account_id: alice.id,
                 protocol: "trojan".to_string(),
-                domain: None,
                 upload_bytes: 700,
                 download_bytes: 1300,
-                connections: 1,
             }],
-            upsert_checkpoints: Vec::new(),
-            remove_checkpoints: Vec::new(),
-            record_domains: false,
-            recorded_at: "2025-06-15T12:00:00Z".to_string(),
-        })
+            "2025-06-15T12:00:00Z",
+        )
         .unwrap();
 
     let hist_cycle = sbm::time::billing_cycle_for_month("2025-06", 1).unwrap();
-    let hist_summary = store
-        .operator_traffic_summary_for_cycle(&hist_cycle)
+    let active = store.account_names().unwrap();
+    let hist_summary = telemetry
+        .operator_traffic_summary_for_cycle(&active, &hist_cycle)
         .unwrap();
     assert_eq!(hist_summary.len(), 1);
     assert_eq!(hist_summary[0].username, "alice");
@@ -1322,34 +1667,29 @@ fn store_read_only_rotate_guard_and_purge_traffic() {
     assert!(ro.set_account_enabled("alice", false).is_err());
     drop(ro);
 
-    // Deleting an account unconditionally purges its historical telemetry rows in one transaction,
-    // and any subsequent buffered collector batch for the deleted user is discarded.
+    // Deleting an account immediately hides its telemetry (even if a late collector flush arrives).
     assert!(store.delete_account("alice").unwrap());
-    store
-        .apply_traffic_batch(&TrafficBatch {
-            node_id: "main".to_string(),
-            deltas: vec![UsageDelta {
+    telemetry
+        .apply_usage_deltas(
+            &[UsageRowDelta {
                 node_id: "main".to_string(),
                 usage_date: hist_date,
                 account_id: alice.id,
                 protocol: "trojan".to_string(),
-                domain: None,
                 upload_bytes: 500,
                 download_bytes: 500,
-                connections: 1,
             }],
-            upsert_checkpoints: Vec::new(),
-            remove_checkpoints: Vec::new(),
-            record_domains: false,
-            recorded_at: "2025-06-15T12:01:00Z".to_string(),
-        })
+            "2025-06-15T12:01:00Z",
+        )
         .unwrap();
+    let active_after = store.account_names().unwrap();
     assert!(
-        store
-            .operator_traffic_summary_for_cycle(&hist_cycle)
+        telemetry
+            .operator_traffic_summary_for_cycle(&active_after, &hist_cycle)
             .unwrap()
             .is_empty()
     );
+    drop(telemetry);
 
     // NodeSecretSet redacts secrets on standalone JSON serialization.
     let sec_set = store.ensure_node_secrets("main").unwrap();
@@ -1466,48 +1806,35 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     // 2. Multi-node weighted billing: jp-1 (2x) + us-1 (1x).
     let now = Utc::now();
     let today = local_date(now, "Asia/Shanghai").unwrap();
-    store
-        .apply_traffic_batch(&TrafficBatch {
-            node_id: "jp-1".to_string(),
-            deltas: vec![UsageDelta {
-                node_id: "jp-1".to_string(),
-                usage_date: today,
-                account_id: alice.id,
-                protocol: "trojan".to_string(),
-                domain: None,
-                upload_bytes: 100,
-                download_bytes: 900,
-                connections: 1,
-            }],
-            upsert_checkpoints: Vec::new(),
-            remove_checkpoints: Vec::new(),
-            record_domains: false,
-            recorded_at: now.to_rfc3339(),
-        })
-        .unwrap();
-    store
-        .apply_traffic_batch(&TrafficBatch {
-            node_id: "us-1".to_string(),
-            deltas: vec![UsageDelta {
-                node_id: "us-1".to_string(),
-                usage_date: today,
-                account_id: alice.id,
-                protocol: "trojan".to_string(),
-                domain: None,
-                upload_bytes: 200,
-                download_bytes: 800,
-                connections: 1,
-            }],
-            upsert_checkpoints: Vec::new(),
-            remove_checkpoints: Vec::new(),
-            record_domains: false,
-            recorded_at: now.to_rfc3339(),
-        })
+    let mut telemetry = TelemetryStore::open(&telemetry_db_path(&settings.database_path)).unwrap();
+    telemetry
+        .apply_usage_deltas(
+            &[
+                UsageRowDelta {
+                    node_id: "jp-1".to_string(),
+                    usage_date: today,
+                    account_id: alice.id,
+                    protocol: "trojan".to_string(),
+                    upload_bytes: 100,
+                    download_bytes: 900,
+                },
+                UsageRowDelta {
+                    node_id: "us-1".to_string(),
+                    usage_date: today,
+                    account_id: alice.id,
+                    protocol: "trojan".to_string(),
+                    upload_bytes: 200,
+                    download_bytes: 800,
+                },
+            ],
+            &now.to_rfc3339(),
+        )
         .unwrap();
 
     store.ensure_all_nodes_secrets(&settings).unwrap();
     let app = build_router(AppState {
-        readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
         settings: Arc::new(settings),
         tls: None,
     });
@@ -1649,26 +1976,21 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     assert!(sbm_model::validate_node_id("all").is_err());
     assert!(sbm_model::validate_node_id("none").is_err());
     assert!(
-        store
-            .apply_traffic_batch(&TrafficBatch {
-                node_id: "jp-1".to_string(),
-                deltas: vec![UsageDelta {
-                    node_id: "us-1".to_string(),
+        telemetry
+            .apply_usage_deltas(
+                &[UsageRowDelta {
+                    node_id: "".to_string(),
                     usage_date: today,
                     account_id: alice.id,
                     protocol: "trojan".to_string(),
-                    domain: None,
                     upload_bytes: 10,
                     download_bytes: 10,
-                    connections: 1,
                 }],
-                upsert_checkpoints: Vec::new(),
-                remove_checkpoints: Vec::new(),
-                record_domains: false,
-                recorded_at: now.to_rfc3339(),
-            })
+                &now.to_rfc3339(),
+            )
             .is_err()
     );
+    drop(telemetry);
     {
         let conn = rusqlite::Connection::open(dir.join("sbm.db")).unwrap();
         conn.execute(

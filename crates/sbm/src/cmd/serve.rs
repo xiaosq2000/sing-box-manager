@@ -1,9 +1,13 @@
 use super::build_version;
 use chrono::Utc;
-use sbm::collector::{CollectorConfig, run_collector_loop};
+use sbm::collector::{CollectorConfig, TelemetryWriterConfig, run_telemetry_service};
 use sbm::config::{HttpsMode, ServerSettings};
-use sbm::server::{AppState, build_health_router, build_public_router, build_router};
+use sbm::server::{
+    AppState, ReadOnlyStorePool, ReadOnlyTelemetryPool, build_health_router, build_public_router,
+    build_router,
+};
 use sbm::store::Store;
+use sbm::telemetry::telemetry_db_path;
 use sbm::tls::{
     TlsRuntime, acme_cert_is_usable, acme_directory_url, bind_dual_stack, resolve_acme_targets,
     run_acme_manager, run_manual_cert_watcher, serve_http_redirect, serve_https,
@@ -12,28 +16,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-
-struct StopOnExit(watch::Sender<bool>);
-
-impl Drop for StopOnExit {
-    fn drop(&mut self) {
-        let _ = self.0.send(true);
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn collector_unwind_notifies_serve() {
-    let (tx, mut rx) = watch::channel(false);
-    let guard = StopOnExit(tx.clone());
-    let task = tokio::spawn(async move {
-        let _guard = guard;
-        panic!("simulated collector panic");
-    });
-    assert!(task.await.unwrap_err().is_panic());
-    assert!(rx.has_changed().unwrap());
-    assert!(*rx.borrow_and_update());
-}
 
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
@@ -84,14 +66,15 @@ pub(super) fn run_serve(
     let bind_port = port_override.unwrap_or(settings.portal.health_port);
     let health_addr = parse_loopback_bind_addr(&bind_host, bind_port)?;
 
-    let mut raw_store = Store::open(&settings.database_path)?;
-    let node_secrets = raw_store.ensure_all_nodes_secrets(&settings)?;
+    // Zero RW opens of `sbm.db` on normal restarts; cold bootstrap or missing node bundles
+    // briefly open RW, seed missing secrets, and close before opening read-only pools.
+    let node_secrets = Store::load_or_bootstrap_serve_secrets(&settings.database_path, &settings)?;
     let portal_api_secret = node_secrets
         .get(settings.portal_node_id())
         .map(|s| s.connection_api.expose_secret().clone())
         .unwrap_or_default();
-    let collector = (!no_collector && settings.traffic_stats.enabled).then_some(raw_store);
-    let readers = sbm::server::ReadOnlyStorePool::open(&settings.database_path, 4)?;
+    let readers = ReadOnlyStorePool::open(&settings.database_path, 4)?;
+    let telemetry = ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 4)?;
     let tls_mode = settings.portal.https.mode;
     let tls_runtime = TlsRuntime::new(tls_mode);
     let (portal_cert_path, portal_key_path) = settings.portal_tls_paths();
@@ -136,6 +119,7 @@ pub(super) fn run_serve(
     let app_state = AppState {
         settings: Arc::clone(&settings),
         readers,
+        telemetry,
         tls: Some(tls_runtime.clone()),
     };
 
@@ -162,25 +146,29 @@ pub(super) fn run_serve(
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut bg_handles = Vec::new();
 
-        let collector_handle = if let Some(store) = collector {
+        // Fault-isolated single-writer telemetry service: always owns lock self-healing and
+        // date-TTL pruning for existing `telemetry.db`, even when gRPC collection is disabled
+        // (`--no-collector` or `traffic_stats.enabled = false`).
+        let collector_cfg = (!no_collector && settings.traffic_stats.enabled).then(|| {
             let node = settings.portal_node();
-            let cfg = CollectorConfig {
+            CollectorConfig {
                 node_id: settings.portal_node_id().to_string(),
                 listen_addr: node.connection_api_listen.clone(),
                 secret: portal_api_secret,
                 timezone: settings.traffic_stats.timezone.clone(),
                 record_domains: settings.traffic_stats.record_domains,
-            };
-            let rx = shutdown_rx.clone();
-            let path = settings.database_path.clone();
-            let stop = StopOnExit(shutdown_tx.clone());
-            Some(tokio::spawn(async move {
-                let _stop = stop;
-                run_collector_loop(cfg, store, path, rx).await
-            }))
-        } else {
-            None
-        };
+            }
+        });
+        let mut writer_cfg = TelemetryWriterConfig::new(
+            telemetry_db_path(&settings.database_path),
+            settings.traffic_stats.timezone.clone(),
+        );
+        writer_cfg.credentials_path = Some(settings.database_path.clone());
+        let telemetry_handle = Some(tokio::spawn(run_telemetry_service(
+            collector_cfg,
+            writer_cfg,
+            shutdown_rx.clone(),
+        )));
 
         let alpn_available = https_listener.is_some();
         let http_available = http_listener.is_some();
@@ -270,8 +258,10 @@ pub(super) fn run_serve(
             .await;
 
         let _ = shutdown_tx.send(true);
-        if let Some(handle) = collector_handle {
-            handle.await.map_err(|e| format!("collector task: {e}"))??;
+        if let Some(handle) = telemetry_handle
+            && let Err(err) = handle.await
+        {
+            eprintln!("sbm telemetry task exited abnormally: {err}");
         }
         for handle in bg_handles {
             let _ = handle.await;

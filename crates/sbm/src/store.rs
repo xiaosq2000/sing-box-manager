@@ -1,36 +1,77 @@
-//! Unified SQLite WAL store (`sbm.db`) for accounts, credentials, replay checkpoints,
-//! and traffic statistics.
+//! SQLite WAL credentials store (`sbm.db`) for accounts, protocol credentials, and node secrets.
+//!
+//! As of schema `v3`, high-frequency telemetry (`daily_usage`, `daily_domains`) lives in the
+//! sibling `telemetry.db` owned exclusively by `sbm serve` (see [`crate::telemetry`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sbm_config::{ServerRoster, ServerUserCredential};
 use sbm_crypto::{constant_time_eq, derive_node_credential, encode_subscription_token_bytes};
 use sbm_model::{
-    DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, Hysteria2Endpoint, NaiveEndpoint,
-    NodeProtocols, NodeSelectionMode, NodeUsageSummary, Protocol, SUPPORTED_PROTOCOLS, Secret,
-    SnellEndpoint, TrojanEndpoint, Usage, is_valid_subscription_token, parse_version,
-    validate_node_id, validate_username,
+    Hysteria2Endpoint, NaiveEndpoint, NodeProtocols, NodeSelectionMode, Protocol,
+    SUPPORTED_PROTOCOLS, Secret, SnellEndpoint, TrojanEndpoint, is_valid_subscription_token,
+    parse_version, validate_node_id, validate_username,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::config::{NodeSettings, ServerSettings, generate_hex_secret};
-use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dates};
+use crate::telemetry::{
+    TelemetryStore, ensure_distinct_telemetry_path, ensure_not_same_file, existing_sqlite_sidecar,
+    existing_telemetry_artifact, telemetry_db_path, try_acquire_telemetry_lock,
+};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug
 /// (3.51.3+ mainline excludes all vulnerable 3.50.x and 3.51.0–3.51.2 releases).
 pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 
+/// Pure 3-table credentials schema (`v3`).
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    subscription_token TEXT NOT NULL UNIQUE,
+    node_policy TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    protocol TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(account_id, protocol)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_snell_secret
+    ON credentials(secret)
+    WHERE protocol = 'snell';
+
+CREATE TABLE IF NOT EXISTS node_secrets (
+    node_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (node_id, kind)
+);
+"#;
+
+/// Frozen `v2` schema used exclusively by `migrate_v1_to_v2` so chained `v1 -> v2 -> v3`
+/// migrations remain exact and independent of `SCHEMA_SQL`.
+const SCHEMA_V2_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
@@ -104,8 +145,6 @@ CREATE TABLE IF NOT EXISTS node_secrets (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (node_id, kind)
 );
-
-
 "#;
 
 /// Server-owned per-node shared secret categories persisted in `sbm.db` (`node_secrets`).
@@ -241,85 +280,6 @@ pub(crate) struct AccountWithCredentials {
     pub credentials: Vec<CredentialRecord>,
 }
 
-/// Persisted checkpoint for one connection in the `sing-box` replay ring.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionCheckpoint {
-    pub node_id: String,
-    pub connection_id: String,
-    pub account_id: i64,
-    pub protocol: String,
-    pub domain: String,
-    pub accounted_upload: u64,
-    pub accounted_download: u64,
-    pub closed: bool,
-}
-
-/// One incremental traffic delta produced by `ConnectionAggregator`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageDelta {
-    pub node_id: String,
-    pub usage_date: NaiveDate,
-    pub account_id: i64,
-    pub protocol: String,
-    pub domain: Option<String>,
-    pub upload_bytes: u64,
-    pub download_bytes: u64,
-    pub connections: u64,
-}
-
-/// Atomic batch written by the in-process traffic collector.
-#[derive(Debug, Clone, Default)]
-pub struct TrafficBatch {
-    pub node_id: String,
-    pub deltas: Vec<UsageDelta>,
-    pub upsert_checkpoints: Vec<ConnectionCheckpoint>,
-    pub remove_checkpoints: Vec<String>,
-    pub record_domains: bool,
-    pub recorded_at: String,
-}
-
-/// Only a pre-commit SQLite lock conflict is safe to replay.
-#[derive(Debug)]
-pub enum TrafficCommitError {
-    Transient(String),
-    Permanent(String),
-    Uncertain(String),
-}
-
-impl TrafficCommitError {
-    fn before_commit(context: &str, err: rusqlite::Error) -> Self {
-        let message = format!("{context}: {err}");
-        match err.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-                Self::Transient(message)
-            }
-            _ => Self::Permanent(message),
-        }
-    }
-}
-
-impl std::fmt::Display for TrafficCommitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Transient(msg) => write!(f, "transient lock conflict: {msg}"),
-            Self::Permanent(msg) => write!(f, "permanent failure: {msg}"),
-            Self::Uncertain(msg) => write!(f, "uncertain commit: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for TrafficCommitError {}
-
-/// Aggregated billing-cycle traffic totals for one user (operator CLI summary).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UserCycleTotals {
-    pub username: String,
-    pub upload_bytes: u64,
-    pub download_bytes: u64,
-    pub total_bytes: u64,
-    pub by_protocol: BTreeMap<String, u64>,
-}
-
 /// Generate a cryptographically random 128-bit Base64URL (22-char) subscription token.
 pub fn random_subscription_token() -> Result<Secret<String>, String> {
     let mut buf = [0u8; 16];
@@ -354,7 +314,66 @@ pub fn assert_safe_sqlite_version(conn: &Connection) -> Result<String, String> {
     Ok(version)
 }
 
-/// Unified SQLite WAL store handle.
+fn sync_file(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|err| format!("fsync {}: {err}", path.display()))
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|err| format!("fsync dir {}: {err}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Publish `src` at `dst` without ever overwriting an existing destination.
+fn publish_no_clobber(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::hard_link(src, dst).map_err(|err| {
+            format!(
+                "publish telemetry {} -> {} (no-clobber): {err}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        fs::remove_file(src).map_err(|err| {
+            format!(
+                "remove staging telemetry {} after publish: {err}",
+                src.display()
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if existing_telemetry_artifact(dst)?.is_some() {
+            return Err(format!(
+                "refusing to overwrite existing telemetry file {}",
+                dst.display()
+            ));
+        }
+        fs::rename(src, dst).map_err(|err| {
+            format!(
+                "publish telemetry {} -> {}: {err}",
+                src.display(),
+                dst.display()
+            )
+        })
+    }
+}
+
+/// SQLite WAL credentials store handle.
 pub struct Store {
     conn: Connection,
     #[cfg(test)]
@@ -370,9 +389,14 @@ pub struct DbStatus {
 #[derive(Debug, Default, Serialize)]
 pub struct MigrationReport {
     pub backup: Option<std::path::PathBuf>,
+    pub telemetry_db: Option<std::path::PathBuf>,
+    /// Final telemetry rows migrated into `telemetry.db` (`daily_usage` + coalesced `daily_domains`).
     pub migrated_rows: i64,
+    /// Ephemeral `connection_checkpoints` rows intentionally dropped during `v2 -> v3`.
+    pub discarded_checkpoints: i64,
+    /// Unmatched rows omitted during `v1 -> v2` (preserved in the pre-migration backup).
     pub orphan_rows: i64,
-    // Only daily_usage is billable. Domains and checkpoints duplicate those bytes.
+    /// Only `daily_usage` is billable; domains and checkpoints duplicate those bytes.
     pub migrated_bytes: i64,
     pub orphan_bytes: i64,
 }
@@ -396,6 +420,17 @@ fn require_current(version: i64) -> Result<(), String> {
     Ok(())
 }
 
+fn check_foreign_keys(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    let bad = tx
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut q| q.exists([]))
+        .map_err(|e| format!("foreign_key_check query failed: {e}"))?;
+    if bad {
+        return Err("migration foreign_key_check failed".into());
+    }
+    Ok(())
+}
+
 fn migrate_v1_to_v2(
     tx: &rusqlite::Transaction<'_>,
     report: &mut MigrationReport,
@@ -407,16 +442,13 @@ ALTER TABLE connection_checkpoints RENAME TO old_checkpoints;
 DROP INDEX idx_daily_usage_user_date;
 DROP INDEX idx_daily_domains_user_date;",
     )?;
-    tx.execute_batch(SCHEMA_SQL)?;
-    let (migrated, orphan) = tx.query_row(
-        "SELECT
- COALESCE(SUM(upload_bytes+download_bytes) FILTER (WHERE a.id IS NOT NULL),0),
- COALESCE(SUM(upload_bytes+download_bytes) FILTER (WHERE a.id IS NULL),0)
- FROM old_usage LEFT JOIN accounts a USING(username)",
+    tx.execute_batch(SCHEMA_V2_SQL)?;
+    let orphan: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(upload_bytes+download_bytes) FILTER (WHERE a.id IS NULL), 0)
+         FROM old_usage LEFT JOIN accounts a USING(username)",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
-    report.migrated_bytes = migrated;
     report.orphan_bytes = orphan;
     // Unmatched rows stay only in the verified pre-migration backup.
     for (old, new, key, fields) in [
@@ -446,11 +478,338 @@ DROP INDEX idx_daily_domains_user_date;",
              FROM {old} o JOIN accounts a USING(username)"
         );
         let n = tx.execute(&sql, [])? as i64;
-        report.migrated_rows += n;
         report.orphan_rows += total - n;
         tx.execute_batch(&format!("DROP TABLE {old};"))?;
     }
     tx.execute_batch("DROP TABLE deleted_accounts;")
+}
+
+fn verify_grouped_migration_conservation(
+    src: &Connection,
+    dst: &Connection,
+    expected_usage_rows: i64,
+    expected_domain_rows: i64,
+) -> Result<(i64, i64, i64), String> {
+    // 1. Key-by-key ordered streaming comparison of daily_usage.
+    let mut src_u = src
+        .prepare(
+            "SELECT node_id, usage_date, account_id, protocol, upload_bytes, download_bytes
+             FROM daily_usage
+             ORDER BY node_id ASC, usage_date ASC, account_id ASC, protocol ASC",
+        )
+        .map_err(|e| format!("prepare verify source daily_usage: {e}"))?;
+    let mut dst_u = dst
+        .prepare(
+            "SELECT node_id, usage_date, account_id, protocol, upload_bytes, download_bytes
+             FROM daily_usage
+             ORDER BY node_id ASC, usage_date ASC, account_id ASC, protocol ASC",
+        )
+        .map_err(|e| format!("prepare verify staging daily_usage: {e}"))?;
+    let mut src_u_rows = src_u.query([]).map_err(|e| e.to_string())?;
+    let mut dst_u_rows = dst_u.query([]).map_err(|e| e.to_string())?;
+    let mut usage_count = 0_i64;
+    let mut billable_bytes = 0_i64;
+    loop {
+        let s = src_u_rows.next().map_err(|e| e.to_string())?;
+        let d = dst_u_rows.next().map_err(|e| e.to_string())?;
+        match (s, d) {
+            (None, None) => break,
+            (Some(sr), Some(dr)) => {
+                let sv = (
+                    sr.get::<_, String>(0).map_err(|e| e.to_string())?,
+                    sr.get::<_, String>(1).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(2).map_err(|e| e.to_string())?,
+                    sr.get::<_, String>(3).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(4).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                );
+                let dv = (
+                    dr.get::<_, String>(0).map_err(|e| e.to_string())?,
+                    dr.get::<_, String>(1).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(2).map_err(|e| e.to_string())?,
+                    dr.get::<_, String>(3).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(4).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                );
+                if sv != dv {
+                    return Err(format!(
+                        "daily_usage per-key migration mismatch: source={sv:?} staging={dv:?}"
+                    ));
+                }
+                billable_bytes = billable_bytes.saturating_add(sv.4).saturating_add(sv.5);
+                usage_count += 1;
+            }
+            _ => {
+                return Err(
+                    "daily_usage per-key migration cardinality mismatch between source and staging"
+                        .into(),
+                );
+            }
+        }
+    }
+    if usage_count != expected_usage_rows {
+        return Err(format!(
+            "daily_usage migrated row count mismatch: expected={expected_usage_rows} verified={usage_count}"
+        ));
+    }
+
+    // 2. Key-by-key ordered streaming comparison of protocol-coalesced daily_domains.
+    let mut src_d = src
+        .prepare(
+            "SELECT node_id, usage_date, account_id, domain,
+                    SUM(upload_bytes), SUM(download_bytes), SUM(connections)
+             FROM daily_domains
+             GROUP BY node_id, usage_date, account_id, domain
+             ORDER BY node_id ASC, usage_date ASC, account_id ASC, domain ASC",
+        )
+        .map_err(|e| format!("prepare verify source daily_domains: {e}"))?;
+    let mut dst_d = dst
+        .prepare(
+            "SELECT node_id, usage_date, account_id, domain, upload_bytes, download_bytes, connections
+             FROM daily_domains
+             ORDER BY node_id ASC, usage_date ASC, account_id ASC, domain ASC",
+        )
+        .map_err(|e| format!("prepare verify staging daily_domains: {e}"))?;
+    let mut src_d_rows = src_d.query([]).map_err(|e| e.to_string())?;
+    let mut dst_d_rows = dst_d.query([]).map_err(|e| e.to_string())?;
+    let mut domain_count = 0_i64;
+    loop {
+        let s = src_d_rows.next().map_err(|e| e.to_string())?;
+        let d = dst_d_rows.next().map_err(|e| e.to_string())?;
+        match (s, d) {
+            (None, None) => break,
+            (Some(sr), Some(dr)) => {
+                let sv = (
+                    sr.get::<_, String>(0).map_err(|e| e.to_string())?,
+                    sr.get::<_, String>(1).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(2).map_err(|e| e.to_string())?,
+                    sr.get::<_, String>(3).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(4).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                    sr.get::<_, i64>(6).map_err(|e| e.to_string())?,
+                );
+                let dv = (
+                    dr.get::<_, String>(0).map_err(|e| e.to_string())?,
+                    dr.get::<_, String>(1).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(2).map_err(|e| e.to_string())?,
+                    dr.get::<_, String>(3).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(4).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                    dr.get::<_, i64>(6).map_err(|e| e.to_string())?,
+                );
+                if sv != dv {
+                    return Err(format!(
+                        "daily_domains per-key migration mismatch: source={sv:?} staging={dv:?}"
+                    ));
+                }
+                domain_count += 1;
+            }
+            _ => {
+                return Err(
+                    "daily_domains per-key migration cardinality mismatch between source and staging"
+                        .into(),
+                );
+            }
+        }
+    }
+    if domain_count != expected_domain_rows {
+        return Err(format!(
+            "daily_domains migrated row count mismatch: expected={expected_domain_rows} verified={domain_count}"
+        ));
+    }
+
+    Ok((usage_count, domain_count, billable_bytes))
+}
+
+fn cleanup_staging(staging: &Path) {
+    let _ = fs::remove_file(staging);
+    for sidecar in crate::telemetry::sqlite_sidecar_paths(staging) {
+        let _ = fs::remove_file(sidecar);
+    }
+}
+
+fn migrate_v2_to_v3(
+    tx: &rusqlite::Transaction<'_>,
+    telemetry_path: &Path,
+    report: &mut MigrationReport,
+) -> Result<(), String> {
+    // Validate existing v2 foreign keys before dropping v2 telemetry tables.
+    check_foreign_keys(tx)?;
+
+    let discarded_checkpoints: i64 = tx
+        .query_row("SELECT COUNT(*) FROM connection_checkpoints", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| format!("count connection_checkpoints: {e}"))?;
+
+    let staging_path = telemetry_path.with_file_name(format!(
+        ".telemetry-migration-{}-{}.tmp",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    cleanup_staging(&staging_path);
+
+    let export_result: Result<(i64, i64, i64), String> = (|| {
+        let mut staging = TelemetryStore::create_staging_rollback_journal(&staging_path)?;
+
+        let (usage_rows, domain_rows, billable_bytes) = {
+            let stx = staging
+                .conn_mut()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("begin staging telemetry tx: {e}"))?;
+
+            // Stream daily_usage directly from the active source transaction (handles v1->v2->v3).
+            let mut src_usage = tx
+                .prepare(
+                    "SELECT node_id, usage_date, account_id, protocol, upload_bytes, download_bytes, updated_at
+                     FROM daily_usage",
+                )
+                .map_err(|e| format!("prepare read v2 daily_usage: {e}"))?;
+            let mut dst_usage = stx
+                .prepare(
+                    "INSERT INTO daily_usage (node_id, usage_date, account_id, protocol, upload_bytes, download_bytes, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| format!("prepare insert staging daily_usage: {e}"))?;
+            let mut usage_iter = src_usage
+                .query([])
+                .map_err(|e| format!("query v2 daily_usage: {e}"))?;
+            let mut usage_count = 0_i64;
+            while let Some(row) = usage_iter
+                .next()
+                .map_err(|e| format!("read v2 daily_usage row: {e}"))?
+            {
+                dst_usage
+                    .execute(params![
+                        row.get::<_, String>(0).map_err(|e| e.to_string())?,
+                        row.get::<_, String>(1).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(2).map_err(|e| e.to_string())?,
+                        row.get::<_, String>(3).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(4).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                        row.get::<_, String>(6).map_err(|e| e.to_string())?,
+                    ])
+                    .map_err(|e| format!("insert staging daily_usage: {e}"))?;
+                usage_count += 1;
+            }
+            drop(usage_iter);
+            drop(src_usage);
+            drop(dst_usage);
+
+            // Coalesce daily_domains across unused `protocol` column.
+            let mut src_domains = tx
+                .prepare(
+                    "SELECT node_id, usage_date, account_id, domain,
+                            SUM(upload_bytes), SUM(download_bytes), SUM(connections), MAX(updated_at)
+                     FROM daily_domains
+                     GROUP BY node_id, usage_date, account_id, domain",
+                )
+                .map_err(|e| format!("prepare read v2 daily_domains: {e}"))?;
+            let mut dst_domains = stx
+                .prepare(
+                    "INSERT INTO daily_domains (node_id, usage_date, account_id, domain, upload_bytes, download_bytes, connections, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|e| format!("prepare insert staging daily_domains: {e}"))?;
+            let mut domain_iter = src_domains
+                .query([])
+                .map_err(|e| format!("query v2 daily_domains: {e}"))?;
+            let mut domain_count = 0_i64;
+            while let Some(row) = domain_iter
+                .next()
+                .map_err(|e| format!("read v2 daily_domains row: {e}"))?
+            {
+                dst_domains
+                    .execute(params![
+                        row.get::<_, String>(0).map_err(|e| e.to_string())?,
+                        row.get::<_, String>(1).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(2).map_err(|e| e.to_string())?,
+                        row.get::<_, String>(3).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(4).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                        row.get::<_, i64>(6).map_err(|e| e.to_string())?,
+                        row.get::<_, String>(7).map_err(|e| e.to_string())?,
+                    ])
+                    .map_err(|e| format!("insert staging daily_domains: {e}"))?;
+                domain_count += 1;
+            }
+            drop(domain_iter);
+            drop(src_domains);
+            drop(dst_domains);
+
+            stx.commit()
+                .map_err(|e| format!("commit staging telemetry tx: {e}"))?;
+
+            let (usage_rows, domain_rows, billable_bytes) = verify_grouped_migration_conservation(
+                tx,
+                staging.conn(),
+                usage_count,
+                domain_count,
+            )?;
+
+            let quick_check: String = staging
+                .conn()
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|e| format!("staging quick_check: {e}"))?;
+            if quick_check != "ok" {
+                return Err(format!(
+                    "staging telemetry quick_check failed: {quick_check}"
+                ));
+            }
+
+            (usage_rows, domain_rows, billable_bytes)
+        };
+
+        // Ensure rollback journal is cleanly finalized and removed before syncing the standalone file.
+        staging.close()?;
+        if let Some(sidecar) = existing_sqlite_sidecar(&staging_path)? {
+            return Err(format!(
+                "staging telemetry database retained unexpected sidecar {}",
+                sidecar.display()
+            ));
+        }
+        sync_file(&staging_path)?;
+        Ok((usage_rows, domain_rows, billable_bytes))
+    })();
+
+    let (usage_rows, domain_rows, billable_bytes) = match export_result {
+        Ok(counts) => counts,
+        Err(err) => {
+            cleanup_staging(&staging_path);
+            return Err(err);
+        }
+    };
+
+    // Re-check destination main file + sidecars immediately before publication while still
+    // holding the advisory lock.
+    if let Some(existing) = existing_telemetry_artifact(telemetry_path)? {
+        cleanup_staging(&staging_path);
+        return Err(format!(
+            "refusing to overwrite existing telemetry artifact {} at publication; stop services, move aside old {}* files, and retry",
+            existing.display(),
+            telemetry_path.display()
+        ));
+    }
+    if let Err(err) = publish_no_clobber(&staging_path, telemetry_path) {
+        cleanup_staging(&staging_path);
+        return Err(err);
+    }
+    sync_parent_dir(telemetry_path)?;
+
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_daily_usage_user_date;
+DROP INDEX IF EXISTS idx_daily_domains_user_date;
+DROP TABLE daily_usage;
+DROP TABLE daily_domains;
+DROP TABLE connection_checkpoints;",
+    )
+    .map_err(|e| format!("drop legacy telemetry tables from sbm.db: {e}"))?;
+
+    report.telemetry_db = Some(telemetry_path.to_path_buf());
+    report.migrated_rows = usage_rows + domain_rows;
+    report.discarded_checkpoints = discarded_checkpoints;
+    report.migrated_bytes = billable_bytes;
+    Ok(())
 }
 
 impl Store {
@@ -464,6 +823,7 @@ impl Store {
 
     pub fn status(path: &Path) -> Result<DbStatus, String> {
         Self::check_service_user(path)?;
+        ensure_not_same_file(path, &telemetry_db_path(path))?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("open database for status: {e}"))?;
         Ok(DbStatus {
@@ -474,6 +834,21 @@ impl Store {
 
     pub fn migrate_file(path: &Path) -> Result<MigrationReport, String> {
         Self::check_service_user(path)?;
+        // Pure read-only no-op fast path for an already-current schema (never contends on WAL writer).
+        let current_status = Self::status(path)?;
+        if current_status.user_version == SCHEMA_VERSION {
+            return Ok(MigrationReport::default());
+        }
+        if !(1..SCHEMA_VERSION).contains(&current_status.user_version) {
+            return Err(format!(
+                "unsupported migration from sbm.db version {}",
+                current_status.user_version
+            ));
+        }
+
+        let telemetry_path = telemetry_db_path(path);
+        ensure_distinct_telemetry_path(path, &telemetry_path)?;
+
         let open = || {
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(|e| format!("open existing database: {e}"))
@@ -495,6 +870,21 @@ impl Store {
                 "unsupported migration from sbm.db version {version}"
             ));
         }
+
+        let _telemetry_lock = try_acquire_telemetry_lock(&telemetry_path)?.ok_or_else(|| {
+            format!(
+                "telemetry lock for {} is held by another process; stop sbm.service before running sbm db migrate",
+                telemetry_path.display()
+            )
+        })?;
+        if let Some(existing) = existing_telemetry_artifact(&telemetry_path)? {
+            return Err(format!(
+                "refusing to overwrite existing telemetry artifact {} during migration; stop services, inspect or move aside old telemetry files ({}*), and retry sbm db migrate",
+                existing.display(),
+                telemetry_path.display()
+            ));
+        }
+
         // Hold the writer reservation across VACUUM INTO on a second connection.
         let backup = path.with_file_name("backups").join(format!(
             "sbm-migration-v{version}-to-v{SCHEMA_VERSION}-{}.db",
@@ -513,20 +903,18 @@ impl Store {
         {
             return Err("invalid pre-migration backup".into());
         }
+        drop(saved);
         report.backup = Some(backup);
+
         while version < SCHEMA_VERSION {
             match version {
                 1 => migrate_v1_to_v2(&tx, &mut report)
                     .map_err(|e| format!("migrate v1 to v2: {e}"))?,
+                2 => migrate_v2_to_v3(&tx, &telemetry_path, &mut report)
+                    .map_err(|e| format!("migrate v2 to v3: {e}"))?,
                 _ => return Err(format!("no migration from version {version}")),
             }
-            if tx
-                .prepare("PRAGMA foreign_key_check")
-                .and_then(|mut q| q.exists([]))
-                .map_err(|e| e.to_string())?
-            {
-                return Err("migration foreign_key_check failed".into());
-            }
+            check_foreign_keys(&tx)?;
             version += 1;
             tx.pragma_update(None, "user_version", version)
                 .map_err(|e| e.to_string())?;
@@ -535,7 +923,7 @@ impl Store {
         Ok(report)
     }
 
-    fn check_service_user(path: &Path) -> Result<(), String> {
+    pub(crate) fn check_service_user(path: &Path) -> Result<(), String> {
         #[cfg(unix)]
         Self::check_service_owner(path, rustix::process::geteuid().is_root())?;
         #[cfg(not(unix))]
@@ -555,8 +943,29 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Open `sbm.db` read-write (initializing `v3` when empty).
+    ///
+    /// Refuses to initialize a brand-new `sbm.db` next to an orphaned `telemetry.db*` artifact
+    /// so fresh `AUTOINCREMENT` account IDs can never silently inherit prior accounts' telemetry.
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::check_service_user(path)?;
+        ensure_not_same_file(path, &telemetry_db_path(path))?;
+        let nonexistent = match fs::metadata(path) {
+            Ok(_) => false,
+            Err(err) if err.kind() == ErrorKind::NotFound => true,
+            Err(err) => return Err(format!("inspect sqlite {}: {err}", path.display())),
+        };
+        if nonexistent {
+            let tpath = telemetry_db_path(path);
+            if let Some(orphan) = existing_telemetry_artifact(&tpath)? {
+                return Err(format!(
+                    "refusing to initialize fresh sbm.db next to orphaned telemetry artifact {}; move aside old {}* files first to prevent cross-account telemetry attribution",
+                    orphan.display(),
+                    tpath.display()
+                ));
+            }
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -567,7 +976,7 @@ impl Store {
             .map_err(|err| format!("open sqlite {}: {err}", path.display()))?;
         assert_safe_sqlite_version(&conn)?;
         let store = Self::from_connection(conn);
-        store.configure_or_initialize(true)?;
+        store.configure_or_initialize(Some(path), true)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -576,11 +985,85 @@ impl Store {
         Ok(store)
     }
 
+    /// Load per-node shared secrets for `sbm serve` with **zero RW opens** on normal restarts.
+    ///
+    /// - Confirmed absent `sbm.db`: cold bootstrap via `Store::open` + `ensure_all_nodes_secrets`.
+    /// - Existing `sbm.db` with complete node secrets: strictly `open_read_only`.
+    /// - Existing `sbm.db` missing secret bundle(s) for newly configured node(s): brief RW open
+    ///   to insert missing bundles only, immediately dropped, then reloaded read-only.
+    /// - Permission/corruption/old-schema errors propagate directly (never treated as absence).
+    pub fn load_or_bootstrap_serve_secrets(
+        path: &Path,
+        settings: &ServerSettings,
+    ) -> Result<BTreeMap<String, NodeSecretSet>, String> {
+        Self::check_service_user(path)?;
+        match fs::metadata(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let mut rw = Self::open(path)?;
+                let secrets = rw.ensure_all_nodes_secrets(settings)?;
+                drop(rw);
+                return Ok(secrets);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "inspect credentials database {}: {err}",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+
+        let ro = Self::open_read_only(path)?;
+        let mut secrets = BTreeMap::new();
+        let mut missing = Vec::new();
+        for node_id in settings.nodes.keys() {
+            match ro.get_node_secrets(node_id)? {
+                Some(set) => {
+                    secrets.insert(node_id.clone(), set);
+                }
+                None => missing.push(node_id.clone()),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(secrets);
+        }
+        drop(ro);
+
+        let mut rw = Self::open(path)?;
+        for node_id in &missing {
+            rw.ensure_node_secrets(node_id)?;
+        }
+        drop(rw);
+
+        let ro = Self::open_read_only(path)?;
+        let mut reloaded = BTreeMap::new();
+        for node_id in settings.nodes.keys() {
+            let set = ro.get_node_secrets(node_id)?.ok_or_else(|| {
+                format!("node_secrets still missing for {node_id} after initialization")
+            })?;
+            reloaded.insert(node_id.clone(), set);
+        }
+        Ok(reloaded)
+    }
+
     /// SQLite may still need writable WAL sidecars; never bypass them with immutable=1.
     pub fn open_read_only(path: &Path) -> Result<Self, String> {
         Self::check_service_user(path)?;
-        if !path.is_file() {
-            return Err(format!("database file does not exist: {}", path.display()));
+        ensure_not_same_file(path, &telemetry_db_path(path))?;
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "database path is not a regular file: {}",
+                    path.display()
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(format!("database file does not exist: {}", path.display()));
+            }
+            Err(err) => {
+                return Err(format!("inspect database file {}: {err}", path.display()));
+            }
         }
         let conn = Connection::open_with_flags(
             path,
@@ -602,11 +1085,15 @@ impl Store {
             Connection::open_in_memory().map_err(|err| format!("open memory sqlite: {err}"))?;
         assert_safe_sqlite_version(&conn)?;
         let store = Self::from_connection(conn);
-        store.configure_or_initialize(false)?;
+        store.configure_or_initialize(None, false)?;
         Ok(store)
     }
 
-    fn configure_or_initialize(&self, enable_wal: bool) -> Result<(), String> {
+    fn configure_or_initialize(
+        &self,
+        db_path: Option<&Path>,
+        enable_wal: bool,
+    ) -> Result<(), String> {
         self.conn
             .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
             .map_err(|err| format!("configure sqlite pragmas: {err}"))?;
@@ -637,6 +1124,16 @@ impl Store {
                 {
                     return Err("refusing to initialize a nonempty unversioned database".into());
                 }
+                if let Some(path) = db_path {
+                    let tpath = telemetry_db_path(path);
+                    if let Some(orphan) = existing_telemetry_artifact(&tpath)? {
+                        return Err(format!(
+                            "refusing to initialize fresh sbm.db next to orphaned telemetry artifact {}; move aside old {}* files first to prevent cross-account telemetry attribution",
+                            orphan.display(),
+                            tpath.display()
+                        ));
+                    }
+                }
                 tx.execute_batch(SCHEMA_SQL)
                     .map_err(|e| format!("initialize sbm.db schema: {e}"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -660,17 +1157,6 @@ impl Store {
         } else {
             Err("unexpected sqlite ping result".to_string())
         }
-    }
-
-    /// Clear any retained destination hostnames from `connection_checkpoints`
-    /// (called on collector startup when `record_domains = false`).
-    pub fn clear_checkpoint_domains(&self) -> Result<usize, String> {
-        self.conn
-            .execute(
-                "UPDATE connection_checkpoints SET domain = '' WHERE domain != ''",
-                [],
-            )
-            .map_err(|err| format!("clear checkpoint domains: {err}"))
     }
 
     /// Ensure all 3 server-owned secrets (`connection_api`, `hysteria2_obfs`, `snell_psk`)
@@ -857,6 +1343,19 @@ impl Store {
             .and_then(|rows| rows.collect())
             .map_err(|e| e.to_string())
     }
+
+    /// Resolve an account ID by username (missing name returns `Ok(None)`).
+    pub fn account_id_by_username(&self, username: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT id FROM accounts WHERE username = ?1",
+                [username],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("lookup account id: {err}"))
+    }
+
     /// Fetch a single account by username.
     pub fn get_account(&self, username: &str) -> Result<Option<AccountRecord>, String> {
         let row = self
@@ -1026,11 +1525,13 @@ impl Store {
         }
         Self::credentials_for(&self.conn, account_id)
     }
+
     fn credentials_for(
         conn: &Connection,
         account_id: i64,
     ) -> Result<Vec<CredentialRecord>, String> {
-        let mut stmt=conn.prepare(
+        let mut stmt = conn
+            .prepare(
                 "SELECT protocol, secret, enabled FROM credentials WHERE account_id = ?1 ORDER BY id ASC",
             )
             .map_err(|err| format!("prepare account_credentials: {err}"))?;
@@ -1078,8 +1579,10 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Atomically delete an account, its credentials (`ON DELETE CASCADE`), and all associated
-    /// `daily_usage`, `daily_domains`, and `connection_checkpoints` rows in one transaction.
+    /// Atomically delete an account and its credentials (`ON DELETE CASCADE`) in `sbm.db`.
+    ///
+    /// Historical telemetry in `telemetry.db` is keyed by non-reused `AUTOINCREMENT` `account_id`,
+    /// becomes immediately invisible on all queries, and expires via date-TTL retention windows.
     pub fn delete_account(&mut self, username: &str) -> Result<bool, String> {
         self.conn
             .execute("DELETE FROM accounts WHERE username=?1", params![username])
@@ -1351,528 +1854,6 @@ impl Store {
         out
     }
 
-    /// Load all persisted connection replay checkpoints for `node_id`.
-    pub fn load_checkpoints(
-        &self,
-        node_id: &str,
-    ) -> Result<HashMap<String, ConnectionCheckpoint>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT node_id, connection_id, account_id, protocol, domain, accounted_upload, accounted_download, closed
-                 FROM connection_checkpoints
-                 WHERE node_id = ?1",
-            )
-            .map_err(|err| format!("prepare load_checkpoints: {err}"))?;
-        let rows = stmt
-            .query_map(params![node_id], |r| {
-                Ok(ConnectionCheckpoint {
-                    node_id: r.get(0)?,
-                    connection_id: r.get(1)?,
-                    account_id: r.get(2)?,
-                    protocol: r.get(3)?,
-                    domain: r.get(4)?,
-                    accounted_upload: r.get::<_, i64>(5)?.max(0) as u64,
-                    accounted_download: r.get::<_, i64>(6)?.max(0) as u64,
-                    closed: r.get::<_, i64>(7)? != 0,
-                })
-            })
-            .map_err(|err| format!("query load_checkpoints: {err}"))?;
-
-        let mut map = HashMap::new();
-        for row in rows {
-            let cp = row.map_err(|err| format!("read checkpoint: {err}"))?;
-            map.insert(cp.connection_id.clone(), cp);
-        }
-        Ok(map)
-    }
-
-    // Waiting five seconds on every busy result would defeat the drain budget.
-    pub(crate) fn set_traffic_busy_timeout(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
-        self.conn
-            .busy_timeout(timeout)
-            .map_err(|err| format!("set traffic busy timeout: {err}"))
-    }
-
-    /// Atomically persist one traffic collector batch (usage deltas + replay checkpoints).
-    pub fn apply_traffic_batch(&mut self, batch: &TrafficBatch) -> Result<(), TrafficCommitError> {
-        if batch.deltas.is_empty()
-            && batch.upsert_checkpoints.is_empty()
-            && batch.remove_checkpoints.is_empty()
-        {
-            return Ok(());
-        }
-        if batch.node_id.trim().is_empty() {
-            return Err(TrafficCommitError::Permanent(
-                "traffic batch node_id must not be empty".into(),
-            ));
-        }
-        for delta in &batch.deltas {
-            if !delta.node_id.is_empty() && delta.node_id != batch.node_id {
-                return Err(TrafficCommitError::Permanent(format!(
-                    "traffic batch node_id mismatch: batch={}, delta={}",
-                    batch.node_id, delta.node_id
-                )));
-            }
-        }
-        for cp in &batch.upsert_checkpoints {
-            if !cp.node_id.is_empty() && cp.node_id != batch.node_id {
-                return Err(TrafficCommitError::Permanent(format!(
-                    "traffic batch node_id mismatch: batch={}, checkpoint={}",
-                    batch.node_id, cp.node_id
-                )));
-            }
-        }
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| TrafficCommitError::before_commit("begin traffic batch tx", err))?;
-
-        let missing = |id: i64| {
-            tx.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM accounts WHERE id=?1)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(|e| TrafficCommitError::before_commit(&format!("check account {id}"), e))
-        };
-
-        for delta in &batch.deltas {
-            if delta.upload_bytes == 0 && delta.download_bytes == 0 && delta.connections == 0 {
-                continue;
-            }
-            if missing(delta.account_id)? {
-                continue;
-            }
-            let date_str = delta.usage_date.to_string();
-            let node_id = batch.node_id.as_str();
-            tx.execute(
-                "INSERT INTO daily_usage (node_id, usage_date, account_id, protocol, upload_bytes, download_bytes, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(node_id, usage_date, account_id, protocol) DO UPDATE SET
-                   upload_bytes = upload_bytes + excluded.upload_bytes,
-                   download_bytes = download_bytes + excluded.download_bytes,
-                   updated_at = excluded.updated_at",
-                params![
-                    node_id,
-                    &date_str,
-                    &delta.account_id,
-                    &delta.protocol,
-                    delta.upload_bytes as i64,
-                    delta.download_bytes as i64,
-                    &batch.recorded_at
-                ],
-            )
-            .map_err(|err| TrafficCommitError::before_commit("upsert daily_usage", err))?;
-
-            if batch.record_domains
-                && let Some(domain) = &delta.domain
-                && !domain.is_empty()
-            {
-                tx.execute(
-                    "INSERT INTO daily_domains (node_id, usage_date, account_id, protocol, domain, upload_bytes, download_bytes, connections, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(node_id, usage_date, account_id, protocol, domain) DO UPDATE SET
-                       upload_bytes = upload_bytes + excluded.upload_bytes,
-                       download_bytes = download_bytes + excluded.download_bytes,
-                       connections = connections + excluded.connections,
-                       updated_at = excluded.updated_at",
-                    params![
-                        node_id,
-                        &date_str,
-                        &delta.account_id,
-                        &delta.protocol,
-                        domain,
-                        delta.upload_bytes as i64,
-                        delta.download_bytes as i64,
-                        delta.connections as i64,
-                        &batch.recorded_at
-                    ],
-                )
-                .map_err(|err| TrafficCommitError::before_commit("upsert daily_domains", err))?;
-            }
-        }
-
-        for cp in &batch.upsert_checkpoints {
-            if missing(cp.account_id)? {
-                continue;
-            }
-            let stored_domain = if batch.record_domains {
-                cp.domain.as_str()
-            } else {
-                ""
-            };
-            let node_id = batch.node_id.as_str();
-            tx.execute(
-                "INSERT INTO connection_checkpoints
-                    (node_id, connection_id, account_id, protocol, domain, accounted_upload, accounted_download, closed, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(node_id, connection_id) DO UPDATE SET
-                   account_id = excluded.account_id, protocol=excluded.protocol, domain = excluded.domain,
-                   accounted_upload = excluded.accounted_upload,
-                   accounted_download = excluded.accounted_download,
-                   closed = excluded.closed,
-                   updated_at = excluded.updated_at",
-                params![
-                    node_id,
-                    &cp.connection_id,
-                    &cp.account_id,
-                    &cp.protocol,
-                    stored_domain,
-                    cp.accounted_upload as i64,
-                    cp.accounted_download as i64,
-                    i64::from(cp.closed),
-                    &batch.recorded_at
-                ],
-            )
-            .map_err(|err| TrafficCommitError::before_commit("upsert checkpoint",err))?;
-        }
-
-        for conn_id in &batch.remove_checkpoints {
-            tx.execute(
-                "DELETE FROM connection_checkpoints WHERE node_id = ?1 AND connection_id = ?2",
-                params![&batch.node_id, conn_id],
-            )
-            .map_err(|err| {
-                TrafficCommitError::before_commit(&format!("delete checkpoint {conn_id}"), err)
-            })?;
-        }
-
-        tx.commit()
-            .map_err(|err| TrafficCommitError::Uncertain(err.to_string()))?;
-        Ok(())
-    }
-
-    /// Resolve once for CLI reports. A missing name binds SQL NULL and preserves
-    /// the empty report without looking up credentials or re-associating a name.
-    pub fn account_id_by_username(&self, username: &str) -> Result<Option<i64>, String> {
-        self.conn
-            .query_row(
-                "SELECT id FROM accounts WHERE username = ?1",
-                [username],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| format!("lookup account id: {err}"))
-    }
-
-    /// Compute structured `Usage` for `username` in the current billing cycle, aggregating
-    /// per-node `billing_multiplier` into server-authoritative `billed_bytes`.
-    pub fn user_usage(
-        &self,
-        username: &str,
-        settings: &ServerSettings,
-        now_utc: DateTime<Utc>,
-    ) -> Result<Usage, String> {
-        let id = self.account_id_by_username(username)?;
-        self.user_usage_by_id(id, settings, now_utc)
-    }
-
-    pub fn user_usage_by_id(
-        &self,
-        account_id: impl Into<Option<i64>>,
-        settings: &ServerSettings,
-        now_utc: DateTime<Utc>,
-    ) -> Result<Usage, String> {
-        let account_id = account_id.into();
-        let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
-        let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT node_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(daily_usage.updated_at)
-                 FROM daily_usage
-                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
-                 GROUP BY node_id
-                 ORDER BY node_id ASC",
-            )
-            .map_err(|err| format!("prepare user_usage {account_id:?}: {err}"))?;
-        let rows = stmt
-            .query_map(
-                params![account_id, cycle.start.to_string(), cycle.end.to_string()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?.max(0) as u64,
-                        r.get::<_, i64>(2)?.max(0) as u64,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .map_err(|err| format!("query user_usage {account_id:?}: {err}"))?;
-
-        let mut upload_bytes: u64 = 0;
-        let mut download_bytes: u64 = 0;
-        let mut billed_bytes: u64 = 0;
-        let mut latest_updated: Option<String> = None;
-        let mut nodes = Vec::new();
-
-        for row in rows {
-            let (node_id, up, down, updated) =
-                row.map_err(|err| format!("read user_usage row {account_id:?}: {err}"))?;
-            let total = up.saturating_add(down);
-            let multiplier = settings
-                .node(&node_id)
-                .map(|n| n.billing_multiplier)
-                .filter(|m| m.is_finite() && *m > 0.0)
-                .unwrap_or(1.0);
-            let node_billed = ((total as f64) * multiplier).round() as u64;
-            upload_bytes = upload_bytes.saturating_add(up);
-            download_bytes = download_bytes.saturating_add(down);
-            billed_bytes = billed_bytes.saturating_add(node_billed);
-            if let Some(ts) = updated
-                && latest_updated.as_ref().is_none_or(|cur| ts > *cur)
-            {
-                latest_updated = Some(ts);
-            }
-            nodes.push(NodeUsageSummary {
-                node_id,
-                upload_bytes: up,
-                download_bytes: down,
-                total_bytes: total,
-                billing_multiplier: multiplier,
-                billed_bytes: node_billed,
-            });
-        }
-
-        let total_bytes = upload_bytes.saturating_add(download_bytes);
-        let effective_multiplier = if total_bytes > 0 {
-            (billed_bytes as f64) / (total_bytes as f64)
-        } else {
-            settings.portal_node().billing_multiplier
-        };
-
-        Ok(Usage {
-            version: ENVELOPE_VERSION,
-            cycle_start: cycle.start.to_string(),
-            cycle_end: cycle.end.to_string(),
-            timezone: settings.traffic_stats.timezone.clone(),
-            upload_bytes,
-            download_bytes,
-            total_bytes,
-            billed_bytes,
-            relay_multiplier: effective_multiplier,
-            nodes,
-            plan_total_bytes: settings.traffic_stats.plan_total_bytes,
-            updated_at: latest_updated
-                .unwrap_or_else(|| now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        })
-    }
-
-    /// Return a contiguous 30-day daily traffic series for `username` ending on `today`.
-    pub fn user_daily_series(
-        &self,
-        username: &str,
-        today: NaiveDate,
-        days: usize,
-    ) -> Result<Vec<DailyTrafficPoint>, String> {
-        let id = self.account_id_by_username(username)?;
-        self.user_daily_series_by_id(id, today, days)
-    }
-
-    pub fn user_daily_series_by_id(
-        &self,
-        account_id: impl Into<Option<i64>>,
-        today: NaiveDate,
-        days: usize,
-    ) -> Result<Vec<DailyTrafficPoint>, String> {
-        let account_id = account_id.into();
-        let dates = trailing_dates(today, days);
-        let Some(first) = dates.first() else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT usage_date, SUM(upload_bytes), SUM(download_bytes)
-                 FROM daily_usage
-                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
-                 GROUP BY usage_date",
-            )
-            .map_err(|err| format!("prepare user_daily_series: {err}"))?;
-        let rows = stmt
-            .query_map(
-                params![account_id, first.to_string(), today.to_string()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?.max(0) as u64,
-                        r.get::<_, i64>(2)?.max(0) as u64,
-                    ))
-                },
-            )
-            .map_err(|err| format!("query user_daily_series: {err}"))?;
-
-        let mut by_date: HashMap<String, (u64, u64)> = HashMap::new();
-        for item in rows {
-            let (date, up, down) = item.map_err(|err| format!("read daily series row: {err}"))?;
-            by_date.insert(date, (up, down));
-        }
-
-        Ok(dates
-            .into_iter()
-            .map(|d| {
-                let key = d.to_string();
-                let (upload_bytes, download_bytes) = by_date.get(&key).copied().unwrap_or((0, 0));
-                DailyTrafficPoint {
-                    date: key,
-                    upload_bytes,
-                    download_bytes,
-                }
-            })
-            .collect())
-    }
-
-    /// Return top domains for `username` within `[start, end]`.
-    pub fn user_top_domains(
-        &self,
-        username: &str,
-        start: NaiveDate,
-        end: NaiveDate,
-        limit: usize,
-    ) -> Result<Vec<DomainTrafficRow>, String> {
-        let id = self.account_id_by_username(username)?;
-        self.user_top_domains_by_id(id, start, end, limit)
-    }
-
-    pub fn user_top_domains_by_id(
-        &self,
-        account_id: impl Into<Option<i64>>,
-        start: NaiveDate,
-        end: NaiveDate,
-        limit: usize,
-    ) -> Result<Vec<DomainTrafficRow>, String> {
-        let account_id = account_id.into();
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
-                 FROM daily_domains
-                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
-                 GROUP BY domain
-                 ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
-                 LIMIT ?4",
-            )
-            .map_err(|err| format!("prepare user_top_domains: {err}"))?;
-        let rows = stmt
-            .query_map(
-                params![account_id, start.to_string(), end.to_string(), limit as i64],
-                |r| {
-                    Ok(DomainTrafficRow {
-                        domain: r.get(0)?,
-                        upload_bytes: r.get::<_, i64>(1)?.max(0) as u64,
-                        download_bytes: r.get::<_, i64>(2)?.max(0) as u64,
-                        connections: r.get::<_, i64>(3)?.max(0) as u64,
-                    })
-                },
-            )
-            .map_err(|err| format!("query user_top_domains: {err}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("read domain row: {err}"))
-    }
-
-    /// Operator summary: per-user traffic ranked by total bytes inside `[start, end]`.
-    pub fn operator_traffic_summary(
-        &self,
-        start: NaiveDate,
-        end: NaiveDate,
-    ) -> Result<Vec<UserCycleTotals>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT username, protocol, SUM(upload_bytes), SUM(download_bytes)
-                 FROM daily_usage JOIN accounts a ON a.id=account_id
-                 WHERE usage_date >= ?1 AND usage_date <= ?2
-                 GROUP BY username, protocol",
-            )
-            .map_err(|err| format!("prepare operator_traffic_summary: {err}"))?;
-        let rows = stmt
-            .query_map(params![start.to_string(), end.to_string()], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                    r.get::<_, i64>(3)?.max(0) as u64,
-                ))
-            })
-            .map_err(|err| format!("query operator_traffic_summary: {err}"))?;
-
-        let mut acc: BTreeMap<String, UserCycleTotals> = BTreeMap::new();
-        for item in rows {
-            let (username, protocol, up, down) =
-                item.map_err(|err| format!("read summary row: {err}"))?;
-            let entry = acc
-                .entry(username.clone())
-                .or_insert_with(|| UserCycleTotals {
-                    username,
-                    upload_bytes: 0,
-                    download_bytes: 0,
-                    total_bytes: 0,
-                    by_protocol: BTreeMap::new(),
-                });
-            entry.upload_bytes = entry.upload_bytes.saturating_add(up);
-            entry.download_bytes = entry.download_bytes.saturating_add(down);
-            entry.total_bytes = entry.upload_bytes.saturating_add(entry.download_bytes);
-            *entry.by_protocol.entry(protocol).or_insert(0) += up.saturating_add(down);
-        }
-
-        let mut list: Vec<UserCycleTotals> = acc.into_values().collect();
-        list.sort_by(|a, b| {
-            b.total_bytes
-                .cmp(&a.total_bytes)
-                .then_with(|| a.username.cmp(&b.username))
-        });
-        Ok(list)
-    }
-
-    /// Operator summary for a billing cycle (aggregated directly from `daily_usage`).
-    pub fn operator_traffic_summary_for_cycle(
-        &self,
-        cycle: &BillingCycle,
-    ) -> Result<Vec<UserCycleTotals>, String> {
-        self.operator_traffic_summary(cycle.start, cycle.end)
-    }
-
-    /// Operator global top domains across all users within `[start, end]`.
-    pub fn operator_top_domains(
-        &self,
-        start: NaiveDate,
-        end: NaiveDate,
-        limit: usize,
-    ) -> Result<Vec<DomainTrafficRow>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
-                 FROM daily_domains
-                 WHERE usage_date >= ?1 AND usage_date <= ?2
-                 GROUP BY domain
-                 ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
-                 LIMIT ?3",
-            )
-            .map_err(|err| format!("prepare operator_top_domains: {err}"))?;
-        let rows = stmt
-            .query_map(
-                params![start.to_string(), end.to_string(), limit as i64],
-                |r| {
-                    Ok(DomainTrafficRow {
-                        domain: r.get(0)?,
-                        upload_bytes: r.get::<_, i64>(1)?.max(0) as u64,
-                        download_bytes: r.get::<_, i64>(2)?.max(0) as u64,
-                        connections: r.get::<_, i64>(3)?.max(0) as u64,
-                    })
-                },
-            )
-            .map_err(|err| format!("query operator_top_domains: {err}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("read global domain row: {err}"))
-    }
-
     /// Open an existing `sbm.db` (refusing to create missing files) and write a transactional
     /// WAL-safe hot backup at `dest_path` (`0600`) via `VACUUM INTO`, optionally pruning older
     /// `sbm-pre-*.db` backups in the same directory to `keep_latest`.
@@ -1938,6 +1919,10 @@ impl Store {
                 return Err(format!("chmod 0600 {}: {err}", tmp_path.display()));
             }
         }
+        if let Err(err) = sync_file(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         fs::rename(&tmp_path, dest_path).map_err(|err| {
             let _ = fs::remove_file(&tmp_path);
             format!(
@@ -1946,6 +1931,7 @@ impl Store {
                 dest_path.display()
             )
         })?;
+        sync_parent_dir(dest_path)?;
 
         if let Some(keep) = keep_latest.filter(|&k| k > 0) {
             prune_old_db_backups(parent, keep);
@@ -1983,6 +1969,8 @@ fn prune_old_db_backups(dir: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::{DomainRowDelta, UsageRowDelta};
+    use chrono::NaiveDate;
 
     fn fixture_db(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2043,8 +2031,8 @@ mod tests {
     }
 
     #[test]
-    fn migration_conserves_billing_and_replay_and_isolates_reused_names() {
-        let path = fixture_db("migration");
+    fn chained_v1_to_v3_migration_splits_telemetry_and_isolates_reused_names() {
+        let path = fixture_db("migration-v1-v3");
         let c = Connection::open(&path).unwrap();
         c.execute_batch(include_str!("../tests/fixtures/sbm-v1.sql"))
             .unwrap();
@@ -2053,118 +2041,253 @@ INSERT INTO accounts VALUES(42,'u_123',1,'token','{}','t','t');
 INSERT INTO credentials(account_id,protocol,secret) VALUES(42,'naive','secret');
 INSERT INTO deleted_accounts VALUES('gone','t');
 INSERT INTO daily_usage VALUES('main','2026-01-01','u_123','naive',20,30,'t'),('main','2026-01-01','gone','naive',3,4,'t');
-INSERT INTO daily_domains VALUES('main','2026-01-01','u_123','naive','example.org',20,30,1,'t'),('main','2026-01-01','gone','naive','test.org',3,4,1,'t');
+INSERT INTO daily_domains VALUES
+  ('main','2026-01-01','u_123','naive','example.org',10,15,1,'2026-01-01T01:00:00Z'),
+  ('main','2026-01-01','u_123','trojan','example.org',10,15,2,'2026-01-01T02:00:00Z'),
+  ('main','2026-01-01','gone','naive','test.org',3,4,1,'t');
 INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','example.org',17,25,0,'t'),('main','deleted','gone','naive','test.org',3,4,0,'t');").unwrap();
-        let billed = || {
-            c.query_row(
-                "SELECT SUM(upload_bytes+download_bytes) FROM daily_usage",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
-        let total = billed();
-        let totals = |conn: &Connection| -> (i64, i64) {
-            conn.query_row(
-                "SELECT SUM(accounted_upload), SUM(accounted_download)
-                 FROM connection_checkpoints WHERE closed=0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap()
-        };
-        let before = totals(&c);
+
         assert!(Store::open(&path).err().unwrap().contains("sbm db migrate"));
         assert!(Store::open_read_only(&path).is_err());
         assert_eq!(Store::status(&path).unwrap().user_version, 1);
+
         let report = Store::migrate_file(&path).unwrap();
         let backup = report.backup.unwrap();
         assert_eq!(Store::status(&backup).unwrap().user_version, 1);
-        let archive =
-            Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let orphan: (i64, i64) = archive
-            .query_row(
-                "SELECT accounted_upload, accounted_download FROM connection_checkpoints
-             WHERE connection_id='deleted' AND username='gone' AND closed=0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(orphan, (3, 4));
-        let kept = totals(&c);
-        assert_eq!(before, (kept.0 + orphan.0, kept.1 + orphan.1));
-        drop(archive);
-        assert_eq!((report.migrated_rows, report.orphan_rows), (3, 3));
+        let tpath = report.telemetry_db.unwrap();
+        assert_eq!(tpath, telemetry_db_path(&path));
+        assert!(tpath.is_file());
+
+        // 1 daily_usage row + 1 coalesced daily_domains row = 2 migrated rows;
+        // 1 live checkpoint discarded; 3 orphan v1 rows (usage+domain+checkpoint for 'gone').
+        assert_eq!(report.migrated_rows, 2);
+        assert_eq!(report.discarded_checkpoints, 1);
+        assert_eq!(report.orphan_rows, 3);
         assert_eq!((report.migrated_bytes, report.orphan_bytes), (50, 7));
-        assert_eq!(total, billed() + report.orphan_bytes);
-        assert_eq!(billed(), report.migrated_bytes);
-        assert!(
-            !c.prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-        assert_eq!(user_version(&c).unwrap(), 2);
-        assert!(Store::migrate_file(&path).unwrap().backup.is_none());
-        let mut store = Store::open(&path).unwrap();
-        let cps = store.load_checkpoints("main").unwrap();
-        assert_eq!(cps.len(), 1);
-        let cp = &cps["active"];
+
+        let fresh = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(user_version(&fresh).unwrap(), 3);
+        for dropped in [
+            "daily_usage",
+            "daily_domains",
+            "connection_checkpoints",
+            "deleted_accounts",
+        ] {
+            assert!(
+                fresh.prepare(&format!("SELECT 1 FROM {dropped}")).is_err(),
+                "{dropped} must be dropped from sbm.db v3"
+            );
+        }
+        drop(fresh);
+        // Repeated migration on v3 is a pure no-op and never touches telemetry.db.
+        let noop = Store::migrate_file(&path).unwrap();
+        assert!(noop.backup.is_none());
+        assert!(noop.telemetry_db.is_none());
+
+        // Verify coalesced daily_domains & daily_usage in telemetry.db.
+        let telemetry = TelemetryStore::open_read_only(&tpath).unwrap().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let series = telemetry.user_daily_series_by_id(42, day, 1).unwrap();
+        assert_eq!((series[0].upload_bytes, series[0].download_bytes), (20, 30));
+        let domains = telemetry.user_top_domains_by_id(42, day, day, 10).unwrap();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].domain, "example.org");
         assert_eq!(
             (
-                cp.account_id,
-                cp.accounted_upload,
-                cp.accounted_download,
-                cp.closed
+                domains[0].upload_bytes,
+                domains[0].download_bytes,
+                domains[0].connections
             ),
-            (42, 17, 25, false)
+            (20, 30, 3)
         );
+        drop(telemetry);
+
+        // Delete & recreate username -> new AUTOINCREMENT id > 42, old account telemetry invisible.
+        let mut store = Store::open(&path).unwrap();
         let roster = store.build_server_roster("main", false).unwrap();
         assert_eq!(roster.naive[0].principal, "u.42");
         assert!(store.delete_account("u_123").unwrap());
-        for table in [
-            "daily_usage",
-            "daily_domains",
-            "credentials",
-            "connection_checkpoints",
-        ] {
-            assert_eq!(
-                c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-        }
         let replacement = store.create_account("u_123", &[Protocol::Naive]).unwrap();
         assert!(replacement.id > 42);
-        let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let delta = |account_id, upload_bytes| UsageDelta {
-            node_id: "main".into(),
-            usage_date: day,
-            account_id,
-            protocol: "naive".into(),
-            domain: Some("example.org".into()),
-            upload_bytes,
-            download_bytes: 0,
-            connections: 1,
-        };
-        store
-            .apply_traffic_batch(&TrafficBatch {
+
+        let mut tw = TelemetryStore::open(&tpath).unwrap();
+        tw.apply_usage_deltas(
+            &[UsageRowDelta {
                 node_id: "main".into(),
-                deltas: vec![delta(42, 999), delta(replacement.id, 5)],
-                upsert_checkpoints: vec![cp.clone()],
-                record_domains: true,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(billed(), 5);
+                usage_date: day,
+                account_id: replacement.id,
+                protocol: "naive".into(),
+                upload_bytes: 5,
+                download_bytes: 0,
+            }],
+            "2026-01-01T03:00:00Z",
+        )
+        .unwrap();
+        tw.apply_domain_deltas(
+            &[DomainRowDelta {
+                node_id: "main".into(),
+                usage_date: day,
+                account_id: replacement.id,
+                domain: "new.example".into(),
+                upload_bytes: 5,
+                download_bytes: 0,
+                connections: 1,
+            }],
+            "2026-01-01T03:00:00Z",
+        )
+        .unwrap();
+
+        let names = store.account_names().unwrap();
+        let summary = tw.operator_traffic_summary(&names, day, day).unwrap();
+        assert_eq!(summary.len(), 1);
         assert_eq!(
-            store.user_daily_series("u_123", day, 1).unwrap()[0].upload_bytes,
-            5
+            (summary[0].username.as_str(), summary[0].upload_bytes),
+            ("u_123", 5)
         );
-        assert!(store.load_checkpoints("main").unwrap().is_empty());
-        drop(store);
+        let top_domains = tw.operator_top_domains(&names, day, day, 10).unwrap();
+        assert_eq!(top_domains.len(), 1);
+        assert_eq!(top_domains[0].domain, "new.example");
+
+        drop((tw, store, c));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v2_to_v3_migration_coalesces_protocols_and_validates_fk_before_drop() {
+        let path = fixture_db("migration-v2-v3");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+            .unwrap();
+        c.execute_batch(
+            "INSERT INTO accounts VALUES(7,'alice',1,'tok','{}','t','t');
+INSERT INTO credentials(account_id,protocol,secret) VALUES(7,'trojan','sec');
+INSERT INTO daily_usage VALUES('main','2026-02-01',7,'trojan',100,200,'t');
+INSERT INTO daily_domains VALUES
+  ('main','2026-02-01',7,'trojan','api.example',1,3,1,'2026-02-01T01:00:00Z'),
+  ('main','2026-02-01',7,'naive','api.example',2,4,1,'2026-02-01T02:00:00Z');
+INSERT INTO connection_checkpoints VALUES('main','cp1',7,'trojan','api.example',3,7,0,'t');",
+        )
+        .unwrap();
         drop(c);
+
+        let report = Store::migrate_file(&path).unwrap();
+        assert_eq!(report.migrated_rows, 2);
+        assert_eq!(report.discarded_checkpoints, 1);
+        assert_eq!(report.migrated_bytes, 300);
+        let tpath = report.telemetry_db.unwrap();
+        let t = TelemetryStore::open_read_only(&tpath).unwrap().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let domains = t.user_top_domains_by_id(7, day, day, 5).unwrap();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(
+            (
+                domains[0].upload_bytes,
+                domains[0].download_bytes,
+                domains[0].connections
+            ),
+            (3, 7, 2)
+        );
+        drop(t);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v2_migration_fails_closed_on_invalid_fk_or_existing_telemetry_collision() {
+        // Case 1: invalid FK in v2 daily_usage must fail BEFORE drop and leave no telemetry.db.
+        let path = fixture_db("v2-invalid-fk");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+            .unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+INSERT INTO daily_usage VALUES('main','2026-02-01',999,'trojan',10,20,'t');",
+        )
+        .unwrap();
+        drop(c);
+        assert!(
+            Store::migrate_file(&path)
+                .unwrap_err()
+                .contains("foreign_key_check")
+        );
+        assert_eq!(Store::status(&path).unwrap().user_version, 2);
+        assert!(!telemetry_db_path(&path).exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+        // Case 2: existing telemetry.db or stray sidecar must refuse no-clobber migration.
+        let path2 = fixture_db("v2-collision");
+        let c2 = Connection::open(&path2).unwrap();
+        c2.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+            .unwrap();
+        drop(c2);
+        let tpath2 = telemetry_db_path(&path2);
+        fs::write(&tpath2, b"unrelated-data").unwrap();
+        assert!(
+            Store::migrate_file(&path2)
+                .unwrap_err()
+                .contains("refusing to overwrite existing telemetry")
+        );
+        assert_eq!(fs::read(&tpath2).unwrap(), b"unrelated-data");
+        assert_eq!(Store::status(&path2).unwrap().user_version, 2);
+        fs::remove_dir_all(path2.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fresh_credentials_db_refuses_to_auto_pair_with_orphaned_telemetry() {
+        let path = fixture_db("orphan-telemetry");
+        let tpath = telemetry_db_path(&path);
+        drop(TelemetryStore::open(&tpath).unwrap());
+        let err = Store::open(&path).err().unwrap();
+        assert!(err.contains("orphaned telemetry"), "{err}");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn serve_secret_bootstrap_performs_zero_rw_opens_on_normal_startup() {
+        let path = fixture_db("serve-ro-boot");
+        let mut settings = ServerSettings::load_from_yaml_str(
+            r#"
+sing_box_version: 1.14.10
+default_protocol: trojan
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+"#,
+            "fixture.yaml",
+            None,
+        )
+        .unwrap();
+        settings.database_path = path.clone();
+
+        // Cold bootstrap creates DB & secrets.
+        let boot = Store::load_or_bootstrap_serve_secrets(&path, &settings).unwrap();
+        assert!(boot.contains_key("main"));
+
+        // Hold an external writer lock on sbm.db: normal restart MUST succeed without RW open!
+        let mut blocker = Connection::open(&path).unwrap();
+        let tx = blocker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let normal = Store::load_or_bootstrap_serve_secrets(&path, &settings).unwrap();
+        assert_eq!(
+            normal["main"].connection_api.expose_secret(),
+            boot["main"].connection_api.expose_secret()
+        );
+        tx.commit().unwrap();
+        drop(blocker);
+
+        // Adding a second node triggers brief RW bootstrap only for the missing node.
+        settings
+            .nodes
+            .insert("aux".into(), settings.nodes["main"].clone());
+        let expanded = Store::load_or_bootstrap_serve_secrets(&path, &settings).unwrap();
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(
+            expanded["main"].connection_api.expose_secret(),
+            boot["main"].connection_api.expose_secret()
+        );
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -2182,6 +2305,7 @@ INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','examp
         );
         assert_eq!(user_version(&c).unwrap(), 1);
         assert!(c.prepare("SELECT username FROM daily_usage").is_ok());
+        assert!(!telemetry_db_path(&path).exists());
         drop(c);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -2237,7 +2361,7 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'naive','old');",
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("sbm-migration-v1-to-v2-")
+                .starts_with("sbm-migration-v1-to-v3-")
         );
         let original = fs::read(&archive).unwrap();
         let dir = archive.parent().unwrap();
@@ -2291,5 +2415,167 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'naive','old');",
         assert_eq!(restored.list_accounts().unwrap()[0].username, "alice");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_credentials_db_works_consistently_and_rejects_telemetry_aliases() {
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-f03-symlinks-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        let real_db = dir.join("real/real-sbm.db");
+        let link_db = dir.join("sbm.db");
+        let c = Connection::open(&real_db).unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+            .unwrap();
+        c.execute_batch(
+            "INSERT INTO accounts VALUES(1,'alice',1,'tok','{}','t','t');
+INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'trojan','sec');",
+        )
+        .unwrap();
+        drop(c);
+        std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
+
+        // 1. Symlinked sbm.db pointing to a regular file works consistently across status/migrate/open/ro.
+        assert_eq!(Store::status(&link_db).unwrap().user_version, 2);
+        let report = Store::migrate_file(&link_db).unwrap();
+        assert!(report.telemetry_db.unwrap().is_file());
+        assert_eq!(Store::status(&link_db).unwrap().user_version, 3);
+        let ro = Store::open_read_only(&link_db).unwrap();
+        assert_eq!(ro.list_accounts().unwrap().len(), 1);
+        drop(ro);
+        drop(Store::open(&link_db).unwrap());
+
+        // 2. Symlinked telemetry.db -> sbm.db must be rejected before any DDL or migration!
+        let dir2 = dir.join("alias");
+        fs::create_dir(&dir2).unwrap();
+        let db2 = dir2.join("sbm.db");
+        let c2 = Connection::open(&db2).unwrap();
+        c2.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+            .unwrap();
+        drop(c2);
+        let t2 = telemetry_db_path(&db2);
+        std::os::unix::fs::symlink(&db2, &t2).unwrap();
+        assert!(Store::migrate_file(&db2).is_err());
+        assert!(
+            Store::status(&db2)
+                .unwrap_err()
+                .contains("resolves to credentials")
+        );
+        assert!(TelemetryStore::open(&t2).is_err());
+        assert!(TelemetryStore::open_read_only(&t2).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn grouped_conservation_check_rejects_swapped_account_totals() {
+        let src = Connection::open_in_memory().unwrap();
+        src.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+            .unwrap();
+        src.execute_batch(
+            "INSERT INTO accounts VALUES(1,'a',1,'t1','{}','t','t'),(2,'b',1,'t2','{}','t','t');
+INSERT INTO daily_usage VALUES
+  ('main','2026-02-01',1,'trojan',100,10,'t'),
+  ('main','2026-02-01',2,'trojan',300,20,'t');
+INSERT INTO daily_domains VALUES
+  ('main','2026-02-01',1,'trojan','a.example',100,10,1,'t'),
+  ('main','2026-02-01',2,'trojan','a.example',300,20,2,'t');",
+        )
+        .unwrap();
+
+        // Swapped daily_usage rows (same global count=2 and total=400/30) must fail!
+        let dst_bad_usage = TelemetryStore::open_in_memory().unwrap();
+        dst_bad_usage
+            .conn()
+            .execute_batch(
+                "INSERT INTO daily_usage VALUES
+  ('main','2026-02-01',1,'trojan',300,10,'t'),
+  ('main','2026-02-01',2,'trojan',100,20,'t');
+INSERT INTO daily_domains VALUES
+  ('main','2026-02-01',1,'a.example',100,10,1,'t'),
+  ('main','2026-02-01',2,'a.example',300,20,2,'t');",
+            )
+            .unwrap();
+        let err_u =
+            verify_grouped_migration_conservation(&src, dst_bad_usage.conn(), 2, 2).unwrap_err();
+        assert!(
+            err_u.contains("daily_usage per-key migration mismatch"),
+            "{err_u}"
+        );
+
+        // Swapped daily_domains rows (same global totals) must also fail!
+        let dst_bad_domains = TelemetryStore::open_in_memory().unwrap();
+        dst_bad_domains
+            .conn()
+            .execute_batch(
+                "INSERT INTO daily_usage VALUES
+  ('main','2026-02-01',1,'trojan',100,10,'t'),
+  ('main','2026-02-01',2,'trojan',300,20,'t');
+INSERT INTO daily_domains VALUES
+  ('main','2026-02-01',1,'a.example',300,10,1,'t'),
+  ('main','2026-02-01',2,'a.example',100,20,2,'t');",
+            )
+            .unwrap();
+        let err_d =
+            verify_grouped_migration_conservation(&src, dst_bad_domains.conn(), 2, 2).unwrap_err();
+        assert!(
+            err_d.contains("daily_domains per-key migration mismatch"),
+            "{err_d}"
+        );
+    }
+
+    #[test]
+    fn v2_migration_fails_closed_on_each_stray_destination_sidecar() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let path = fixture_db(&format!("v2-sidecar{}", suffix));
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+                .unwrap();
+            drop(c);
+            let tpath = telemetry_db_path(&path);
+            let mut sidecar_os = tpath.as_os_str().to_os_string();
+            sidecar_os.push(suffix);
+            let sidecar = std::path::PathBuf::from(sidecar_os);
+            fs::write(&sidecar, b"preexisting-sidecar").unwrap();
+
+            let err = Store::migrate_file(&path).unwrap_err();
+            assert!(
+                err.contains("refusing to overwrite existing telemetry artifact"),
+                "{suffix}: {err}"
+            );
+            assert_eq!(Store::status(&path).unwrap().user_version, 2);
+            assert!(!tpath.exists());
+            assert_eq!(fs::read(&sidecar).unwrap(), b"preexisting-sidecar");
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn migrate_file_on_v3_is_pure_read_only_noop_under_active_writer() {
+        let path = fixture_db("f13-v3-noop");
+        drop(Store::open(&path).unwrap());
+
+        // Hold an external BEGIN IMMEDIATE writer transaction on v3 sbm.db.
+        let mut blocker = Connection::open(&path).unwrap();
+        let tx = blocker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let report = Store::migrate_file(&path).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "v3 migrate_file must return immediately without contending on WAL writer"
+        );
+        assert!(report.backup.is_none());
+        assert!(report.telemetry_db.is_none());
+
+        tx.commit().unwrap();
+        drop(blocker);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

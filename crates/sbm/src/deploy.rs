@@ -182,7 +182,7 @@ pub fn deploy_remote(
         return Err("refusing to change live database_path during deploy".into());
     }
     let pending = !opts.dry_run && migration_pending(session, &db_path)?;
-    let maintenance_from = if !opts.dry_run
+    let maintenance_plan = if !opts.dry_run
         && (live_before.has_sbm || pending || live_before.current_release.is_some())
     {
         if pending && !opts.migrate {
@@ -196,20 +196,22 @@ pub fn deploy_remote(
         .map_err(|e| format!("read target sbm: {e}"))?;
         let status = probe_schema(session, &db_path, Candidate::Upload(&binary))?;
         match (status.user_version, status.schema_version) {
-            (1, 2) if !live_before.has_sbm => {
-                return Err(
-                    "restore the missing v1 sbm for hot backup before retrying --migrate".into(),
-                );
+            (db, target) if db > 0 && db < target && !live_before.has_sbm => {
+                return Err(format!(
+                    "restore the missing v{db} sbm for hot backup before retrying --migrate"
+                ));
             }
-            (1, 2) if opts.migrate => Some(1),
-            (1, 2) => {
-                return Err(
-                    "database v1 requires a maintenance window: use sbm deploy --migrate".into(),
-                );
+            (db, target) if db > 0 && db < target && opts.migrate => {
+                Some(MigrationPlan { from: db, target })
             }
-            (2, 2) => {
+            (db, target) if db > 0 && db < target => {
+                return Err(format!(
+                    "database v{db} requires a maintenance window to migrate to v{target}: use sbm deploy --migrate"
+                ));
+            }
+            (db, target) if db > 0 && db == target => {
                 // A manual migration or an interrupted older deploy may lack a marker.
-                // The installed binary may already be new while current is still v1.
+                // The installed binary may already be new while current is still an older schema.
                 let current = format!(
                     "{remote_releases_root}/current/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}"
                 );
@@ -220,12 +222,14 @@ pub fn deploy_remote(
                     if !opts.migrate {
                         return Err(RESUME.into());
                     }
-                    Some(2)
+                    Some(MigrationPlan {
+                        from: target,
+                        target,
+                    })
                 } else {
                     None
                 }
             }
-            (db, target) if db == target && !pending => None,
             _ => return Err(format!("unsupported schema transition; {RECOVERY}")),
         }
     } else {
@@ -236,7 +240,7 @@ pub fn deploy_remote(
         }
         None
     };
-    let migrating = maintenance_from.is_some();
+    let migrating = maintenance_plan.is_some();
     // 3. Optional bootstrap provisioning.
     if opts.bootstrap {
         provision_remote(
@@ -303,13 +307,13 @@ pub fn deploy_remote(
     )?;
 
     // No automatic cleanup or downgrade once a migration may have committed.
-    if let Some(from) = maintenance_from {
+    if let Some(plan) = maintenance_plan {
         migrate_remote(
             session,
             &remote_root,
             &remote_release_dir,
             &db_path,
-            from,
+            plan,
             pending,
         )
         .map_err(|e| {
@@ -818,7 +822,13 @@ fn probe_remote_live_state(
     Ok(state)
 }
 
-pub(crate) const RECOVERY: &str = "refusing automatic schema downgrade; stop all writers and sing-box, explicitly restore backups/sbm-migration-v1-to-v2-*.db (or a verified pre-migration backups/sbm-pre-*.db) with matching binaries, clear stale -wal/-shm files and restart the dataplane and collector";
+pub(crate) const RECOVERY: &str = "refusing automatic schema downgrade; stop all writers and sing-box, explicitly restore backups/sbm-migration-v*-to-v*-*.db (or a verified pre-migration backups/sbm-pre-*.db) with matching binaries, clear stale -wal/-shm files, move aside old telemetry.db* (or <db>.telemetry.db*) files when rewinding the credentials database, and restart the dataplane and collector";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MigrationPlan {
+    from: i64,
+    target: i64,
+}
 
 enum Candidate<'a> {
     Upload(&'a [u8]),
@@ -902,22 +912,23 @@ fn migrate_remote(
     root: &str,
     release: &str,
     db: &str,
-    from: i64,
+    plan: MigrationPlan,
     already_pending: bool,
 ) -> Result<(), String> {
     let candidate = format!("{release}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
     let status = probe_schema(session, db, Candidate::Remote(&candidate))?;
-    if (status.user_version, status.schema_version) != (from, 2) {
+    if (status.user_version, status.schema_version) != (plan.from, plan.target) {
         return Err("unexpected schema change before maintenance".into());
     }
+    let resuming = plan.from == plan.target;
     let marker = marker_path(db);
     let mark = || {
         session
             .run_remote(&format!("sudo -u {SERVICE_USER} touch {marker}"), None)
             .map(|_| ())
     };
-    // On a retry v2 is already irreversible, even if no marker survived.
-    if from == 2 {
+    // On a retry the target schema is already irreversible, even if no marker survived.
+    if resuming {
         mark()?;
     }
     let prepare = || -> Result<(), String> {
@@ -927,8 +938,16 @@ fn migrate_remote(
             None,
         )?;
         session.run_remote("sudo systemctl stop sbm.service", None)?;
-        if from == 1 {
-            backup_remote_db(session, root, db, BackupKind::Migration)?;
+        if !resuming {
+            backup_remote_db(
+                session,
+                root,
+                db,
+                BackupKind::Migration {
+                    from: plan.from,
+                    target: plan.target,
+                },
+            )?;
             mark()?;
         }
         Ok(())
@@ -936,7 +955,7 @@ fn migrate_remote(
     if let Err(err) = prepare() {
         // If a prior migration marker existed, an earlier db migrate may still be running or
         // have committed after our read probe; never restart old services in that case.
-        if from == 2 || already_pending {
+        if resuming || already_pending {
             return Err(err);
         }
         // Nothing irreversible was requested. Bring the collector up before accepting traffic.
@@ -946,7 +965,7 @@ fn migrate_remote(
         })?;
         return Err(format!("{err}; restarted pre-migration services"));
     }
-    if from == 2 {
+    if resuming {
         return Ok(());
     }
     // A lost SSH reply is indistinguishable from a committed migration.
@@ -960,7 +979,7 @@ fn migrate_remote(
         .map_err(|e| format!("migration outcome uncertain: {e}; {RESUME}"))?;
     eprintln!("db migrate: {}", report.stdout.trim());
     let after = probe_schema(session, db, Candidate::Remote(&candidate))?;
-    if after.user_version != 2 || after.schema_version != 2 {
+    if after.user_version != plan.target || after.schema_version != plan.target {
         return Err(format!("migration verification failed; {RECOVERY}"));
     }
     Ok(())
@@ -968,7 +987,7 @@ fn migrate_remote(
 
 pub(crate) enum BackupKind<'a> {
     Ordinary(&'a str),
-    Migration,
+    Migration { from: i64, target: i64 },
 }
 
 /// Take a WAL-safe SQLite hot backup strictly as `sudo -u sbm` into `<db_parent>/backups/`,
@@ -997,7 +1016,7 @@ pub(crate) fn backup_remote_db(
                 .collect();
             format!("sbm-pre-{safe_label}")
         }
-        BackupKind::Migration => "sbm-migration-v1-to-v2".to_string(),
+        BackupKind::Migration { from, target } => format!("sbm-migration-v{from}-to-v{target}"),
     };
     let ts = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
     let backup_path = format!("{backup_dir}/{prefix}-{ts}.db");
@@ -1094,32 +1113,54 @@ fn lock_down_remote_root(
     dry_run: bool,
 ) -> Result<(), String> {
     let db_path = resolve_remote_db_path(settings, remote_root);
-    let in_tree_db_fix = match Path::new(&db_path).parent() {
+    let in_tree_state_dir = match Path::new(&db_path).parent() {
         Some(p) => {
             let parent = p.to_string_lossy().trim_end_matches('/').to_string();
+            let root_prefix = format!("{remote_root}/");
             if parent == remote_root {
                 return Err(format!(
                     "database_path ({db_path}) must reside inside a dedicated state directory, never directly under {remote_root}"
                 ));
             }
-            if parent.starts_with(&format!("{remote_root}/")) {
-                let p_q = shell_quote(&parent);
-                let u_q = shell_quote(SERVICE_USER);
-                format!(
-                    "; sudo install -d -o {u_q} -g {u_q} -m 0750 {p_q}; sudo chown -R {u_q}:{u_q} {p_q}; sudo chmod 0750 {p_q}"
-                )
+            if let Some(rel_parent) = parent.strip_prefix(&root_prefix) {
+                let first_seg = rel_parent.split('/').next().unwrap_or("");
+                if rel_parent.is_empty()
+                    || rel_parent
+                        .split('/')
+                        .any(|s| s.is_empty() || s == "." || s == "..")
+                    || matches!(first_seg, "config" | "releases" | "deployments")
+                    || parent.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+                {
+                    return Err(format!(
+                        "in-tree database_path ({db_path}) must reside inside a dedicated state directory under {remote_root}, never under config/releases/deployments or glob paths"
+                    ));
+                }
+                Some(parent)
             } else {
-                String::new()
+                None
             }
         }
-        None => String::new(),
+        None => None,
     };
 
-    let cmd = format!(
-        "set -eu; sudo chown -R root:{u} {root}; sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root}{in_tree_db_fix}",
-        u = shell_quote(SERVICE_USER),
-        root = shell_quote(remote_root),
-    );
+    let u_q = shell_quote(SERVICE_USER);
+    let root_q = shell_quote(remote_root);
+    let cmd = if let Some(state_dir) = in_tree_state_dir {
+        let p_q = shell_quote(&state_dir);
+        format!(
+            "set -eu; \
+             sudo find {root_q} -path {p_q} -prune -o -exec chown -h root:{u_q} {{}} +; \
+             sudo find {root_q} -path {p_q} -prune -o ! -type l -exec chmod u+rwX,g+rX,g-w,o-rwx {{}} +; \
+             sudo install -d -o {u_q} -g {u_q} -m 0750 {p_q}; \
+             sudo chown -Rh {u_q}:{u_q} {p_q}; \
+             sudo find {p_q} -type d -exec chmod 0750 {{}} +; \
+             sudo find {p_q} -type f -exec chmod 0600 {{}} +"
+        )
+    } else {
+        format!(
+            "set -eu; sudo chown -R root:{u_q} {root_q}; sudo chmod -R u+rwX,g+rX,g-w,o-rwx {root_q}"
+        )
+    };
     if dry_run {
         eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
     } else {
@@ -1650,7 +1691,7 @@ mod tests {
             if self.fail_backup
                 && !line.contains("_backup-db")
                 && line.contains("test -s")
-                && line.contains("/backups/sbm-migration-v1-to-v2-")
+                && line.contains("/backups/sbm-migration-v")
             {
                 return Err("empty backup".into());
             }
@@ -2054,8 +2095,11 @@ nodes:
         };
         for (schema, migrate, bad_yaml, hint) in [
             ((1, 2), true, false, "sbm-pre-"),
+            ((2, 3), true, false, "sbm-pre-"),
             ((2, 1), false, false, "--migrate"),
-            ((2, 1), true, true, "runtime.yaml"),
+            ((3, 2), false, false, "--migrate"),
+            ((3, 1), false, false, "--migrate"),
+            ((3, 2), true, true, "runtime.yaml"),
         ] {
             let (res, calls) = run(schema, migrate, false, false, bad_yaml);
             assert!(res.unwrap_err().contains(hint));
@@ -2063,7 +2107,7 @@ nodes:
                 || c.contains("db status --json")
                 || c.contains("echo PENDING")));
         }
-        let (res, calls) = run((2, 1), true, true, false, false);
+        let (res, calls) = run((3, 2), true, true, false, false);
         assert!(res.unwrap_err().contains("empty backup"));
         assert!(
             !calls
@@ -2075,52 +2119,76 @@ nodes:
                 "start sbm.service sbm-sync.path && sudo systemctl start sing-box.service"
             )
         );
-        for fail in [false, true] {
-            let (res, calls) = run((2, 1), true, false, fail, false);
-            let pos = |needle: &str| {
-                calls
-                    .iter()
-                    .position(|c| c.contains(needle))
-                    .unwrap_or_else(|| panic!("missing {needle}"))
-            };
-            let order = [
-                "db status --json",
-                "stop sbm-sync.path",
-                "stop sing-box.service",
-                "stop sbm.service",
-                "_backup-db",
-                "test -r",
-                "touch ",
-                "db migrate --json",
-                "_apply-node",
-                "enable --now sbm.service",
-                "/health/",
-            ]
-            .map(pos);
-            assert!(order.windows(2).all(|p| p[0] < p[1]));
-            assert!(
-                calls[pos("stop sing-box.service")].contains("is-active --quiet sing-box.service")
-            );
-            assert!(
-                calls[pos("test -r")].contains("test -s")
-                    && calls[pos("test -r")].contains("test -f")
-                    && calls[pos("test -r")].contains("/backups/sbm-migration-v1-to-v2-")
-            );
-            assert!(calls[pos("db migrate --json")].contains("/server/sbm"));
-            assert!(calls[pos("_apply-node")].contains("--after-migration"));
-            if fail {
-                assert!(res.unwrap_err().contains("migration committed"));
-                assert!(
-                    !calls
+        for (target, from) in [(3, 2), (3, 1), (4, 3)] {
+            for fail in [false, true] {
+                let (res, calls) = run((target, from), true, false, fail, false);
+                let pos = |needle: &str| {
+                    calls
                         .iter()
-                        .any(|c| c.contains("rm -rf") || c.contains("ln -sfn"))
+                        .position(|c| c.contains(needle))
+                        .unwrap_or_else(|| panic!("missing {needle}"))
+                };
+                let order = [
+                    "db status --json",
+                    "stop sbm-sync.path",
+                    "stop sing-box.service",
+                    "stop sbm.service",
+                    "_backup-db",
+                    "test -r",
+                    "touch ",
+                    "db migrate --json",
+                    "_apply-node",
+                    "enable --now sbm.service",
+                    "/health/",
+                ]
+                .map(pos);
+                assert!(order.windows(2).all(|p| p[0] < p[1]));
+                assert!(
+                    calls[pos("stop sing-box.service")]
+                        .contains("is-active --quiet sing-box.service")
                 );
-                assert!(calls[pos("/health/") + 1..].is_empty());
-            } else {
-                res.unwrap();
-                assert!(pos("/health/") < pos("ln -sfn"));
+                let expected_prefix = format!("/backups/sbm-migration-v{from}-to-v{target}-");
+                assert!(
+                    calls[pos("test -r")].contains("test -s")
+                        && calls[pos("test -r")].contains("test -f")
+                        && calls[pos("test -r")].contains(&expected_prefix)
+                );
+                assert!(calls[pos("db migrate --json")].contains("/server/sbm"));
+                assert!(calls[pos("_apply-node")].contains("--after-migration"));
+                if fail {
+                    assert!(res.unwrap_err().contains("migration committed"));
+                    assert!(
+                        !calls
+                            .iter()
+                            .any(|c| c.contains("rm -rf") || c.contains("ln -sfn"))
+                    );
+                    assert!(calls[pos("/health/") + 1..].is_empty());
+                } else {
+                    res.unwrap();
+                    assert!(pos("/health/") < pos("ln -sfn"));
+                }
             }
         }
+        // Equal-v3 database with stale current release still requires maintenance resume without re-running db migrate.
+        let mut stale_v3 = live_runner(&settings, (3, 3));
+        stale_v3.old_binary = Some("/current/server/sbm");
+        let stale_v3 = Arc::new(stale_v3);
+        let session_v3 = SshSession::with_runner("fixture.example.com", stale_v3.clone()).unwrap();
+        let mut opts_v3 = DeployOptions::production(dir.clone(), BTreeMap::new());
+        assert!(
+            deploy_remote(&session_v3, &settings, &opts_v3)
+                .unwrap_err()
+                .contains("--migrate")
+        );
+        opts_v3.migrate = true;
+        deploy_remote(&session_v3, &settings, &opts_v3).unwrap();
+        let v3_calls = stale_v3.calls.lock().unwrap();
+        assert!(v3_calls.iter().any(|c| c.contains("--after-migration")));
+        assert!(
+            !v3_calls
+                .iter()
+                .any(|c| c.contains("db migrate --json") || c.contains("_backup-db"))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2262,6 +2330,52 @@ nodes:
         opts.migrate = true;
         let res = deploy_remote(&session, &settings, &opts).unwrap();
         assert_eq!(res.generation_id, "dep-000004");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deploy_prunes_in_tree_database_dir_from_root_chown_and_preserves_0600() {
+        let dir = std::env::temp_dir().join(format!("sbm-in-tree-db-perms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (mut settings, _) = setup_fixture_repo(&dir);
+        settings.database_path = PathBuf::from("data/sbm.db");
+        let mut raw = live_runner(&settings, (3, 3));
+        raw.existing_remote_yaml = Some(
+            "sing_box_version: 1.14.10\ndatabase_path: /opt/sing-box-manager/data/sbm.db\nportal:\n  host: vpn.example.com\n  health_host: 127.0.0.1\n  health_port: 47070\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+                .into(),
+        );
+        let runner = Arc::new(raw);
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        let opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        deploy_remote(&session, &settings, &opts).unwrap();
+
+        let calls = runner.calls.lock().unwrap();
+        let lockdown = calls
+            .iter()
+            .find(|c| c.contains("-path '/opt/sing-box-manager/data' -prune"))
+            .expect("expected in-tree state subtree to be pruned during root lockdown");
+        assert!(
+            !lockdown.contains("chown -R root:"),
+            "in-tree DB lockdown must never run unpruned recursive chown root: {lockdown}"
+        );
+        assert!(
+            !lockdown.contains("chmod -R "),
+            "in-tree DB lockdown must never run unpruned recursive chmod: {lockdown}"
+        );
+        assert!(
+            lockdown
+                .contains("sudo find '/opt/sing-box-manager/data' -type f -exec chmod 0600 {} +"),
+            "in-tree state files must stay 0600: {lockdown}"
+        );
+
+        // Reserved in-tree absolute paths (e.g. /opt/sing-box-manager/config/sbm.db) must be rejected.
+        let mut bad_settings = settings.clone();
+        bad_settings.database_path = PathBuf::from("/opt/sing-box-manager/config/sbm.db");
+        let err = lock_down_remote_root(&session, &bad_settings, "/opt/sing-box-manager", true)
+            .unwrap_err();
+        assert!(err.contains("dedicated state directory"), "{err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
