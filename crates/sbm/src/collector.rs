@@ -28,8 +28,10 @@ use crate::proto::{
     encode_grpc_frame,
 };
 use crate::telemetry::{
-    DomainRowDelta, PRUNE_BATCH_SIZE, TelemetryStore, UsageCommitError, UsageRowDelta,
-    domain_retention_start, ensure_distinct_telemetry_path, try_acquire_telemetry_lock,
+    DomainRowDelta, PRUNE_BATCH_SIZE, SourceIpRowDelta, TelemetryStore, UsageCommitError,
+    UsageRowDelta, domain_retention_start, ensure_distinct_telemetry_path, parse_canonical_ip,
+    parse_ip_destination, redact_destination, redact_ip, source_ip_retention_start,
+    try_acquire_telemetry_lock,
 };
 use crate::time::local_date;
 
@@ -41,6 +43,7 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_SEEN_CLOSED: usize = 2048;
 const MAX_PENDING_USAGE_KEYS: usize = 10_000;
 const MAX_PENDING_DOMAIN_KEYS: usize = 20_000;
+const MAX_PENDING_SOURCE_KEYS: usize = 20_000;
 const WRITER_BUSY_TIMEOUT_MS: u64 = 200;
 const WARN_RATE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -51,16 +54,34 @@ pub struct LiveConnectionView {
     pub username: String,
     pub protocol: String,
     pub network: String,
+    pub source_ip: Option<String>,
     pub destination: String,
     pub domain: String,
     pub upload_bytes: u64,
     pub download_bytes: u64,
 }
 
+impl LiveConnectionView {
+    /// Return a redacted copy masking `source_ip`, bare/scoped-IP `destination`, and any
+    /// IP-like `domain` BEFORE table rendering or JSON serialization.
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        out.source_ip = out
+            .source_ip
+            .as_deref()
+            .and_then(parse_canonical_ip)
+            .map(redact_ip);
+        out.destination = redact_destination(&out.destination);
+        out.domain = redact_destination(&out.domain);
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LiveConnection {
     account_id: i64,
     protocol: String,
+    source_ip: Option<String>,
     domain: String,
     network: String,
     destination: String,
@@ -114,6 +135,7 @@ impl LiveTracker {
                         LiveConnection {
                             account_id,
                             protocol,
+                            source_ip: extract_source_ip(conn),
                             domain: extract_domain(conn),
                             network: safe_text(&conn.network),
                             destination: safe_text(&conn.destination),
@@ -132,6 +154,9 @@ impl LiveTracker {
                         };
                         if rec.account_id != account_id || rec.protocol != protocol {
                             continue;
+                        }
+                        if rec.source_ip.is_none() {
+                            rec.source_ip = extract_source_ip(conn);
                         }
                     }
                     rec.upload_bytes = rec
@@ -177,6 +202,7 @@ impl LiveTracker {
                     username: names.get(&rec.account_id)?.clone(),
                     protocol: rec.protocol.clone(),
                     network: rec.network.clone(),
+                    source_ip: rec.source_ip.clone(),
                     destination: rec.destination.clone(),
                     domain: rec.domain.clone(),
                     upload_bytes: rec.upload_bytes,
@@ -198,28 +224,31 @@ struct ActiveConnection {
     account_id: i64,
     protocol: String,
     domain: String,
+    source_ip: Option<String>,
     high_up: u64,
     high_down: u64,
 }
 
 type UsageKey = (NaiveDate, i64, String);
 type DomainKey = (NaiveDate, i64, String);
+type SourceKey = (NaiveDate, i64, String);
 
 /// Drained independent rollup tables emitted by [`ConnectionTracker`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelemetryRollup {
     pub usage: Vec<UsageRowDelta>,
     pub domains: Vec<DomainRowDelta>,
+    pub sources: Vec<SourceIpRowDelta>,
 }
 
 impl TelemetryRollup {
     pub fn is_empty(&self) -> bool {
-        self.usage.is_empty() && self.domains.is_empty()
+        self.usage.is_empty() && self.domains.is_empty() && self.sources.is_empty()
     }
 }
 
 /// Deterministic in-memory state machine converting `SubscribeConnections` frames into
-/// independent best-effort `daily_usage` and `daily_domains` rollups.
+/// independent best-effort `daily_usage`, `daily_domains`, and `daily_source_ips` rollups.
 ///
 /// Cold-start contract:
 /// - Frames received before the first valid `reset = true` are ignored.
@@ -239,6 +268,7 @@ pub struct ConnectionTracker {
     seen_closed_order: VecDeque<String>,
     pending_usage: HashMap<UsageKey, (u64, u64)>,
     pending_domains: HashMap<DomainKey, (u64, u64, u64)>,
+    pending_sources: HashMap<SourceKey, (u64, u64, u64)>,
 }
 
 impl ConnectionTracker {
@@ -254,6 +284,7 @@ impl ConnectionTracker {
             seen_closed_order: VecDeque::new(),
             pending_usage: HashMap::new(),
             pending_domains: HashMap::new(),
+            pending_sources: HashMap::new(),
         }
     }
 
@@ -264,7 +295,9 @@ impl ConnectionTracker {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending_usage.is_empty() || !self.pending_domains.is_empty()
+        !self.pending_usage.is_empty()
+            || !self.pending_domains.is_empty()
+            || !self.pending_sources.is_empty()
     }
 
     fn event_date(&self, closed_at_raw: i64, now_utc: DateTime<Utc>) -> NaiveDate {
@@ -294,6 +327,7 @@ impl ConnectionTracker {
         account_id: i64,
         protocol: &str,
         domain: &str,
+        source_ip: Option<&str>,
         upload_bytes: u64,
         download_bytes: u64,
         connections: u64,
@@ -319,6 +353,20 @@ impl ConnectionTracker {
                 entry.2 = entry.2.saturating_add(connections);
             } else if self.pending_domains.len() < MAX_PENDING_DOMAIN_KEYS {
                 self.pending_domains
+                    .insert(key, (upload_bytes, download_bytes, connections));
+            }
+        }
+        if let Some(ip) = source_ip
+            && !ip.is_empty()
+            && (upload_bytes > 0 || download_bytes > 0 || connections > 0)
+        {
+            let key = (usage_date, account_id, ip.to_owned());
+            if let Some(entry) = self.pending_sources.get_mut(&key) {
+                entry.0 = entry.0.saturating_add(upload_bytes);
+                entry.1 = entry.1.saturating_add(download_bytes);
+                entry.2 = entry.2.saturating_add(connections);
+            } else if self.pending_sources.len() < MAX_PENDING_SOURCE_KEYS {
+                self.pending_sources
                     .insert(key, (upload_bytes, download_bytes, connections));
             }
         }
@@ -374,6 +422,7 @@ impl ConnectionTracker {
                             } else {
                                 String::new()
                             },
+                            source_ip: extract_source_ip(conn),
                             high_up,
                             high_down,
                         },
@@ -429,6 +478,7 @@ impl ConnectionTracker {
             } else {
                 String::new()
             };
+            let source_ip = extract_source_ip(conn);
             let total_up = conn.uplink_total.max(conn.uplink).max(0) as u64;
             let total_down = conn.downlink_total.max(conn.downlink).max(0) as u64;
             let is_closed = conn.closed_at > 0;
@@ -440,12 +490,15 @@ impl ConnectionTracker {
                     .or_else(|| prior_active.get(conn_id).cloned());
                 // Only known prior-active connections receive a positive final delta on reconnect.
                 // Unknown closed entries only record deduplication state (zero historical backfill).
+                // Retain the first valid source IP across the connection's lifetime, only
+                // filling in when previously absent (consistent across all event variants).
                 if let Some(prev) = prior {
                     let effective_domain = if !domain.is_empty() {
                         domain.as_str()
                     } else {
                         prev.domain.as_str()
                     };
+                    let effective_source = prev.source_ip.as_deref().or(source_ip.as_deref());
                     let d_up = total_up.saturating_sub(prev.high_up);
                     let d_down = total_down.saturating_sub(prev.high_down);
                     self.record_delta(
@@ -453,6 +506,7 @@ impl ConnectionTracker {
                         account_id,
                         &protocol,
                         effective_domain,
+                        effective_source,
                         d_up,
                         d_down,
                         0,
@@ -468,6 +522,7 @@ impl ConnectionTracker {
                 } else {
                     prev.domain.clone()
                 };
+                let effective_source = prev.source_ip.clone().or(source_ip);
                 let d_up = total_up.saturating_sub(prev.high_up);
                 let d_down = total_down.saturating_sub(prev.high_down);
                 let high_up = prev.high_up.max(total_up);
@@ -477,6 +532,7 @@ impl ConnectionTracker {
                     account_id,
                     &protocol,
                     &effective_domain,
+                    effective_source.as_deref(),
                     d_up,
                     d_down,
                     0,
@@ -487,6 +543,7 @@ impl ConnectionTracker {
                         account_id,
                         protocol,
                         domain: effective_domain,
+                        source_ip: effective_source,
                         high_up,
                         high_down,
                     },
@@ -500,6 +557,7 @@ impl ConnectionTracker {
                         account_id,
                         protocol,
                         domain,
+                        source_ip,
                         high_up: total_up,
                         high_down: total_down,
                     },
@@ -543,6 +601,7 @@ impl ConnectionTracker {
                 } else {
                     String::new()
                 };
+                let source_ip = extract_source_ip(conn);
                 let total_up = conn.uplink_total.max(conn.uplink).max(0) as u64;
                 let total_down = conn.downlink_total.max(conn.downlink).max(0) as u64;
                 let is_closed = conn.closed_at > 0;
@@ -550,26 +609,30 @@ impl ConnectionTracker {
                 if is_closed {
                     let event_date = self.event_date(conn.closed_at, now_utc);
                     let prior = self.active.remove(conn_id);
-                    let (d_up, d_down, conn_inc, eff_domain) = if let Some(prev) = prior {
+                    let (d_up, d_down, conn_inc, eff_domain, eff_source) = if let Some(prev) = prior
+                    {
                         let dom = if !domain.is_empty() {
                             domain
                         } else {
                             prev.domain
                         };
+                        let src = prev.source_ip.or(source_ip);
                         (
                             total_up.saturating_sub(prev.high_up),
                             total_down.saturating_sub(prev.high_down),
                             0,
                             dom,
+                            src,
                         )
                     } else {
-                        (total_up, total_down, 1, domain)
+                        (total_up, total_down, 1, domain, source_ip)
                     };
                     self.record_delta(
                         event_date,
                         account_id,
                         &protocol,
                         &eff_domain,
+                        eff_source.as_deref(),
                         d_up,
                         d_down,
                         conn_inc,
@@ -584,11 +647,31 @@ impl ConnectionTracker {
                     if prev.domain.is_empty() && !domain.is_empty() {
                         prev.domain = domain;
                     }
+                    if prev.source_ip.is_none() && source_ip.is_some() {
+                        prev.source_ip = source_ip;
+                    }
                     let dom = prev.domain.clone();
-                    self.record_delta(today, account_id, &protocol, &dom, d_up, d_down, 0);
+                    let src = prev.source_ip.clone();
+                    self.record_delta(
+                        today,
+                        account_id,
+                        &protocol,
+                        &dom,
+                        src.as_deref(),
+                        d_up,
+                        d_down,
+                        0,
+                    );
                 } else {
                     self.record_delta(
-                        today, account_id, &protocol, &domain, total_up, total_down, 1,
+                        today,
+                        account_id,
+                        &protocol,
+                        &domain,
+                        source_ip.as_deref(),
+                        total_up,
+                        total_down,
+                        1,
                     );
                     self.active.insert(
                         conn_id.to_owned(),
@@ -596,6 +679,7 @@ impl ConnectionTracker {
                             account_id,
                             protocol,
                             domain,
+                            source_ip,
                             high_up: total_up,
                             high_down: total_down,
                         },
@@ -613,6 +697,9 @@ impl ConnectionTracker {
                     if rec.account_id != account_id || rec.protocol != protocol {
                         return;
                     }
+                    if rec.source_ip.is_none() {
+                        rec.source_ip = extract_source_ip(conn);
+                    }
                 }
                 let d_up = event.uplink_delta.max(0) as u64;
                 let d_down = event.downlink_delta.max(0) as u64;
@@ -624,7 +711,17 @@ impl ConnectionTracker {
                 let account_id = rec.account_id;
                 let protocol = rec.protocol.clone();
                 let domain = rec.domain.clone();
-                self.record_delta(today, account_id, &protocol, &domain, d_up, d_down, 0);
+                let source_ip = rec.source_ip.clone();
+                self.record_delta(
+                    today,
+                    account_id,
+                    &protocol,
+                    &domain,
+                    source_ip.as_deref(),
+                    d_up,
+                    d_down,
+                    0,
+                );
             }
             EVENT_CLOSED => {
                 // Validate supplied identity BEFORE removing active state.
@@ -660,15 +757,20 @@ impl ConnectionTracker {
                         prev.domain
                     } else if self.record_domains {
                         supplied
+                            .as_ref()
                             .map(|(_, _, c)| extract_domain(c))
                             .unwrap_or_default()
                     } else {
                         String::new()
                     };
+                    let src = prev
+                        .source_ip
+                        .or_else(|| supplied.and_then(|(_, _, c)| extract_source_ip(c)));
                     Some((
                         prev.account_id,
                         prev.protocol,
                         dom,
+                        src,
                         prev.high_up,
                         prev.high_down,
                         0_u64,
@@ -680,11 +782,13 @@ impl ConnectionTracker {
                         } else {
                             String::new()
                         };
-                        (id, proto, dom, 0, 0, 1_u64)
+                        let src = extract_source_ip(conn);
+                        (id, proto, dom, src, 0, 0, 1_u64)
                     })
                 };
 
-                let Some((account_id, protocol, domain, prior_up, prior_down, conn_inc)) = info
+                let Some((account_id, protocol, domain, source_ip, prior_up, prior_down, conn_inc)) =
+                    info
                 else {
                     return;
                 };
@@ -712,7 +816,14 @@ impl ConnectionTracker {
                 };
 
                 self.record_delta(
-                    event_date, account_id, &protocol, &domain, d_up, d_down, conn_inc,
+                    event_date,
+                    account_id,
+                    &protocol,
+                    &domain,
+                    source_ip.as_deref(),
+                    d_up,
+                    d_down,
+                    conn_inc,
                 );
                 self.mark_seen_closed_deferred(conn_id.to_owned());
                 self.prune_seen_closed();
@@ -759,8 +870,38 @@ impl ConnectionTracker {
                 },
             )
             .collect();
-        TelemetryRollup { usage, domains }
+        let sources = self
+            .pending_sources
+            .drain()
+            .map(
+                |(
+                    (usage_date, account_id, source_ip),
+                    (upload_bytes, download_bytes, connections),
+                )| {
+                    SourceIpRowDelta {
+                        node_id: self.node_id.clone(),
+                        usage_date,
+                        account_id,
+                        source_ip,
+                        upload_bytes,
+                        download_bytes,
+                        connections,
+                    }
+                },
+            )
+            .collect();
+        TelemetryRollup {
+            usage,
+            domains,
+            sources,
+        }
     }
+}
+
+/// Strictly parse canonical source IP from `Connection.source` (`SocketAddr` or bare `IpAddr`,
+/// folding IPv4-mapped IPv6). Returns `None` on empty/malformed values without affecting usage.
+pub fn extract_source_ip(conn: &Connection) -> Option<String> {
+    parse_canonical_ip(&conn.source).map(|ip| ip.to_string())
 }
 
 fn canonical_event_id(event: &ConnectionEvent) -> Option<&str> {
@@ -810,17 +951,24 @@ pub fn parse_protocol_and_user(conn: &Connection) -> Option<(String, i64)> {
 }
 
 /// Extract normalized hostname from `Connection.domain` or `Connection.destination`,
-/// returning empty string for bare IP literals.
+/// returning empty string for bare or scoped IP literals (including IPv6 `%zone`).
 pub fn extract_domain(conn: &Connection) -> String {
-    let candidate = if !conn.domain.is_empty() {
-        strip_port(&conn.domain)
+    let raw = if !conn.domain.is_empty() {
+        &conn.domain
     } else {
-        strip_port(&conn.destination)
+        &conn.destination
     };
+    if parse_ip_destination(raw).is_some() {
+        return String::new();
+    }
+    let candidate = strip_port(raw);
     let cleaned = safe_text(candidate)
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if cleaned.is_empty() || cleaned.parse::<IpAddr>().is_ok() {
+    if cleaned.is_empty()
+        || cleaned.parse::<IpAddr>().is_ok()
+        || parse_ip_destination(&cleaned).is_some()
+    {
         return String::new();
     }
     cleaned.chars().take(MAX_DOMAIN_LEN).collect()
@@ -1011,10 +1159,12 @@ impl TelemetryWriterConfig {
 
 type RetainedUsageKey = (String, NaiveDate, i64, String);
 type PendingDomainKey = (String, NaiveDate, i64, String);
+type PendingSourceKey = (String, NaiveDate, i64, String);
 
 struct WriterMailboxState {
     pending_usage: HashMap<RetainedUsageKey, (u64, u64)>,
     pending_domains: HashMap<PendingDomainKey, (u64, u64, u64)>,
+    pending_sources: HashMap<PendingSourceKey, (u64, u64, u64)>,
     pending_recorded_at: Option<String>,
     flush_requested: bool,
     prune_requested: Option<NaiveDate>,
@@ -1028,6 +1178,7 @@ impl WriterMailboxState {
         Self {
             pending_usage: HashMap::new(),
             pending_domains: HashMap::new(),
+            pending_sources: HashMap::new(),
             pending_recorded_at: None,
             flush_requested: false,
             prune_requested: None,
@@ -1084,9 +1235,28 @@ impl WriterMailboxState {
                 dropped_domains += 1;
             }
         }
-        if dropped_usage > 0 || dropped_domains > 0 {
+        let mut dropped_sources = 0usize;
+        for d in rollup.sources {
+            if d.source_ip.is_empty()
+                || (d.upload_bytes == 0 && d.download_bytes == 0 && d.connections == 0)
+            {
+                continue;
+            }
+            let key = (d.node_id, d.usage_date, d.account_id, d.source_ip);
+            if let Some(entry) = self.pending_sources.get_mut(&key) {
+                entry.0 = entry.0.saturating_add(d.upload_bytes);
+                entry.1 = entry.1.saturating_add(d.download_bytes);
+                entry.2 = entry.2.saturating_add(d.connections);
+            } else if self.pending_sources.len() < MAX_PENDING_SOURCE_KEYS {
+                self.pending_sources
+                    .insert(key, (d.upload_bytes, d.download_bytes, d.connections));
+            } else {
+                dropped_sources += 1;
+            }
+        }
+        if dropped_usage > 0 || dropped_domains > 0 || dropped_sources > 0 {
             self.warn_rate_limited(&format!(
-                "writer mailbox saturated; dropped {dropped_usage} usage keys and {dropped_domains} domain keys"
+                "writer mailbox saturated; dropped {dropped_usage} usage, {dropped_domains} domain, and {dropped_sources} source keys"
             ));
         }
         self.pending_recorded_at = Some(recorded_at);
@@ -1130,11 +1300,38 @@ impl WriterMailboxState {
                 },
             )
             .collect();
+        let sources = self
+            .pending_sources
+            .drain()
+            .map(
+                |(
+                    (node_id, usage_date, account_id, source_ip),
+                    (upload_bytes, download_bytes, connections),
+                )| {
+                    SourceIpRowDelta {
+                        node_id,
+                        usage_date,
+                        account_id,
+                        source_ip,
+                        upload_bytes,
+                        download_bytes,
+                        connections,
+                    }
+                },
+            )
+            .collect();
         let recorded_at = self
             .pending_recorded_at
             .take()
             .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-        (TelemetryRollup { usage, domains }, recorded_at)
+        (
+            TelemetryRollup {
+                usage,
+                domains,
+                sources,
+            },
+            recorded_at,
+        )
     }
 }
 
@@ -1343,7 +1540,8 @@ impl TelemetryWriterState {
             return;
         }
         self.merge_retained_usage(rollup.usage);
-        if self.retained_usage.is_empty() && rollup.domains.is_empty() {
+        if self.retained_usage.is_empty() && rollup.domains.is_empty() && rollup.sources.is_empty()
+        {
             return;
         }
 
@@ -1405,9 +1603,28 @@ impl TelemetryWriterState {
                 }
             }
         }
+
+        if !rollup.sources.is_empty() {
+            match self.ensure_store() {
+                Ok(store) => {
+                    if let Err(err) = store.apply_source_ip_deltas(&rollup.sources, recorded_at) {
+                        self.warn_rate_limited(&format!("source_ip rollup flush failed: {err}"));
+                        self.close_store();
+                    }
+                }
+                Err(err) => {
+                    self.warn_rate_limited(&format!(
+                        "failed to open telemetry store for source_ips: {err}"
+                    ));
+                    if matches!(err, UsageCommitError::UncertainOrPermanent(_)) {
+                        self.close_store();
+                    }
+                }
+            }
+        }
     }
 
-    fn prune_one_batch(&mut self, today: NaiveDate) -> PruneBatchOutcome {
+    fn prepare_prune(&mut self) -> Result<bool, PruneBatchOutcome> {
         // When stats are disabled and no telemetry.db exists yet, never create an empty file.
         if self.store.is_none() {
             match std::fs::symlink_metadata(&self.path) {
@@ -1416,29 +1633,38 @@ impl TelemetryWriterState {
                         "refusing to prune symlinked telemetry path {}",
                         self.path.display()
                     ));
-                    return PruneBatchOutcome::Error;
+                    return Err(PruneBatchOutcome::Error);
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return PruneBatchOutcome::Done;
+                    return Err(PruneBatchOutcome::Done);
                 }
                 Err(err) => {
                     self.warn_rate_limited(&format!(
                         "inspect telemetry database before prune {}: {err}",
                         self.path.display()
                     ));
-                    return PruneBatchOutcome::Error;
+                    return Err(PruneBatchOutcome::Error);
                 }
             }
         }
         if !self.ensure_lock() {
-            return PruneBatchOutcome::MoreBacklog;
+            return Err(PruneBatchOutcome::MoreBacklog);
+        }
+        Ok(true)
+    }
+
+    fn prune_domains_one_batch(&mut self, today: NaiveDate) -> PruneBatchOutcome {
+        if let Err(outcome) = self.prepare_prune() {
+            return outcome;
         }
         let cutoff = domain_retention_start(today);
         let result = match self.ensure_store() {
             Ok(store) => store.prune_expired_domains_batch(cutoff, PRUNE_BATCH_SIZE),
             Err(err) => {
-                self.warn_rate_limited(&format!("failed to open telemetry store for prune: {err}"));
+                self.warn_rate_limited(&format!(
+                    "failed to open telemetry store for domain prune: {err}"
+                ));
                 if matches!(err, UsageCommitError::UncertainOrPermanent(_)) {
                     self.close_store();
                 }
@@ -1450,6 +1676,34 @@ impl TelemetryWriterState {
             Ok(_) => PruneBatchOutcome::Done,
             Err(err) => {
                 self.warn_rate_limited(&format!("domain TTL prune failed: {err}"));
+                self.close_store();
+                PruneBatchOutcome::Error
+            }
+        }
+    }
+
+    fn prune_sources_one_batch(&mut self, today: NaiveDate) -> PruneBatchOutcome {
+        if let Err(outcome) = self.prepare_prune() {
+            return outcome;
+        }
+        let cutoff = source_ip_retention_start(today);
+        let result = match self.ensure_store() {
+            Ok(store) => store.prune_expired_source_ips_batch(cutoff, PRUNE_BATCH_SIZE),
+            Err(err) => {
+                self.warn_rate_limited(&format!(
+                    "failed to open telemetry store for source_ip prune: {err}"
+                ));
+                if matches!(err, UsageCommitError::UncertainOrPermanent(_)) {
+                    self.close_store();
+                }
+                return PruneBatchOutcome::Error;
+            }
+        };
+        match result {
+            Ok(deleted) if deleted >= PRUNE_BATCH_SIZE as usize => PruneBatchOutcome::MoreBacklog,
+            Ok(_) => PruneBatchOutcome::Done,
+            Err(err) => {
+                self.warn_rate_limited(&format!("source_ip TTL prune failed: {err}"));
                 self.close_store();
                 PruneBatchOutcome::Error
             }
@@ -1497,7 +1751,10 @@ pub async fn run_telemetry_service(
             if state.ensure_lock() {
                 let _ = lock_owned_tx.send(true);
             }
-            let mut prune_backlog_date: Option<NaiveDate> = None;
+            // Independent per-table TTL backlogs so a failure on one table never blocks
+            // physical retention cleanup on the other table.
+            let mut domains_backlog: Option<NaiveDate> = None;
+            let mut sources_backlog: Option<NaiveDate> = None;
 
             loop {
                 let (rollup, recorded_at, flush_requested, prune_today, shutting_down) = {
@@ -1509,9 +1766,11 @@ pub async fn run_telemetry_service(
                     loop {
                         let has_flush = mb.flush_requested
                             || !mb.pending_usage.is_empty()
-                            || !mb.pending_domains.is_empty();
-                        let has_prune =
-                            mb.prune_requested.is_some() || prune_backlog_date.is_some();
+                            || !mb.pending_domains.is_empty()
+                            || !mb.pending_sources.is_empty();
+                        let has_prune = mb.prune_requested.is_some()
+                            || domains_backlog.is_some()
+                            || sources_backlog.is_some();
                         if mb.shutdown || has_flush || (has_prune && state.has_lock()) {
                             break;
                         }
@@ -1535,12 +1794,18 @@ pub async fn run_telemetry_service(
                     }
                     let flush_req = mb.flush_requested
                         || !mb.pending_usage.is_empty()
-                        || !mb.pending_domains.is_empty();
+                        || !mb.pending_domains.is_empty()
+                        || !mb.pending_sources.is_empty();
                     let (rollup, recorded_at) = mb.take_rollup();
-                    let prune_today = mb.prune_requested.take().or(prune_backlog_date);
+                    let prune_today = mb.prune_requested.take();
                     let shutting_down = mb.shutdown;
                     (rollup, recorded_at, flush_req, prune_today, shutting_down)
                 };
+
+                if let Some(today) = prune_today {
+                    domains_backlog = Some(domains_backlog.map_or(today, |d| d.max(today)));
+                    sources_backlog = Some(sources_backlog.map_or(today, |d| d.max(today)));
+                }
 
                 if !state.has_lock() && state.ensure_lock() {
                     let _ = lock_owned_tx.send(true);
@@ -1554,16 +1819,18 @@ pub async fn run_telemetry_service(
                     break;
                 }
 
-                if let Some(today) = prune_today {
-                    if state.has_lock() {
-                        match state.prune_one_batch(today) {
-                            PruneBatchOutcome::Done => prune_backlog_date = None,
-                            PruneBatchOutcome::MoreBacklog => prune_backlog_date = Some(today),
-                            PruneBatchOutcome::Error => prune_backlog_date = None,
-                        }
-                    } else {
-                        // Preserve pending prune request until 60s lock self-healing succeeds.
-                        prune_backlog_date = Some(today);
+                if state.has_lock() {
+                    if let Some(today) = domains_backlog {
+                        domains_backlog = match state.prune_domains_one_batch(today) {
+                            PruneBatchOutcome::Done | PruneBatchOutcome::Error => None,
+                            PruneBatchOutcome::MoreBacklog => Some(today),
+                        };
+                    }
+                    if let Some(today) = sources_backlog {
+                        sources_backlog = match state.prune_sources_one_batch(today) {
+                            PruneBatchOutcome::Done | PruneBatchOutcome::Error => None,
+                            PruneBatchOutcome::MoreBacklog => Some(today),
+                        };
                     }
                 }
             }
@@ -2091,6 +2358,7 @@ mod tests {
                 download_bytes: down,
             }],
             domains: vec![],
+            sources: vec![],
         };
 
         // 1. Unowned advisory lock MUST NOT buffer or retain usage (prevents F01 double-charge).
@@ -2130,6 +2398,7 @@ mod tests {
                     download_bytes: 0,
                 }],
                 domains: vec![],
+                sources: vec![],
             },
             "2026-12-23T00:04:00Z",
         );
@@ -2815,6 +3084,459 @@ mod tests {
             .unwrap();
         assert_eq!(kept, "keep.example");
         drop(ro);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn connection_tracker_records_canonical_source_ips_and_isolates_malformed_sources() {
+        let before_midnight = DateTime::parse_from_rfc3339("2026-12-22T15:59:50Z")
+            .unwrap()
+            .with_timezone(&Utc); // 2026-12-22 23:59:50+08:00
+        let after_midnight = DateTime::parse_from_rfc3339("2026-12-22T16:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc); // 2026-12-23 00:00:10+08:00
+
+        // Even with record_domains = false, daily_source_ips must still be populated.
+        let mut tracker = ConnectionTracker::new("main".into(), "Asia/Shanghai".into(), false);
+        tracker.apply_frame(
+            &ConnectionEvents {
+                reset: true,
+                events: vec![],
+            },
+            before_midnight,
+        );
+
+        let mut mapped_conn = sample_conn("c1", "trojan", "u.1", "a.example:443", 10, 20);
+        mapped_conn.source = "[::ffff:198.51.100.7]:51234".into();
+        let mut bad_src_conn = sample_conn("c2", "trojan", "u.1", "b.example:443", 30, 40);
+        bad_src_conn.source = "not-an-ip:badport".into();
+        let mut v6_conn = sample_conn("c3", "trojan", "u.1", "c.example:443", 5, 15);
+        v6_conn.source = "[2001:0db8:abcd::1]:443".into();
+
+        tracker.apply_frame(
+            &ConnectionEvents {
+                reset: false,
+                events: vec![
+                    ConnectionEvent {
+                        r#type: EVENT_NEW,
+                        id: "c1".into(),
+                        connection: Some(mapped_conn),
+                        ..Default::default()
+                    },
+                    ConnectionEvent {
+                        r#type: EVENT_NEW,
+                        id: "c2".into(),
+                        connection: Some(bad_src_conn),
+                        ..Default::default()
+                    },
+                    ConnectionEvent {
+                        r#type: EVENT_NEW,
+                        id: "c3".into(),
+                        connection: Some(v6_conn),
+                        ..Default::default()
+                    },
+                ],
+            },
+            before_midnight,
+        );
+
+        // Post-midnight update on c1 attributes incremental bytes to 2026-12-23 with 0 new conns.
+        tracker.apply_frame(
+            &ConnectionEvents {
+                reset: false,
+                events: vec![ConnectionEvent {
+                    r#type: EVENT_UPDATE,
+                    id: "c1".into(),
+                    uplink_delta: 7,
+                    downlink_delta: 8,
+                    ..Default::default()
+                }],
+            },
+            after_midnight,
+        );
+
+        let mut rollup = tracker.drain_rollups();
+        assert!(rollup.domains.is_empty());
+        // All 3 connections (including c2 with malformed source) must be counted in daily_usage!
+        let total_up: u64 = rollup.usage.iter().map(|u| u.upload_bytes).sum();
+        let total_down: u64 = rollup.usage.iter().map(|u| u.download_bytes).sum();
+        assert_eq!((total_up, total_down), (52, 83));
+
+        // Only canonical valid sources (198.51.100.7 across two local days + 2001:db8:abcd::1) appear.
+        rollup.sources.sort_by(|a, b| {
+            a.usage_date
+                .cmp(&b.usage_date)
+                .then_with(|| a.source_ip.cmp(&b.source_ip))
+        });
+        assert_eq!(rollup.sources.len(), 3);
+        assert_eq!(
+            (
+                rollup.sources[0].usage_date.to_string(),
+                rollup.sources[0].source_ip.as_str(),
+                rollup.sources[0].upload_bytes,
+                rollup.sources[0].download_bytes,
+                rollup.sources[0].connections
+            ),
+            ("2026-12-22".into(), "198.51.100.7", 10, 20, 1)
+        );
+        assert_eq!(
+            (
+                rollup.sources[1].usage_date.to_string(),
+                rollup.sources[1].source_ip.as_str(),
+                rollup.sources[1].upload_bytes,
+                rollup.sources[1].download_bytes,
+                rollup.sources[1].connections
+            ),
+            ("2026-12-22".into(), "2001:db8:abcd::1", 5, 15, 1)
+        );
+        assert_eq!(
+            (
+                rollup.sources[2].usage_date.to_string(),
+                rollup.sources[2].source_ip.as_str(),
+                rollup.sources[2].upload_bytes,
+                rollup.sources[2].download_bytes,
+                rollup.sources[2].connections
+            ),
+            ("2026-12-23".into(), "198.51.100.7", 7, 8, 0)
+        );
+    }
+
+    #[test]
+    fn live_tracker_extracts_canonical_source_ip_and_redacts_before_serialization() {
+        let mut live = LiveTracker::new();
+        let names = HashMap::from([(1_i64, "alice".to_string())]);
+        let mut c1 = sample_conn("c1", "trojan", "u.1", "93.184.216.34:443", 10, 20);
+        c1.domain = "api.example.com".into();
+        c1.source = "[::ffff:198.51.100.42]:50000".into();
+
+        let mut c2 = sample_conn("c2", "naive", "u.1", "docs.example.com:443", 5, 5);
+        c2.source = "malformed-source".into();
+
+        live.apply_frame(&ConnectionEvents {
+            reset: true,
+            events: vec![
+                ConnectionEvent {
+                    r#type: EVENT_NEW,
+                    id: "c1".into(),
+                    connection: Some(c1),
+                    ..Default::default()
+                },
+                ConnectionEvent {
+                    r#type: EVENT_NEW,
+                    id: "c2".into(),
+                    connection: Some(c2),
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let views = live.live_connections(&names, None);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].source_ip.as_deref(), Some("198.51.100.42"));
+        assert_eq!(views[1].source_ip, None);
+
+        let r0 = views[0].redacted();
+        assert_eq!(r0.source_ip.as_deref(), Some("198.51.*.*"));
+        assert_eq!(r0.destination, "93.184.*.*:443");
+        assert_eq!(r0.domain, "api.example.com");
+
+        let r1 = views[1].redacted();
+        assert_eq!(r1.source_ip, None);
+        assert_eq!(r1.destination, "docs.example.com:443");
+
+        // F01: Scoped IPv6 destinations (both numeric & named zone) must NEVER leak via `domain`
+        // or `destination` in either table or JSON output!
+        for raw_scoped in ["[fe80::1234:5678%3]:443", "[fe80::1234:5678%eth0]:443"] {
+            let mut scoped = sample_conn("c_scoped", "trojan", "u.1", raw_scoped, 10, 10);
+            scoped.domain.clear();
+            scoped.source = "[2001:db8:abcd::9]:55555".into();
+            assert!(
+                extract_domain(&scoped).is_empty(),
+                "scoped IPv6 {raw_scoped} must not be classified as a domain"
+            );
+            let mut live_s = LiveTracker::new();
+            live_s.apply_frame(&ConnectionEvents {
+                reset: true,
+                events: vec![ConnectionEvent {
+                    r#type: EVENT_NEW,
+                    id: "c_scoped".into(),
+                    connection: Some(scoped),
+                    ..Default::default()
+                }],
+            });
+            let redacted = live_s.live_connections(&names, None)[0].redacted();
+            let json = serde_json::to_string(&redacted).unwrap();
+            assert!(!json.contains("1234:5678"), "{raw_scoped}: {json}");
+            assert!(!json.contains("eth0"), "{raw_scoped}: {json}");
+            assert!(!json.contains("abcd"), "{raw_scoped}: {json}");
+            assert_eq!(redacted.domain, "");
+            assert_eq!(redacted.destination, "[fe80:0:*::*]:443");
+        }
+    }
+
+    #[test]
+    fn conflicting_source_address_keeps_first_valid_source_across_all_close_variants() {
+        let now = Utc::now();
+        for mode in ["event_closed", "closed_new", "reconnect_closed"] {
+            let mut tracker = ConnectionTracker::new("main".into(), "UTC".into(), false);
+            tracker.apply_frame(
+                &ConnectionEvents {
+                    reset: true,
+                    events: vec![],
+                },
+                now,
+            );
+            let mut open = sample_conn("c1", "trojan", "u.1", "a.example:443", 100, 0);
+            open.source = "198.51.100.1:50000".into();
+            tracker.apply_frame(
+                &ConnectionEvents {
+                    reset: false,
+                    events: vec![ConnectionEvent {
+                        r#type: EVENT_NEW,
+                        id: "c1".into(),
+                        connection: Some(open),
+                        ..Default::default()
+                    }],
+                },
+                now,
+            );
+            let _ = tracker.drain_rollups();
+
+            let mut closing = sample_conn("c1", "trojan", "u.1", "a.example:443", 150, 0);
+            closing.source = "203.0.113.9:60000".into();
+            closing.closed_at = now.timestamp_millis();
+
+            match mode {
+                "event_closed" => tracker.apply_frame(
+                    &ConnectionEvents {
+                        reset: false,
+                        events: vec![ConnectionEvent {
+                            r#type: EVENT_CLOSED,
+                            id: "c1".into(),
+                            connection: Some(closing),
+                            closed_at: now.timestamp_millis(),
+                            ..Default::default()
+                        }],
+                    },
+                    now,
+                ),
+                "closed_new" => tracker.apply_frame(
+                    &ConnectionEvents {
+                        reset: false,
+                        events: vec![ConnectionEvent {
+                            r#type: EVENT_NEW,
+                            id: "c1".into(),
+                            connection: Some(closing),
+                            ..Default::default()
+                        }],
+                    },
+                    now,
+                ),
+                "reconnect_closed" => tracker.apply_frame(
+                    &ConnectionEvents {
+                        reset: true,
+                        events: vec![ConnectionEvent {
+                            r#type: EVENT_NEW,
+                            id: "c1".into(),
+                            connection: Some(closing),
+                            ..Default::default()
+                        }],
+                    },
+                    now,
+                ),
+                _ => unreachable!(),
+            }
+            let r = tracker.drain_rollups();
+            assert_eq!(r.sources.len(), 1, "{mode}");
+            assert_eq!(r.sources[0].source_ip, "198.51.100.1", "{mode}");
+            assert_eq!(r.sources[0].upload_bytes, 50, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pruning_failure_on_one_table_never_blocks_independent_table_cleanup() {
+        let today = Utc::now().date_naive();
+        let dom_expired = (domain_retention_start(today) - chrono::Duration::days(1)).to_string();
+        let src_expired =
+            (source_ip_retention_start(today) - chrono::Duration::days(1)).to_string();
+
+        // Case 1: daily_domains delete trigger aborts -> daily_source_ips still drains completely.
+        let dir1 = std::env::temp_dir().join(format!(
+            "sbm-f04-domfail-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir1).unwrap();
+        let tpath1 = telemetry_db_path(&dir1.join("sbm.db"));
+        {
+            let mut tw = TelemetryStore::open(&tpath1).unwrap();
+            tw.conn_mut()
+                .execute_batch(&format!(
+                    "INSERT INTO daily_domains VALUES ('main', '{dom_expired}', 1, 'bad.example', 1, 1, 1, 't');
+                     CREATE TRIGGER fail_dom_delete BEFORE DELETE ON daily_domains
+                     BEGIN SELECT RAISE(ABORT, 'injected domain delete failure'); END;"
+                ))
+                .unwrap();
+            let tx = tw.conn_mut().transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO daily_source_ips VALUES ('main', ?1, 1, ?2, 1, 1, 1, 't')")
+                .unwrap();
+            for i in 0..5_015_u32 {
+                let ip = format!("198.51.{}.{}", (i / 250) % 250, (i % 250) + 1);
+                stmt.execute(rusqlite::params![&src_expired, ip]).unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let mut wcfg1 = TelemetryWriterConfig::new(tpath1.clone(), "UTC".into());
+        wcfg1.flush_interval = Duration::from_millis(20);
+        wcfg1.prune_interval = Duration::from_secs(3600);
+        let (stop1_tx, stop1_rx) = watch::channel(false);
+        let svc1 = tokio::spawn(run_telemetry_service(None, wcfg1, stop1_rx));
+        let mut src_rem = usize::MAX;
+        for _ in 0..100 {
+            let ro = TelemetryStore::open_read_only(&tpath1).unwrap().unwrap();
+            src_rem = ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM daily_source_ips", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap() as usize;
+            drop(ro);
+            if src_rem == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = stop1_tx.send(true);
+        svc1.await.unwrap();
+        assert_eq!(
+            src_rem, 0,
+            "daily_source_ips must still drain completely even when daily_domains delete fails"
+        );
+        fs::remove_dir_all(&dir1).unwrap();
+
+        // Case 2: daily_source_ips delete trigger aborts -> multi-batch daily_domains still drains.
+        let dir2 = std::env::temp_dir().join(format!(
+            "sbm-f04-srcfail-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir2).unwrap();
+        let tpath2 = telemetry_db_path(&dir2.join("sbm.db"));
+        {
+            let mut tw = TelemetryStore::open(&tpath2).unwrap();
+            tw.conn_mut()
+                .execute_batch(&format!(
+                    "INSERT INTO daily_source_ips VALUES ('main', '{src_expired}', 1, '198.51.100.1', 1, 1, 1, 't');
+                     CREATE TRIGGER fail_src_delete BEFORE DELETE ON daily_source_ips
+                     BEGIN SELECT RAISE(ABORT, 'injected source delete failure'); END;"
+                ))
+                .unwrap();
+            let tx = tw.conn_mut().transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO daily_domains VALUES ('main', ?1, 1, ?2, 1, 1, 1, 't')")
+                .unwrap();
+            for i in 0..5_015_u32 {
+                stmt.execute(rusqlite::params![&dom_expired, format!("old{i}.example")])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let mut wcfg2 = TelemetryWriterConfig::new(tpath2.clone(), "UTC".into());
+        wcfg2.flush_interval = Duration::from_millis(20);
+        wcfg2.prune_interval = Duration::from_secs(3600);
+        let (stop2_tx, stop2_rx) = watch::channel(false);
+        let svc2 = tokio::spawn(run_telemetry_service(None, wcfg2, stop2_rx));
+        let mut dom_rem = usize::MAX;
+        for _ in 0..100 {
+            let ro = TelemetryStore::open_read_only(&tpath2).unwrap().unwrap();
+            dom_rem = ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM daily_domains", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap() as usize;
+            drop(ro);
+            if dom_rem == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = stop2_tx.send(true);
+        svc2.await.unwrap();
+        assert_eq!(
+            dom_rem, 0,
+            "daily_domains must still drain completely even when daily_source_ips delete fails"
+        );
+        fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_disabled_drains_expired_source_ips_7d_backlog() {
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-pr2-src-prune-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let tpath = telemetry_db_path(&dir.join("sbm.db"));
+
+        let today = Utc::now().date_naive();
+        let keep_edge = source_ip_retention_start(today); // today - 6
+        let expired = keep_edge - chrono::Duration::days(1); // today - 7
+        let mut tw = TelemetryStore::open(&tpath).unwrap();
+        {
+            let tx = tw
+                .conn_mut()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO daily_source_ips (node_id, usage_date, account_id, source_ip, upload_bytes, download_bytes, connections, updated_at)
+                     VALUES ('main', ?1, 1, ?2, 1, 1, 1, '2026-01-01T00:00:00Z')",
+                )
+                .unwrap();
+            for i in 0..5_020_u32 {
+                let ip = format!("198.51.{}.{}", (i / 250) % 250, (i % 250) + 1);
+                stmt.execute(rusqlite::params![expired.to_string(), ip])
+                    .unwrap();
+            }
+            stmt.execute(rusqlite::params![keep_edge.to_string(), "203.0.113.10"])
+                .unwrap();
+            stmt.execute(rusqlite::params![today.to_string(), "203.0.113.11"])
+                .unwrap();
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        drop(tw);
+
+        let mut wcfg = TelemetryWriterConfig::new(tpath.clone(), "UTC".into());
+        wcfg.flush_interval = Duration::from_millis(20);
+        wcfg.prune_interval = Duration::from_secs(3600);
+        wcfg.shutdown_timeout = Duration::from_secs(3);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let svc = tokio::spawn(run_telemetry_service(None, wcfg, stop_rx));
+        let mut remaining = usize::MAX;
+        for _ in 0..100 {
+            let ro = TelemetryStore::open_read_only(&tpath).unwrap().unwrap();
+            remaining = ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM daily_source_ips", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap() as usize;
+            drop(ro);
+            if remaining == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = stop_tx.send(true);
+        svc.await.unwrap();
+        assert_eq!(remaining, 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

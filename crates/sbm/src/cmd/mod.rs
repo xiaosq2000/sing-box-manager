@@ -214,6 +214,9 @@ enum Commands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Redact source IPs and bare-IP destinations in both table and JSON output.
+        #[arg(long)]
+        redact: bool,
     },
 
     /// Render, validate (`sing-box check`), atomically install, and reload server config.
@@ -431,11 +434,16 @@ pub(super) fn run() -> Result<(), String> {
             };
             traffic::run_traffic_command(&settings, action, &ui)
         }
-        Commands::Live { user, once, json } => {
+        Commands::Live {
+            user,
+            once,
+            json,
+            redact,
+        } => {
             let Some(settings) = forward_or_load_local_settings(&cli)? else {
                 return Ok(());
             };
-            live::run_live_command(&settings, user, once, json, &ui)
+            live::run_live_command(&settings, user, once, json, redact, &ui)
         }
         Commands::Sync {
             dry_run,
@@ -516,6 +524,62 @@ pub(super) fn run() -> Result<(), String> {
                 println!("# --- sbm-sync.service ---\n{}", units.sync_service);
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_cli_round_trip_preserves_separator_and_hyphen_user_values() {
+        let raw_sources: Vec<String> = [
+            "--remote", "vps", "traffic", "sources", "--json", "--redact", "--", "--local",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let filtered = filter_forwarded_args(&raw_sources);
+        let parsed =
+            Cli::try_parse_from(std::iter::once("sbm".to_string()).chain(filtered)).unwrap();
+        assert!(!parsed.local);
+        assert!(parsed.remote.is_none());
+        match parsed.command.unwrap() {
+            Commands::Traffic {
+                action: TrafficAction::Sources { user, redact, json },
+            } => {
+                assert_eq!(user.as_deref(), Some("--local"));
+                assert!(redact);
+                assert!(json);
+            }
+            _ => panic!("expected traffic sources command"),
+        }
+
+        for expected_user in ["-alice", "--remote"] {
+            let raw_domains: Vec<String> = [
+                "--remote",
+                "vps",
+                "traffic",
+                "domains",
+                &format!("--user={expected_user}"),
+                "--json",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let filtered = filter_forwarded_args(&raw_domains);
+            let parsed =
+                Cli::try_parse_from(std::iter::once("sbm".to_string()).chain(filtered)).unwrap();
+            match parsed.command.unwrap() {
+                Commands::Traffic {
+                    action: TrafficAction::Domains { user, json, .. },
+                } => {
+                    assert_eq!(user.as_deref(), Some(expected_user));
+                    assert!(json);
+                }
+                _ => panic!("expected traffic domains command"),
+            }
         }
     }
 }
