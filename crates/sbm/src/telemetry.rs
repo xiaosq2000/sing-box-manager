@@ -8,11 +8,12 @@
 //! - Uses additive-only `CREATE TABLE IF NOT EXISTS` DDL so future releases never require a
 //!   `deploy --migrate` maintenance window or block rollbacks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +28,12 @@ use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dat
 
 /// Inclusive calendar-day retention window for `daily_domains` (`[today - 89, today]`).
 pub const DOMAIN_RETENTION_DAYS: usize = 90;
+
+/// Inclusive calendar-day retention window for `daily_source_ips` (`[today - 6, today]`).
+pub const SOURCE_IP_RETENTION_DAYS: usize = 7;
+
+/// Schema version for top-level `sbm traffic sources --json` output.
+pub const SOURCES_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum rows deleted per short pruning transaction.
 pub const PRUNE_BATCH_SIZE: i64 = 5_000;
@@ -66,6 +73,24 @@ CREATE INDEX IF NOT EXISTS idx_daily_domains_date
 
 CREATE INDEX IF NOT EXISTS idx_daily_domains_account_date
     ON daily_domains (account_id, usage_date);
+
+CREATE TABLE IF NOT EXISTS daily_source_ips (
+    node_id TEXT NOT NULL,
+    usage_date TEXT NOT NULL,
+    account_id INTEGER NOT NULL,
+    source_ip TEXT NOT NULL,
+    upload_bytes INTEGER NOT NULL,
+    download_bytes INTEGER NOT NULL,
+    connections INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (node_id, usage_date, account_id, source_ip)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_source_ips_date
+    ON daily_source_ips (usage_date);
+
+CREATE INDEX IF NOT EXISTS idx_daily_source_ips_account_date
+    ON daily_source_ips (account_id, usage_date);
 "#;
 
 /// Derive the canonical sibling telemetry database path from the credentials `database_path`.
@@ -253,6 +278,141 @@ pub fn domain_retention_start(today: NaiveDate) -> NaiveDate {
     today - ChronoDuration::days((DOMAIN_RETENTION_DAYS - 1) as i64)
 }
 
+/// First inclusive calendar date retained in `daily_source_ips` relative to `today` (`today - 6`).
+pub fn source_ip_retention_start(today: NaiveDate) -> NaiveDate {
+    today - ChronoDuration::days((SOURCE_IP_RETENTION_DAYS - 1) as i64)
+}
+
+/// Strictly parse a `SocketAddr` (`ip:port` / `[ipv6]:port`) or bare `IpAddr`, folding
+/// IPv4-mapped IPv6 addresses via `IpAddr::to_canonical()`.
+///
+/// Intentionally does **not** reuse hostname `strip_port` parsing so malformed source strings
+/// are rejected cleanly rather than misparsed.
+pub fn parse_canonical_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Some(addr.ip().to_canonical());
+    }
+    trimmed.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+/// Derive the canonical `/24` (IPv4) or `/48` (IPv6) prefix string for a source IP.
+pub fn source_ip_prefix(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, ..] = v6.segments();
+            format!("{}/48", Ipv6Addr::new(s0, s1, s2, 0, 0, 0, 0, 0))
+        }
+    }
+}
+
+/// Mask an IP address for `--redact` display/JSON (hiding host and `/24`·`/48` identifiers).
+pub fn redact_ip(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            format!("{a}.{b}.*.*")
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, ..] = v6.segments();
+            format!("{s0:x}:{s1:x}:*::*")
+        }
+    }
+}
+
+/// Mask a `/24` (IPv4) or `/48` (IPv6) prefix string for `--redact` display/JSON.
+pub fn redact_prefix_from_ip(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            format!("{a}.{b}.*.0/24")
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, ..] = v6.segments();
+            format!("{s0:x}:{s1:x}:*::/48")
+        }
+    }
+}
+
+/// Mask an already-formatted `/24` or `/48` prefix string (e.g. `198.51.100.0/24` -> `198.51.*.0/24`).
+pub fn redact_prefix_str(prefix: &str) -> String {
+    if let Some((addr_part, _len)) = prefix.split_once('/')
+        && let Ok(ip) = addr_part.parse::<IpAddr>()
+    {
+        return redact_prefix_from_ip(ip);
+    }
+    "[redacted]".to_string()
+}
+
+/// Parse an IP literal (IPv4, IPv6, IPv4-mapped IPv6, or scoped IPv6 with `%zone`),
+/// optionally bracketed and/or with `:port`, for destination classification and `--redact`.
+pub fn parse_ip_destination(raw: &str) -> Option<(IpAddr, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some((sa.ip().to_canonical(), Some(sa.port())));
+    }
+    let (host, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?.parse::<u16>().ok()?;
+            Some(p)
+        };
+        (inner, port)
+    } else {
+        (trimmed, None)
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some((ip.to_canonical(), port));
+    }
+    if let Some((addr_part, zone)) = host.split_once('%')
+        && !zone.is_empty()
+        && let Ok(v6) = addr_part.parse::<Ipv6Addr>()
+    {
+        return Some((IpAddr::V6(v6).to_canonical(), port));
+    }
+    None
+}
+
+/// Mask bare-IP destinations (`ip`, `ip:port`, `[ipv6]`, `[ipv6]:port`, including scoped IPv6
+/// `%zone` literals) while leaving hostnames intact.
+pub fn redact_destination(dest: &str) -> String {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((canonical, port)) = parse_ip_destination(trimmed) {
+        let masked = redact_ip(canonical);
+        return match (canonical, port) {
+            (IpAddr::V4(_), Some(p)) => format!("{masked}:{p}"),
+            (IpAddr::V6(_), Some(p)) => format!("[{masked}]:{p}"),
+            (IpAddr::V6(_), None) if trimmed.starts_with('[') && trimmed.ends_with(']') => {
+                format!("[{masked}]")
+            }
+            (_, None) => masked,
+        };
+    }
+    // Defense-in-depth: mask IP literal even if followed by a non-numeric port suffix.
+    if let Some((host, _)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && let Some((canonical, None)) = parse_ip_destination(host)
+    {
+        return redact_ip(canonical);
+    }
+    dest.to_owned()
+}
+
 /// Intersect a requested `[start, end]` date range with the inclusive 90-day domain retention
 /// window `[today - 89, today]`.
 ///
@@ -299,6 +459,106 @@ pub struct DomainRowDelta {
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub connections: u64,
+}
+
+/// One incremental `daily_source_ips` upsert row (canonical IP string, protocol-free).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceIpRowDelta {
+    pub node_id: String,
+    pub usage_date: NaiveDate,
+    pub account_id: i64,
+    pub source_ip: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+/// Availability/collection status for `sbm traffic sources`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcesStatus {
+    Ok,
+    NoRecords,
+    StatsDisabled,
+    NoTelemetry,
+}
+
+/// Full-window 7-day source IP summary for one active user (`sbm traffic sources`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserSourceSummary {
+    pub username: String,
+    pub distinct_source_ips: usize,
+    pub distinct_ipv4_24_prefixes: usize,
+    pub distinct_ipv6_48_prefixes: usize,
+    pub distinct_prefixes: usize,
+    pub raw_upload_bytes: u64,
+    pub raw_download_bytes: u64,
+    pub raw_total_bytes: u64,
+    pub connections: u64,
+    pub prefixes: Vec<String>,
+}
+
+/// Full-window 7-day aggregate for one canonical source IP (`sbm traffic sources <user>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceIpAggregate {
+    pub source_ip: String,
+    pub prefix: String,
+    pub first_seen_date: String,
+    pub last_seen_date: String,
+    pub raw_upload_bytes: u64,
+    pub raw_download_bytes: u64,
+    pub raw_total_bytes: u64,
+    pub connections: u64,
+}
+
+/// Versioned (`schema_version: 1`) report for `sbm traffic sources [<user>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourcesReport {
+    pub schema_version: u32,
+    pub status: SourcesStatus,
+    pub scope_node: String,
+    pub timezone: String,
+    pub window_start: String,
+    pub window_end: String,
+    pub retention_days: usize,
+    pub traffic_stats_enabled: bool,
+    pub telemetry_present: bool,
+    pub bytes_basis: &'static str,
+    pub redacted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub distinct_source_ips: usize,
+    pub distinct_ipv4_24_prefixes: usize,
+    pub distinct_ipv6_48_prefixes: usize,
+    pub distinct_prefixes: usize,
+    pub raw_upload_bytes: u64,
+    pub raw_download_bytes: u64,
+    pub raw_total_bytes: u64,
+    pub connections: u64,
+    pub users: Vec<UserSourceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<SourceIpAggregate>>,
+}
+
+impl SourcesReport {
+    /// Apply pre-serialization typed redaction to all IP addresses and `/24`·`/48` prefixes
+    /// while preserving exact distinct IP and prefix cardinality metrics.
+    pub fn apply_redaction(&mut self) {
+        self.redacted = true;
+        for u in &mut self.users {
+            for p in &mut u.prefixes {
+                *p = redact_prefix_str(p);
+            }
+        }
+        if let Some(ref mut entries) = self.sources {
+            for entry in entries {
+                entry.source_ip = parse_canonical_ip(&entry.source_ip)
+                    .map(redact_ip)
+                    .unwrap_or_else(|| "[redacted]".to_string());
+                entry.prefix = redact_prefix_str(&entry.prefix);
+            }
+        }
+    }
 }
 
 /// Commit outcome classification for additive `daily_usage` writes.
@@ -644,6 +904,140 @@ impl TelemetryStore {
 
         tx.commit()
             .map_err(|err| format!("commit daily_domains: {err}"))
+    }
+
+    /// Persist `daily_source_ips` increments in an independent short `BEGIN IMMEDIATE` transaction.
+    pub fn apply_source_ip_deltas(
+        &mut self,
+        deltas: &[SourceIpRowDelta],
+        recorded_at: &str,
+    ) -> Result<(), String> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin daily_source_ips tx: {err}"))?;
+
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO daily_source_ips (node_id, usage_date, account_id, source_ip, upload_bytes, download_bytes, connections, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(node_id, usage_date, account_id, source_ip) DO UPDATE SET
+                       upload_bytes = CASE
+                         WHEN 9223372036854775807 - upload_bytes < excluded.upload_bytes THEN 9223372036854775807
+                         ELSE upload_bytes + excluded.upload_bytes
+                       END,
+                       download_bytes = CASE
+                         WHEN 9223372036854775807 - download_bytes < excluded.download_bytes THEN 9223372036854775807
+                         ELSE download_bytes + excluded.download_bytes
+                       END,
+                       connections = CASE
+                         WHEN 9223372036854775807 - connections < excluded.connections THEN 9223372036854775807
+                         ELSE connections + excluded.connections
+                       END,
+                       updated_at = excluded.updated_at",
+                )
+                .map_err(|err| format!("prepare daily_source_ips upsert: {err}"))?;
+
+            for delta in deltas {
+                if delta.upload_bytes == 0 && delta.download_bytes == 0 && delta.connections == 0 {
+                    continue;
+                }
+                let Some(canonical_ip) = parse_canonical_ip(&delta.source_ip) else {
+                    continue;
+                };
+                if delta.node_id.trim().is_empty() {
+                    return Err("source_ip delta node_id must not be empty".into());
+                }
+                let clamp_i64 = |v: u64| v.min(i64::MAX as u64) as i64;
+                stmt.execute(params![
+                    &delta.node_id,
+                    delta.usage_date.to_string(),
+                    delta.account_id,
+                    canonical_ip.to_string(),
+                    clamp_i64(delta.upload_bytes),
+                    clamp_i64(delta.download_bytes),
+                    clamp_i64(delta.connections),
+                    recorded_at,
+                ])
+                .map_err(|err| format!("upsert daily_source_ips: {err}"))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| format!("commit daily_source_ips: {err}"))
+    }
+
+    /// Delete one bounded chunk of `daily_source_ips` rows older than `cutoff_inclusive`
+    /// using standard SQLite rowid subquery syntax.
+    pub fn prune_expired_source_ips_batch(
+        &mut self,
+        cutoff_inclusive: NaiveDate,
+        batch_size: i64,
+    ) -> Result<usize, String> {
+        let limit = batch_size.max(1);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin prune daily_source_ips tx: {err}"))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM daily_source_ips
+                 WHERE rowid IN (
+                     SELECT rowid
+                     FROM daily_source_ips
+                     WHERE usage_date < ?1
+                     ORDER BY usage_date ASC, rowid ASC
+                     LIMIT ?2
+                 )",
+                params![cutoff_inclusive.to_string(), limit],
+            )
+            .map_err(|err| format!("prune daily_source_ips: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit prune daily_source_ips: {err}"))?;
+        Ok(deleted)
+    }
+
+    /// Prune expired `daily_source_ips` rows across bounded chunks until caught up or `max_batches`
+    /// is reached. Returns `(total_deleted, has_more_backlog)`.
+    pub fn prune_expired_source_ips(
+        &mut self,
+        today: NaiveDate,
+        batch_size: i64,
+        max_batches: usize,
+    ) -> Result<(usize, bool), String> {
+        let cutoff = source_ip_retention_start(today);
+        let limit = batch_size.max(1);
+        let mut total = 0usize;
+        for _ in 0..max_batches.max(1) {
+            let deleted = self.prune_expired_source_ips_batch(cutoff, limit)?;
+            total = total.saturating_add(deleted);
+            if deleted < limit as usize {
+                return Ok((total, false));
+            }
+        }
+        Ok((total, true))
+    }
+
+    /// Check whether an additive table exists in a read-only `telemetry.db` opened prior to
+    /// the first writer startup after an upgrade.
+    pub fn has_table(&self, table: &str) -> Result<bool, String> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                params![table],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(format!("inspect telemetry table {table}: {other}")),
+            })?;
+        Ok(found.is_some())
     }
 
     /// Delete one bounded chunk of `daily_domains` rows older than `cutoff_inclusive`
@@ -1078,6 +1472,282 @@ impl TelemetryStore {
         list.truncate(capped);
         Ok(list)
     }
+
+    /// Build a versioned (`schema_version: 1`) 7-day source IP report for `scope_node`,
+    /// strictly filtering by `node_id = scope_node`, inclusive `[today - 6, today]` window,
+    /// and active `account_id`s **before** aggregation, then deduplicating `/24`·`/48` prefixes
+    /// across the full window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_sources_report(
+        telemetry: Option<&Self>,
+        active_accounts: &HashMap<i64, String>,
+        target_user: Option<(i64, String)>,
+        scope_node: &str,
+        timezone: &str,
+        today: NaiveDate,
+        traffic_stats_enabled: bool,
+    ) -> Result<SourcesReport, String> {
+        let window_start = source_ip_retention_start(today);
+        let window_end = today;
+        let target_username = target_user.as_ref().map(|(_, u)| u.clone());
+
+        let has_sources_table = match telemetry {
+            Some(t) => t.has_table("daily_source_ips")?,
+            None => false,
+        };
+        let telemetry_present = telemetry.is_some() && has_sources_table;
+        let initial_status = if !traffic_stats_enabled {
+            SourcesStatus::StatsDisabled
+        } else if !telemetry_present {
+            SourcesStatus::NoTelemetry
+        } else {
+            SourcesStatus::NoRecords
+        };
+
+        let mut report = SourcesReport {
+            schema_version: SOURCES_SCHEMA_VERSION,
+            status: initial_status,
+            scope_node: scope_node.to_owned(),
+            timezone: timezone.to_owned(),
+            window_start: window_start.to_string(),
+            window_end: window_end.to_string(),
+            retention_days: SOURCE_IP_RETENTION_DAYS,
+            traffic_stats_enabled,
+            telemetry_present,
+            bytes_basis: "raw_dataplane",
+            redacted: false,
+            user: target_username,
+            distinct_source_ips: 0,
+            distinct_ipv4_24_prefixes: 0,
+            distinct_ipv6_48_prefixes: 0,
+            distinct_prefixes: 0,
+            raw_upload_bytes: 0,
+            raw_download_bytes: 0,
+            raw_total_bytes: 0,
+            connections: 0,
+            users: Vec::new(),
+            sources: target_user.as_ref().map(|_| Vec::new()),
+        };
+
+        let Some(t) = telemetry.filter(|_| has_sources_table) else {
+            return Ok(report);
+        };
+        if active_accounts.is_empty() {
+            return Ok(report);
+        }
+        // Targeted reports MUST still enforce membership and username match against the
+        // single authoritative `active_accounts` snapshot (never bypassing deletion/recreation).
+        let validated_target_id = match &target_user {
+            Some((id, name)) => {
+                if active_accounts.get(id).is_some_and(|actual| actual == name) {
+                    Some(*id)
+                } else {
+                    return Ok(report);
+                }
+            }
+            None => None,
+        };
+
+        let start_str = window_start.to_string();
+        let end_str = window_end.to_string();
+        let mut stmt = if validated_target_id.is_some() {
+            t.conn
+                .prepare(
+                    "SELECT usage_date, account_id, source_ip, upload_bytes, download_bytes, connections
+                     FROM daily_source_ips
+                     WHERE node_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3 AND account_id = ?4",
+                )
+                .map_err(|err| format!("prepare targeted sources report: {err}"))?
+        } else {
+            t.conn
+                .prepare(
+                    "SELECT usage_date, account_id, source_ip, upload_bytes, download_bytes, connections
+                     FROM daily_source_ips
+                     WHERE node_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
+                )
+                .map_err(|err| format!("prepare sources report: {err}"))?
+        };
+        let mut rows = if let Some(aid) = validated_target_id {
+            stmt.query(params![scope_node, &start_str, &end_str, aid])
+                .map_err(|err| format!("query targeted sources report: {err}"))?
+        } else {
+            stmt.query(params![scope_node, &start_str, &end_str])
+                .map_err(|err| format!("query sources report: {err}"))?
+        };
+
+        struct IpAgg {
+            first_seen: String,
+            last_seen: String,
+            up: u64,
+            down: u64,
+            conns: u64,
+        }
+
+        // Keyed by (username, canonical IpAddr) after active-account & optional single-user filter.
+        let mut per_user_ips: BTreeMap<String, BTreeMap<IpAddr, IpAgg>> = BTreeMap::new();
+        let mut global_ips: BTreeSet<IpAddr> = BTreeSet::new();
+        let mut global_v4_prefixes: BTreeSet<String> = BTreeSet::new();
+        let mut global_v6_prefixes: BTreeSet<String> = BTreeSet::new();
+
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| format!("read source_ip row: {err}"))?
+        {
+            let account_id: i64 = row
+                .get(1)
+                .map_err(|err| format!("read source_ip account_id: {err}"))?;
+            let Some(username) = active_accounts.get(&account_id).map(String::as_str) else {
+                continue;
+            };
+            if validated_target_id.is_some_and(|tid| account_id != tid) {
+                continue;
+            }
+            let usage_date: String = row
+                .get(0)
+                .map_err(|err| format!("read source_ip usage_date: {err}"))?;
+            let raw_ip: String = row
+                .get(2)
+                .map_err(|err| format!("read source_ip value: {err}"))?;
+            let Some(canonical_ip) = parse_canonical_ip(&raw_ip) else {
+                continue;
+            };
+            let up = row
+                .get::<_, i64>(3)
+                .map_err(|err| format!("read source_ip upload_bytes: {err}"))?
+                .max(0) as u64;
+            let down = row
+                .get::<_, i64>(4)
+                .map_err(|err| format!("read source_ip download_bytes: {err}"))?
+                .max(0) as u64;
+            let conns = row
+                .get::<_, i64>(5)
+                .map_err(|err| format!("read source_ip connections: {err}"))?
+                .max(0) as u64;
+
+            global_ips.insert(canonical_ip);
+            let pfx = source_ip_prefix(canonical_ip);
+            match canonical_ip {
+                IpAddr::V4(_) => {
+                    global_v4_prefixes.insert(pfx);
+                }
+                IpAddr::V6(_) => {
+                    global_v6_prefixes.insert(pfx);
+                }
+            }
+            report.raw_upload_bytes = report.raw_upload_bytes.saturating_add(up);
+            report.raw_download_bytes = report.raw_download_bytes.saturating_add(down);
+            report.connections = report.connections.saturating_add(conns);
+
+            let user_map = per_user_ips.entry(username.to_owned()).or_default();
+            user_map
+                .entry(canonical_ip)
+                .and_modify(|agg| {
+                    if usage_date < agg.first_seen {
+                        agg.first_seen = usage_date.clone();
+                    }
+                    if usage_date > agg.last_seen {
+                        agg.last_seen = usage_date.clone();
+                    }
+                    agg.up = agg.up.saturating_add(up);
+                    agg.down = agg.down.saturating_add(down);
+                    agg.conns = agg.conns.saturating_add(conns);
+                })
+                .or_insert_with(|| IpAgg {
+                    first_seen: usage_date.clone(),
+                    last_seen: usage_date,
+                    up,
+                    down,
+                    conns,
+                });
+        }
+
+        if traffic_stats_enabled && !per_user_ips.is_empty() {
+            report.status = SourcesStatus::Ok;
+        }
+        report.distinct_source_ips = global_ips.len();
+        report.distinct_ipv4_24_prefixes = global_v4_prefixes.len();
+        report.distinct_ipv6_48_prefixes = global_v6_prefixes.len();
+        report.distinct_prefixes = global_v4_prefixes.len() + global_v6_prefixes.len();
+        report.raw_total_bytes = report
+            .raw_upload_bytes
+            .saturating_add(report.raw_download_bytes);
+
+        let mut user_summaries = Vec::with_capacity(per_user_ips.len());
+        let mut single_user_sources: Option<Vec<SourceIpAggregate>> =
+            target_user.as_ref().map(|_| Vec::new());
+
+        for (username, ip_map) in per_user_ips {
+            let mut v4_pfxs: BTreeSet<String> = BTreeSet::new();
+            let mut v6_pfxs: BTreeSet<String> = BTreeSet::new();
+            let mut u_up = 0_u64;
+            let mut u_down = 0_u64;
+            let mut u_conns = 0_u64;
+
+            for (ip, agg) in &ip_map {
+                let pfx = source_ip_prefix(*ip);
+                match ip {
+                    IpAddr::V4(_) => {
+                        v4_pfxs.insert(pfx.clone());
+                    }
+                    IpAddr::V6(_) => {
+                        v6_pfxs.insert(pfx.clone());
+                    }
+                }
+                u_up = u_up.saturating_add(agg.up);
+                u_down = u_down.saturating_add(agg.down);
+                u_conns = u_conns.saturating_add(agg.conns);
+
+                if let Some(ref mut list) = single_user_sources {
+                    list.push(SourceIpAggregate {
+                        source_ip: ip.to_string(),
+                        prefix: pfx,
+                        first_seen_date: agg.first_seen.clone(),
+                        last_seen_date: agg.last_seen.clone(),
+                        raw_upload_bytes: agg.up,
+                        raw_download_bytes: agg.down,
+                        raw_total_bytes: agg.up.saturating_add(agg.down),
+                        connections: agg.conns,
+                    });
+                }
+            }
+
+            let mut prefixes: Vec<String> = v4_pfxs.iter().chain(v6_pfxs.iter()).cloned().collect();
+            prefixes.sort();
+            user_summaries.push(UserSourceSummary {
+                username,
+                distinct_source_ips: ip_map.len(),
+                distinct_ipv4_24_prefixes: v4_pfxs.len(),
+                distinct_ipv6_48_prefixes: v6_pfxs.len(),
+                distinct_prefixes: v4_pfxs.len() + v6_pfxs.len(),
+                raw_upload_bytes: u_up,
+                raw_download_bytes: u_down,
+                raw_total_bytes: u_up.saturating_add(u_down),
+                connections: u_conns,
+                prefixes,
+            });
+        }
+
+        user_summaries.sort_by(|a, b| {
+            b.distinct_prefixes
+                .cmp(&a.distinct_prefixes)
+                .then_with(|| b.distinct_source_ips.cmp(&a.distinct_source_ips))
+                .then_with(|| b.raw_total_bytes.cmp(&a.raw_total_bytes))
+                .then_with(|| a.username.cmp(&b.username))
+        });
+
+        if let Some(ref mut list) = single_user_sources {
+            list.sort_by(|a, b| {
+                b.raw_total_bytes
+                    .cmp(&a.raw_total_bytes)
+                    .then_with(|| b.connections.cmp(&a.connections))
+                    .then_with(|| a.source_ip.cmp(&b.source_ip))
+            });
+        }
+
+        report.users = user_summaries;
+        report.sources = single_user_sources;
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -1290,5 +1960,521 @@ mod tests {
         let (win, trunc) = intersect_domain_window(old_start, old_end, today);
         assert_eq!(win, None);
         assert!(trunc);
+    }
+
+    #[test]
+    fn parse_canonical_ip_prefix_and_redaction_cover_v4_v6_and_mapped() {
+        // Strict SocketAddr / bare IpAddr parsing + IPv4-mapped IPv6 folding.
+        assert_eq!(
+            parse_canonical_ip("198.51.100.42:54321").map(|ip| ip.to_string()),
+            Some("198.51.100.42".into())
+        );
+        assert_eq!(
+            parse_canonical_ip("[::ffff:198.51.100.42]:54321").map(|ip| ip.to_string()),
+            Some("198.51.100.42".into())
+        );
+        assert_eq!(
+            parse_canonical_ip("::ffff:198.51.100.42").map(|ip| ip.to_string()),
+            Some("198.51.100.42".into())
+        );
+        assert_eq!(
+            parse_canonical_ip("[2001:0db8:abcd:1234::1]:443").map(|ip| ip.to_string()),
+            Some("2001:db8:abcd:1234::1".into())
+        );
+        assert_eq!(
+            parse_canonical_ip("2001:db8::1").map(|ip| ip.to_string()),
+            Some("2001:db8::1".into())
+        );
+        // Malformed / domain / non-SocketAddr strings must be rejected (never strip_port).
+        for bad in [
+            "",
+            "example.com:443",
+            "198.51.100.42:notaport",
+            "[2001:db8::1]",
+            "not-an-ip",
+            "fe80::1%eth0",
+        ] {
+            assert!(
+                parse_canonical_ip(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+
+        let v4 = parse_canonical_ip("198.51.100.42").unwrap();
+        let v6 = parse_canonical_ip("2001:db8:abcd:1234::1").unwrap();
+        assert_eq!(source_ip_prefix(v4), "198.51.100.0/24");
+        assert_eq!(source_ip_prefix(v6), "2001:db8:abcd::/48");
+        assert_eq!(redact_ip(v4), "198.51.*.*");
+        assert_eq!(redact_ip(v6), "2001:db8:*::*");
+        assert_eq!(redact_prefix_str("198.51.100.0/24"), "198.51.*.0/24");
+        assert_eq!(redact_prefix_str("2001:db8:abcd::/48"), "2001:db8:*::/48");
+        assert_eq!(redact_destination("93.184.216.34:443"), "93.184.*.*:443");
+        assert_eq!(
+            redact_destination("[2001:db8:abcd::1]:443"),
+            "[2001:db8:*::*]:443"
+        );
+        assert_eq!(
+            redact_destination("api.example.com:443"),
+            "api.example.com:443"
+        );
+    }
+
+    #[test]
+    fn sources_report_filters_scope_node_and_deleted_accounts_and_dedups_full_window() {
+        let mut telemetry = TelemetryStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let day_in_win = source_ip_retention_start(today); // today - 6 (inclusive)
+        let day_expired = day_in_win - ChronoDuration::days(1); // today - 7 (excluded)
+
+        telemetry
+            .apply_source_ip_deltas(
+                &[
+                    // Alice on main across two days in window, same IP + mapped IPv6 + same /24 + IPv6.
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: day_in_win,
+                        account_id: 1,
+                        source_ip: "198.51.100.10".into(),
+                        upload_bytes: 100,
+                        download_bytes: 200,
+                        connections: 1,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "::ffff:198.51.100.10".into(), // folds into 198.51.100.10
+                        upload_bytes: 50,
+                        download_bytes: 50,
+                        connections: 2,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "198.51.100.20".into(), // same /24 prefix as .10
+                        upload_bytes: 10,
+                        download_bytes: 20,
+                        connections: 1,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "2001:db8:abcd:1::1".into(),
+                        upload_bytes: 5,
+                        download_bytes: 5,
+                        connections: 1,
+                    },
+                    // Expired row (today - 7) must be excluded by query window.
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: day_expired,
+                        account_id: 1,
+                        source_ip: "203.0.113.99".into(),
+                        upload_bytes: 999,
+                        download_bytes: 999,
+                        connections: 9,
+                    },
+                    // Other node row must be excluded by scope_node = "main".
+                    SourceIpRowDelta {
+                        node_id: "hk".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "203.0.113.5".into(),
+                        upload_bytes: 777,
+                        download_bytes: 777,
+                        connections: 7,
+                    },
+                ],
+                "2026-12-23T00:00:00Z",
+            )
+            .unwrap();
+        // Deleted account 99 with overflow rows must never leak or crash aggregation.
+        telemetry
+            .conn()
+            .execute_batch(&format!(
+                "INSERT INTO daily_source_ips VALUES
+                    ('main', '{today}', 99, '192.0.2.1', {max}, {max}, {max}, 't'),
+                    ('main', '{day_in_win}', 99, '192.0.2.1', {max}, {max}, {max}, 't');",
+                max = i64::MAX
+            ))
+            .unwrap();
+
+        let active = HashMap::from([(1_i64, "alice".to_string())]);
+        let mut report = TelemetryStore::build_sources_report(
+            Some(&telemetry),
+            &active,
+            Some((1, "alice".into())),
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.status, SourcesStatus::Ok);
+        assert_eq!(report.distinct_source_ips, 3);
+        assert_eq!(report.distinct_ipv4_24_prefixes, 1);
+        assert_eq!(report.distinct_ipv6_48_prefixes, 1);
+        assert_eq!(report.distinct_prefixes, 2);
+        assert_eq!(report.raw_total_bytes, 440);
+        assert_eq!(report.connections, 5);
+        let sources = report.sources.as_ref().unwrap();
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].source_ip, "198.51.100.10");
+        assert_eq!(sources[0].raw_total_bytes, 400);
+        assert_eq!(sources[0].first_seen_date, day_in_win.to_string());
+        assert_eq!(sources[0].last_seen_date, today.to_string());
+
+        // Pre-serialization redaction masks IPs & prefixes while preserving cardinality metrics.
+        report.apply_redaction();
+        assert!(report.redacted);
+        assert_eq!(report.distinct_source_ips, 3);
+        assert_eq!(report.distinct_prefixes, 2);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("198.51.100.10"));
+        assert!(!json.contains("198.51.100.0/24"));
+        assert!(!json.contains("2001:db8:abcd"));
+        assert!(json.contains("198.51.*.*"));
+        assert!(json.contains("198.51.*.0/24"));
+        assert!(json.contains("2001:db8:*::/48"));
+
+        // 7-day TTL pruning removes day_expired while preserving day_in_win (today - 6).
+        let (deleted, backlog) = telemetry
+            .prune_expired_source_ips(today, PRUNE_BATCH_SIZE, 10)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(!backlog);
+        let remaining: i64 = telemetry
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM daily_source_ips WHERE usage_date < ?1",
+                params![day_in_win.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn sources_report_handles_missing_table_and_disabled_stats_honestly() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let active = HashMap::from([(1_i64, "alice".to_string())]);
+
+        // Missing telemetry.db -> NoTelemetry (never "ok" with 0 traffic).
+        let missing =
+            TelemetryStore::build_sources_report(None, &active, None, "main", "UTC", today, true)
+                .unwrap();
+        assert_eq!(missing.status, SourcesStatus::NoTelemetry);
+        assert!(!missing.telemetry_present);
+
+        // Stats disabled -> StatsDisabled.
+        let disabled =
+            TelemetryStore::build_sources_report(None, &active, None, "main", "UTC", today, false)
+                .unwrap();
+        assert_eq!(disabled.status, SourcesStatus::StatsDisabled);
+        assert!(!disabled.traffic_stats_enabled);
+
+        // Pre-PR2 telemetry.db lacking daily_source_ips table degrades cleanly on read-only open.
+        let pre_pr2 = TelemetryStore::open_in_memory().unwrap();
+        pre_pr2
+            .conn()
+            .execute_batch("DROP TABLE daily_source_ips;")
+            .unwrap();
+        let compat = TelemetryStore::build_sources_report(
+            Some(&pre_pr2),
+            &active,
+            None,
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(compat.status, SourcesStatus::NoTelemetry);
+        assert!(!compat.telemetry_present);
+
+        // Existing but empty daily_source_ips table reports NoRecords (never Ok with 0 traffic).
+        let mut empty_tbl = TelemetryStore::open_in_memory().unwrap();
+        let empty_rep = TelemetryStore::build_sources_report(
+            Some(&empty_tbl),
+            &active,
+            None,
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(empty_rep.status, SourcesStatus::NoRecords);
+        assert!(empty_rep.telemetry_present);
+
+        // Only out-of-window (expired & future), other-node, or deleted-account rows -> NoRecords.
+        let expired = source_ip_retention_start(today) - ChronoDuration::days(1);
+        let future = today + ChronoDuration::days(1);
+        empty_tbl
+            .apply_source_ip_deltas(
+                &[
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: expired,
+                        account_id: 1,
+                        source_ip: "198.51.100.1".into(),
+                        upload_bytes: 10,
+                        download_bytes: 10,
+                        connections: 1,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: future,
+                        account_id: 1,
+                        source_ip: "198.51.100.2".into(),
+                        upload_bytes: 10,
+                        download_bytes: 10,
+                        connections: 1,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "aux".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "198.51.100.3".into(),
+                        upload_bytes: 10,
+                        download_bytes: 10,
+                        connections: 1,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 99,
+                        source_ip: "198.51.100.4".into(),
+                        upload_bytes: 10,
+                        download_bytes: 10,
+                        connections: 1,
+                    },
+                ],
+                "2026-12-23T00:00:00Z",
+            )
+            .unwrap();
+        let no_match = TelemetryStore::build_sources_report(
+            Some(&empty_tbl),
+            &active,
+            None,
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(no_match.status, SourcesStatus::NoRecords);
+
+        // Valid zero-byte observation (connections == 1) IS a real observation -> Ok.
+        empty_tbl
+            .apply_source_ip_deltas(
+                &[SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "198.51.100.5".into(),
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    connections: 1,
+                }],
+                "2026-12-23T00:00:00Z",
+            )
+            .unwrap();
+        let zero_byte_obs = TelemetryStore::build_sources_report(
+            Some(&empty_tbl),
+            &active,
+            Some((1, "alice".into())),
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(zero_byte_obs.status, SourcesStatus::Ok);
+        assert_eq!(zero_byte_obs.distinct_source_ips, 1);
+        assert_eq!(zero_byte_obs.connections, 1);
+        assert_eq!(zero_byte_obs.raw_total_bytes, 0);
+    }
+
+    #[test]
+    fn targeted_sources_enforce_active_accounts_index_plan_and_saturating_counters() {
+        let mut telemetry = TelemetryStore::open_in_memory().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+
+        // Seed alice (id=1), bob (id=2) sharing an IP, and deleted/stale id=7.
+        telemetry
+            .apply_source_ip_deltas(
+                &[
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "198.51.100.10".into(),
+                        upload_bytes: i64::MAX as u64,
+                        download_bytes: (i64::MAX as u64) + 1,
+                        connections: 1,
+                    },
+                    // Second increment overflowing i64::MAX must saturate at i64::MAX INTEGER (never REAL!).
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 1,
+                        source_ip: "198.51.100.10".into(),
+                        upload_bytes: 500,
+                        download_bytes: 500,
+                        connections: i64::MAX as u64,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 2,
+                        source_ip: "198.51.100.10".into(), // shared with alice
+                        upload_bytes: 10,
+                        download_bytes: 20,
+                        connections: 1,
+                    },
+                    SourceIpRowDelta {
+                        node_id: "main".into(),
+                        usage_date: today,
+                        account_id: 7,
+                        source_ip: "203.0.113.7".into(),
+                        upload_bytes: 99,
+                        download_bytes: 99,
+                        connections: 3,
+                    },
+                ],
+                "2026-12-23T00:00:00Z",
+            )
+            .unwrap();
+
+        // Verify SQLite kept integer storage type (not REAL) after saturation.
+        let col_type: String = telemetry
+            .conn()
+            .query_row(
+                "SELECT typeof(upload_bytes) FROM daily_source_ips WHERE account_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(col_type, "integer");
+
+        // F03: Target absent from active_accounts OR mismatched username returns NoRecords (zero leak).
+        let active = HashMap::from([(1_i64, "alice".to_string()), (2_i64, "bob".to_string())]);
+        let missing_target = TelemetryStore::build_sources_report(
+            Some(&telemetry),
+            &active,
+            Some((7, "deleted_user".into())),
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(missing_target.status, SourcesStatus::NoRecords);
+        assert!(missing_target.sources.as_ref().unwrap().is_empty());
+
+        let renamed_mismatch = TelemetryStore::build_sources_report(
+            Some(&telemetry),
+            &active,
+            Some((1, "not_alice".into())),
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(renamed_mismatch.status, SourcesStatus::NoRecords);
+
+        let empty_active = TelemetryStore::build_sources_report(
+            Some(&telemetry),
+            &HashMap::new(),
+            Some((1, "alice".into())),
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(empty_active.status, SourcesStatus::NoRecords);
+
+        // Global multi-user shared IP deduplicates to 1 distinct IP across 2 users!
+        let global = TelemetryStore::build_sources_report(
+            Some(&telemetry),
+            &active,
+            None,
+            "main",
+            "UTC",
+            today,
+            true,
+        )
+        .unwrap();
+        assert_eq!(global.status, SourcesStatus::Ok);
+        assert_eq!(global.distinct_source_ips, 1);
+        assert_eq!(global.distinct_prefixes, 1);
+        assert_eq!(global.users.len(), 2);
+
+        // F05: Verify targeted SQL query plan restricts by account_id index.
+        let plan: String = telemetry
+            .conn()
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT usage_date, account_id, source_ip, upload_bytes, download_bytes, connections
+                 FROM daily_source_ips
+                 WHERE node_id = 'main' AND usage_date >= '2026-12-17' AND usage_date <= '2026-12-23' AND account_id = 1",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("idx_daily_source_ips_account_date") || plan.contains("account_id=?"),
+            "expected targeted query plan to use account_id index, got: {plan}"
+        );
+
+        // Verify limit clamping actually caps when > MAX_QUERY_LIMIT rows exist.
+        {
+            let tx = telemetry.conn_mut().transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO daily_domains VALUES ('main', ?1, 1, ?2, 1, 1, 1, 't')")
+                .unwrap();
+            for i in 0..=(MAX_QUERY_LIMIT + 4) {
+                stmt.execute(params![today.to_string(), format!("d{i}.example")])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let capped_user = telemetry
+            .user_top_domains_by_id(1, today, today, usize::MAX)
+            .unwrap();
+        assert_eq!(capped_user.len(), MAX_QUERY_LIMIT);
+        let capped_global = telemetry
+            .operator_top_domains(&active, today, today, usize::MAX)
+            .unwrap();
+        assert_eq!(capped_global.len(), MAX_QUERY_LIMIT);
+    }
+
+    #[test]
+    fn redact_destination_masks_scoped_ipv6_and_preserves_hostnames() {
+        assert_eq!(redact_destination("198.51.100.42:443"), "198.51.*.*:443");
+        assert_eq!(
+            redact_destination("[2001:db8:abcd::1]:443"),
+            "[2001:db8:*::*]:443"
+        );
+        assert_eq!(
+            redact_destination("[fe80::1234:5678%3]:443"),
+            "[fe80:0:*::*]:443"
+        );
+        assert_eq!(
+            redact_destination("[fe80::1234:5678%eth0]:443"),
+            "[fe80:0:*::*]:443"
+        );
+        assert_eq!(redact_destination("fe80::1234:5678%eth0"), "fe80:0:*::*");
+        assert_eq!(
+            redact_destination("api.example.com:443"),
+            "api.example.com:443"
+        );
     }
 }

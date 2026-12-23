@@ -9,6 +9,7 @@ pub(super) fn run_live_command(
     user_filter: Option<String>,
     once: bool,
     json: bool,
+    redact: bool,
     ui: &Ui,
 ) -> Result<(), String> {
     let store = Store::open_read_only(&settings.database_path)?;
@@ -51,7 +52,14 @@ pub(super) fn run_live_command(
 
         while let Some(frame) = stream.next_frame().await? {
             live.apply_frame(&frame);
-            let conns = live.live_connections(&store.account_names()?, filter);
+            // Apply typed redaction BEFORE branching into JSON or table rendering so
+            // both `source_ip` and bare-IP `destination` are masked consistently.
+            let mut conns = live.live_connections(&store.account_names()?, filter);
+            if redact {
+                for conn in &mut conns {
+                    *conn = conn.redacted();
+                }
+            }
             if json {
                 println!(
                     "{}",
@@ -64,6 +72,7 @@ pub(super) fn run_live_command(
                         vec![
                             c.username.clone(),
                             c.protocol.clone(),
+                            c.source_ip.as_deref().unwrap_or("-").to_string(),
                             if c.domain.is_empty() {
                                 c.destination.clone()
                             } else {
@@ -76,7 +85,7 @@ pub(super) fn run_live_command(
                     .collect();
                 println!(
                     "{}",
-                    ui.table(&["User", "Proto", "Target", "Up", "Down"], &rows)
+                    ui.table(&["User", "Proto", "Source", "Target", "Up", "Down"], &rows)
                 );
             }
             if once {

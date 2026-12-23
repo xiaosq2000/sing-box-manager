@@ -303,11 +303,17 @@ pub fn resolve_node_ssh_target(
 
 /// Remove workstation-only flags (`--remote`, `--local`, `--config`) before forwarding argv over SSH
 /// so the remote VPS always loads its own installed `runtime.yaml`.
+///
+/// Stops filtering at `--` (preserving `--` and all trailing positional arguments verbatim).
 pub fn filter_forwarded_args(raw: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(raw.len());
     let mut idx = 0;
     while idx < raw.len() {
         let arg = raw[idx].as_str();
+        if arg == "--" {
+            out.extend(raw[idx..].iter().cloned());
+            break;
+        }
         if matches!(arg, "--remote" | "--config") {
             idx += 2;
             continue;
@@ -759,6 +765,53 @@ nodes:
         assert_eq!(
             filter_forwarded_args(&input),
             vec!["account", "show", "alice", "--qr"]
+        );
+
+        // Stops filtering after `--` so positional arguments like `--local` / `--remote` survive verbatim.
+        let with_separator: Vec<String> = [
+            "--remote", "vps", "traffic", "sources", "--json", "--redact", "--", "--local",
+            "--remote", "literal",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            filter_forwarded_args(&with_separator),
+            vec![
+                "traffic", "sources", "--json", "--redact", "--", "--local", "--remote", "literal"
+            ]
+        );
+
+        // Option values using `--user=-alice` / `--user=--remote` are preserved intact.
+        let with_hyphen_opts: Vec<String> = [
+            "--config",
+            "/tmp/local.yaml",
+            "traffic",
+            "domains",
+            "--user=-alice",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            filter_forwarded_args(&with_hyphen_opts),
+            vec!["traffic", "domains", "--user=-alice", "--json"]
+        );
+
+        let with_remote_val: Vec<String> = [
+            "--remote=vps",
+            "traffic",
+            "domains",
+            "--user=--remote",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            filter_forwarded_args(&with_remote_val),
+            vec!["traffic", "domains", "--user=--remote", "--json"]
         );
     }
 

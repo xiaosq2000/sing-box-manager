@@ -1096,6 +1096,7 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         if saw_active_with_source && !views.is_empty() {
             assert_eq!(views[0].username, "alice");
             assert_eq!(views[0].protocol, "trojan");
+            assert_eq!(views[0].source_ip.as_deref(), Some("127.0.0.1"));
             assert!(
                 views[0].domain == "echo.invalid" || views[0].destination.contains("echo.invalid"),
                 "expected live view to reflect echo.invalid, got {:?}",
@@ -1165,6 +1166,13 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
         .find(|d| d.domain == "echo.invalid")
         .expect("expected echo.invalid domain delta");
     assert_eq!(echo_dom.connections, 1);
+    let local_src = first_rollup
+        .sources
+        .iter()
+        .find(|s| s.source_ip == "127.0.0.1")
+        .expect("expected 127.0.0.1 source_ip delta from real sing-box stream");
+    assert_eq!(local_src.connections, 1);
+    assert!(local_src.upload_bytes + local_src.download_bytes > 0);
 
     // 4. Reconnect a second stream -> reset=true replays closed ring with source;
     //    same tracker must NOT duplicate usage OR domain connection counts!
@@ -1428,53 +1436,157 @@ async fn cli_live_filters_principals_and_reports_current_names() {
     store.create_account("alice", &[Protocol::Naive]).unwrap();
     drop(store);
     let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let svc = hyper::service::service_fn(|_| async {
-            let events = ["u.1", "u.2", "alice", "u_123"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, user)| ConnectionEvent {
-                    id: i.to_string(),
-                    connection: Some(Connection {
-                        user: user.into(),
-                        inbound_type: "naive".into(),
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|_| async {
+                    let events = [
+                        (
+                            "0",
+                            "u.1",
+                            "[::ffff:198.51.100.10]:50000",
+                            "api.example.com",
+                            "93.184.216.10:443",
+                        ),
+                        (
+                            "1",
+                            "u.2",
+                            "[::ffff:198.51.100.42]:51234",
+                            "api.example.com",
+                            "93.184.216.34:443",
+                        ),
+                        ("2", "u.2", "malformed-source", "", "203.0.113.9:8443"),
+                        (
+                            "3",
+                            "u.2",
+                            "[2001:db8:abcd::7]:50007",
+                            "",
+                            "[fe80::1234:5678%eth0]:443",
+                        ),
+                        (
+                            "4",
+                            "alice",
+                            "198.51.100.99:40000",
+                            "ignored.example",
+                            "1.1.1.1:443",
+                        ),
+                        (
+                            "5",
+                            "u_123",
+                            "198.51.100.99:40001",
+                            "ignored.example",
+                            "1.1.1.1:443",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, user, src, dom, dst)| ConnectionEvent {
+                        id: id.into(),
+                        connection: Some(Connection {
+                            user: user.into(),
+                            inbound_type: "naive".into(),
+                            source: src.into(),
+                            domain: dom.into(),
+                            destination: dst.into(),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .collect();
-            let bytes = encode_grpc_frame(&ConnectionEvents {
-                reset: true,
-                events,
+                    })
+                    .collect();
+                    let bytes = encode_grpc_frame(&ConnectionEvents {
+                        reset: true,
+                        events,
+                    });
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(hyper::body::Bytes::from(bytes)),
+                    ))
+                });
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), svc)
+                        .await;
             });
-            Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
-                hyper::body::Bytes::from(bytes),
-            )))
-        });
-        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection(TokioIo::new(socket), svc)
-            .await;
+        }
     });
+    let cfg_for_plain = config.clone();
     let output = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_sbm"))
             .args(["--local", "--config"])
-            .arg(config)
+            .arg(cfg_for_plain)
             .args(["live", "--user", "alice", "--once", "--json"])
             .output()
             .unwrap()
     })
     .await
     .unwrap();
-    server.abort();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let views: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(views.len(), 1);
+    assert_eq!(views.len(), 3);
     assert_eq!(views[0]["username"], "alice");
     assert_eq!(views[0]["id"], "1");
+    assert_eq!(views[0]["source_ip"], "198.51.100.42");
+    assert_eq!(views[0]["destination"], "93.184.216.34:443");
+    assert_eq!(views[1]["id"], "2");
+    assert!(views[1]["source_ip"].is_null());
+    assert_eq!(views[2]["id"], "3");
+    assert_eq!(views[2]["domain"], "");
+
+    // `--json --redact` must mask BOTH `source_ip` and bare/scoped-IP `destination` even when `domain` is set.
+    let cfg_for_redact = config.clone();
+    let redacted_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(cfg_for_redact)
+            .args(["live", "--user", "alice", "--once", "--json", "--redact"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(redacted_out.status.success());
+    let redacted_text = String::from_utf8_lossy(&redacted_out.stdout);
+    assert!(!redacted_text.contains("198.51.100.42"));
+    assert!(!redacted_text.contains("93.184.216.34"));
+    assert!(!redacted_text.contains("203.0.113.9"));
+    assert!(!redacted_text.contains("1234:5678"));
+    assert!(!redacted_text.contains("eth0"));
+    assert!(!redacted_text.contains("abcd"));
+    let rviews: Vec<serde_json::Value> = serde_json::from_slice(&redacted_out.stdout).unwrap();
+    assert_eq!(rviews[0]["source_ip"], "198.51.*.*");
+    assert_eq!(rviews[0]["destination"], "93.184.*.*:443");
+    assert_eq!(rviews[0]["domain"], "api.example.com");
+    assert_eq!(rviews[1]["destination"], "203.0.*.*:8443");
+    assert_eq!(rviews[2]["source_ip"], "2001:db8:*::*");
+    assert_eq!(rviews[2]["destination"], "[fe80:0:*::*]:443");
+    assert_eq!(rviews[2]["domain"], "");
+
+    // Table mode with `--redact` displays the Source column and never prints raw or scoped IPs.
+    let table_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(config)
+            .args(["live", "--user", "alice", "--once", "--redact"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(table_out.status.success());
+    let table_text = String::from_utf8_lossy(&table_out.stdout);
+    assert!(table_text.contains("Source"));
+    assert!(table_text.contains("198.51.*.*"));
+    assert!(table_text.contains("203.0.*.*:8443"));
+    assert!(table_text.contains("[fe80:0:*::*]:443"));
+    assert!(!table_text.contains("198.51.100.42"));
+    assert!(!table_text.contains("203.0.113.9"));
+    assert!(!table_text.contains("1234:5678"));
+    assert!(!table_text.contains("eth0"));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1504,6 +1616,9 @@ fn cli_readers_neither_initialize_nor_modify_the_database() {
         &["traffic", "summary"],
         &["traffic", "user", "alice"],
         &["traffic", "domains"],
+        &["traffic", "domains", "--user", "alice"],
+        &["traffic", "sources"],
+        &["traffic", "sources", "alice"],
         &["live", "--once"],
     ];
     for args in cases {
@@ -1557,6 +1672,233 @@ fn cli_readers_neither_initialize_nor_modify_the_database() {
                 .is_none()
         );
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_traffic_sources_and_domains_user_contracts() {
+    use sbm::telemetry::{
+        DomainRowDelta, SourceIpRowDelta, TelemetryStore, source_ip_retention_start,
+        telemetry_db_path,
+    };
+
+    let dir = env::temp_dir().join(format!(
+        "sbm-traffic-pr2-cli-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut settings = test_settings(&dir);
+    settings.traffic_stats.enabled = true;
+    settings.traffic_stats.record_domains = true;
+    settings.traffic_stats.timezone = "UTC".into();
+    let config = dir.join("runtime.yaml");
+    fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
+
+    let mut store = Store::open(&settings.database_path).unwrap();
+    let alice = store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let bob = store.create_account("bob", &[Protocol::Trojan]).unwrap();
+    let gone = store.create_account("gone", &[Protocol::Trojan]).unwrap();
+    store.delete_account("gone").unwrap();
+    drop(store);
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(&config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Before telemetry.db exists: `sbm traffic sources` reports `no_telemetry` (never 0 traffic).
+    let no_tel_json = run(&["traffic", "sources", "--json"]);
+    assert!(no_tel_json.status.success());
+    let no_tel: serde_json::Value = serde_json::from_slice(&no_tel_json.stdout).unwrap();
+    assert_eq!(no_tel["schema_version"], 1);
+    assert_eq!(no_tel["status"], "no_telemetry");
+    assert_eq!(no_tel["telemetry_present"], false);
+    assert_eq!(no_tel["scope_node"], "main");
+    let no_tel_table = run(&["traffic", "sources"]);
+    assert!(no_tel_table.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_tel_table.stdout).contains("no source IP telemetry available")
+    );
+
+    // 1b. Existing but empty telemetry.db reports `no_records` (never claiming 0 traffic!).
+    drop(TelemetryStore::open(&telemetry_db_path(&settings.database_path)).unwrap());
+    let empty_json = run(&["traffic", "sources", "--json"]);
+    assert!(empty_json.status.success());
+    let empty_val: serde_json::Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert_eq!(empty_val["status"], "no_records");
+    assert_eq!(empty_val["telemetry_present"], true);
+    let empty_table = run(&["traffic", "sources"]);
+    assert!(empty_table.status.success());
+    let empty_table_txt = String::from_utf8_lossy(&empty_table.stdout);
+    assert!(empty_table_txt.contains("no source IP observations recorded"));
+    assert!(!empty_table_txt.contains("Raw 0 B"));
+
+    // 2. Seed telemetry across nodes, dates, active & deleted accounts.
+    let today = Utc::now().date_naive();
+    let in_win = source_ip_retention_start(today);
+    let expired_src = in_win - chrono::Duration::days(1);
+    let mut tw = TelemetryStore::open(&telemetry_db_path(&settings.database_path)).unwrap();
+    tw.apply_source_ip_deltas(
+        &[
+            SourceIpRowDelta {
+                node_id: "main".into(),
+                usage_date: in_win,
+                account_id: alice.id,
+                source_ip: "198.51.100.10".into(),
+                upload_bytes: 100,
+                download_bytes: 200,
+                connections: 1,
+            },
+            SourceIpRowDelta {
+                node_id: "main".into(),
+                usage_date: today,
+                account_id: alice.id,
+                source_ip: "::ffff:198.51.100.10".into(),
+                upload_bytes: 50,
+                download_bytes: 50,
+                connections: 2,
+            },
+            SourceIpRowDelta {
+                node_id: "main".into(),
+                usage_date: today,
+                account_id: alice.id,
+                source_ip: "2001:db8:abcd:1::1".into(),
+                upload_bytes: 10,
+                download_bytes: 10,
+                connections: 1,
+            },
+            // Excluded: outside 7-day window.
+            SourceIpRowDelta {
+                node_id: "main".into(),
+                usage_date: expired_src,
+                account_id: alice.id,
+                source_ip: "203.0.113.88".into(),
+                upload_bytes: 999,
+                download_bytes: 999,
+                connections: 9,
+            },
+            // Excluded: different node (`aux` != `scope_node` `main`).
+            SourceIpRowDelta {
+                node_id: "aux".into(),
+                usage_date: today,
+                account_id: alice.id,
+                source_ip: "203.0.113.77".into(),
+                upload_bytes: 888,
+                download_bytes: 888,
+                connections: 8,
+            },
+            // Excluded: deleted account.
+            SourceIpRowDelta {
+                node_id: "main".into(),
+                usage_date: today,
+                account_id: gone.id,
+                source_ip: "192.0.2.55".into(),
+                upload_bytes: 500,
+                download_bytes: 500,
+                connections: 5,
+            },
+        ],
+        "2026-12-23T00:00:00Z",
+    )
+    .unwrap();
+    tw.apply_domain_deltas(
+        &[
+            DomainRowDelta {
+                node_id: "main".into(),
+                usage_date: today,
+                account_id: alice.id,
+                domain: "alice.example".into(),
+                upload_bytes: 40,
+                download_bytes: 60,
+                connections: 2,
+            },
+            DomainRowDelta {
+                node_id: "main".into(),
+                usage_date: today,
+                account_id: bob.id,
+                domain: "bob.example".into(),
+                upload_bytes: 400,
+                download_bytes: 600,
+                connections: 5,
+            },
+        ],
+        "2026-12-23T00:00:00Z",
+    )
+    .unwrap();
+    drop(tw);
+
+    // 3. `sbm traffic sources --json` & `sbm traffic sources alice --json --redact`.
+    let src_global = run(&["traffic", "sources", "--json"]);
+    assert!(src_global.status.success());
+    let gval: serde_json::Value = serde_json::from_slice(&src_global.stdout).unwrap();
+    assert_eq!(gval["schema_version"], 1);
+    assert_eq!(gval["status"], "ok");
+    assert_eq!(gval["bytes_basis"], "raw_dataplane");
+    assert_eq!(gval["distinct_source_ips"], 2);
+    assert_eq!(gval["distinct_ipv4_24_prefixes"], 1);
+    assert_eq!(gval["distinct_ipv6_48_prefixes"], 1);
+    assert_eq!(gval["distinct_prefixes"], 2);
+    assert_eq!(gval["raw_total_bytes"], 420);
+    assert!(gval.get("sources").is_none());
+
+    let src_alice = run(&["traffic", "sources", "alice", "--json", "--redact"]);
+    assert!(src_alice.status.success());
+    let alice_txt = String::from_utf8_lossy(&src_alice.stdout);
+    assert!(!alice_txt.contains("198.51.100.10"));
+    assert!(!alice_txt.contains("2001:db8:abcd"));
+    let aval: serde_json::Value = serde_json::from_slice(&src_alice.stdout).unwrap();
+    assert_eq!(aval["redacted"], true);
+    assert_eq!(aval["user"], "alice");
+    assert_eq!(aval["distinct_source_ips"], 2);
+    assert_eq!(aval["sources"].as_array().unwrap().len(), 2);
+
+    // Unknown user MUST fail cleanly.
+    let bad_src_user = run(&["traffic", "sources", "nobody"]);
+    assert!(!bad_src_user.status.success());
+    assert!(String::from_utf8_lossy(&bad_src_user.stderr).contains("account not found"));
+
+    // 4. `sbm traffic domains --user alice` preserves legacy JSON array, isolates user, clamps limit,
+    //    and reports 90-day truncation on stderr for old cycles.
+    let dom_alice = run(&[
+        "traffic",
+        "domains",
+        "--user",
+        "alice",
+        "--limit",
+        "999999999",
+        "--json",
+    ]);
+    assert!(dom_alice.status.success());
+    let darr: Vec<serde_json::Value> = serde_json::from_slice(&dom_alice.stdout).unwrap();
+    assert_eq!(darr.len(), 1);
+    assert_eq!(darr[0]["domain"], "alice.example");
+
+    let dom_old = run(&[
+        "traffic", "domains", "--user", "alice", "--cycle", "2020-01", "--json",
+    ]);
+    assert!(dom_old.status.success());
+    let d_old_arr: Vec<serde_json::Value> = serde_json::from_slice(&dom_old.stdout).unwrap();
+    assert!(d_old_arr.is_empty());
+    assert!(String::from_utf8_lossy(&dom_old.stderr).contains("retained for 90 days"));
+
+    let bad_dom_user = run(&["traffic", "domains", "--user", "nobody", "--json"]);
+    assert!(!bad_dom_user.status.success());
+    assert!(String::from_utf8_lossy(&bad_dom_user.stderr).contains("account not found"));
+
+    // 5. Stats disabled reports explicit `stats_disabled` status.
+    settings.traffic_stats.enabled = false;
+    fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
+    let disabled_out = run(&["traffic", "sources", "--json"]);
+    assert!(disabled_out.status.success());
+    let dval: serde_json::Value = serde_json::from_slice(&disabled_out.stdout).unwrap();
+    assert_eq!(dval["status"], "stats_disabled");
+    assert_eq!(dval["traffic_stats_enabled"], false);
+
     fs::remove_dir_all(dir).unwrap();
 }
 
