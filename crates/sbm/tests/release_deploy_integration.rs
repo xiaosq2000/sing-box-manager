@@ -218,6 +218,8 @@ async fn serve_release(
     let acct = store.create_account("alice", &SUPPORTED_PROTOCOLS).unwrap();
     let app = build_router(AppState {
         readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
+        telemetry: sbm::server::ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2)
+            .unwrap(),
         settings: Arc::new(settings),
         tls: None,
     });

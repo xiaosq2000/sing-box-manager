@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{TrafficBatch, UsageDelta};
+use crate::telemetry::{DomainRowDelta, TelemetryStore, UsageRowDelta, telemetry_db_path};
 use std::time::Duration;
 
 fn fixture() -> (AppState, Store, PathBuf) {
@@ -10,7 +10,7 @@ fn fixture() -> (AppState, Store, PathBuf) {
     ));
     let mut settings = ServerSettings::load_from_yaml_str(
         r#"
-sing_box_version: 1.14.3
+sing_box_version: 1.14.10
 default_protocol: trojan
 portal:
   health_host: 127.0.0.1
@@ -36,6 +36,7 @@ nodes:
     writer.ensure_all_nodes_secrets(&settings).unwrap();
     let state = AppState {
         readers: ReadOnlyStorePool::open(&settings.database_path, 1).unwrap(),
+        telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 1).unwrap(),
         settings: Arc::new(settings),
         tls: None,
     };
@@ -102,23 +103,35 @@ fn replace_account(settings: &ServerSettings, upload: u64) -> String {
     writer.delete_account("alice").unwrap();
     let account = writer.create_account("alice", &[Protocol::Trojan]).unwrap();
     let now = Utc::now();
-    writer
-        .apply_traffic_batch(&TrafficBatch {
-            node_id: "main".into(),
-            record_domains: true,
-            recorded_at: now.to_rfc3339(),
-            deltas: vec![UsageDelta {
+    let day = local_date(now, &settings.traffic_stats.timezone).unwrap();
+    let ts = now.to_rfc3339();
+    let mut telemetry = TelemetryStore::open(&telemetry_db_path(&settings.database_path)).unwrap();
+    telemetry
+        .apply_usage_deltas(
+            &[UsageRowDelta {
                 node_id: "main".into(),
                 account_id: account.id,
                 protocol: "trojan".into(),
-                usage_date: local_date(now, &settings.traffic_stats.timezone).unwrap(),
-                domain: Some(format!("generation-{upload}.example.org")),
+                usage_date: day,
+                upload_bytes: upload,
+                download_bytes: 0,
+            }],
+            &ts,
+        )
+        .unwrap();
+    telemetry
+        .apply_domain_deltas(
+            &[DomainRowDelta {
+                node_id: "main".into(),
+                account_id: account.id,
+                usage_date: day,
+                domain: format!("generation-{upload}.example.org"),
                 upload_bytes: upload,
                 download_bytes: 0,
                 connections: 1,
             }],
-            ..Default::default()
-        })
+            &ts,
+        )
         .unwrap();
     account.subscription_token.expose_secret().clone()
 }
@@ -131,6 +144,15 @@ async fn get(state: &AppState, token: String, kind: &str) -> Response {
                 state,
                 AxumPath(token),
                 Query(HashMap::new()),
+                HeaderMap::new(),
+            )
+            .await
+        }
+        "sbc" => {
+            subscription(
+                state,
+                AxumPath(token),
+                Query(HashMap::from([("format".into(), "sbc".into())])),
                 HeaderMap::new(),
             )
             .await
@@ -186,6 +208,166 @@ async fn replacement_committed_between_auth_and_credentials_never_tears_a_reques
     }
     drop((writer, state));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn portal_and_subscriptions_degrade_gracefully_across_missing_available_and_corrupt_telemetry()
+ {
+    let (state, mut writer, dir) = fixture();
+    let acc = writer.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let token = acc.subscription_token.expose_secret().clone();
+    let tpath = telemetry_db_path(&state.settings.database_path);
+    assert!(!tpath.exists());
+
+    // 1. Confirmed absent telemetry -> empty usage on /usage & mobile, empty state on portal page.
+    let mobile_empty = get(&state, token.clone(), "mobile").await;
+    assert_eq!(mobile_empty.status(), StatusCode::OK);
+    let etag_empty = mobile_empty.headers()[header::ETAG].clone();
+    assert_eq!(
+        mobile_empty.headers()["subscription-userinfo"],
+        "upload=0; download=0"
+    );
+    let usage_empty = get(&state, token.clone(), "usage").await;
+    assert_eq!(usage_empty.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(usage_empty.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<sbm_model::Usage>(&bytes)
+            .unwrap()
+            .total_bytes,
+        0
+    );
+    let page_empty = get(&state, token.clone(), "page").await;
+    assert_eq!(page_empty.status(), StatusCode::OK);
+    let html_empty = String::from_utf8(
+        axum::body::to_bytes(page_empty.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_empty.contains(r#"class="metrics-row""#));
+    assert!(html_empty.contains("近 30 天流量趋势"));
+    assert!(!html_empty.contains("热门访问域名"));
+
+    // 2. Telemetry file appears lazily without restarting server -> immediately visible.
+    let now = Utc::now();
+    let day = local_date(now, &state.settings.traffic_stats.timezone).unwrap();
+    let mut tw = TelemetryStore::open(&tpath).unwrap();
+    tw.apply_usage_deltas(
+        &[UsageRowDelta {
+            node_id: "main".into(),
+            account_id: acc.id,
+            protocol: "trojan".into(),
+            usage_date: day,
+            upload_bytes: 333,
+            download_bytes: 0,
+        }],
+        &now.to_rfc3339(),
+    )
+    .unwrap();
+    tw.apply_domain_deltas(
+        &[DomainRowDelta {
+            node_id: "main".into(),
+            account_id: acc.id,
+            usage_date: day,
+            domain: "healthy.example".into(),
+            upload_bytes: 333,
+            download_bytes: 0,
+            connections: 2,
+        }],
+        &now.to_rfc3339(),
+    )
+    .unwrap();
+    drop(tw);
+    check_generation(get(&state, token.clone(), "usage").await, "usage", 333).await;
+    let page_healthy = get(&state, token.clone(), "page").await;
+    assert_eq!(page_healthy.status(), StatusCode::OK);
+    let html_healthy = String::from_utf8(
+        axum::body::to_bytes(page_healthy.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_healthy.contains(r#"class="metrics-row""#));
+    assert!(html_healthy.contains("近 30 天流量趋势"));
+    assert!(html_healthy.contains("热门访问域名"));
+    assert!(html_healthy.contains("healthy.example"));
+
+    // 3. Exhaust sole telemetry permit, spawn a telemetry-dependent request (which MUST release
+    //    the sole credential reader before waiting on telemetry), and verify /health/ & ?format=sbc
+    //    still obtain the sole credential reader and succeed immediately!
+    let exhausted = state.telemetry.permits.acquire().await.unwrap();
+    let waiting_usage = tokio::spawn(get_owned(state.clone(), token.clone(), "usage"));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(health(State(state.clone())).await.status(), StatusCode::OK);
+    assert_eq!(
+        get(&state, token.clone(), "sbc").await.status(),
+        StatusCode::OK
+    );
+    drop(exhausted);
+    assert_eq!(waiting_usage.await.unwrap().status(), StatusCode::OK);
+
+    // 4. Corrupt telemetry.db (and clear cached handle) -> ?format=sbc 200, mobile 200 without
+    //    header (same ETag), mobile If-None-Match -> 304 without header, portal 200 omitting
+    //    usage/chart/domains, /usage 503 (never 404 or fabricated zero!).
+    let valid_backup = fs::read(&tpath).unwrap();
+    state.telemetry.idle.lock().unwrap().clear();
+    fs::write(&tpath, b"not-a-valid-sqlite-file").unwrap();
+
+    assert_eq!(
+        get(&state, token.clone(), "sbc").await.status(),
+        StatusCode::OK
+    );
+    let mobile_bad = get(&state, token.clone(), "mobile").await;
+    assert_eq!(mobile_bad.status(), StatusCode::OK);
+    assert_eq!(mobile_bad.headers()[header::ETAG], etag_empty);
+    assert!(!mobile_bad.headers().contains_key("subscription-userinfo"));
+
+    let mut inm_headers = HeaderMap::new();
+    inm_headers.insert(header::IF_NONE_MATCH, etag_empty.clone());
+    let mobile_304 = subscription(
+        State(state.clone()),
+        AxumPath(token.clone()),
+        Query(HashMap::new()),
+        inm_headers,
+    )
+    .await;
+    assert_eq!(mobile_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(!mobile_304.headers().contains_key("subscription-userinfo"));
+
+    let page_bad = get(&state, token.clone(), "page").await;
+    assert_eq!(page_bad.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(page_bad.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!html.contains(r#"class="metrics-row""#));
+    assert!(!html.contains("本周期已用流量"));
+    assert!(!html.contains("近 30 天流量趋势"));
+    assert!(!html.contains("热门访问域名"));
+    assert!(!html.contains("healthy.example"));
+
+    assert_eq!(
+        get(&state, token.clone(), "usage").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // 5. Recovery from corrupt -> valid telemetry without restarting app or clearing pool manually.
+    fs::write(&tpath, &valid_backup).unwrap();
+    check_generation(get(&state, token.clone(), "usage").await, "usage", 333).await;
+
+    drop((writer, state));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+async fn get_owned(state: AppState, token: String, kind: &'static str) -> Response {
+    get(&state, token, kind).await
 }
 
 async fn profile_secret(state: &AppState, token: &str) -> Secret<String> {

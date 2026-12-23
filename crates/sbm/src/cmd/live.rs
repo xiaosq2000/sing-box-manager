@@ -1,5 +1,4 @@
-use chrono::Utc;
-use sbm::collector::ConnectionStream;
+use sbm::collector::{ConnectionStream, LiveTracker};
 use sbm::config::ServerSettings;
 use sbm::proto::DEFAULT_STREAM_INTERVAL_NS;
 use sbm::store::Store;
@@ -48,16 +47,11 @@ pub(super) fn run_live_command(
         )
         .await?;
 
-        let mut agg = sbm::collector::ConnectionAggregator::new(
-            settings.portal_node_id().to_string(),
-            settings.traffic_stats.timezone.clone(),
-            false,
-            std::collections::HashMap::new(),
-        );
+        let mut live = LiveTracker::new();
 
         while let Some(frame) = stream.next_frame().await? {
-            agg.apply_frame(&frame, Utc::now());
-            let conns = agg.live_connections(&store.account_names()?, filter);
+            live.apply_frame(&frame);
+            let conns = live.live_connections(&store.account_names()?, filter);
             if json {
                 println!(
                     "{}",

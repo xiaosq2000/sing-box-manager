@@ -39,6 +39,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::config::{HttpsMode, ServerSettings};
 use crate::store::{AccountRecord, AccountWithCredentials, CredentialRecord, NodeSecretSet, Store};
+use crate::telemetry::{TelemetryStore, intersect_domain_window, telemetry_db_path};
 use crate::time::{billing_cycle_for_date, local_date};
 use crate::tls::TlsRuntime;
 
@@ -49,16 +50,32 @@ const EMBEDDED_INSTALL_SH: &str = include_str!("../../../scripts/client/install.
 const EMBEDDED_INSTALL_PS1: &str = include_str!("../../../scripts/client/install.ps1");
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+type PoolOpener<T> = Arc<dyn Fn() -> Result<Option<T>, String> + Send + Sync>;
+
 /// Only the idle list is locked. Wait for capacity asynchronously, then move
 /// one connection and its permit into the blocking job (even on cancellation).
-#[derive(Clone)]
-pub struct ReadOnlyStorePool {
-    idle: Arc<Mutex<Vec<Store>>>,
+pub struct ReadOnlyPool<T> {
+    idle: Arc<Mutex<Vec<T>>>,
     permits: Arc<tokio::sync::Semaphore>,
     acquire_timeout: std::time::Duration,
+    opener: PoolOpener<T>,
 }
 
-impl ReadOnlyStorePool {
+impl<T> Clone for ReadOnlyPool<T> {
+    fn clone(&self) -> Self {
+        Self {
+            idle: Arc::clone(&self.idle),
+            permits: Arc::clone(&self.permits),
+            acquire_timeout: self.acquire_timeout,
+            opener: Arc::clone(&self.opener),
+        }
+    }
+}
+
+pub type ReadOnlyStorePool = ReadOnlyPool<Store>;
+pub type ReadOnlyTelemetryPool = ReadOnlyPool<TelemetryStore>;
+
+impl ReadOnlyPool<Store> {
     pub fn open(path: &Path, size: usize) -> Result<Self, String> {
         if size == 0 || size > tokio::sync::Semaphore::MAX_PERMITS {
             return Err("invalid SQLite reader count".into());
@@ -66,33 +83,75 @@ impl ReadOnlyStorePool {
         let idle = (0..size)
             .map(|_| Store::open_read_only(path))
             .collect::<Result<_, _>>()?;
+        let path_buf = path.to_path_buf();
         Ok(Self {
             idle: Arc::new(Mutex::new(idle)),
             permits: Arc::new(tokio::sync::Semaphore::new(size)),
             acquire_timeout: std::time::Duration::from_secs(5),
+            opener: Arc::new(move || Store::open_read_only(&path_buf).map(Some)),
         })
     }
+}
 
-    async fn read<T: Send + 'static>(
+impl ReadOnlyPool<TelemetryStore> {
+    /// Create a lazy, self-healing read-only pool for the sibling `telemetry.db`.
+    ///
+    /// Never fails startup if `telemetry.db` does not exist yet; connections are opened on demand
+    /// and broken handles are discarded so recovery works without restarting `sbm serve`.
+    pub fn open_telemetry(database_path: &Path, size: usize) -> Result<Self, String> {
+        if size == 0 || size > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err("invalid telemetry SQLite reader count".into());
+        }
+        let tpath = telemetry_db_path(database_path);
+        Ok(Self {
+            idle: Arc::new(Mutex::new(Vec::with_capacity(size))),
+            permits: Arc::new(tokio::sync::Semaphore::new(size)),
+            acquire_timeout: std::time::Duration::from_millis(500),
+            opener: Arc::new(move || TelemetryStore::open_read_only(&tpath)),
+        })
+    }
+}
+
+impl<T: Send + 'static> ReadOnlyPool<T> {
+    async fn read<R: Send + 'static>(
         &self,
-        read: impl FnOnce(&Store) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+        read: impl FnOnce(&T) -> Result<R, String> + Send + 'static,
+    ) -> Result<R, String> {
+        self.read_optional(read)
+            .await?
+            .ok_or_else(|| "SQLite database file is absent".to_string())
+    }
+
+    async fn read_optional<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&T) -> Result<R, String> + Send + 'static,
+    ) -> Result<Option<R>, String> {
         let permit =
             tokio::time::timeout(self.acquire_timeout, self.permits.clone().acquire_owned())
                 .await
                 .map_err(|_| "SQLite read pool overloaded: timed out waiting for a reader")?
                 .map_err(|e| e.to_string())?;
         let idle = self.idle.clone();
+        let opener = self.opener.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let store = idle
-                .lock()
-                .expect("idle readers")
-                .pop()
-                .expect("reserved reader");
+            let cached = idle.lock().expect("idle readers").pop();
+            let store = match cached {
+                Some(s) => s,
+                None => match (opener)()? {
+                    Some(s) => s,
+                    None => return Ok(None),
+                },
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&store)));
-            idle.lock().expect("idle readers").push(store);
-            result.unwrap_or_else(|_| Err("SQLite reader panicked".into()))
+            match result {
+                Ok(Ok(val)) => {
+                    idle.lock().expect("idle readers").push(store);
+                    Ok(Some(val))
+                }
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err("SQLite reader panicked".into()),
+            }
         })
         .await
         .map_err(|e| e.to_string())?
@@ -104,6 +163,7 @@ impl ReadOnlyStorePool {
 pub struct AppState {
     pub settings: Arc<ServerSettings>,
     pub readers: ReadOnlyStorePool,
+    pub telemetry: ReadOnlyTelemetryPool,
     pub tls: Option<TlsRuntime>,
 }
 
@@ -396,7 +456,6 @@ struct SubscriptionSnapshot {
     account: AccountRecord,
     credentials: Vec<CredentialRecord>,
     secrets: HashMap<String, NodeSecretSet>,
-    usage: Option<sbm_model::Usage>,
 }
 
 impl SubscriptionSnapshot {
@@ -404,8 +463,6 @@ impl SubscriptionSnapshot {
         store: &Store,
         settings: &ServerSettings,
         row: AccountWithCredentials,
-        now: chrono::DateTime<Utc>,
-        include_usage: bool,
     ) -> Result<Self, String> {
         let AccountWithCredentials {
             account,
@@ -422,14 +479,10 @@ impl SubscriptionSnapshot {
             })?;
             secrets.insert(id.clone(), secret);
         }
-        let usage = (include_usage && settings.traffic_stats.enabled)
-            .then(|| store.user_usage_by_id(account.id, settings, now))
-            .transpose()?;
         Ok(Self {
             account,
             credentials,
             secrets,
-            usage,
         })
     }
 }
@@ -708,10 +761,9 @@ async fn subscription(
     Query(query): Query<HashMap<String, String>>,
     req_headers: HeaderMap,
 ) -> Response {
-    let mobile = query.get("format").is_none_or(|f| f == "mobile");
     let snapshot = match state
         .authenticated(token, move |store, settings, row| {
-            SubscriptionSnapshot::load(store, settings, row, Utc::now(), mobile)
+            SubscriptionSnapshot::load(store, settings, row)
         })
         .await
     {
@@ -763,14 +815,30 @@ async fn subscription(
 
     let etag = canonical_etag(&body_bytes);
     let mut headers = private_headers(Some(&etag));
-    if include_mobile_userinfo_header
-        && let Some(usage) = snapshot.usage
-        && let Ok(val) = HeaderValue::from_str(&format!(
-            "upload={}; download={}",
-            usage.upload_bytes, usage.download_bytes
-        ))
-    {
-        headers.insert("subscription-userinfo", val);
+    if include_mobile_userinfo_header && state.settings.traffic_stats.enabled {
+        let account_id = snapshot.account.id;
+        let settings = Arc::clone(&state.settings);
+        let now = Utc::now();
+        let usage_opt = match state
+            .telemetry
+            .read_optional(move |t| t.user_usage_by_id(account_id, &settings, now))
+            .await
+        {
+            Ok(Some(usage)) => Some(usage),
+            Ok(None) => TelemetryStore::empty_usage(&state.settings, now).ok(),
+            Err(err) => {
+                eprintln!("sbm mobile subscription usage degraded: {err}");
+                None
+            }
+        };
+        if let Some(usage) = usage_opt
+            && let Ok(val) = HeaderValue::from_str(&format!(
+                "upload={}; download={}",
+                usage.upload_bytes, usage.download_bytes
+            ))
+        {
+            headers.insert("subscription-userinfo", val);
+        }
     }
 
     if matches_etag(&req_headers, &etag) {
@@ -784,6 +852,7 @@ async fn subscription(
 }
 
 // Usage needs only the authenticated account ID, never node_secrets.
+// Release the credentials reader before performing the separate telemetry read.
 async fn subscription_usage(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
@@ -791,14 +860,32 @@ async fn subscription_usage(
     if !state.settings.traffic_stats.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let usage = match state
-        .authenticated(token, |store, settings, row| {
-            store.user_usage_by_id(row.account.id, settings, Utc::now())
-        })
+    let account_id = match state
+        .authenticated(token, |_store, _settings, row| Ok(row.account.id))
         .await
     {
-        Ok(usage) => usage,
+        Ok(id) => id,
         Err(status) => return status.into_response(),
+    };
+    let settings = Arc::clone(&state.settings);
+    let now = Utc::now();
+    let usage = match state
+        .telemetry
+        .read_optional(move |t| t.user_usage_by_id(account_id, &settings, now))
+        .await
+    {
+        Ok(Some(usage)) => usage,
+        Ok(None) => match TelemetryStore::empty_usage(&state.settings, now) {
+            Ok(empty) => empty,
+            Err(err) => {
+                eprintln!("sbm empty usage unavailable: {err}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        },
+        Err(err) => {
+            eprintln!("sbm usage telemetry unavailable: {err}");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response()
 }
@@ -808,24 +895,9 @@ async fn subscription_page(
     AxumPath(token): AxumPath<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let (snapshot, daily_series, top_domains) = match state
+    let snapshot = match state
         .authenticated(token.clone(), |store, settings, row| {
-            let now = Utc::now();
-            let id = row.account.id;
-            let snapshot = SubscriptionSnapshot::load(store, settings, row, now, true)?;
-            let stats = &settings.traffic_stats;
-            if !stats.enabled {
-                return Ok((snapshot, Vec::new(), Vec::new()));
-            }
-            let today = local_date(now, &stats.timezone)?;
-            let daily = store.user_daily_series_by_id(id, today, 30)?;
-            let domains = if stats.record_domains && stats.show_user_domains {
-                let cycle = billing_cycle_for_date(today, stats.billing_day);
-                store.user_top_domains_by_id(id, cycle.start, cycle.end, stats.domain_top_n)?
-            } else {
-                Vec::new()
-            };
-            Ok((snapshot, daily, domains))
+            SubscriptionSnapshot::load(store, settings, row)
         })
         .await
     {
@@ -845,21 +917,82 @@ async fn subscription_page(
     let origin = canonical_public_origin(&state.settings);
     let subscription_url = format!("{origin}/sub/{token}");
 
-    let SubscriptionSnapshot { account, usage, .. } = snapshot;
+    let stats_cfg = &state.settings.traffic_stats;
+    let (traffic_enabled, usage, daily_series, show_user_domains, top_domains) = if stats_cfg
+        .enabled
+    {
+        let account_id = snapshot.account.id;
+        let settings = Arc::clone(&state.settings);
+        let now = Utc::now();
+        match state
+            .telemetry
+            .read_optional(move |t| {
+                t.read_snapshot(|t| {
+                    let stats = &settings.traffic_stats;
+                    let today = local_date(now, &stats.timezone)?;
+                    let usage = t.user_usage_by_id(account_id, &settings, now)?;
+                    let daily = t.user_daily_series_by_id(account_id, today, 30)?;
+                    let domains = if stats.record_domains && stats.show_user_domains {
+                        let cycle = billing_cycle_for_date(today, stats.billing_day);
+                        let (window, _) = intersect_domain_window(cycle.start, cycle.end, today);
+                        match window {
+                            Some((start, end)) => t.user_top_domains_by_id(
+                                account_id,
+                                start,
+                                end,
+                                stats.domain_top_n,
+                            )?,
+                            None => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((usage, daily, domains))
+                })
+            })
+            .await
+        {
+            Ok(Some((u, daily, domains))) => (
+                true,
+                Some(u),
+                daily,
+                stats_cfg.record_domains && stats_cfg.show_user_domains,
+                domains,
+            ),
+            Ok(None) => {
+                let empty_u = TelemetryStore::empty_usage(&state.settings, now).ok();
+                let empty_series = local_date(now, &stats_cfg.timezone)
+                    .map(|today| TelemetryStore::empty_daily_series(today, 30))
+                    .unwrap_or_default();
+                (
+                    empty_u.is_some(),
+                    empty_u,
+                    empty_series,
+                    stats_cfg.record_domains && stats_cfg.show_user_domains,
+                    Vec::new(),
+                )
+            }
+            Err(err) => {
+                eprintln!("sbm portal telemetry degraded: {err}");
+                (false, None, Vec::new(), false, Vec::new())
+            }
+        }
+    } else {
+        (false, None, Vec::new(), false, Vec::new())
+    };
 
     let model = PortalViewModel {
-        username: account.username,
+        username: snapshot.account.username,
         origin,
         subscription_url: Secret::new(subscription_url),
         detected_os,
         default_route: RouteStrategy::DEFAULT,
         default_protocol,
         enabled_protocols: held,
-        traffic_enabled: state.settings.traffic_stats.enabled,
+        traffic_enabled,
         usage,
         daily_series,
-        show_user_domains: state.settings.traffic_stats.record_domains
-            && state.settings.traffic_stats.show_user_domains,
+        show_user_domains,
         top_domains,
     };
 

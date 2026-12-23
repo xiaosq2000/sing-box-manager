@@ -18,5 +18,6 @@ pub mod ssh;
 pub mod store;
 pub mod sync;
 pub mod systemd;
+pub mod telemetry;
 pub mod time;
 pub mod tls;

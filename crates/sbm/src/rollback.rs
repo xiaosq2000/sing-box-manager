@@ -728,9 +728,11 @@ mod tests {
             }
             if line.contains("db status --json") {
                 return Ok(CmdOutput {
-                    stdout:
-                        serde_json::json!({"schema_version":self.target_schema,"user_version":2})
-                            .to_string(),
+                    stdout: serde_json::json!({
+                        "schema_version": self.target_schema,
+                        "user_version": crate::store::SCHEMA_VERSION
+                    })
+                    .to_string(),
                     ..Default::default()
                 });
             }
@@ -848,7 +850,7 @@ mod tests {
         );
 
         let old_runner = Arc::new(ScriptedRollbackRunner {
-            target_schema: 1,
+            target_schema: crate::store::SCHEMA_VERSION - 1,
             fail_binary_backup: Default::default(),
             inventory_stdout: inv_stdout.clone(),
             target_manifest_json: manifest_json.clone(),
@@ -880,7 +882,7 @@ mod tests {
                     || c.contains("sudo mv"))
         );
         let runner = Arc::new(ScriptedRollbackRunner {
-            target_schema: 2,
+            target_schema: crate::store::SCHEMA_VERSION,
             fail_binary_backup: std::sync::atomic::AtomicBool::new(true),
             inventory_stdout: inv_stdout,
             target_manifest_json: manifest_json,

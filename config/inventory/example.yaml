@@ -1,11 +1,11 @@
-sing_box_version: 1.14.3
+sing_box_version: 1.14.10
 # Optional hard compatibility floor for `sbc` clients (defaults to built-in floor "0.7.0").
 # minimum_sbc_version: 0.7.0
 # Omit this field to prefer Snell when snell_port is set on the default node, or Trojan otherwise.
 default_protocol: snell
 default_node: main
 upstream_cache_root: .cache/sing-box-manager/upstream
-# Unified SQLite WAL database (stores accounts, subscription tokens, node secrets, and telemetry).
+# SQLite WAL credentials database (sibling telemetry.db stores traffic stats).
 # database_path: /var/lib/sing-box-manager/sbm.db
 
 portal:

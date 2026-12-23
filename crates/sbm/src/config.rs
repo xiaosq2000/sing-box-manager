@@ -218,7 +218,7 @@ pub struct ServerSettings {
 }
 
 fn default_sing_box_version() -> String {
-    "1.14.3".to_string()
+    "1.14.10".to_string()
 }
 
 fn default_minimum_sbc_version() -> String {
@@ -1556,7 +1556,7 @@ mod tests {
             .to_path_buf();
         let settings = ServerSettings::load(Some(&root.join("config/inventory/example.yaml")))
             .expect("load example.yaml");
-        assert_eq!(settings.sing_box_version, "1.14.3");
+        assert_eq!(settings.sing_box_version, "1.14.10");
         assert_eq!(settings.default_protocol, Protocol::Snell);
         assert_eq!(settings.portal_node_id(), "main");
         assert_eq!(settings.portal.host, "vpn.example.com");
