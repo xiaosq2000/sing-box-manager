@@ -49,7 +49,8 @@ struct DomainRowView {
 #[derive(Template)]
 #[template(path = "portal.html")]
 struct PortalTemplate<'a> {
-    quota_banner: Option<&'a str>,
+    quota_banner: Option<String>,
+    quota_reset: Option<&'a str>,
     css: &'static str,
     theme_boot_js: &'static str,
     js: &'static str,
@@ -112,6 +113,50 @@ fn protocol_card(proto: Protocol, is_default: bool) -> ProtocolCardView {
     }
 }
 
+fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
+    use sbm_model::{QuotaDecision, QuotaEnforcement, QuotaObservation};
+    let n = &b.node;
+    let mut parts = vec![];
+    match n.enforcement {
+        QuotaEnforcement::Pending if n.recovering => parts.push("流量限制恢复处理中".into()),
+        _ if n.privileged_exempt && !n.recovering => {
+            parts.push("节点处于流量保护期，当前账户不受此次限制".into());
+            if b.subject_to_auto && n.enforcement == QuotaEnforcement::Unknown {
+                parts.push("个人配额执行回执未知".into());
+            }
+        }
+        QuotaEnforcement::Verified if n.decision == QuotaDecision::Suspended => {
+            let reset = n
+                .resume_date
+                .as_ref()
+                .map(|date| format!("，预计于 {date} 恢复"))
+                .unwrap_or_default();
+            if n.node_blocked {
+                parts.push(format!("该节点当前处于流量保护期{reset}"));
+            }
+            if n.personal_exceeded {
+                parts.push(format!("当前账户本月门户节点流量配额已达上限{reset}"));
+            }
+        }
+        QuotaEnforcement::Pending if n.decision == QuotaDecision::Suspended => {
+            parts.push("流量保护策略生效中，等待执行确认".into())
+        }
+        QuotaEnforcement::Verified | QuotaEnforcement::Pending => {}
+        QuotaEnforcement::Unknown => parts.push("流量保护执行回执未知，尚无法确认当前限制".into()),
+    }
+    if b.subject_to_auto && n.observation == QuotaObservation::Degraded {
+        parts.push(
+            if b.measured {
+                "流量统计降级，按最近已知计量判断"
+            } else {
+                "流量统计降级，本周期暂无可用计量"
+            }
+            .into(),
+        );
+    }
+    (!parts.is_empty()).then(|| parts.join("；"))
+}
+
 /// Render the complete zero-CDN HTML document for `GET /sub/<token>/`.
 pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderError> {
     let full_url = model.subscription_url.expose_secret().as_str();
@@ -129,6 +174,8 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
         .map(|&p| protocol_card(p, p == model.default_protocol))
         .collect();
 
+    let progress = model.usage.as_ref().and_then(svg::progress);
+    let quota_reset = progress.as_ref().and_then(|p| p.reset);
     let (
         has_usage,
         cycle_start,
@@ -157,20 +204,20 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
         } else {
             format!("{mult:.1}")
         };
-        let (has_cap, cap_txt, pct_txt, badge_cls) =
-            if let Some(cap) = usage.plan_total_bytes.filter(|&c| c > 0) {
-                let pct = usage.quota_percent().unwrap_or(0.0);
-                let cls = if pct >= 95.0 {
-                    "badge badge--danger"
-                } else if pct >= 80.0 {
-                    "badge badge--warn"
-                } else {
-                    "badge badge--accent"
-                };
-                (true, format_bytes(cap), format!("{pct:.1}%"), cls)
+        let (has_cap, cap_txt, pct_txt, badge_cls) = if let Some(q) = &progress {
+            let cap = q.cap;
+            let pct = q.percent;
+            let cls = if pct >= 95.0 {
+                "badge badge--danger"
+            } else if pct >= 80.0 {
+                "badge badge--warn"
             } else {
-                (false, String::new(), String::new(), "badge")
+                "badge badge--accent"
             };
+            (true, format_bytes(cap), format!("{pct:.1}%"), cls)
+        } else {
+            (false, String::new(), String::new(), "badge")
+        };
         (
             true,
             usage.cycle_start.clone(),
@@ -179,7 +226,7 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
             usage.updated_at.clone(),
             format_bytes(usage.upload_bytes),
             format_bytes(usage.download_bytes),
-            format_bytes(usage.billed_bytes()),
+            format_bytes(progress.as_ref().map_or(usage.billed_bytes(), |p| p.billed)),
             show_mult,
             mult_txt,
             has_cap,
@@ -246,7 +293,8 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
     };
 
     let template = PortalTemplate {
-        quota_banner: model.quota_banner.as_ref().map(|b| b.message.as_str()),
+        quota_banner: model.quota_banner.as_ref().and_then(quota_banner),
+        quota_reset,
         css: PORTAL_CSS,
         theme_boot_js: THEME_BOOT_JS,
         js: PORTAL_JS,

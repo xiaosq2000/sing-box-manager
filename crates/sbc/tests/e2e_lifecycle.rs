@@ -1163,6 +1163,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             billed_bytes: 5_000_000,
             relay_multiplier: 1.0,
             plan_total_bytes: Some(100_000_000_000),
+            account_quota: None,
+            quota_protected_nodes: vec![],
             updated_at: "2026-12-09T00:00:00Z".to_string(),
             nodes: Vec::new(),
         },
@@ -1458,6 +1460,12 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
         layout.core_snapshot_binary(&core.content_id).unwrap()
     );
 
+    assert!(initial.usage_fetch_started_at.is_some());
+    assert_ne!(
+        initial.usage_fetched_at.as_ref().unwrap(),
+        &initial.usage.as_ref().unwrap().updated_at
+    );
+
     // 2. Verify version, status, and real proxied traffic over Trojan.
     let ver_out = run_sbc(&sbc_bin, &["version"]);
     assert!(ver_out.status.success());
@@ -1485,6 +1493,8 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
     assert_eq!(st["route"], "china-direct");
     assert_eq!(st["protocol"], "trojan");
     assert_eq!(st["usage"]["total_bytes"], 5_000_000);
+    assert_eq!(st["usage_fresh"], true);
+    assert!(st["usage_fetched_at"].is_string());
     let proxy_port = st["listen_port"].as_u64().unwrap() as u16;
     wait_for_proxy_page(proxy_port, "reached-trojan");
 

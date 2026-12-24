@@ -621,6 +621,11 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
         }
         Popup::Subscription => {
             if let Some(s) = &a.status {
+                info.extend(
+                    s.usage_lines(ui.zh, true)
+                        .into_iter()
+                        .map(|line| Line::from(clean(&line))),
+                );
                 info.push(ui.field(
                     t("账号", "Account"),
                     &clean(s.account.as_deref().unwrap_or("—")),
@@ -631,7 +636,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                         .map(|v| format!(" / {}", format_bytes(v)))
                         .unwrap_or_default();
                     info.push(ui.field(
-                        t("本期流量", "Usage"),
+                        t("全节点参考", "All nodes"),
                         &format!("{}{total}", format_bytes(u.billed_bytes())),
                     ));
                 }
@@ -929,7 +934,7 @@ fn page(a: &AppState, width: u16) -> Screen {
     if let Some((feedback, _)) = &a.notice {
         let message = match feedback {
             Feedback::Text(text) => Some(text.clone()),
-            Feedback::Message(zh, en) => Some(t(zh, en).to_owned()),
+            Feedback::Message(zh, en) | Feedback::Refresh(zh, en, _) => Some(t(zh, en).to_owned()),
             Feedback::Upgrade(report) => {
                 upgrade_outcome(a, report, &mut s);
                 None

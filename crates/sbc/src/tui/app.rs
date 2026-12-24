@@ -116,6 +116,7 @@ pub enum UpgradeProgress {
 pub enum Feedback {
     Text(String),
     Message(&'static str, &'static str),
+    Refresh(&'static str, &'static str, Option<String>),
     Upgrade(Box<sbc_core::update::UpdateReport>),
 }
 

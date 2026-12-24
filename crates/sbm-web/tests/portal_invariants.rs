@@ -11,11 +11,50 @@ fn independent_quota_banner_is_escaped() {
     let mut m = base_model();
     m.usage = None;
     m.quota_banner = Some(sbm_model::PortalQuotaBanner {
-        message: "保护期 <script>".into(),
+        node: sbm_model::QuotaProtectedNode {
+            node_id: "main".into(),
+            decision: sbm_model::QuotaDecision::Suspended,
+            enforcement: sbm_model::QuotaEnforcement::Verified,
+            observation: sbm_model::QuotaObservation::Disabled,
+            resume_date: Some("保护期 <script>".into()),
+            node_protected: true,
+            node_blocked: true,
+            personal_exceeded: false,
+            privileged_exempt: false,
+            recovering: false,
+        },
+        subject_to_auto: false,
+        measured: false,
     });
     let html = sbm_web::render_portal_html(&m).unwrap();
     assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
 }
+#[test]
+fn personal_and_shared_progress_use_matching_bar_and_text() {
+    let mut m = base_model();
+    let shared = render_portal_html(&m).unwrap();
+    assert!(shared.contains("共享套餐参考") && shared.contains("12.0%"));
+    assert!(shared.contains("width=\"12.00\"") && shared.contains("width=\"60.00\""));
+    m.usage.as_mut().unwrap().account_quota = Some(sbm_model::AccountQuotaUsage {
+        node_id: "main".into(),
+        limit_bytes: 8 << 30,
+        billed_bytes: 2 << 30,
+        resume_date: "2027-01-01".into(),
+    });
+    let personal = render_portal_html(&m).unwrap();
+    assert!(personal.contains("门户节点个人月配额") && personal.contains("预计 2027-01-01 重置"));
+    assert!(personal.contains("25.0%</span>") && personal.contains("width=\"150.00\""));
+    assert!(!personal.contains("12.0%"));
+    m.usage
+        .as_mut()
+        .unwrap()
+        .account_quota
+        .as_mut()
+        .unwrap()
+        .limit_bytes = 0;
+    assert_eq!(render_portal_html(&m).unwrap(), shared);
+}
+
 fn base_model() -> PortalViewModel {
     PortalViewModel {
         quota_banner: None,
@@ -38,6 +77,8 @@ fn base_model() -> PortalViewModel {
             billed_bytes: 12 * 1024 * 1024 * 1024,
             relay_multiplier: 2.0,
             plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
+            account_quota: None,
+            quota_protected_nodes: vec![],
             updated_at: "2026-12-08 15:30".to_string(),
             nodes: Vec::new(),
         }),
@@ -65,6 +106,7 @@ fn base_model() -> PortalViewModel {
 
 #[test]
 fn rendered_html_has_zero_external_assets_and_small_js_budget() {
+    assert!(sbm_web::PORTAL_CSS.len() < 12 * 1024);
     let total_js_bytes = THEME_BOOT_JS.len() + PORTAL_JS.len();
     assert!(
         total_js_bytes < 3072,

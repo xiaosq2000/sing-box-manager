@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 /// Wire protocol version for `Envelope` and `Usage`.
 pub const ENVELOPE_VERSION: u32 = 1;
+pub const DEFAULT_MINIMUM_SBC_VERSION: &str = "0.7.0";
 
 /// Signed client download manifest schema version.
 pub const MANIFEST_VERSION: u32 = 2;
@@ -829,6 +830,64 @@ pub struct NodeUsageSummary {
     pub billed_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDecision {
+    Allowed,
+    Suspended,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaEnforcement {
+    Verified,
+    Pending,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaObservation {
+    Healthy,
+    Degraded,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountQuotaUsage {
+    pub node_id: String,
+    pub limit_bytes: u64,
+    pub billed_bytes: u64,
+    pub resume_date: String,
+}
+
+impl AccountQuotaUsage {
+    pub fn quota_percent(&self) -> Option<f64> {
+        (self.limit_bytes > 0).then(|| self.billed_bytes as f64 * 100.0 / self.limit_bytes as f64)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaProtectedNode {
+    pub node_id: String,
+    pub decision: QuotaDecision,
+    pub enforcement: QuotaEnforcement,
+    pub observation: QuotaObservation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_date: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_protected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_blocked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_exceeded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged_exempt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovering: bool,
+}
+
 /// Structured traffic and billing quota payload (`GET /sub/<token>/usage`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
@@ -847,6 +906,10 @@ pub struct Usage {
     pub nodes: Vec<NodeUsageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_quota: Option<AccountQuotaUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_protected_nodes: Vec<QuotaProtectedNode>,
     pub updated_at: String,
 }
 
@@ -899,7 +962,9 @@ impl DomainTrafficRow {
 /// Portal-only notice, independent of subscription and usage wire formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortalQuotaBanner {
-    pub message: String,
+    pub node: QuotaProtectedNode,
+    pub subject_to_auto: bool,
+    pub measured: bool,
 }
 
 /// Complete domain view model rendered by `crates/sbm-web` for `GET /sub/<token>/`.
@@ -923,6 +988,68 @@ pub struct PortalViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_and_envelope_remain_compatible_with_0_7_0() {
+        assert_eq!(DEFAULT_MINIMUM_SBC_VERSION, "0.7.0");
+        let fixture = serde_json::json!({
+            "version": 1, "cycle_start": "2026-01-01", "cycle_end": "2026-01-31", "timezone": "UTC",
+            "upload_bytes": 5, "download_bytes": 10, "total_bytes": 15, "billed_bytes": 30,
+            "relay_multiplier": 2.0, "plan_total_bytes": 100, "updated_at": "2026-01-12T00:00:00Z"
+        });
+        let mut usage: Usage = serde_json::from_value(fixture.clone()).unwrap();
+        assert!(usage.account_quota.is_none() && usage.quota_protected_nodes.is_empty());
+        assert_eq!(serde_json::to_value(&usage).unwrap(), fixture);
+        usage.account_quota = Some(AccountQuotaUsage {
+            node_id: "main".into(),
+            limit_bytes: 10,
+            billed_bytes: 12,
+            resume_date: "2026-02-01".into(),
+        });
+        let node = serde_json::json!({
+            "node_id": "main", "decision": "suspended", "enforcement": "verified",
+            "observation": "degraded", "personal_exceeded": true
+        });
+        usage
+            .quota_protected_nodes
+            .push(serde_json::from_value(node.clone()).unwrap());
+        #[derive(Deserialize, Serialize)]
+        struct LegacyUsage {
+            version: u32,
+            cycle_start: String,
+            cycle_end: String,
+            timezone: String,
+            upload_bytes: u64,
+            download_bytes: u64,
+            total_bytes: u64,
+            billed_bytes: u64,
+            relay_multiplier: f64,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            nodes: Vec<NodeUsageSummary>,
+            plan_total_bytes: Option<u64>,
+            updated_at: String,
+        }
+        let wire = serde_json::to_value(usage).unwrap();
+        assert_eq!(wire["quota_protected_nodes"][0], node);
+        assert_eq!(wire["account_quota"]["billed_bytes"], 12);
+        let old: LegacyUsage = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.version, ENVELOPE_VERSION);
+        assert_eq!(serde_json::to_value(old).unwrap(), fixture);
+        let envelope = serde_json::json!({
+            "version": 1, "account": {"username": "alice"}, "nodes": [],
+            "release": {
+                "build_id": "test", "manifest_sha256": "fixture",
+                "sbc_version": "0.7.0", "minimum_sbc_version": "0.7.0",
+                "sing_box_version": "1.14.10", "minimum_sing_box_version": "1.14.10"
+            },
+            "routing": {
+                "default_route": "china-direct", "default_protocol": "trojan", "node_selection_mode": "manual",
+                "direct_exceptions": {"domains": [], "domain_suffixes": [], "ip_cidrs": []}, "rule_sets": []
+            }
+        });
+        let decoded: Envelope = serde_json::from_value(envelope.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), envelope);
+    }
 
     #[test]
     fn secret_redacts_in_debug_display_and_standalone_serialize() {

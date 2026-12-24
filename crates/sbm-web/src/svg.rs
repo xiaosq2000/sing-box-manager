@@ -101,21 +101,49 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
     Ok(svg)
 }
 
+pub(crate) struct Progress<'a> {
+    pub billed: u64,
+    pub cap: u64,
+    pub percent: f64,
+    pub reset: Option<&'a str>,
+}
+
+pub(crate) fn progress(usage: &Usage) -> Option<Progress<'_>> {
+    if let Some(q) = &usage.account_quota
+        && let Some(percent) = q.quota_percent()
+    {
+        return Some(Progress {
+            billed: q.billed_bytes,
+            cap: q.limit_bytes,
+            percent,
+            reset: Some(&q.resume_date),
+        });
+    }
+    Some(Progress {
+        billed: usage.billed_bytes(),
+        cap: usage.plan_total_bytes?,
+        percent: usage.quota_percent()?,
+        reset: None,
+    })
+}
+
 /// Render the segmented horizontal billing quota progress bar `<svg>`.
 pub fn render_quota_bar_svg(usage: &Usage) -> String {
     let width = 600.0f64;
     let height = 14.0f64;
 
-    let (up_w, down_w, fill_accent) = if let Some(cap) = usage.plan_total_bytes.filter(|&c| c > 0) {
-        let total_ratio = ((usage.billed_bytes() as f64) / (cap as f64)).clamp(0.0, 1.0);
-        let up_share = if usage.total_bytes > 0 {
+    let quota = progress(usage);
+    let (up_w, down_w, fill_accent) = if let Some(q) = &quota {
+        let pct = q.percent;
+        let total_ratio = (pct / 100.0).clamp(0.0, 1.0);
+        // Personal billed bytes have no all-node upload/download split.
+        let up_share = if q.reset.is_none() && usage.total_bytes > 0 {
             ((usage.upload_bytes as f64) / (usage.total_bytes as f64)).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let up_ratio = (total_ratio * up_share).clamp(0.0, total_ratio);
         let down_ratio = (total_ratio - up_ratio).max(0.0);
-        let pct = usage.quota_percent().unwrap_or(0.0);
         let accent = if pct >= 95.0 {
             Some("var(--love)")
         } else if pct >= 80.0 {
@@ -134,12 +162,21 @@ pub fn render_quota_bar_svg(usage: &Usage) -> String {
 
     let up_color = fill_accent.unwrap_or("var(--foam)");
     let down_color = fill_accent.unwrap_or("var(--iris)");
-    let title = format!(
-        "上传 {} · 下载 {} · 合计 {}",
-        format_bytes(usage.upload_bytes),
-        format_bytes(usage.download_bytes),
-        format_bytes(usage.total_bytes),
-    );
+    let title = if let Some(q) = quota {
+        format!(
+            "{} / {} ({:.1}%)",
+            format_bytes(q.billed),
+            format_bytes(q.cap),
+            q.percent
+        )
+    } else {
+        format!(
+            "上传 {} · 下载 {} · 合计 {}",
+            format_bytes(usage.upload_bytes),
+            format_bytes(usage.download_bytes),
+            format_bytes(usage.total_bytes),
+        )
+    };
 
     let mut svg = String::with_capacity(512);
     let _ = write!(

@@ -351,6 +351,10 @@ pub struct ClientState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_fetch_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sbc_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sing_box_version: Option<String>,
@@ -694,11 +698,7 @@ impl ClientStorage {
         .map_err(|e| format!("serialize subscription credentials: {e}"))?;
         write_file_atomic(&self.layout.credentials_file(), &data, 0o600)?;
         let id = sbm_crypto::sha256_hex(link.as_bytes());
-        if state.link_id.as_ref() != Some(&id) {
-            state.etag = None;
-            state.usage = None;
-            state.link_id = Some(id);
-        }
+        state.select_link(id);
         let result = self.save_state(state);
         if result.is_ok() {
             creds.subscription_link = Secret::from(link);

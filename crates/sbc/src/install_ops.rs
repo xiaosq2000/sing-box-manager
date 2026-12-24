@@ -249,7 +249,8 @@ pub async fn cmd_install(
         &host.member_path(Layout::current_os().host_service_entry()),
         &catalog.sbc_version,
     )?;
-    let usage = portal.fetch_usage(&link).await.ok().flatten();
+    let initial_link_id = storage.load_state().unwrap_or_default().link_id;
+    let usage = portal.fetch_usage(&link).await;
 
     let route_override = match &args.route {
         Some(raw) => Some(RouteStrategy::parse_with_alias(raw)?),
@@ -279,12 +280,16 @@ pub async fn cmd_install(
         let _lock = FileLock::acquire(&layout.lock_file())?;
         ensure_private_dir(&layout.config)?;
         ensure_private_dir(&layout.data)?;
-        let previous = check_reinstall(
+        let mut previous = check_reinstall(
             storage,
             &local_version,
             &sbc.sha256,
             &catalog.sing_box_version,
         )?;
+        if previous.link_id != initial_link_id && previous.link_id.as_ref() != Some(&link.link_id())
+        {
+            return Err("subscription changed during install; retry".into());
+        }
         let staged_sb =
             stage_core(storage, &previous, &portal, &link, &catalog, platform_tag).await?;
         let staged_rules = StagedRules::fetch(
@@ -373,11 +378,12 @@ pub async fn cmd_install(
                 None
             },
             envelope: Some(fetched.envelope),
-            etag: fetched.etag,
-            link_id: Some(link.link_id()),
+            link_id: previous.link_id.clone(),
             rule_role_digests: staged_rules.digests.clone(),
             active_host: Some(host.snapshot().clone()),
-            usage,
+            usage: previous.usage.take(),
+            usage_fetched_at: previous.usage_fetched_at.take(),
+            usage_fetch_started_at: previous.usage_fetch_started_at.take(),
             installed_sbc_version: Some(local_version.clone()),
             installed_sing_box_version: Some(catalog.sing_box_version.clone()),
             pending_upgrade: None,
@@ -386,6 +392,9 @@ pub async fn cmd_install(
             ..ClientState::default()
         };
 
+        state.select_link(link.link_id());
+        state.etag = fetched.etag;
+        state.apply_usage_commit(usage);
         state.reconcile_selection(&cfg, &fetched.snapshot)?;
 
         // Synthesize candidate runtime config BEFORE committing any files to disk.

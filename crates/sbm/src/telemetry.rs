@@ -881,6 +881,10 @@ impl TelemetryStore {
         &self,
         read: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
+        // Composite reads (portal usage + policy sample) share the outer snapshot.
+        if !self.conn.is_autocommit() {
+            return read(self);
+        }
         let tx = self
             .conn
             .unchecked_transaction()
@@ -1190,6 +1194,8 @@ impl TelemetryStore {
             relay_multiplier: settings.portal_node().billing_multiplier,
             nodes: Vec::new(),
             plan_total_bytes: settings.traffic_stats.plan_total_bytes,
+            account_quota: None,
+            quota_protected_nodes: vec![],
             updated_at: now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         })
     }
@@ -1293,6 +1299,8 @@ impl TelemetryStore {
             relay_multiplier: effective_multiplier,
             nodes,
             plan_total_bytes: settings.traffic_stats.plan_total_bytes,
+            account_quota: None,
+            quota_protected_nodes: vec![],
             updated_at: latest_updated
                 .unwrap_or_else(|| now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         })

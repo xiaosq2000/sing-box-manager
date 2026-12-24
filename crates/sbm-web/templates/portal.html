@@ -40,20 +40,20 @@
         {% if has_usage %}
         <div class="metrics-row">
           <div class="metric-box">
-            <div class="metric-label"><span class="dot dot--up"></span>上传</div>
+            <div class="metric-label"><span class="dot dot--up"></span>{% if quota_reset.is_some() %}全节点{% endif %}上传</div>
             <div class="metric-value mono">{{ upload_text }}</div>
           </div>
           <div class="metric-box">
-            <div class="metric-label"><span class="dot dot--down"></span>下载</div>
+            <div class="metric-label"><span class="dot dot--down"></span>{% if quota_reset.is_some() %}全节点{% endif %}下载</div>
             <div class="metric-value mono">{{ download_text }}</div>
           </div>
           <div class="metric-box">
-            <div class="metric-label">本周期已用流量{% if show_multiplier %}（{{ multiplier_text }}×）{% endif %}</div>
+            <div class="metric-label">{% if let Some(date) = quota_reset %}门户节点个人月配额 · 预计 {{ date }} 重置{% else %}本周期已用流量{% if show_multiplier %}（{{ multiplier_text }}×）{% endif %}{% endif %}</div>
             <div class="metric-value mono">{{ billed_text }}</div>
           </div>
           {% if has_plan_cap %}
           <div class="metric-box">
-            <div class="metric-label">配额使用率</div>
+            <div class="metric-label">{% if quota_reset.is_some() %}个人配额使用率{% else %}共享套餐参考{% endif %}</div>
             <div class="metric-value mono">
               <span class="{{ quota_badge_class }}">{{ quota_percent_text }}</span>
               <span class="meta"> / {{ plan_cap_text }}</span>

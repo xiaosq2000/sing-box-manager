@@ -28,6 +28,20 @@ pub struct SubscriptionFetch {
     pub etag: Option<String>,
 }
 
+#[derive(Debug)]
+pub enum UsageFetchResult {
+    Available(Box<Usage>, chrono::DateTime<chrono::Utc>),
+    Disabled,
+}
+
+/// Bind the response to the request, not to the state at commit time.
+#[derive(Debug)]
+pub struct UsageOutcome {
+    pub(crate) link_id: String,
+    pub(crate) started_at: chrono::DateTime<chrono::Utc>,
+    pub result: Result<UsageFetchResult, String>,
+}
+
 /// Each `Started` resets byte counts. `Completed` follows successful size and SHA-256 checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferEvent {
@@ -165,18 +179,26 @@ impl PortalClient {
     }
 
     /// Fetch structured billing-cycle usage (`GET /sub/<token>/usage`).
-    /// Returns `Ok(None)` when traffic collection is disabled (`404`).
-    pub async fn fetch_usage(&self, link: &SubscriptionLink) -> Result<Option<Usage>, String> {
+    pub async fn fetch_usage(&self, link: &SubscriptionLink) -> UsageOutcome {
+        UsageOutcome {
+            link_id: link.link_id(),
+            started_at: chrono::Utc::now(),
+            result: self.request_usage(link).await,
+        }
+    }
+
+    async fn request_usage(&self, link: &SubscriptionLink) -> Result<UsageFetchResult, String> {
         self.emit(TransferEvent::FetchingUsage);
         let resp = self
             .metadata(link, "usage", &link.usage_url(), None, MAX_ENVELOPE_BYTES)
             .await?;
         if resp.status == 404 {
-            return Ok(None);
+            return Ok(UsageFetchResult::Disabled);
         }
-        if !(200..300).contains(&resp.status) {
+        if resp.status != 200 {
             return Err(format!("usage endpoint answered HTTP {}", resp.status));
         }
+        let received_at = chrono::Utc::now();
         let usage: Usage = serde_json::from_slice(&resp.body)
             .map_err(|err| link.redact(&format!("parse Usage: {err}")))?;
         if usage.version != ENVELOPE_VERSION {
@@ -186,7 +208,7 @@ impl PortalClient {
             ));
         }
         link.check_cacheable(&usage)?;
-        Ok(Some(usage))
+        Ok(UsageFetchResult::Available(Box::new(usage), received_at))
     }
 
     /// Only the signed bytes authorize artifact identities. A signature does not prove freshness.
@@ -394,6 +416,8 @@ mod tests {
             billed_bytes: 600,
             relay_multiplier: 2.0,
             plan_total_bytes: Some(1000),
+            account_quota: None,
+            quota_protected_nodes: vec![],
             updated_at: "2026-12-08T14:00:00Z".to_string(),
             nodes: Vec::new(),
         })
@@ -539,7 +563,10 @@ mod tests {
         );
 
         // 3. Usage and Ed25519-verified manifest + artifact download.
-        let usage = client.fetch_usage(&link).await.unwrap().unwrap();
+        let UsageFetchResult::Available(usage, _) = client.fetch_usage(&link).await.result.unwrap()
+        else {
+            panic!("expected usage")
+        };
         assert_eq!(usage.total_bytes, 300);
 
         let catalog = client

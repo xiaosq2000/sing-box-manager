@@ -1,4 +1,5 @@
 .quota-banner {
+  line-height: 1.6;
   background: var(--callout-bg);
   border-left: 3px solid var(--gold);
   border-radius: 6px;

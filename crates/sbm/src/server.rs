@@ -845,8 +845,32 @@ async fn subscription(
     (StatusCode::OK, headers, body_bytes).into_response()
 }
 
-// Usage needs only the authenticated account ID, never node_secrets.
-// Release the credentials reader before performing the separate telemetry read.
+struct PortalAccount {
+    row: AccountWithCredentials,
+    database_identity: String,
+    node_override: Option<crate::store::NodeQuotaOverride>,
+}
+
+fn portal_account(
+    store: &Store,
+    settings: &ServerSettings,
+    row: AccountWithCredentials,
+) -> Result<PortalAccount, String> {
+    Ok(PortalAccount {
+        row,
+        database_identity: store.database_identity()?,
+        node_override: store.get_node_quota_override(settings.portal_node_id())?,
+    })
+}
+
+#[derive(Default)]
+struct PortalTraffic {
+    usage: Option<sbm_model::Usage>,
+    daily: Vec<sbm_model::DailyTrafficPoint>,
+    domains: Vec<sbm_model::DomainTrafficRow>,
+    banner: Option<sbm_model::PortalQuotaBanner>,
+}
+
 async fn subscription_usage(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
@@ -854,149 +878,227 @@ async fn subscription_usage(
     if !state.settings.traffic_stats.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let account_id = match state
-        .authenticated(token, |_store, _settings, row| Ok(row.account.id))
-        .await
-    {
-        Ok(id) => id,
+    let account = match state.authenticated(token, portal_account).await {
+        Ok(data) => data,
         Err(status) => return status.into_response(),
     };
-    let settings = Arc::clone(&state.settings);
-    let now = Utc::now();
-    let usage = match state
-        .telemetry
-        .read_optional(move |t| t.user_usage_by_id(account_id, &settings, now))
-        .await
-    {
-        Ok(Some(usage)) => usage,
-        Ok(None) => match TelemetryStore::empty_usage(&state.settings, now) {
-            Ok(empty) => empty,
-            Err(err) => {
-                eprintln!("sbm empty usage unavailable: {err}");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-        },
+    match portal_traffic(&state, &account, false).await {
+        Ok(PortalTraffic {
+            usage: Some(usage), ..
+        }) => (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response(),
+        Ok(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(err) => {
-            eprintln!("sbm usage telemetry unavailable: {err}");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            eprintln!("sbm usage quota unavailable: {err}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-    };
-    (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response()
+    }
 }
 
-async fn quota_banner(
+// Both endpoints have released the credentials transaction before reading root evidence
+// or acquiring a telemetry reader. Page-only charts share the same billing snapshot.
+async fn portal_traffic(
     state: &AppState,
-    a: &AccountRecord,
-    database_identity: String,
-    node_override: Option<crate::store::NodeQuotaOverride>,
-) -> Result<Option<sbm_model::PortalQuotaBanner>, String> {
+    account: &PortalAccount,
+    page: bool,
+) -> Result<PortalTraffic, String> {
     use crate::quota::{AccountPolicyInput, MonthlyQuota, PolicyInput, evaluate_access_policy};
     use crate::reconcile::{Identity, ReconcileStatus, current_cycle, observe, sample};
+    use sbm_model::{
+        AccountQuotaUsage, QuotaDecision, QuotaEnforcement, QuotaObservation, QuotaProtectedNode,
+    };
     let s = &state.settings;
-    if !a.enabled || !a.node_policy.allows_node(s.portal_node_id()) {
-        return Ok(None);
-    }
+    let a = &account.row.account;
+    let authorized = a.enabled && a.node_policy.allows_node(s.portal_node_id());
     let now = Utc::now();
     let identity = Identity {
         format_version: 1,
         node_id: s.portal_node_id().into(),
-        database_identity,
+        database_identity: account.database_identity.clone(),
         cycle_identity: current_cycle(s, now)?,
     };
     let path = s.reconcile_status_path.clone();
-    let receipt = tokio::task::spawn_blocking(move || ReconcileStatus::read(&path))
-        .await
-        .map_err(|e| e.to_string())?
-        .filter(|p| {
-            p.identity.node_id == identity.node_id
-                && p.identity.database_identity == identity.database_identity
-        });
-    let subject_to_auto = s.traffic_stats.enabled
-        && ((!a.privileged && s.traffic_stats.privileged_reserve.is_some())
-            || a.monthly_quota_bytes.is_some());
-    let reading = if s.traffic_stats.enabled
-        && (s.traffic_stats.privileged_reserve.is_some() || a.monthly_quota_bytes.is_some())
-    {
-        let settings = Arc::clone(s);
-        let initialized = identity.initialized(receipt.as_ref());
-        state
-            .telemetry
-            .read_optional(move |t| sample(t, &settings, now, initialized))
+    let receipt = if authorized {
+        tokio::task::spawn_blocking(move || ReconcileStatus::read(&path))
             .await
+            .map_err(|e| e.to_string())?
+            .filter(|p| {
+                p.identity.node_id == identity.node_id
+                    && p.identity.database_identity == identity.database_identity
+            })
+    } else {
+        None
+    };
+    let active_allow = account.node_override.as_ref().is_some_and(|o| {
+        o.cycle == identity.cycle_identity && o.mode == crate::quota::OverrideMode::Allow
+    });
+    let subject_to_auto = s.traffic_stats.enabled
+        && ((!active_allow && !a.privileged && s.traffic_stats.privileged_reserve.is_some())
+            || a.monthly_quota_bytes.is_some());
+    let previously_suspended = receipt
+        .as_ref()
+        .is_some_and(|p| p.decision.suspended_account_ids.contains(&a.id));
+    // Don't scan the shared pool on ordinary subscriptions without any quota policy.
+    let needs_policy = authorized
+        && (previously_suspended
+            || account.node_override.is_some()
+            || s.traffic_stats.privileged_reserve.is_some()
+            || a.monthly_quota_bytes.is_some());
+    let mut traffic = PortalTraffic::default();
+    let reading = if s.traffic_stats.enabled {
+        let settings = Arc::clone(s);
+        let account_id = a.id;
+        let initialized = identity.initialized(receipt.as_ref());
+        let today = local_date(now, &s.traffic_stats.timezone)?;
+        let result = state
+            .telemetry
+            .read_optional(move |t| {
+                t.read_snapshot(|t| {
+                    let stats = &settings.traffic_stats;
+                    let usage = t.user_usage_by_id(account_id, &settings, now)?;
+                    let sample = if needs_policy {
+                        Some(sample(t, &settings, now, initialized)?)
+                    } else {
+                        None
+                    };
+                    let daily = if page {
+                        t.user_daily_series_by_id(account_id, today, 30)?
+                    } else {
+                        vec![]
+                    };
+                    let mut domains = vec![];
+                    if page && stats.record_domains && stats.show_user_domains {
+                        let cycle = billing_cycle_for_date(today, stats.billing_day);
+                        if let (Some((start, end)), _) =
+                            intersect_domain_window(cycle.start, cycle.end, today)
+                        {
+                            domains = t.user_top_domains_by_id(
+                                account_id,
+                                start,
+                                end,
+                                stats.domain_top_n,
+                            )?;
+                        }
+                    }
+                    Ok((usage, sample, daily, domains))
+                })
+            })
+            .await;
+        match result {
+            Ok(Some((usage, sample, daily, domains))) => {
+                traffic.usage = Some(usage);
+                traffic.daily = daily;
+                traffic.domains = domains;
+                Ok(sample)
+            }
+            Ok(None) => {
+                traffic.usage = Some(TelemetryStore::empty_usage(s, now)?);
+                if page {
+                    traffic.daily = TelemetryStore::empty_daily_series(today, 30);
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                eprintln!("sbm portal telemetry degraded: {err}");
+                Err(err)
+            }
+        }
     } else {
         Ok(None)
     };
+    if !needs_policy {
+        return Ok(traffic);
+    }
+    let date = crate::time::resume_date_after(identity.cycle_identity.cycle_end).to_string();
     let accounts = vec![AccountPolicyInput {
         account_id: a.id,
         privileged: a.privileged,
         monthly_quota: a.monthly_quota_bytes.map(MonthlyQuota::new).transpose()?,
     }];
     let (input, observation) = observe(s, reading, &identity, receipt.as_ref(), &accounts, now);
+    if let (Some(usage), Some(limit_bytes)) = (&mut traffic.usage, a.monthly_quota_bytes) {
+        usage.account_quota = Some(AccountQuotaUsage {
+            node_id: identity.node_id.clone(),
+            limit_bytes,
+            billed_bytes: observation
+                .last_known_account_billed_bytes
+                .get(&a.id)
+                .copied()
+                .unwrap_or(0),
+            resume_date: date.clone(),
+        });
+    }
     let d = evaluate_access_policy(&PolicyInput {
         cycle: identity.cycle_identity.clone(),
         accounts,
-        node_override: node_override.map(|o| (o.cycle, o.mode)),
+        node_override: account
+            .node_override
+            .as_ref()
+            .map(|o| (o.cycle.clone(), o.mode)),
         observation: input,
         plan_and_reserve: s.resolved_plan_reserve()?,
     });
-    let personal = d.accounts[&a.id].personal_blocked;
-    let node_blocked = d.node_protected && !a.privileged;
-    let suspended = node_blocked || personal;
-    let recovering = !suspended
-        && receipt
-            .as_ref()
-            .is_some_and(|p| p.decision.suspended_account_ids.contains(&a.id));
-    if !(d.node_protected || personal || recovering || subject_to_auto) {
-        return Ok(None);
-    }
+    let access = &d.accounts[&a.id];
+    let personal = access.personal_blocked;
+    let suspended = access.is_suspended();
+    let recovering = !suspended && previously_suspended;
+    let degraded = observation.health() == "degraded";
+    let measured = observation.last_known_node_billed_bytes.is_some();
     // Global roster digests include other tenants. Only compare this user's causes.
     let enforcement = match receipt.as_ref().filter(|p| p.verified_for(&identity, now)) {
-        None => "unknown",
+        None => QuotaEnforcement::Unknown,
         Some(p)
             if p.identity == identity
                 && (a.privileged || p.decision.node_protected == d.node_protected)
                 && p.decision.personal_exceeded_ids.contains(&a.id) == personal
                 && p.decision.suspended_account_ids.contains(&a.id) == suspended =>
         {
-            "verified"
+            QuotaEnforcement::Verified
         }
-        Some(_) => "pending",
+        Some(_) => QuotaEnforcement::Pending,
     };
     let exempt = d.node_protected && a.privileged && !personal;
-    let date = crate::time::resume_date_after(identity.cycle_identity.cycle_end);
-    let mut parts = vec![];
-    match enforcement {
-        "pending" if recovering => parts.push("流量限制恢复处理中".into()),
-        _ if exempt && (enforcement != "unknown" || (!recovering && !subject_to_auto)) => {
-            parts.push("节点处于流量保护期，当前账户不受此次限制".into());
-        }
-        "verified" => {
-            if node_blocked {
-                parts.push(format!("该节点当前处于流量保护期，预计于 {date} 恢复"));
-            }
-            if personal {
-                parts.push(format!(
-                    "当前账户本月门户节点流量配额已达上限，预计于 {date} 恢复"
-                ));
-            }
-        }
-        "pending" if suspended => parts.push("流量保护策略生效中，等待执行确认".into()),
-        "pending" => {}
-        _ => parts.push("流量保护执行回执未知，尚无法确认当前限制".into()),
+    if !(d.node_protected
+        || personal
+        || recovering
+        || (subject_to_auto && (degraded || enforcement != QuotaEnforcement::Verified)))
+    {
+        return Ok(traffic);
     }
-    if subject_to_auto && observation.health() == "degraded" {
-        parts.push(
-            if observation.last_known_node_billed_bytes.is_some() {
-                "流量统计降级，按最近已知计量判断"
-            } else {
-                "流量统计降级，本周期暂无可用计量"
-            }
-            .into(),
-        );
+    let status = QuotaProtectedNode {
+        node_id: identity.node_id,
+        decision: if suspended {
+            QuotaDecision::Suspended
+        } else if subject_to_auto && degraded && !measured {
+            QuotaDecision::Unknown
+        } else {
+            QuotaDecision::Allowed
+        },
+        enforcement,
+        observation: if !s.traffic_stats.enabled {
+            QuotaObservation::Disabled
+        } else if degraded {
+            QuotaObservation::Degraded
+        } else {
+            QuotaObservation::Healthy
+        },
+        resume_date: Some(date),
+        node_protected: d.node_protected,
+        node_blocked: access.node_blocked,
+        personal_exceeded: personal,
+        privileged_exempt: exempt,
+        recovering,
+    };
+    if page {
+        traffic.banner = Some(sbm_model::PortalQuotaBanner {
+            node: status.clone(),
+            subject_to_auto,
+            measured,
+        });
     }
-    Ok((!parts.is_empty()).then(|| sbm_model::PortalQuotaBanner {
-        message: parts.join("；"),
-    }))
+    if let Some(usage) = &mut traffic.usage {
+        usage.quota_protected_nodes.push(status);
+    }
+    Ok(traffic)
 }
 
 async fn subscription_page(
@@ -1004,19 +1106,11 @@ async fn subscription_page(
     AxumPath(token): AxumPath<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let (snapshot, database_identity, node_override) = match state
-        .authenticated(token.clone(), |store, settings, row| {
-            Ok((
-                row,
-                store.database_identity()?,
-                store.get_node_quota_override(settings.portal_node_id())?,
-            ))
-        })
-        .await
-    {
+    let account = match state.authenticated(token.clone(), portal_account).await {
         Ok(data) => data,
         Err(status) => return status.into_response(),
     };
+    let snapshot = &account.row;
     let Some((_, held, default_protocol)) =
         subscription_defaults(&state.settings, &snapshot.account, &snapshot.credentials)
     else {
@@ -1045,14 +1139,13 @@ async fn subscription_page(
         }
     }
 
-    let quota_banner =
-        match quota_banner(&state, &snapshot.account, database_identity, node_override).await {
-            Ok(banner) => banner,
-            Err(e) => {
-                eprintln!("sbm portal quota unavailable: {e}");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-        };
+    let traffic = match portal_traffic(&state, &account, true).await {
+        Ok(traffic) => traffic,
+        Err(e) => {
+            eprintln!("sbm portal quota unavailable: {e}");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     let ua = req_headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -1062,72 +1155,10 @@ async fn subscription_page(
     let subscription_url = format!("{origin}/sub/{token}");
 
     let stats_cfg = &state.settings.traffic_stats;
-    let (traffic_enabled, usage, daily_series, show_user_domains, top_domains) = if stats_cfg
-        .enabled
-    {
-        let account_id = snapshot.account.id;
-        let settings = Arc::clone(&state.settings);
-        let now = Utc::now();
-        match state
-            .telemetry
-            .read_optional(move |t| {
-                t.read_snapshot(|t| {
-                    let stats = &settings.traffic_stats;
-                    let today = local_date(now, &stats.timezone)?;
-                    let usage = t.user_usage_by_id(account_id, &settings, now)?;
-                    let daily = t.user_daily_series_by_id(account_id, today, 30)?;
-                    let domains = if stats.record_domains && stats.show_user_domains {
-                        let cycle = billing_cycle_for_date(today, stats.billing_day);
-                        let (window, _) = intersect_domain_window(cycle.start, cycle.end, today);
-                        match window {
-                            Some((start, end)) => t.user_top_domains_by_id(
-                                account_id,
-                                start,
-                                end,
-                                stats.domain_top_n,
-                            )?,
-                            None => Vec::new(),
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((usage, daily, domains))
-                })
-            })
-            .await
-        {
-            Ok(Some((u, daily, domains))) => (
-                true,
-                Some(u),
-                daily,
-                stats_cfg.record_domains && stats_cfg.show_user_domains,
-                domains,
-            ),
-            Ok(None) => {
-                let empty_u = TelemetryStore::empty_usage(&state.settings, now).ok();
-                let empty_series = local_date(now, &stats_cfg.timezone)
-                    .map(|today| TelemetryStore::empty_daily_series(today, 30))
-                    .unwrap_or_default();
-                (
-                    empty_u.is_some(),
-                    empty_u,
-                    empty_series,
-                    stats_cfg.record_domains && stats_cfg.show_user_domains,
-                    Vec::new(),
-                )
-            }
-            Err(err) => {
-                eprintln!("sbm portal telemetry degraded: {err}");
-                (false, None, Vec::new(), false, Vec::new())
-            }
-        }
-    } else {
-        (false, None, Vec::new(), false, Vec::new())
-    };
-
+    let traffic_enabled = traffic.usage.is_some();
     let model = PortalViewModel {
-        quota_banner,
-        username: snapshot.account.username,
+        quota_banner: traffic.banner,
+        username: account.row.account.username,
         origin,
         subscription_url: Secret::new(subscription_url),
         detected_os,
@@ -1135,10 +1166,12 @@ async fn subscription_page(
         default_protocol,
         enabled_protocols: held,
         traffic_enabled,
-        usage,
-        daily_series,
-        show_user_domains,
-        top_domains,
+        usage: traffic.usage,
+        daily_series: traffic.daily,
+        show_user_domains: traffic_enabled
+            && stats_cfg.record_domains
+            && stats_cfg.show_user_domains,
+        top_domains: traffic.domains,
     };
 
     match render_portal_html(&model) {
