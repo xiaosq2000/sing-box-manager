@@ -1676,6 +1676,200 @@ fn cli_readers_neither_initialize_nor_modify_the_database() {
 }
 
 #[test]
+fn metering_saturates_sqlite_cells_and_rust_aggregates() {
+    use sbm::telemetry::billed_bytes_for_raw;
+    use sbm::time::billing_cycle_for_date;
+    let settings = test_settings(&env::temp_dir().join("sbm-in-memory-metering"));
+    let now = Utc::now();
+    let day = local_date(now, &settings.traffic_stats.timezone).unwrap();
+    let cycle = billing_cycle_for_date(day, 1);
+    let mut store = TelemetryStore::open_in_memory().unwrap();
+    let max = i64::MAX as u64;
+    for (i, node) in ["main", "aux", "other"].into_iter().enumerate() {
+        for bytes in [u64::MAX, 1] {
+            let usage = UsageRowDelta {
+                node_id: "main".into(),
+                usage_date: day,
+                account_id: 1,
+                protocol: i.to_string(),
+                upload_bytes: bytes,
+                download_bytes: max - 1,
+            };
+            store.apply_usage_deltas(&[usage], "now").unwrap();
+            let domain = DomainRowDelta {
+                node_id: node.into(),
+                usage_date: day,
+                account_id: 1,
+                domain: "example.test".into(),
+                upload_bytes: bytes,
+                download_bytes: max - 1,
+                connections: bytes,
+            };
+            store.apply_domain_deltas(&[domain], "now").unwrap();
+        }
+        let expected = max.saturating_mul(i as u64 + 1);
+        let usage = store.user_usage_by_id(1, &settings, now).unwrap();
+        assert_eq!(
+            (usage.upload_bytes, usage.download_bytes, usage.billed_bytes),
+            (expected, expected, u64::MAX)
+        );
+        let daily = &store.user_daily_series_by_id(1, day, 1).unwrap()[0];
+        assert_eq!(
+            (daily.upload_bytes, daily.download_bytes),
+            (expected, expected)
+        );
+        let domain = &store.user_top_domains_by_id(1, day, day, 1).unwrap()[0];
+        assert_eq!(
+            (
+                domain.upload_bytes,
+                domain.download_bytes,
+                domain.connections
+            ),
+            (expected, expected, expected)
+        );
+    }
+    let summary =
+        TelemetryStore::portal_cycle_summary(Some(&store), &HashMap::new(), &settings, &cycle)
+            .unwrap();
+    assert_eq!(summary.node.deleted_billed_bytes, u64::MAX);
+    assert_eq!(summary.remaining_bytes, Some(0));
+    assert!(summary.quota_percent.unwrap() > 100.0);
+    store
+        .apply_usage_deltas(
+            &[UsageRowDelta {
+                node_id: "main".into(),
+                usage_date: day,
+                account_id: 2,
+                protocol: "trojan".into(),
+                upload_bytes: u64::MAX,
+                download_bytes: u64::MAX,
+            }],
+            "now",
+        )
+        .unwrap();
+    let names = HashMap::from([(1, "alice".into()), (2, "bob".into())]);
+    let active =
+        TelemetryStore::portal_cycle_summary(Some(&store), &names, &settings, &cycle).unwrap();
+    assert_eq!(active.users.len(), 2);
+    assert_eq!(
+        active.users.iter().map(|u| u.share_percent).sum::<f64>(),
+        100.0
+    );
+    assert_eq!(billed_bytes_for_raw(max, 1.0), max);
+    assert_eq!(billed_bytes_for_raw(u64::MAX, f64::MAX), u64::MAX);
+    for (multiplier, billed) in [(0.5, 2), (1.0, 3), (1.5, 5), (2.0, 6)] {
+        assert_eq!(billed_bytes_for_raw(3, multiplier), billed);
+    }
+}
+
+#[test]
+fn cli_summary_separates_portal_and_legacy_scopes() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-summary-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut settings = test_settings(&dir);
+    settings.nodes.get_mut("main").unwrap().billing_multiplier = 0.5;
+    settings.traffic_stats.plan_total_bytes = Some(10);
+    let config = dir.join("runtime.yaml");
+    fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
+    let mut store = Store::open(&settings.database_path).unwrap();
+    let alice = store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let bob = store.create_account("bob", &[Protocol::Trojan]).unwrap();
+    let gone = store.create_account("gone", &[Protocol::Trojan]).unwrap();
+    store.set_account_enabled("bob", false).unwrap();
+    store.delete_account("gone").unwrap();
+    drop(store);
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(&config)
+            .args(["traffic", "summary"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&run(args)).unwrap();
+    let path = telemetry_db_path(&settings.database_path);
+    let empty = json(&["--json"]);
+    assert_eq!(empty["portal_summary"]["remaining_bytes"], 10);
+    assert!(!path.exists());
+    let today = local_date(Utc::now(), &settings.traffic_stats.timezone).unwrap();
+    let old = "2020-02-29".parse().unwrap();
+    let delta = |account_id, node: &str, usage_date, upload_bytes| UsageRowDelta {
+        account_id,
+        node_id: node.into(),
+        usage_date,
+        protocol: "trojan".into(),
+        upload_bytes,
+        download_bytes: 0,
+    };
+    let mut telemetry = TelemetryStore::open(&path).unwrap();
+    telemetry
+        .apply_usage_deltas(
+            &[
+                delta(alice.id, "main", today, 1),
+                delta(bob.id, "main", today, 1),
+                delta(alice.id, "aux", today, 99),
+                delta(alice.id, "main", old, 2),
+                delta(gone.id, "main", old, 6),
+            ],
+            "now",
+        )
+        .unwrap();
+    drop(telemetry);
+    let current = json(&["--json", "--cycle", empty["cycle_month"].as_str().unwrap()]);
+    assert_eq!(current["is_current_cycle"], true);
+    assert_eq!(current["recomputed_with_current_config"], false);
+    assert_eq!(current["timezone"], "Asia/Shanghai");
+    assert_eq!(current["users"][0]["total_bytes"], 100);
+    assert_eq!(current["portal_summary"]["raw_bytes"], 2);
+    assert_eq!(current["portal_summary"]["billed_bytes"], 1);
+    assert_eq!(current["portal_summary"]["quota_percent"], 10.0);
+    assert_eq!(current["portal_users"][1]["username"], "bob");
+    for user in current["portal_users"].as_array().unwrap() {
+        assert_eq!(user["billed_bytes"], 1);
+        assert_eq!(user["share_percent"], 50.0);
+    }
+    let text = run(&[]);
+    for label in [
+        "Scope Node",
+        "main (0.5x)",
+        "Quota",
+        "Resets",
+        "Billed",
+        "Share",
+        "All nodes",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert!(!text.contains("deleted"));
+    let hist = json(&["--cycle", "2020-02", "--json"]);
+    assert_eq!(hist["is_current_cycle"], false);
+    assert_eq!(hist["recomputed_with_current_config"], true);
+    assert_eq!(hist["portal_summary"]["deleted_billed_bytes"], 3);
+    assert_eq!(hist["portal_summary"]["active_billed_bytes"], 1);
+    assert_eq!(hist["portal_summary"]["remaining_bytes"], 6);
+    assert_eq!(hist["portal_summary"]["resume_date"], "2020-03-01");
+    assert_eq!(hist["portal_users"].as_array().unwrap().len(), 1);
+    assert_eq!(hist["portal_users"][0]["share_percent"], 25.0);
+    let text = run(&["--cycle", "2020-02"]);
+    assert!(
+        text.contains("historical; recomputed with current config") && text.contains("deleted)")
+    );
+    assert!(!text.contains("Resets"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_traffic_sources_and_domains_user_contracts() {
     use sbm::telemetry::{
         DomainRowDelta, SourceIpRowDelta, TelemetryStore, source_ip_retention_start,
