@@ -57,6 +57,17 @@ fn sha(data: impl AsRef<[u8]>) -> String {
 }
 
 impl EdgeRuntimeConfig {
+    pub(crate) fn validate_installed_paths(&self) -> Result<(), String> {
+        use crate::config::*;
+        if self.server_config_path != Path::new(DEFAULT_SERVER_CONFIG_PATH)
+            || self.tls_storage_dir != Path::new(DEFAULT_TLS_DIR)
+            || self.sing_box_binary != Path::new(DEFAULT_SING_BOX_BINARY)
+            || self.reconcile_status_path != Path::new(DEFAULT_RECONCILE_STATUS_PATH)
+        {
+            return Err("edge paths disagree with installed unit or lock".into());
+        }
+        Ok(())
+    }
     fn status(&self) -> Result<Option<EdgeStatus>, String> {
         let bytes = match fs::read(&self.reconcile_status_path) {
             Ok(b) => b,
@@ -73,6 +84,9 @@ impl EdgeRuntimeConfig {
     }
     fn pem(&self) -> Result<Option<Vec<u8>>, String> {
         match self.target() {
+            Some(t) if t.cert_path.starts_with(&self.tls_storage_dir) => {
+                reconcile::read_public_cert_confined(&self.tls_storage_dir, &t.cert_path)
+            }
             Some(t) => reconcile::read_public_cert(&t.cert_path),
             None => Ok(None),
         }
@@ -133,10 +147,17 @@ impl EdgeRuntimeConfig {
         let target = fs::read_to_string(pending.join("target")).map_err(|_| "cutover not ready")?;
         crate::deploy::validate_generation_dir_name(&target)?;
         let dir = deps.join(&target);
-        let meta: DeploymentGenerationMeta =
+        let mut meta: DeploymentGenerationMeta =
             serde_json::from_slice(&fs::read(dir.join("meta.json")).map_err(|e| e.to_string())?)
                 .map_err(|_| "invalid staged meta")?;
         crate::release::validate_release_dir_name(&meta.release_dir_name)?;
+        if pending.join("rollback").exists() {
+            let previous = fs::read_to_string(pending.join("rollback"))
+                .map_err(|_| "missing rollback source")?;
+            crate::deploy::validate_generation_dir_name(&previous)?;
+            meta.previous_generation = Some(previous);
+            meta.node_id.get_or_insert_with(|| self.node_id.clone());
+        }
         if meta.role != DeploymentRole::Edge
             || meta.node_id.as_ref() != Some(&self.node_id)
             || meta.generation_id != target
@@ -186,6 +207,7 @@ impl EdgeRuntimeConfig {
         &self,
         prior: Option<EdgeStatus>,
         push: Push,
+        rollback: bool,
         install: Option<&sync::ApplyNodeOptions<'_>>,
     ) -> Result<(), String> {
         let revision = prior.as_ref().map_or(0, |s| s.revision);
@@ -193,7 +215,7 @@ impl EdgeRuntimeConfig {
             return Err(CONFLICT.into());
         }
         let d = push.roster.summary();
-        let rendered = push.roster.render(self)?;
+        let rendered = push.roster.render_for(self, rollback)?;
         let config_sha256 = sha(&rendered);
         let cert_pem_sha256 = self.cert_hash()?;
         let execution_digest =
@@ -221,7 +243,7 @@ impl EdgeRuntimeConfig {
             node_id: d.node_id,
             database_identity: d.database_identity,
             revision,
-            node_spec_digest: d.node_spec_digest,
+            node_spec_digest: self.node_spec_digest(),
             roster_digest: d.roster_digest,
             config_sha256,
             cert_pem_sha256,
@@ -335,7 +357,7 @@ pub enum Operation<'a> {
     State,
     Renew,
     Sync,
-    Apply(&'a Path),
+    Apply(&'a Path, bool),
 }
 pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(), String> {
     #[cfg(unix)]
@@ -351,12 +373,8 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
             sync::sysroot_join(Some(root), crate::config::DEFAULT_RECONCILE_STATUS_PATH);
         cfg.sing_box_binary =
             sync::sysroot_join(Some(root), crate::config::DEFAULT_SING_BOX_BINARY);
-    } else if cfg.server_config_path != config
-        || cfg.tls_storage_dir != Path::new(crate::config::DEFAULT_TLS_DIR)
-        || cfg.sing_box_binary != Path::new(crate::config::DEFAULT_SING_BOX_BINARY)
-        || cfg.reconcile_status_path != Path::new(crate::config::DEFAULT_RECONCILE_STATUS_PATH)
-    {
-        return Err("edge paths disagree with installed unit or lock".into());
+    } else {
+        cfg.validate_installed_paths()?;
     }
     if matches!(op, Operation::State) {
         println!(
@@ -371,10 +389,16 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
             &fs::read_to_string(crate::identity::FILE).map_err(|_| "missing host identity")?,
         )?;
     }
+    let rollback = matches!(op, Operation::Apply(_, true));
     if let Some((root, meta)) = cfg.staged(path)? {
+        if matches!(op, Operation::Apply(..))
+            && rollback != root.join("deployments/.edge-cutover/rollback").exists()
+        {
+            return Err("spec drift allowed only for a staged rollback".into());
+        }
         match op {
             Operation::Renew => return Ok(()),
-            Operation::Apply(package)
+            Operation::Apply(package, _)
                 if package
                     == root
                         .join("releases")
@@ -383,6 +407,9 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
             _ => return Err("edge deployment in progress or wrong package".into()),
         }
     } else {
+        if rollback {
+            return Err("rollback requires staged generation".into());
+        }
         sync::verify_generation(path)?
     }
     let prior = cfg.status()?;
@@ -400,7 +427,7 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
     }
     let push = serde_json::from_slice(&input).map_err(|_| "invalid edge push")?;
     let opts = match op {
-        Operation::Apply(package_dir) => Some(sync::ApplyNodeOptions {
+        Operation::Apply(package_dir, _) => Some(sync::ApplyNodeOptions {
             sysroot,
             package_dir,
             config_path: Some(path),
@@ -408,5 +435,16 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
         }),
         _ => None,
     };
-    cfg.push(prior, push, opts.as_ref())
+    cfg.push(prior, push, rollback, opts.as_ref())?;
+    let receipt = cfg.status()?.ok_or("missing edge receipt")?;
+    let outcome = if receipt.verification_level == VerificationLevel::VerifiedUnchanged {
+        "unchanged"
+    } else {
+        "restarted"
+    };
+    println!(
+        "{}",
+        serde_json::json!({"outcome":outcome,"revision":receipt.revision,"roster_digest":receipt.roster_digest})
+    );
+    Ok(())
 }

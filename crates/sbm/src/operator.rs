@@ -260,11 +260,32 @@ where
 }
 
 fn normalized_ssh_host(token: &str) -> String {
-    let token = token.trim();
-    let host = token.rsplit_once('@').map_or(token, |(_, host)| host);
-    host.trim_end_matches('.')
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase()
+    let token = token.trim().to_ascii_lowercase();
+    let token = token.strip_prefix("ssh://").unwrap_or(&token);
+    let host = token.rsplit('@').next().unwrap_or(token);
+    let host = match host.rsplit_once(':') {
+        Some((name, port))
+            if (!name.contains(':') || name.ends_with(']')) && port.parse::<u16>().is_ok() =>
+        {
+            name
+        }
+        _ => host,
+    };
+    let host = host.trim_end_matches('.').trim_matches(['[', ']']);
+    host.parse::<std::net::IpAddr>()
+        .map_or_else(|_| host.into(), |ip| ip.to_canonical().to_string())
+}
+
+pub fn matches_node_host(host: &str, node: &crate::config::NodeSettings) -> bool {
+    let normalized = normalized_ssh_host(host);
+    [
+        Some(node.host.as_str()),
+        Some(node.ip.as_str()),
+        node.ssh_target.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|token| normalized_ssh_host(token) == normalized)
 }
 
 /// Resolve the SSH host for `sbm provision` / `sbm deploy` / `sbm rollback`:
@@ -301,14 +322,9 @@ pub fn resolve_node_ssh_target(
         }
         if let Some(host) = target {
             let normalized = normalized_ssh_host(host);
-            let matches_host =
-                |token: &str| token.trim() == host || normalized_ssh_host(token) == normalized;
             if let Some((other, _)) = settings.nodes.iter().find(|(key, n)| {
                 key.as_str() != id
-                    && (matches_host(key)
-                        || matches_host(&n.host)
-                        || matches_host(&n.ip)
-                        || n.ssh_target.as_deref().is_some_and(matches_host))
+                    && (normalized_ssh_host(key) == normalized || matches_node_host(host, n))
             }) {
                 return Err(format!(
                     "SSH target '{host}' conflicts with node '{id}': matches node '{other}'"
@@ -363,7 +379,10 @@ pub fn filter_forwarded_args(raw: &[String]) -> Vec<String> {
             idx += 2;
             continue;
         }
-        if arg.starts_with("--remote=") || arg.starts_with("--config=") || arg == "--local" {
+        if arg.starts_with("--remote=")
+            || arg.starts_with("--config=")
+            || matches!(arg, "--local" | "--no-edge-sync")
+        {
             idx += 1;
             continue;
         }
@@ -837,6 +856,17 @@ nodes:
     }
 
     #[test]
+    fn canonical_ssh_endpoints() {
+        for (a, b) in [
+            ("ssh://user@[2001:0db8::1]:22", "2001:db8:0:0::1"),
+            ("ssh://[::ffff:192.0.2.1]:2200", "192.0.2.1"),
+            ("ssh://Example.org.:22", "example.org"),
+        ] {
+            assert_eq!(normalized_ssh_host(a), normalized_ssh_host(b));
+        }
+    }
+
+    #[test]
     fn filters_forwarding_flags_including_local_config_path() {
         let input: Vec<String> = [
             "--config",
@@ -849,6 +879,7 @@ nodes:
             "--qr",
             "--config=/other.yaml",
             "--remote=other",
+            "--no-edge-sync",
             "--local",
         ]
         .into_iter()
@@ -861,8 +892,17 @@ nodes:
 
         // Stops filtering after `--` so positional arguments like `--local` / `--remote` survive verbatim.
         let with_separator: Vec<String> = [
-            "--remote", "vps", "traffic", "sources", "--json", "--redact", "--", "--local",
-            "--remote", "literal",
+            "--remote",
+            "vps",
+            "traffic",
+            "sources",
+            "--json",
+            "--redact",
+            "--",
+            "--local",
+            "--remote",
+            "literal",
+            "--no-edge-sync",
         ]
         .into_iter()
         .map(String::from)
@@ -870,7 +910,15 @@ nodes:
         assert_eq!(
             filter_forwarded_args(&with_separator),
             vec![
-                "traffic", "sources", "--json", "--redact", "--", "--local", "--remote", "literal"
+                "traffic",
+                "sources",
+                "--json",
+                "--redact",
+                "--",
+                "--local",
+                "--remote",
+                "literal",
+                "--no-edge-sync"
             ]
         );
 

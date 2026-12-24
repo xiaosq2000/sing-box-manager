@@ -1,5 +1,8 @@
 use super::*;
 #[cfg(unix)]
+#[path = "edge/workstation.rs"]
+mod workstation;
+#[cfg(unix)]
 use sbm::edge::{EdgeState, EdgeStatus, Push};
 use sbm::{config::NodeAccessMode, edge::WireNodeRoster, operator::resolve_node_ssh_target};
 #[cfg(unix)]
@@ -103,6 +106,10 @@ fn explicit_node_binds_ssh_overrides() {
         );
     }
     assert!(resolve_node_ssh_target(Some("edge"), &s, Some("missing")).is_err());
+    s.nodes.get_mut("edge").unwrap().ssh_target = Some("ssh://alice@[2001:db8::1]:2222".into());
+    assert!(resolve_node_ssh_target(Some("2001:0db8::1"), &s, Some("main")).is_err());
+    s.nodes.get_mut("edge").unwrap().ssh_target = Some("ssh://[::ffff:192.0.2.1]:22".into());
+    assert!(resolve_node_ssh_target(Some("192.0.2.1"), &s, Some("main")).is_err());
     s.nodes.get_mut("edge").unwrap().ssh_target = None;
     assert_eq!(
         resolve_node_ssh_target(Some("edge"), &s, Some("edge"))
@@ -501,7 +508,9 @@ fn real_check_cas_and_tls_fingerprint_recovery() {
     fs::create_dir(&root).unwrap();
     let (cert, key) = generate_ephemeral_tls(&binary, &root);
     let node = s.nodes.get_mut("edge").unwrap();
-    node.tls.certificate_path = Some(cert.display().to_string());
+    let live_cert = root.join("fullchain.pem");
+    std::os::unix::fs::symlink(&cert, &live_cert).unwrap();
+    node.tls.certificate_path = Some(live_cert.display().to_string());
     node.tls.key_path = Some(key.display().to_string());
     node.snell_port = Some(18446);
     let cfg = s.to_edge_runtime_config("edge").unwrap();
@@ -544,7 +553,7 @@ esac
     )
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-    let call = |cmd: &str, push: Option<Push>, ok: bool| {
+    let invoke = |cmd: &str, push: Option<Push>, ok: bool, allow_drift: bool| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sbm"));
         c.current_dir(&root)
             .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
@@ -556,6 +565,9 @@ esac
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if allow_drift {
+            c.arg("--allow-spec-drift");
+        }
         if cmd == "_apply-edge" {
             c.arg("--package-dir").arg(&package);
         }
@@ -577,6 +589,7 @@ esac
         );
         out
     };
+    let call = |cmd, push, ok| invoke(cmd, push, ok, false);
     let push = |revision| Push {
         expected_revision: revision,
         force: false,
@@ -604,8 +617,18 @@ esac
     }
     assert!(!root.join("node-sync.trigger").exists());
     call("_reconcile-edge-tls", None, true);
-    call("_apply-edge", Some(push(0)), true);
+    let denied = invoke("_apply-edge", None, false, true);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("only for a staged rollback"));
+    let applied = call("_apply-edge", Some(push(0)), true);
+    let receipt_json = |out: std::process::Output| {
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(receipt_json(applied)["outcome"], "restarted");
     assert!(!pending.exists());
+    let denied = invoke("_apply-edge", None, false, true);
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("rollback requires staged generation")
+    );
     assert_eq!(
         fs::read_link(root.join("releases/current")).unwrap(),
         Path::new("rel-0123456789ab")
@@ -650,13 +673,20 @@ esac
         String::from_utf8_lossy(&call("_sync-edge", Some(stale), false).stderr)
             .contains("EDGE_REVISION_CONFLICT")
     );
-    call("_sync-edge", Some(push(2)), true);
+    assert_eq!(
+        receipt_json(call("_sync-edge", Some(push(2)), true))["outcome"],
+        "unchanged"
+    );
     assert_eq!(status().revision, 2);
     assert!(!fs::read_to_string(&config).unwrap().contains("u.1"));
     let mut state: EdgeState =
         serde_json::from_slice(&call("_edge-state", None, true).stdout).unwrap();
     assert_eq!(state.current_generation.as_deref(), Some("dep-000001"));
     assert!(sbm::edge::remote::compare(&export().summary(), &state).is_empty());
+    state.live_config_sha256 = None;
+    state.sing_box_invocation_id = None;
+    let reasons = sbm::edge::remote::compare(&export().summary(), &state);
+    assert!(reasons.contains(&"execution_digest") && reasons.contains(&"InvocationID"));
     state.runtime_node_spec_digest.clear();
     assert!(sbm::edge::remote::compare(&export().summary(), &state).contains(&"node_spec_digest"));
     let old = status().cert_pem_sha256;
@@ -673,6 +703,66 @@ esac
     call("_reconcile-edge-tls", None, true);
     assert_ne!(status().cert_pem_sha256, old);
     assert_eq!(status().revision, 3);
+    db.rotate_node_secrets("edge", &[sbm::store::NodeSecretKind::Hysteria2Obfs])
+        .unwrap();
+    assert!(sbm::edge::remote::compare(&export().summary(), &state).contains(&"roster_digest"));
+    assert_eq!(
+        receipt_json(call("_sync-edge", Some(push(3)), true))["outcome"],
+        "restarted"
+    );
+    assert_eq!(status().revision, 4);
+
+    // Stage a second generation, then restore the first against the newer live spec.
+    let mut newer = s.clone();
+    newer.nodes.get_mut("edge").unwrap().trojan_port += 100;
+    let newer_cfg = newer.to_edge_runtime_config("edge").unwrap();
+    let latest = |revision| Push {
+        expected_revision: revision,
+        force: true,
+        roster: WireNodeRoster::export(&newer, "edge").unwrap(),
+    };
+    let second = root.join("deployments/dep-000002");
+    fs::create_dir(&second).unwrap();
+    fs::create_dir(&pending).unwrap();
+    fs::write(pending.join("target"), "dep-000002").unwrap();
+    fs::write(second.join("meta.json"),r#"{"generation_id":"dep-000002","sequence":2,"role":"edge","node_id":"edge","previous_generation":"dep-000001","release_dir_name":"rel-0123456789ab","upstream_version":"1.14.3","deployed_at":"2026-01-02T00:00:00Z"}"#).unwrap();
+    let yaml = serde_yaml_ng::to_string(&newer_cfg).unwrap();
+    fs::write(second.join("runtime.yaml"), &yaml).unwrap();
+    fs::write(&runtime, yaml).unwrap();
+    db.set_account_enabled("alice", true).unwrap();
+    call("_apply-edge", Some(latest(4)), true);
+    assert!(fs::read_to_string(&config).unwrap().contains("u.1"));
+    db.set_account_enabled("alice", false).unwrap();
+    fs::create_dir(&pending).unwrap();
+    fs::write(pending.join("target"), "dep-000001").unwrap();
+    fs::write(pending.join("rollback"), "dep-000002").unwrap();
+    fs::copy(generation.join("runtime.yaml"), &runtime).unwrap();
+    invoke("_apply-edge", Some(latest(5)), true, true);
+    assert_eq!(status().revision, 6);
+    assert_eq!(status().node_spec_digest, cfg.node_spec_digest());
+    assert_eq!(
+        fs::read_link(root.join("deployments/previous")).unwrap(),
+        Path::new("dep-000002")
+    );
+    let rolled: EdgeState =
+        serde_json::from_slice(&call("_edge-state", None, true).stdout).unwrap();
+    assert_eq!(rolled.current_generation.as_deref(), Some("dep-000001"));
+    assert_eq!(
+        sbm::edge::remote::compare(&latest(6).roster.summary(), &rolled),
+        ["node_spec_digest"]
+    );
+    assert!(!fs::read_to_string(&config).unwrap().contains("u.1"));
+    let checked = Command::new(&binary)
+        .args(["check", "-c"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    call("_sync-edge", Some(latest(6)), false);
     fs::write(&config, "{}").unwrap();
     call("_reconcile-edge-tls", None, false);
     fs::remove_file(root.join("instance")).unwrap();

@@ -365,6 +365,7 @@ impl RollbackArgs {
             &dotenv,
             default_operator_dir().as_deref(),
         )?;
+        let mut edge_target = None;
         let mut expected_portal = None;
         let target_host = match discovered_inv {
             Some(inv_path) => {
@@ -372,9 +373,11 @@ impl RollbackArgs {
                 let (resolved_node_id, ssh_host) =
                     resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
                 if !list && resolved_node_id != settings.portal_node_id() {
-                    return Err("edge rollback is not enabled until PR 2".into());
+                    settings.require_explicit_edge_access(&resolved_node_id)?;
+                    edge_target = Some((settings, resolved_node_id));
+                } else {
+                    expected_portal = Some(resolved_node_id);
                 }
-                expected_portal = Some(resolved_node_id);
                 ssh_host
             }
             None => match hostname {
@@ -452,14 +455,17 @@ impl RollbackArgs {
             return Ok(());
         }
 
-        let res = rollback_remote(
-            &session,
-            &RollbackOptions {
-                remote_root,
-                target: release,
-                dry_run,
-            },
-        )?;
+        let opts = RollbackOptions {
+            remote_root,
+            target: release,
+            dry_run,
+        };
+        let res = if let Some((settings, id)) = edge_target {
+            let portal = sbm::edge::remote::session(&settings, settings.portal_node_id())?;
+            sbm::rollback::rollback_edge_remote(&session, &portal, &settings, &id, &opts)?
+        } else {
+            rollback_remote(&session, &opts)?
+        };
         if json {
             println!(
                 "{}",

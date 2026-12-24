@@ -450,6 +450,105 @@ fn patch_database_path(raw: &str, db: &str) -> Result<String, String> {
     serde_yaml_ng::to_string(&value).map_err(|_| "cannot serialize patched snapshot".into())
 }
 
+/// Restore only a retained binary and runtime. Authorization always comes from Portal.
+pub fn rollback_edge_remote(
+    edge: &SshSession,
+    portal: &SshSession,
+    s: &ServerSettings,
+    id: &str,
+    opts: &RollbackOptions,
+) -> Result<RollbackResult, String> {
+    use crate::{
+        deploy::{CutoverSource, DeploymentRole, EdgeCutover},
+        edge::{EdgeRuntimeConfig, remote},
+    };
+    s.require_explicit_edge_access(id)?;
+    if id == s.portal_node_id() {
+        return Err("expected non-Portal target".into());
+    }
+    let root = validate_remote_root(&opts.remote_root)?;
+    remote::verified_portal(s, portal)?;
+    let state = remote::state(edge, id, &root)?;
+    let inv = list_remote_generations(edge, &root)?;
+    let source = inv
+        .current_generation
+        .as_deref()
+        .ok_or("missing active edge generation")?;
+    validate_generation_dir_name(source)?;
+    if state.current_generation.as_deref() != Some(source)
+        || !inv.generations.iter().any(|g| {
+            g.active
+                && g.role == DeploymentRole::Edge
+                && g.node_id.as_deref().is_none_or(|n| n == id)
+        })
+    {
+        return Err("incompatible active edge generation".into());
+    }
+    let target = select_rollback_generation(&inv, opts.target.as_deref())?.clone();
+    if target.role != DeploymentRole::Edge
+        || target.node_id.as_deref().is_some_and(|n| n != id)
+        || !target.rollback_ready
+    {
+        return Err("incomplete or incompatible edge rollback target".into());
+    }
+    let release = format!("{root}/releases/{}", target.release_dir_name);
+    verify_remote_target_release_integrity(edge, &release, &target.release_dir_name)?;
+    let yaml = read_remote_required_file(
+        edge,
+        &format!("{root}/deployments/{}/runtime.yaml", target.generation_id),
+    )?;
+    let cfg: EdgeRuntimeConfig =
+        serde_yaml_ng::from_str(&yaml).map_err(|_| "invalid edge generation runtime")?;
+    cfg.validate()?;
+    cfg.validate_installed_paths()?;
+    if cfg.node_id != id {
+        return Err("edge rollback runtime node_id mismatch".into());
+    }
+    let help = edge.run_remote(
+        &format!(
+            "sudo -n -u sbm {} _apply-edge --help",
+            shell_quote(&format!("{release}/server/sbm"))
+        ),
+        None,
+    )?;
+    if !help.stdout.contains("--allow-spec-drift") {
+        return Err("target sbm lacks rollback capability --allow-spec-drift".into());
+    }
+    let live = remote::digest(portal, id).map_err(|e| {
+        format!("edge node '{id}' is absent from portal inventory or its node_secrets cannot be verified; refusing to roll back or start with stale authorization: {e}")
+    })?;
+    if cfg.node.snell_port.is_some() {
+        remote::live_roster(portal, id)?.render_for(&cfg, true)?;
+    }
+    if live.node_spec_digest != cfg.node_spec_digest() {
+        eprintln!(
+            "WARNING: Edge {id} rollback node_spec_digest differs from Portal; status will show drift until redeployed"
+        );
+    }
+    if !opts.dry_run {
+        EdgeCutover {
+            edge,
+            portal,
+            root: &root,
+            generation_id: &target.generation_id,
+            remote_release: &release,
+            cfg: &cfg,
+            yaml: &yaml,
+        }
+        .run(CutoverSource::RollbackFrom(source))?;
+    }
+    Ok(RollbackResult {
+        hostname: edge.hostname().into(),
+        remote_root: root,
+        from_generation: inv.current_generation,
+        to_generation: target.generation_id,
+        from_release: inv.current_release,
+        to_release: target.release_dir_name,
+        sbm_version: target.sbm_version,
+        dry_run: opts.dry_run,
+    })
+}
+
 /// Execute a one-click atomic generation rollback on the remote VPS.
 pub fn rollback_remote(
     session: &SshSession,
@@ -460,7 +559,7 @@ pub fn rollback_remote(
     let target = select_rollback_generation(&inventory, opts.target.as_deref())?.clone();
 
     if target.role != crate::deploy::DeploymentRole::Portal {
-        return Err("edge rollback is not enabled until PR 2".into());
+        return Err("edge rollback requires a matching workstation inventory and Portal".into());
     }
     if !target.rollback_ready {
         return Err(format!(

@@ -27,6 +27,13 @@ fn independent_quota_banner_is_escaped() {
         measured: false,
     });
     let html = sbm_web::render_portal_html(&m).unwrap();
+    assert!(html.contains("门户节点当前处于流量保护期"));
+    m.quota_banner.as_mut().unwrap().node.privileged_exempt = true;
+    assert!(
+        render_portal_html(&m)
+            .unwrap()
+            .contains("门户节点处于流量保护期，当前账户不受此次限制")
+    );
     assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
 }
 #[test]

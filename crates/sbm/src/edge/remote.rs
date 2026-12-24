@@ -9,6 +9,7 @@ use crate::{
     ssh::{SshSession, shell_quote},
 };
 use serde_json::{Value, json};
+use std::io::Write;
 
 pub fn session(s: &ServerSettings, id: &str) -> Result<SshSession, String> {
     let (_, host) = resolve_node_ssh_target(None, s, Some(id))?;
@@ -31,7 +32,7 @@ pub fn digest(portal: &SshSession, id: &str) -> Result<NodeRosterDigest, String>
     }
     Ok(d)
 }
-fn state(edge: &SshSession, id: &str, root: &str) -> Result<EdgeState, String> {
+pub(crate) fn state(edge: &SshSession, id: &str, root: &str) -> Result<EdgeState, String> {
     if !HostIdentity::new(DeploymentRole::Edge, id).verify(edge)? {
         return Err("missing edge identity; provision first".into());
     }
@@ -47,6 +48,25 @@ fn state(edge: &SshSession, id: &str, root: &str) -> Result<EdgeState, String> {
     }
     Ok(s)
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSyncOutcome {
+    Restarted,
+    Unchanged,
+}
+
+pub(crate) fn live_roster(portal: &SshSession, id: &str) -> Result<WireNodeRoster, String> {
+    let raw = portal
+        .run_remote_secret(&export_command(id), None)
+        .map_err(|e| format!("{e}; deploy Portal first"))?;
+    let roster: WireNodeRoster =
+        serde_json::from_str(raw.expose_secret()).map_err(|_| "invalid Portal roster")?;
+    if roster.format_version != 1 || roster.node_id != id {
+        return Err("Portal wire version or node mismatch".into());
+    }
+    Ok(roster)
+}
+
 pub fn push(
     portal: &SshSession,
     edge: &SshSession,
@@ -54,13 +74,34 @@ pub fn push(
     root: &str,
     package: Option<&str>,
     force: bool,
-) -> Result<(), String> {
+) -> Result<EdgeSyncOutcome, String> {
+    push_inner(portal, edge, id, root, package, force, None)
+}
+pub(crate) fn push_inner(
+    portal: &SshSession,
+    edge: &SshSession,
+    id: &str,
+    root: &str,
+    package: Option<&str>,
+    force: bool,
+    rollback: Option<&super::EdgeRuntimeConfig>,
+) -> Result<EdgeSyncOutcome, String> {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        outcome: EdgeSyncOutcome,
+    }
+
     let runtime = shell_quote(&format!("{root}/config/inventory/runtime.yaml"));
     let operation = package.map_or_else(
         || "_sync-edge".into(),
         |dir| format!("_apply-edge --package-dir {}", shell_quote(dir)),
     );
-    let command = format!("sudo -n /usr/local/bin/sbm --config {runtime} {operation}");
+    let flag = if rollback.is_some() {
+        " --allow-spec-drift"
+    } else {
+        ""
+    };
+    let command = format!("sudo -n /usr/local/bin/sbm --config {runtime} {operation}{flag}");
     for _ in 0..3 {
         let current = state(edge, id, root)?;
         if package.is_none()
@@ -68,18 +109,16 @@ pub fn push(
         {
             return Err("edge generation drift; redeploy edge".into());
         }
-        let raw = portal
-            .run_remote_secret(&export_command(id), None)
-            .map_err(|e| format!("{e}; deploy Portal first"))?;
-        let roster: WireNodeRoster =
-            serde_json::from_str(raw.expose_secret()).map_err(|_| "invalid Portal roster")?;
-        if roster.format_version != 1
-            || roster.node_id != id
-            || roster.node_spec_digest != current.runtime_node_spec_digest
-        {
-            return Err(
-                "node_spec_digest or wire identity mismatch; deploy Portal then Edge".into(),
-            );
+        let roster = live_roster(portal, id)?;
+        if let Some(cfg) = rollback {
+            if cfg.node_spec_digest() != current.runtime_node_spec_digest {
+                return Err("rollback runtime changed".into());
+            }
+            if cfg.node.snell_port.is_some() && roster.snell_psk.is_none() {
+                return Err("live roster lacks snell_psk".into());
+            }
+        } else if roster.node_spec_digest != current.runtime_node_spec_digest {
+            return Err("node_spec_digest mismatch; deploy Portal then Edge".into());
         }
         let input = serde_json::to_vec(&Push {
             expected_revision: current.revision(),
@@ -88,20 +127,123 @@ pub fn push(
         })
         .map_err(|_| "serialize edge push")?;
         match edge.run_remote_secret(&command, Some(&input)) {
-            Ok(_) => return Ok(()),
+            Ok(raw) if raw.expose_secret().trim().is_empty() => {
+                return Ok(EdgeSyncOutcome::Restarted);
+            }
+            Ok(raw) => {
+                return serde_json::from_str::<Receipt>(raw.expose_secret())
+                    .map(|r| r.outcome)
+                    .map_err(|_| "invalid edge receipt".into());
+            }
             Err(e) if e == CONFLICT => continue,
             Err(e) => return Err(e),
         }
     }
     Err(format!("{CONFLICT}; retry sbm sync --node {id}"))
 }
+pub fn verified_portal(s: &ServerSettings, portal: &SshSession) -> Result<(), String> {
+    if !HostIdentity::new(DeploymentRole::Portal, s.portal_node_id()).verify(portal)? {
+        return Err("missing Portal identity; deploy Portal first".into());
+    }
+    Ok(())
+}
+
 pub fn sync(s: &ServerSettings, id: &str, root: &str, force: bool) -> Result<(), String> {
     s.require_explicit_edge_access(id)?;
     s.to_edge_runtime_config(id)?;
     let portal = session(s, s.portal_node_id())?;
-    HostIdentity::new(DeploymentRole::Portal, s.portal_node_id()).verify(&portal)?;
-    push(&portal, &session(s, id)?, id, root, None, force)
+    verified_portal(s, &portal)?;
+    push(&portal, &session(s, id)?, id, root, None, force).map(|_| ())
 }
+
+pub fn fanout(
+    s: &ServerSettings,
+    portal_override: Option<&str>,
+    only: Option<&str>,
+    root: &str,
+    force: bool,
+    json: bool,
+) -> Result<(), String> {
+    let ids = match only {
+        Some(id) if id == s.portal_node_id() => return Ok(()),
+        Some(id) => vec![id],
+        None => s
+            .nodes
+            .keys()
+            .map(String::as_str)
+            .filter(|id| *id != s.portal_node_id())
+            .collect(),
+    };
+    // Open at most one Portal session, and none for an empty inventory.
+    let mut verified = None;
+    run_batch(ids, json, |id| {
+        s.require_explicit_edge_access(id)?;
+        s.to_edge_runtime_config(id)?;
+        let portal = verified
+            .get_or_insert_with(|| {
+                let p = match portal_override {
+                    Some(host) => SshSession::connect(host)?,
+                    None => session(s, s.portal_node_id())?,
+                };
+                verified_portal(s, &p)?;
+                Ok::<_, String>(p)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        push(portal, &session(s, id)?, id, root, None, force)
+    })
+}
+
+fn run_batch(
+    ids: Vec<&str>,
+    json: bool,
+    mut send: impl FnMut(&str) -> Result<EdgeSyncOutcome, String>,
+) -> Result<(), String> {
+    let mut rows = vec![];
+    let mut failed = false;
+    if ids.is_empty() && !json {
+        let _ = writeln!(
+            std::io::stderr(),
+            "No edge nodes configured; nothing to sync."
+        );
+    }
+    for id in ids {
+        let row = match send(id) {
+            Ok(outcome) => {
+                if !json {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Edge {id}: {}",
+                        match outcome {
+                            EdgeSyncOutcome::Restarted => "synced (restarted)",
+                            EdgeSyncOutcome::Unchanged => "unchanged",
+                        }
+                    );
+                }
+                json!({"node_id":id,"outcome":outcome})
+            }
+            Err(error) => {
+                failed = true;
+                let retry = format!("sbm sync --node {id}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Edge {id}: FAILED ({error}) — retry with: {retry}"
+                );
+                json!({"node_id":id,"outcome":"failed","error":error,"retry":retry})
+            }
+        };
+        rows.push(row)
+    }
+    if json {
+        println!("{}", json!({"nodes":rows}))
+    }
+    if failed {
+        Err("edge sync failed; old access may still be valid".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn compare(d: &NodeRosterDigest, s: &EdgeState) -> Vec<&'static str> {
     let mut reasons = vec![];
     if !s.generation_matches_runtime || s.current_generation.is_none() {
@@ -158,7 +300,8 @@ pub fn portal_report(s: &ServerSettings, path: &std::path::Path) -> Result<Value
     if !crate::sync::active(&s.sing_box_service)? {
         reasons.push("sing_box_inactive")
     }
-    if let Some(r) = reconcile::ReconcileStatus::read(&s.reconcile_status_path) {
+    let receipt = reconcile::ReconcileStatus::read(&s.reconcile_status_path);
+    if let Some(r) = &receipt {
         if r.identity.node_id != s.portal_node_id() {
             reasons.push("node_id")
         }
@@ -170,7 +313,12 @@ pub fn portal_report(s: &ServerSettings, path: &std::path::Path) -> Result<Value
         }
         let cert = match s.portal_node().tls.certificate_path.as_deref() {
             Some(path) if s.portal_node().tls.enabled => {
-                reconcile::read_public_cert_pem_digest(path.as_ref())?
+                match crate::sync::service_cert_base(s, path.as_ref()) {
+                    Some(base) => {
+                        reconcile::read_public_cert_pem_digest_confined(base, path.as_ref())?
+                    }
+                    None => reconcile::read_public_cert_pem_digest(path.as_ref())?,
+                }
             }
             _ => None,
         };
@@ -195,26 +343,43 @@ pub fn portal_report(s: &ServerSettings, path: &std::path::Path) -> Result<Value
         reasons.push("tls");
     }
     for path in [portal.as_deref(), node].into_iter().flatten() {
-        let pem = reconcile::read_public_cert(path)?;
+        let pem = match crate::sync::service_cert_base(s, path) {
+            Some(base) => reconcile::read_public_cert_confined(base, path)?,
+            None => reconcile::read_public_cert(path)?,
+        };
         let (health, remaining) = crate::tls::public_cert_health(true, pem.as_deref());
         if health != "valid" && !reasons.contains(&"tls") {
             reasons.push("tls");
         }
         days = days.into_iter().chain(remaining).min();
     }
-    Ok(report(s.portal_node_id(), reasons, days))
+    let mut row = report(s.portal_node_id(), reasons, days);
+    row["generation"] = json!(
+        path.ancestors()
+            .nth(3)
+            .and_then(|root| std::fs::read_link(root.join("deployments/current")).ok())
+            .and_then(|p| p.file_name()?.to_str().map(String::from))
+    );
+    if let Some(r) = receipt {
+        row["database_identity"] = json!(r.identity.database_identity);
+        row["execution_digest"] = json!(r.execution.execution_digest);
+    }
+    Ok(row)
 }
 pub(crate) fn reports(
     s: &ServerSettings,
     root: &str,
     connect: impl Fn(&str) -> Result<SshSession, String>,
 ) -> Result<Vec<Value>, String> {
-    let portal = connect(s.portal_node_id())?;
+    let portal = connect(s.portal_node_id());
     let mut reports = vec![];
-    let identity = HostIdentity::new(DeploymentRole::Portal, s.portal_node_id()).verify(&portal);
+    let identity = portal
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|p| verified_portal(s, p).map(|_| p));
     for id in s.nodes.keys() {
-        let row = (|| -> Result<Value, String> {
-            identity.as_ref().map_err(Clone::clone)?;
+        let mut row = (|| -> Result<Value, String> {
+            let portal = identity.clone()?;
             if id == s.portal_node_id() {
                 let raw = portal.run_remote_secret(
                     "sudo -n env SBM_LOCAL=1 /usr/local/bin/sbm _portal-state",
@@ -227,11 +392,38 @@ pub(crate) fn reports(
                 }
                 return Ok(value);
             }
-            let d = digest(&portal, id)?;
+            let d = digest(portal, id)?;
             let state = state(&connect(id)?, id, root)?;
-            Ok(report(id, compare(&d, &state), state.tls_days_remaining))
+            let mut row = report(id, compare(&d, &state), state.tls_days_remaining);
+            row["revision"] = json!(state.revision());
+            row["generation"] = json!(state.current_generation);
+            row["node_spec_digest"] = json!(state.runtime_node_spec_digest);
+            if let Some(r) = state.status {
+                row["database_identity"] = json!(r.database_identity);
+                row["roster_digest"] = json!(r.roster_digest);
+                row["execution_digest"] = json!(r.execution_digest);
+            }
+            Ok(row)
         })()
         .unwrap_or_else(|e| json!({"node_id":id,"status":"unknown","reasons":[e]}));
+        row["role"] = json!(if id == s.portal_node_id() {
+            "portal"
+        } else {
+            "edge"
+        });
+        for key in [
+            "generation",
+            "revision",
+            "tls_days_remaining",
+            "database_identity",
+            "node_spec_digest",
+            "roster_digest",
+            "execution_digest",
+        ] {
+            if row.get(key).is_none() {
+                row[key] = Value::Null
+            }
+        }
         reports.push(row)
     }
     Ok(reports)
@@ -241,15 +433,35 @@ pub fn status(s: &ServerSettings, root: &str, json: bool) -> Result<(), String> 
     if json {
         println!("{}", json!({"nodes":reports}))
     } else {
-        for row in reports {
-            println!(
-                "{}: {} {} TLS days: {}",
-                row["node_id"].as_str().unwrap_or("?"),
-                row["status"].as_str().unwrap_or("unknown"),
-                row["reasons"],
-                row["tls_days_remaining"]
+        let rows = reports
+            .iter()
+            .map(|row| {
+                let field = |key: &str| row[key].as_str().unwrap_or("-").to_string();
+                vec![
+                    field("node_id"),
+                    field("role"),
+                    field("status"),
+                    field("generation"),
+                    row["tls_days_remaining"]
+                        .as_i64()
+                        .map_or_else(|| "-".into(), |d| format!("{d}d")),
+                    row["reasons"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ]
+            })
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            sbm_ui::Ui::detect(sbm_ui::ThemeChoice::Auto).table(
+                &["Node", "Role", "Status", "Generation", "TLS", "Reasons"],
+                &rows
             )
-        }
+        );
     }
     Ok(())
 }

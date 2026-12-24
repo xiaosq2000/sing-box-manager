@@ -34,6 +34,82 @@ fn publish(s: &ServerSettings, v: EffectiveRoster) {
 }
 #[cfg(unix)]
 #[test]
+fn portal_report_tracks_generation_receipt_and_live_tls() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let (dir, mut s) = fixture();
+    let runtime = dir.join("config/inventory/runtime.yaml");
+    let generation = dir.join("deployments/dep-000003");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    fs::create_dir_all(&generation).unwrap();
+    symlink("dep-000003", dir.join("deployments/current")).unwrap();
+    let ctl = dir.join("systemctl");
+    fs::write(
+        &ctl,
+        "#!/bin/sh\nif [ \"$1\" = show ]; then echo instance; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(ctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let state = dir.join("state");
+    fs::create_dir(&state).unwrap();
+    s.database_path = state.join("sbm.db");
+    s.portal.https.mode = sbm::config::HttpsMode::Manual;
+    let cert = dir.join("cert.pem");
+    symlink("archive.pem", &cert).unwrap();
+    let pem = rcgen::generate_simple_self_signed(vec![s.portal.host.clone()])
+        .unwrap()
+        .cert
+        .pem();
+    fs::write(&cert, pem).unwrap();
+    s.nodes.get_mut("main").unwrap().tls.certificate_path = Some(cert.display().to_string());
+    s.portal.https.cert_path = Some(cert.display().to_string());
+    s.portal.https.key_path = Some(dir.join("key.pem").display().to_string());
+    fs::write(&runtime, serde_yaml_ng::to_string(&s).unwrap()).unwrap();
+    fs::copy(&runtime, generation.join("runtime.yaml")).unwrap();
+    fs::write(&s.server_config_path, "{}").unwrap();
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    let mut receipt = ReconcileStatus::read(&s.reconcile_status_path).unwrap();
+    let digest = sbm::reconcile::read_public_cert_pem_digest(&cert).unwrap();
+    receipt.execution.execution_digest = sbm::reconcile::execution_digest("{}", digest.as_deref());
+    receipt.publish(&s.reconcile_status_path).unwrap();
+    let report = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .env_clear()
+            .env("PATH", &dir)
+            .env("HOME", &dir)
+            .current_dir(&dir)
+            .arg("--config")
+            .arg(&runtime)
+            .arg("_portal-state")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let row = report();
+    assert_eq!(row["generation"], "dep-000003");
+    assert_eq!(row["database_identity"], receipt.identity.database_identity);
+    assert_eq!(row["execution_digest"], receipt.execution.execution_digest);
+    assert_eq!(row["status"], "in_sync", "{row}");
+    assert!(row["tls_days_remaining"].as_i64().unwrap() > 0);
+    fs::remove_file(cert).unwrap();
+    let row = report();
+    assert_eq!(
+        row["reasons"],
+        serde_json::json!(["execution_digest", "tls"])
+    );
+    assert!(row["tls_days_remaining"].is_null());
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn locked_sync_reloads_runtime_and_rejects_generation_drift() {
     let (dir, mut s) = fixture();
     s.sing_box_binary = "/bin/true".into();
@@ -417,7 +493,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     );
     let both = html().await;
     assert!(
-        both.contains("该节点当前处于流量保护期")
+        both.contains("门户节点当前处于流量保护期")
             && both.contains("当前账户本月门户节点流量配额已达上限")
             && both.contains("按最近已知计量判断")
     );
@@ -436,7 +512,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     assert!(
         html()
             .await
-            .contains("节点处于流量保护期，当前账户不受此次限制")
+            .contains("门户节点处于流量保护期，当前账户不受此次限制")
     );
     db.set_account_node_policy(
         "alice",
@@ -497,7 +573,7 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     db.set_node_quota_override(&cycle, OverrideMode::Protect)
         .unwrap();
     let pending = html().await;
-    assert!(pending.contains("节点处于流量保护期，当前账户不受此次限制"));
+    assert!(pending.contains("门户节点处于流量保护期，当前账户不受此次限制"));
     assert!(!pending.contains("等待执行确认") && !pending.contains("流量统计降级"));
     db.set_account_privilege("alice", false).unwrap();
     assert!(html().await.contains("等待执行确认"));
@@ -510,7 +586,7 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     );
     let suspended = html().await;
     let date = cycle.cycle_end.succ_opt().unwrap();
-    assert!(suspended.contains(&format!("该节点当前处于流量保护期，预计于 {date} 恢复")));
+    assert!(suspended.contains(&format!("门户节点当前处于流量保护期，预计于 {date} 恢复")));
     assert!(!suspended.contains("等待执行确认"));
     db.set_node_quota_override(&cycle, OverrideMode::Allow)
         .unwrap();
@@ -581,7 +657,7 @@ async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
         http_request(port, "GET", &url, &[])
             .await
             .2
-            .contains("该节点当前处于流量保护期，预计于")
+            .contains("门户节点当前处于流量保护期，预计于")
     );
     assert_eq!(
         http_request(port, "GET", &format!("{url}usage"), &[])

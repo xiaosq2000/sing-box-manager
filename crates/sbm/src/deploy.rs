@@ -8,6 +8,7 @@
 
 mod edge;
 pub use edge::deploy_edge;
+pub(crate) use edge::{CutoverSource, EdgeCutover};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

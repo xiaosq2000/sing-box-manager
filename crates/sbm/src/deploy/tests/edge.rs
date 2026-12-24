@@ -17,6 +17,8 @@ struct HostPair {
     conflict: AtomicBool,
     unreachable: AtomicBool,
     fail: AtomicBool,
+    fault: Mutex<&'static str>,
+    installed_spec: Mutex<Option<String>>,
 }
 
 impl CmdRunner for HostPair {
@@ -29,6 +31,7 @@ impl CmdRunner for HostPair {
         let line = format!("{program} {}", args.join(" "));
         let portal = args.iter().any(|arg| arg == "portal");
         let mut out = CmdOutput::default();
+        let fault = *self.fault.lock().unwrap();
         self.calls.lock().unwrap().push(line.clone());
         if self.unreachable.load(Ordering::SeqCst) && !portal {
             return Err("unreachable".into());
@@ -53,10 +56,27 @@ impl CmdRunner for HostPair {
             }
         } else if line.contains("sudo cat") && line.contains("manifest.json") {
             out.stdout = self.manifest.clone();
+        } else if line.contains("sudo cat") && line.contains("dep-000001/runtime.yaml") {
+            let mut cfg = self.settings.to_edge_runtime_config("edge").unwrap();
+            cfg.node.trojan_port += 100;
+            if fault == "snell" {
+                cfg.node.snell_port = Some(18449);
+            }
+            out.stdout = serde_yaml_ng::to_string(&cfg).unwrap();
+        } else if line.contains("_apply-edge --help") {
+            assert!(line.contains("sudo -n -u sbm "));
+            if fault != "legacy" {
+                out.stdout = "--allow-spec-drift".into()
+            }
         } else if line.contains("cp -aT --remove-destination") {
             assert!(line.contains(r#"test "$(readlink deployments/current || true)" != "$2""#));
             assert!(line.contains(r#"rm -rf -- "deployments/$2""#));
-            self.generations.lock().unwrap().pop().unwrap();
+            if line.ends_with("'dep-000002'") {
+                assert!(line.contains(r#"if test -z "$3""#));
+                *self.installed_spec.lock().unwrap() = None;
+            } else {
+                self.generations.lock().unwrap().pop().unwrap();
+            }
         } else if line.contains("LEGACY_PORTAL") {
             out.stdout = if portal {
                 serde_json::to_string(&HostIdentity::new(DeploymentRole::Portal, "main")).unwrap()
@@ -79,7 +99,7 @@ impl CmdRunner for HostPair {
             out.stdout = serde_json::to_string(&EdgeState {
                 role: "edge".into(),
                 node_id: "edge".into(),
-                wire_version: 1,
+                wire_version: if fault == "wire" { 2 } else { 1 },
                 current_generation: self
                     .generations
                     .lock()
@@ -87,7 +107,12 @@ impl CmdRunner for HostPair {
                     .last()
                     .map(|g| g.generation_id.clone()),
                 generation_matches_runtime: true,
-                runtime_node_spec_digest: cfg.node_spec_digest(),
+                runtime_node_spec_digest: self
+                    .installed_spec
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| cfg.node_spec_digest()),
                 status: None,
                 sing_box_active: false,
                 sing_box_invocation_id: None,
@@ -99,6 +124,10 @@ impl CmdRunner for HostPair {
             .unwrap();
         } else if line.contains("_export-node") {
             assert!(portal);
+            if fault == "removed" {
+                out.exit_code = 1;
+                return Ok(out);
+            }
             let r = WireNodeRoster::export(&self.settings, "edge").unwrap();
             out.stdout = if line.contains("--digest-only") {
                 serde_json::to_string(&r.summary()).unwrap()
@@ -114,6 +143,14 @@ impl CmdRunner for HostPair {
                     && line.contains("sudo -n")
             );
             let push: crate::edge::Push = serde_json::from_slice(input.unwrap()).unwrap();
+            if line.contains("--allow-spec-drift") {
+                let value: serde_json::Value = serde_json::from_slice(input.unwrap()).unwrap();
+                assert_eq!(value["roster"]["roster"], serde_json::json!([]));
+                assert_ne!(
+                    Some(push.roster.node_spec_digest.clone()),
+                    *self.installed_spec.lock().unwrap()
+                );
+            }
             assert_eq!(push.expected_revision, 0);
             assert!(!String::from_utf8_lossy(input.unwrap()).contains("connection_api"));
             if self.fail.load(Ordering::SeqCst) {
@@ -128,6 +165,9 @@ impl CmdRunner for HostPair {
             if line.contains("runtime.yaml") {
                 let cfg: crate::edge::EdgeRuntimeConfig = serde_yaml_ng::from_str(content).unwrap();
                 cfg.validate().unwrap();
+                if line.contains("config/inventory/runtime.yaml") {
+                    *self.installed_spec.lock().unwrap() = Some(cfg.node_spec_digest());
+                }
             }
             if line.contains("meta.json") {
                 let meta: DeploymentGenerationMeta = serde_json::from_slice(input).unwrap();
@@ -169,21 +209,41 @@ fn isolated_bootstrap_release_cas_retry_status_and_wrong_host() {
     node.access = Some(NodeAccessMode::Explicit);
     node.host = "edge.example.org".into();
     node.tls = Default::default();
+    node.snell_port = None;
     settings.nodes.insert("edge".into(), node);
     settings.validate().unwrap();
     let mut db = Store::open(&settings.database_path).unwrap();
     db.ensure_all_nodes_secrets(&settings).unwrap();
-    let hosts = Arc::new(HostPair {
-        settings: settings.clone(),
-        calls: Default::default(),
-        identity: Default::default(),
-        manifest: fs::read_to_string(dir.join("releases").join(&release).join(MANIFEST_FILENAME))
+    let policy = crate::store::AccountNodePolicy {
+        allowed_nodes: vec!["edge".into()],
+        ..Default::default()
+    };
+    db.create_account_with_policy(
+        "revoked",
+        &[sbm_model::Protocol::Trojan],
+        false,
+        None,
+        Some((&settings, policy)),
+    )
+    .unwrap();
+    let make_hosts = |settings: &ServerSettings| {
+        Arc::new(HostPair {
+            settings: settings.clone(),
+            calls: Default::default(),
+            identity: Default::default(),
+            manifest: fs::read_to_string(
+                dir.join("releases").join(&release).join(MANIFEST_FILENAME),
+            )
             .unwrap(),
-        generations: Default::default(),
-        conflict: true.into(),
-        unreachable: false.into(),
-        fail: false.into(),
-    });
+            generations: Default::default(),
+            conflict: true.into(),
+            unreachable: false.into(),
+            fail: false.into(),
+            fault: Mutex::new(""),
+            installed_spec: Default::default(),
+        })
+    };
+    let hosts = make_hosts(&settings);
     let connect = |id: &str| {
         SshSession::with_runner(if id == "edge" { "edge" } else { "portal" }, hosts.clone())
     };
@@ -285,6 +345,97 @@ fn isolated_bootstrap_release_cas_retry_status_and_wrong_host() {
             .any(|c| c.contains("cp -aT --remove-destination"))
     );
     assert_eq!(hosts.generations.lock().unwrap().len(), 2);
+    db.delete_account("revoked").unwrap();
+    use crate::rollback::{RollbackOptions, rollback_edge_remote};
+    let rollback = |dry_run, target: Option<&str>| {
+        rollback_edge_remote(
+            &edge,
+            &portal,
+            &settings,
+            "edge",
+            &RollbackOptions {
+                remote_root: root.clone(),
+                target: target.map(String::from),
+                dry_run,
+            },
+        )
+    };
+    for (fault, expected) in [
+        ("wire", "wire version"),
+        ("legacy", "capability"),
+        ("removed", "stale authorization"),
+        ("snell", "snell_psk"),
+    ] {
+        *hosts.fault.lock().unwrap() = fault;
+        hosts.calls.lock().unwrap().clear();
+        let err = rollback(false, None).unwrap_err();
+        assert!(err.contains(expected), "{fault}: {err}");
+        let calls = hosts.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("mkdir -m")
+            || c.contains("sudo tee")
+            || c.contains("_apply-edge --package-dir")));
+        if fault != "snell" {
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("_export-node") && !c.contains("--digest-only"))
+            )
+        }
+    }
+    *hosts.fault.lock().unwrap() = "";
+    hosts.calls.lock().unwrap().clear();
+    assert!(rollback(true, Some(&release)).unwrap().dry_run);
+    {
+        let calls = hosts.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("--digest-only")));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("mkdir -m") || c.contains("sudo tee"))
+        );
+    }
+    let err = rollback(false, Some("dep-000001")).unwrap_err();
+    assert!(err.contains("old access may still be valid"), "{err}");
+    assert!(
+        hosts
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("cp -aT --remove-destination"))
+    );
+    assert_eq!(hosts.generations.lock().unwrap().len(), 2);
+    hosts.fail.store(false, Ordering::SeqCst);
+    hosts.calls.lock().unwrap().clear();
+    let result = rollback(false, None).unwrap();
+    assert_eq!(result.from_generation.as_deref(), Some("dep-000002"));
+    assert_eq!(result.to_generation, "dep-000001");
+    {
+        let calls = hosts.calls.lock().unwrap();
+        let last = |s: &str| calls.iter().rposition(|c| c.contains(s)).unwrap();
+        assert!(last("sbm-tls.service") < last("_edge-state"));
+        assert!(last("_edge-state") < last("_export-node"));
+        assert!(last("_export-node") < last("--allow-spec-drift"));
+    }
+    let mut manual = settings.clone();
+    let tls = &mut manual.nodes.get_mut("edge").unwrap().tls;
+    tls.certificate_path = Some("/etc/manual/fullchain.pem".into());
+    tls.key_path = Some("/etc/manual/privkey.pem".into());
+    let hosts = make_hosts(&manual);
+    let edge = SshSession::with_runner("edge", hosts.clone()).unwrap();
+    let portal = SshSession::with_runner("portal", hosts.clone()).unwrap();
+    deploy_edge(&edge, &portal, &manual, "edge", &opts, None).unwrap();
+    let calls = hosts.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("install -d -o sbm -g sbm -m 0700 /var/lib/sing-box-manager/tls"))
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains("systemctl start sbm-tls.service"))
+    );
     drop(db);
     fs::remove_dir_all(dir).unwrap();
 }
