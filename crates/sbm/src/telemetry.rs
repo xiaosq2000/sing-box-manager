@@ -438,6 +438,91 @@ pub fn clamp_query_limit(limit: usize) -> usize {
     limit.min(MAX_QUERY_LIMIT)
 }
 
+#[derive(Default)]
+struct CycleUsage {
+    up: u64,
+    down: u64,
+}
+
+impl CycleUsage {
+    fn add(&mut self, up: u64, down: u64) {
+        self.up = self.up.saturating_add(up);
+        self.down = self.down.saturating_add(down);
+    }
+
+    fn raw(&self) -> u64 {
+        self.up.saturating_add(self.down)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeCycleUsage {
+    pub node_id: String,
+    pub cycle: BillingCycle,
+    pub billing_multiplier: f64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub raw_bytes: u64,
+    pub billed_bytes: u64,
+    pub active_raw_bytes: u64,
+    pub active_billed_bytes: u64,
+    pub deleted_raw_bytes: u64,
+    pub deleted_billed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PortalUserCycleTotals {
+    pub username: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub raw_bytes: u64,
+    pub billed_bytes: u64,
+    pub share_percent: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortalCycleSummary {
+    pub node: NodeCycleUsage,
+    pub users: Vec<PortalUserCycleTotals>,
+    pub plan_total_bytes: Option<u64>,
+    pub quota_percent: Option<f64>,
+    pub remaining_bytes: Option<u64>,
+}
+
+fn clamp_i64(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+// Guard before adding: SQLite promotes an overflowing INTEGER sum to REAL.
+macro_rules! saturating_update {
+    ($col:literal) => {
+        concat!(
+            $col,
+            " = CASE WHEN ",
+            $col,
+            " < 0 THEN excluded.",
+            $col,
+            " WHEN ",
+            $col,
+            " >= 9223372036854775807 - excluded.",
+            $col,
+            " THEN 9223372036854775807 ELSE ",
+            $col,
+            " + excluded.",
+            $col,
+            " END, "
+        )
+    };
+}
+
+/// Round once per aggregate. Rust's float-to-integer cast saturates on overflow.
+pub fn billed_bytes_for_raw(raw_bytes: u64, multiplier: f64) -> u64 {
+    if multiplier == 1.0 || !multiplier.is_finite() || multiplier <= 0.0 {
+        return raw_bytes;
+    }
+    (raw_bytes as f64 * multiplier).round() as u64
+}
+
 /// One incremental `daily_usage` upsert row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageRowDelta {
@@ -817,12 +902,11 @@ impl TelemetryStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO daily_usage (node_id, usage_date, account_id, protocol, upload_bytes, download_bytes, updated_at)
+                    concat!("INSERT INTO daily_usage (node_id, usage_date, account_id, protocol, upload_bytes, download_bytes, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(node_id, usage_date, account_id, protocol) DO UPDATE SET
-                       upload_bytes = upload_bytes + excluded.upload_bytes,
-                       download_bytes = download_bytes + excluded.download_bytes,
-                       updated_at = excluded.updated_at",
+                     ON CONFLICT(node_id, usage_date, account_id, protocol) DO UPDATE SET ",
+                       saturating_update!("upload_bytes"), saturating_update!("download_bytes"),
+                       "updated_at = excluded.updated_at"),
                 )
                 .map_err(|err| UsageCommitError::before_commit("prepare daily_usage upsert", err))?;
 
@@ -840,8 +924,8 @@ impl TelemetryStore {
                     delta.usage_date.to_string(),
                     delta.account_id,
                     &delta.protocol,
-                    delta.upload_bytes as i64,
-                    delta.download_bytes as i64,
+                    clamp_i64(delta.upload_bytes),
+                    clamp_i64(delta.download_bytes),
                     recorded_at,
                 ])
                 .map_err(|err| UsageCommitError::before_commit("upsert daily_usage", err))?;
@@ -870,13 +954,11 @@ impl TelemetryStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO daily_domains (node_id, usage_date, account_id, domain, upload_bytes, download_bytes, connections, updated_at)
+                    concat!("INSERT INTO daily_domains (node_id, usage_date, account_id, domain, upload_bytes, download_bytes, connections, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(node_id, usage_date, account_id, domain) DO UPDATE SET
-                       upload_bytes = upload_bytes + excluded.upload_bytes,
-                       download_bytes = download_bytes + excluded.download_bytes,
-                       connections = connections + excluded.connections,
-                       updated_at = excluded.updated_at",
+                     ON CONFLICT(node_id, usage_date, account_id, domain) DO UPDATE SET ",
+                       saturating_update!("upload_bytes"), saturating_update!("download_bytes"),
+                       saturating_update!("connections"), "updated_at = excluded.updated_at"),
                 )
                 .map_err(|err| format!("prepare daily_domains upsert: {err}"))?;
 
@@ -893,9 +975,9 @@ impl TelemetryStore {
                     delta.usage_date.to_string(),
                     delta.account_id,
                     &delta.domain,
-                    delta.upload_bytes as i64,
-                    delta.download_bytes as i64,
-                    delta.connections as i64,
+                    clamp_i64(delta.upload_bytes),
+                    clamp_i64(delta.download_bytes),
+                    clamp_i64(delta.connections),
                     recorded_at,
                 ])
                 .map_err(|err| format!("upsert daily_domains: {err}"))?;
@@ -923,22 +1005,11 @@ impl TelemetryStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO daily_source_ips (node_id, usage_date, account_id, source_ip, upload_bytes, download_bytes, connections, updated_at)
+                    concat!("INSERT INTO daily_source_ips (node_id, usage_date, account_id, source_ip, upload_bytes, download_bytes, connections, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(node_id, usage_date, account_id, source_ip) DO UPDATE SET
-                       upload_bytes = CASE
-                         WHEN 9223372036854775807 - upload_bytes < excluded.upload_bytes THEN 9223372036854775807
-                         ELSE upload_bytes + excluded.upload_bytes
-                       END,
-                       download_bytes = CASE
-                         WHEN 9223372036854775807 - download_bytes < excluded.download_bytes THEN 9223372036854775807
-                         ELSE download_bytes + excluded.download_bytes
-                       END,
-                       connections = CASE
-                         WHEN 9223372036854775807 - connections < excluded.connections THEN 9223372036854775807
-                         ELSE connections + excluded.connections
-                       END,
-                       updated_at = excluded.updated_at",
+                     ON CONFLICT(node_id, usage_date, account_id, source_ip) DO UPDATE SET ",
+                       saturating_update!("upload_bytes"), saturating_update!("download_bytes"),
+                       saturating_update!("connections"), "updated_at = excluded.updated_at"),
                 )
                 .map_err(|err| format!("prepare daily_source_ips upsert: {err}"))?;
 
@@ -952,7 +1023,6 @@ impl TelemetryStore {
                 if delta.node_id.trim().is_empty() {
                     return Err("source_ip delta node_id must not be empty".into());
                 }
-                let clamp_i64 = |v: u64| v.min(i64::MAX as u64) as i64;
                 stmt.execute(params![
                     &delta.node_id,
                     delta.usage_date.to_string(),
@@ -1138,11 +1208,9 @@ impl TelemetryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT node_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0), MAX(daily_usage.updated_at)
+                "SELECT node_id, upload_bytes, download_bytes, updated_at
                  FROM daily_usage
-                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
-                 GROUP BY node_id
-                 ORDER BY node_id ASC",
+                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
             )
             .map_err(|err| format!("prepare user_usage {account_id:?}: {err}"))?;
         let rows = stmt
@@ -1165,24 +1233,24 @@ impl TelemetryStore {
         let mut latest_updated: Option<String> = None;
         let mut nodes = Vec::new();
 
+        let mut by_node = BTreeMap::<String, CycleUsage>::new();
         for row in rows {
             let (node_id, up, down, updated) =
                 row.map_err(|err| format!("read user_usage row {account_id:?}: {err}"))?;
+            by_node.entry(node_id).or_default().add(up, down);
+            latest_updated = latest_updated.max(updated);
+        }
+        for (node_id, CycleUsage { up, down }) in by_node {
             let total = up.saturating_add(down);
             let multiplier = settings
                 .node(&node_id)
                 .map(|n| n.billing_multiplier)
                 .filter(|m| m.is_finite() && *m > 0.0)
                 .unwrap_or(1.0);
-            let node_billed = ((total as f64) * multiplier).round() as u64;
+            let node_billed = billed_bytes_for_raw(total, multiplier);
             upload_bytes = upload_bytes.saturating_add(up);
             download_bytes = download_bytes.saturating_add(down);
             billed_bytes = billed_bytes.saturating_add(node_billed);
-            if let Some(ts) = updated
-                && latest_updated.as_ref().is_none_or(|cur| ts > *cur)
-            {
-                latest_updated = Some(ts);
-            }
             nodes.push(NodeUsageSummary {
                 node_id,
                 upload_bytes: up,
@@ -1232,10 +1300,9 @@ impl TelemetryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT usage_date, SUM(upload_bytes), SUM(download_bytes)
+                "SELECT usage_date, upload_bytes, download_bytes
                  FROM daily_usage
-                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
-                 GROUP BY usage_date",
+                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
             )
             .map_err(|err| format!("prepare user_daily_series: {err}"))?;
         let rows = stmt
@@ -1251,17 +1318,20 @@ impl TelemetryStore {
             )
             .map_err(|err| format!("query user_daily_series: {err}"))?;
 
-        let mut by_date: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut by_date = HashMap::<String, CycleUsage>::new();
         for item in rows {
             let (date, up, down) = item.map_err(|err| format!("read daily series row: {err}"))?;
-            by_date.insert(date, (up, down));
+            by_date.entry(date).or_default().add(up, down);
         }
 
         Ok(dates
             .into_iter()
             .map(|d| {
                 let key = d.to_string();
-                let (upload_bytes, download_bytes) = by_date.get(&key).copied().unwrap_or((0, 0));
+                let CycleUsage {
+                    up: upload_bytes,
+                    down: download_bytes,
+                } = by_date.remove(&key).unwrap_or_default();
                 DailyTrafficPoint {
                     date: key,
                     upload_bytes,
@@ -1287,34 +1357,131 @@ impl TelemetryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(connections)
+                "SELECT account_id, domain, upload_bytes, download_bytes, connections
                  FROM daily_domains
-                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3
-                 GROUP BY domain
-                 ORDER BY (SUM(upload_bytes) + SUM(download_bytes)) DESC, domain ASC
-                 LIMIT ?4",
+                 WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
             )
             .map_err(|err| format!("prepare user_top_domains: {err}"))?;
         let rows = stmt
-            .query_map(
-                params![
-                    account_id,
-                    start.to_string(),
-                    end.to_string(),
-                    capped as i64
-                ],
-                |r| {
-                    Ok(DomainTrafficRow {
-                        domain: r.get(0)?,
-                        upload_bytes: r.get::<_, i64>(1)?.max(0) as u64,
-                        download_bytes: r.get::<_, i64>(2)?.max(0) as u64,
-                        connections: r.get::<_, i64>(3)?.max(0) as u64,
-                    })
-                },
-            )
+            .query(params![account_id, start.to_string(), end.to_string()])
             .map_err(|err| format!("query user_top_domains: {err}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("read domain row: {err}"))
+        Self::rank_domains(rows, capped, |_| true)
+    }
+
+    /// Scan the portal node once. Existing (including disabled) accounts get named
+    /// rows; deleted IDs still consume the shared plan. Round each scope only once.
+    pub fn portal_cycle_summary(
+        telemetry: Option<&Self>,
+        active_accounts: &HashMap<i64, String>,
+        settings: &ServerSettings,
+        cycle: &BillingCycle,
+    ) -> Result<PortalCycleSummary, String> {
+        let node_id = settings.portal_node_id();
+        let raw_mult = settings.portal_node().billing_multiplier;
+        let multiplier = if raw_mult.is_finite() && raw_mult > 0.0 {
+            raw_mult
+        } else {
+            1.0
+        };
+        let mut active = HashMap::<i64, CycleUsage>::new();
+        let mut deleted = CycleUsage::default();
+        let mut total = CycleUsage::default();
+        if let Some(store) = telemetry {
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT account_id, upload_bytes, download_bytes FROM daily_usage
+                 WHERE node_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
+                )
+                .map_err(|e| format!("prepare portal summary: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![node_id, cycle.start.to_string(), cycle.end.to_string()],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                            r.get::<_, i64>(2)?.max(0) as u64,
+                        ))
+                    },
+                )
+                .map_err(|e| format!("query portal summary: {e}"))?;
+            for row in rows {
+                let (id, up, down) = row.map_err(|e| format!("read portal summary: {e}"))?;
+                total.add(up, down);
+                if active_accounts.contains_key(&id) {
+                    active.entry(id).or_default().add(up, down);
+                } else {
+                    deleted.add(up, down);
+                }
+            }
+        }
+        let bill = |raw| billed_bytes_for_raw(raw, multiplier);
+        // Keep the sum of the reported raw amounts wide: two saturated accounts
+        // should each have a 50% share, not 100% each.
+        let mut active_raw = 0u128;
+        let mut users = Vec::with_capacity(active.len());
+        for (id, usage) in active {
+            let raw_bytes = usage.raw();
+            active_raw = active_raw.saturating_add(u128::from(raw_bytes));
+            users.push(PortalUserCycleTotals {
+                username: active_accounts[&id].clone(),
+                upload_bytes: usage.up,
+                download_bytes: usage.down,
+                raw_bytes,
+                billed_bytes: bill(raw_bytes),
+                share_percent: 0.0,
+            });
+        }
+        users.sort_by(|a, b| {
+            b.raw_bytes
+                .cmp(&a.raw_bytes)
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        let denominator = active_raw.saturating_add(u128::from(deleted.raw()));
+        if denominator > 0 {
+            let mut assigned = 0.0;
+            let mut correction: f64 = 0.0;
+            for user in &mut users {
+                let share = user.raw_bytes as f64 * 100.0 / denominator as f64;
+                // Bound both the ordinary and compensated sums in display order.
+                let remaining = 100.0 - assigned;
+                let mut cap = remaining - correction.max(0.0);
+                if remaining - cap < correction {
+                    cap = cap.next_down();
+                }
+                user.share_percent = share.min(cap.max(0.0));
+                // Neumaier: after the first term, descending shares ensure assigned >= share.
+                let next = assigned + user.share_percent;
+                correction += (assigned - next) + user.share_percent;
+                assigned = next;
+            }
+        }
+        let active_raw_bytes = active_raw.min(u128::from(u64::MAX)) as u64;
+        let billed_bytes = bill(total.raw());
+        let plan_total_bytes = settings
+            .traffic_stats
+            .plan_total_bytes
+            .filter(|&cap| cap > 0);
+        Ok(PortalCycleSummary {
+            node: NodeCycleUsage {
+                node_id: node_id.to_owned(),
+                cycle: cycle.clone(),
+                billing_multiplier: multiplier,
+                upload_bytes: total.up,
+                download_bytes: total.down,
+                raw_bytes: total.raw(),
+                billed_bytes,
+                active_raw_bytes,
+                active_billed_bytes: bill(active_raw_bytes),
+                deleted_raw_bytes: deleted.raw(),
+                deleted_billed_bytes: bill(deleted.raw()),
+            },
+            users,
+            plan_total_bytes,
+            quota_percent: plan_total_bytes.map(|cap| billed_bytes as f64 * 100.0 / cap as f64),
+            remaining_bytes: plan_total_bytes.map(|cap| cap.saturating_sub(billed_bytes)),
+        })
     }
 
     /// Operator summary: per-user traffic ranked by total bytes inside `[start, end]`,
@@ -1420,19 +1587,26 @@ impl TelemetryStore {
                  WHERE usage_date >= ?1 AND usage_date <= ?2",
             )
             .map_err(|err| format!("prepare operator_top_domains: {err}"))?;
-        let mut rows = stmt
+        let rows = stmt
             .query(params![start.to_string(), end.to_string()])
             .map_err(|err| format!("query operator_top_domains: {err}"))?;
+        Self::rank_domains(rows, capped, |id| active_accounts.contains_key(&id))
+    }
 
+    fn rank_domains(
+        mut rows: rusqlite::Rows<'_>,
+        capped: usize,
+        include: impl Fn(i64) -> bool,
+    ) -> Result<Vec<DomainTrafficRow>, String> {
         let mut by_domain: HashMap<String, DomainTrafficRow> = HashMap::new();
         while let Some(row) = rows
             .next()
-            .map_err(|err| format!("read global domain row: {err}"))?
+            .map_err(|err| format!("read domain row: {err}"))?
         {
             let account_id: i64 = row
                 .get(0)
                 .map_err(|err| format!("read domain account_id: {err}"))?;
-            if !active_accounts.contains_key(&account_id) {
+            if !include(account_id) {
                 continue;
             }
             let domain: String = row
@@ -1753,6 +1927,96 @@ impl TelemetryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_upsert_recovers_negative_cells_without_resetting_valid_counters() {
+        let mut store = TelemetryStore::open_in_memory().unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO daily_usage VALUES ('main', '2026-01-01', 1, 'trojan', -5, 10, 't')",
+            )
+            .unwrap();
+        let delta = UsageRowDelta {
+            node_id: "main".into(),
+            usage_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            account_id: 1,
+            protocol: "trojan".into(),
+            upload_bytes: 3,
+            download_bytes: 4,
+        };
+        store.apply_usage_deltas(&[delta], "now").unwrap();
+        let counters: (i64, i64) = store
+            .conn()
+            .query_row(
+                "SELECT upload_bytes, download_bytes FROM daily_usage",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counters, (3, 14));
+    }
+
+    fn portal_settings() -> ServerSettings {
+        serde_yaml_ng::from_str(
+            "portal: {node: main}\nnodes: {main: {host: example.test, ip: 192.0.2.1}}",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn portal_shares_do_not_exceed_one_hundred_even_before_rounding() {
+        let store = TelemetryStore::open_in_memory().unwrap();
+        let mut names = HashMap::new();
+        for id in 1..=12 {
+            names.insert(id, id.to_string());
+            store.conn().execute(
+                "INSERT INTO daily_usage VALUES ('main', '2026-01-01', ?1, 'trojan', 1, 0, 't')",
+                [id],
+            ).unwrap();
+        }
+        let cycle = billing_cycle_for_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), 1);
+        let summary =
+            TelemetryStore::portal_cycle_summary(Some(&store), &names, &portal_settings(), &cycle)
+                .unwrap();
+        assert_eq!(summary.users.len(), 12);
+        // Subtract the integer parts first so all twelve fractional parts sum exactly.
+        let fraction = summary
+            .users
+            .iter()
+            .map(|user| user.share_percent - 8.0)
+            .sum::<f64>();
+        assert!(fraction <= 4.0 && fraction > 3.999999999999);
+    }
+
+    #[test]
+    fn portal_summary_sanitizes_invalid_billing_settings() {
+        let mut settings = portal_settings();
+        settings.traffic_stats.plan_total_bytes = Some(0);
+        let store = TelemetryStore::open_in_memory().unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO daily_usage VALUES ('main', '2026-01-01', 1, 'trojan', 3, 4, 't')",
+            )
+            .unwrap();
+        let cycle = billing_cycle_for_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), 1);
+        for multiplier in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            settings.nodes.get_mut("main").unwrap().billing_multiplier = multiplier;
+            let summary = TelemetryStore::portal_cycle_summary(
+                Some(&store),
+                &HashMap::new(),
+                &settings,
+                &cycle,
+            )
+            .unwrap();
+            assert_eq!(summary.node.billing_multiplier, 1.0);
+            assert_eq!(summary.node.billed_bytes, 7);
+            assert_eq!(summary.plan_total_bytes, None);
+            assert_eq!(summary.quota_percent, None);
+            assert_eq!(summary.remaining_bytes, None);
+        }
+    }
 
     #[test]
     fn telemetry_db_path_is_collision_free() {

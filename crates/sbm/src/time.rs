@@ -12,6 +12,17 @@ pub struct BillingCycle {
     pub end: NaiveDate,
 }
 
+impl BillingCycle {
+    /// First local calendar date of the next cycle, independent of UTC offset changes.
+    pub fn resume_date(&self) -> NaiveDate {
+        resume_date_after(self.end)
+    }
+}
+
+pub(crate) fn resume_date_after(end: NaiveDate) -> NaiveDate {
+    end.succ_opt().expect("valid resume date")
+}
+
 /// Convert a UTC timestamp to a local calendar date in `tz_name`.
 pub fn local_date(now_utc: DateTime<Utc>, tz_name: &str) -> Result<NaiveDate, String> {
     let tz: Tz = tz_name
@@ -136,6 +147,25 @@ pub fn trailing_dates(today: NaiveDate, days: usize) -> Vec<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_is_next_local_anchor_even_after_clamping() {
+        for day in [1, 28, 29, 30, 31] {
+            for (month, next, max_day) in [
+                ("2027-01", "2027-02", 28),
+                ("2028-01", "2028-02", 29),
+                ("2028-02", "2028-03", 31),
+                ("2028-12", "2029-01", 31),
+            ] {
+                let resume = billing_cycle_for_month(month, day).unwrap().resume_date();
+                assert_eq!(
+                    resume.to_string(),
+                    format!("{next}-{:02}", day.min(max_day))
+                );
+                assert_eq!(billing_cycle_for_date(resume, day).start, resume);
+            }
+        }
+    }
 
     #[test]
     fn billing_cycle_handles_mid_month_anchor_and_leap_february() {

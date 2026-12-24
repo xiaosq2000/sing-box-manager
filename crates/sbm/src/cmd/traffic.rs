@@ -60,15 +60,28 @@ pub(super) fn run_traffic_command(
 
     match action {
         TrafficAction::Summary { cycle, json } => {
+            let stats = &settings.traffic_stats;
+            let current_bounds = billing_cycle_for_date(today, stats.billing_day);
             let bounds = match cycle {
-                Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
-                None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
+                Some(m) => billing_cycle_for_month(&m, stats.billing_day)?,
+                None => current_bounds.clone(),
             };
+            let is_current_cycle = bounds == current_bounds;
             let active = store.account_names()?;
-            let list = match &telemetry {
-                Some(t) => t.operator_traffic_summary_for_cycle(&active, &bounds)?,
-                None => Vec::new(),
+            let (list, portal) = match &telemetry {
+                Some(t) => t.read_snapshot(|t| {
+                    Ok((
+                        t.operator_traffic_summary_for_cycle(&active, &bounds)?,
+                        TelemetryStore::portal_cycle_summary(Some(t), &active, settings, &bounds)?,
+                    ))
+                })?,
+                None => (
+                    Vec::new(),
+                    TelemetryStore::portal_cycle_summary(None, &active, settings, &bounds)?,
+                ),
             };
+            let node = &portal.node;
+            let resume = bounds.resume_date();
             if json {
                 println!(
                     "{}",
@@ -77,32 +90,111 @@ pub(super) fn run_traffic_command(
                         "start": bounds.start.to_string(),
                         "end": bounds.end.to_string(),
                         "users": list,
+                        "timezone": stats.timezone,
+                        "is_current_cycle": is_current_cycle,
+                        "recomputed_with_current_config": !is_current_cycle,
+                        "portal_summary": {
+                            "node_id": node.node_id,
+                            "billing_multiplier": node.billing_multiplier,
+                            "upload_bytes": node.upload_bytes,
+                            "download_bytes": node.download_bytes,
+                            "raw_bytes": node.raw_bytes,
+                            "billed_bytes": node.billed_bytes,
+                            "active_billed_bytes": node.active_billed_bytes,
+                            "deleted_billed_bytes": node.deleted_billed_bytes,
+                            "plan_total_bytes": portal.plan_total_bytes,
+                            "quota_percent": portal.quota_percent,
+                            "remaining_bytes": portal.remaining_bytes,
+                            "resume_date": resume.to_string(),
+                        },
+                        "portal_users": portal.users,
                     }))
                     .map_err(|e| e.to_string())?
                 );
             } else {
+                let note = if is_current_cycle {
+                    ""
+                } else if bounds.start > current_bounds.start {
+                    " (future cycle; recomputed with current config)"
+                } else {
+                    " (historical; recomputed with current config)"
+                };
                 println!(
                     "{}",
                     ui.header(&format!(
-                        "Traffic Summary ({} .. {})",
-                        bounds.start, bounds.end
+                        "Traffic Summary ({} .. {}, {}){note}",
+                        bounds.start, bounds.end, stats.timezone
                     ))
                 );
-                let rows: Vec<Vec<String>> = list
+                let kv = |key: &str, value: String| println!("{}", ui.kv(key, &value, 12));
+                kv(
+                    "Scope Node",
+                    format!(
+                        "{} ({}x)",
+                        safe_text(&node.node_id),
+                        node.billing_multiplier
+                    ),
+                );
+                let mut total = format!(
+                    "Up {} · Down {} · Raw {} · Billed {}",
+                    format_bytes(node.upload_bytes),
+                    format_bytes(node.download_bytes),
+                    format_bytes(node.raw_bytes),
+                    format_bytes(node.billed_bytes)
+                );
+                if node.deleted_billed_bytes > 0 {
+                    total.push_str(&format!(
+                        " (incl. {} deleted)",
+                        format_bytes(node.deleted_billed_bytes)
+                    ));
+                }
+                kv("Total", total);
+                if let (Some(cap), Some(pct), Some(rem)) = (
+                    portal.plan_total_bytes,
+                    portal.quota_percent,
+                    portal.remaining_bytes,
+                ) {
+                    let mut quota = format!(
+                        "{} / {} ({pct:.1}%) · Remaining {}",
+                        format_bytes(node.billed_bytes),
+                        format_bytes(cap),
+                        format_bytes(rem)
+                    );
+                    if is_current_cycle {
+                        quota.push_str(&format!(" · Resets {resume}"));
+                    }
+                    kv("Quota", quota);
+                }
+                let rows: Vec<Vec<String>> = portal
+                    .users
                     .iter()
                     .map(|u| {
                         vec![
-                            u.username.clone(),
+                            safe_text(&u.username),
                             format_bytes(u.upload_bytes),
                             format_bytes(u.download_bytes),
-                            format_bytes(u.total_bytes),
+                            format_bytes(u.raw_bytes),
+                            format_bytes(u.billed_bytes),
+                            format!("{:.1}%", u.share_percent),
                         ]
                     })
                     .collect();
                 println!(
                     "{}",
-                    ui.table(&["User", "Upload", "Download", "Total"], &rows)
+                    ui.table(
+                        &["User", "Upload", "Download", "Total", "Billed", "Share"],
+                        &rows
+                    )
                 );
+                let all_nodes = list
+                    .iter()
+                    .fold(0u64, |sum, u| sum.saturating_add(u.total_bytes));
+                if all_nodes > node.active_raw_bytes {
+                    println!(
+                        "All nodes (existing accounts): {} raw",
+                        format_bytes(all_nodes)
+                    );
+                }
             }
             Ok(())
         }

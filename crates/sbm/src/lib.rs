@@ -11,6 +11,7 @@ pub mod http_client;
 pub mod operator;
 pub mod proto;
 pub mod provision;
+pub mod quota;
 pub mod release;
 pub mod rollback;
 pub mod server;
