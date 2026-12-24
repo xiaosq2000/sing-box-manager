@@ -8,7 +8,7 @@
 //! - `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer` on all `/sub/*` routes.
 //! - Manifest-allowlisted `/sub/{token}/files/{*path}` streamed asynchronously with path traversal prevention.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -487,24 +487,59 @@ impl SubscriptionSnapshot {
     }
 }
 
-fn build_account_envelope(
-    state: &AppState,
-    snapshot: &SubscriptionSnapshot,
-) -> Option<(Envelope, Vec<Protocol>, Protocol)> {
+// The HTML page and the wire profile must choose the same reachable default,
+// but only the latter needs derived credentials and node secrets.
+fn subscription_defaults(
+    settings: &ServerSettings,
+    account: &AccountRecord,
+    credentials: &[CredentialRecord],
+) -> Option<(String, Vec<Protocol>, Protocol)> {
+    let protocols = |id: &str| {
+        let node = settings.nodes.get(id)?;
+        if !account.node_policy.allows_node(id) {
+            return None;
+        }
+        let held: Vec<_> = SUPPORTED_PROTOCOLS
+            .into_iter()
+            .filter(|&protocol| {
+                (protocol != Protocol::Snell || node.snell_port.is_some())
+                    && credentials
+                        .iter()
+                        .any(|c| c.enabled && c.protocol == protocol)
+            })
+            .collect();
+        let default = if held.contains(&settings.default_protocol) {
+            settings.default_protocol
+        } else {
+            *held.first()?
+        };
+        Some((id.to_string(), held, default))
+    };
+    [
+        account.node_policy.preferred_node.as_deref(),
+        settings.default_node.as_deref(),
+        Some(settings.portal_node_id()),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(settings.nodes.keys().map(String::as_str))
+    .find_map(protocols)
+}
+
+fn build_account_envelope(state: &AppState, snapshot: &SubscriptionSnapshot) -> Option<Envelope> {
     let account = &snapshot.account;
+    let (default_node_id, _, default_protocol) =
+        subscription_defaults(&state.settings, account, &snapshot.credentials)?;
     let mut nodes = Vec::new();
-    let mut held_set = BTreeSet::new();
     for (node_id, node) in &state.settings.nodes {
         let Some(secrets) = snapshot.secrets.get(node_id) else {
             continue;
         };
         let protocols =
             Store::build_node_protocols(&snapshot.credentials, account, node_id, node, secrets);
-        let enabled = protocols.enabled_protocols();
-        if enabled.is_empty() {
+        if protocols.enabled_protocols().is_empty() {
             continue;
         }
-        held_set.extend(enabled);
         let display_name = if node.name.trim().is_empty() {
             node.host.clone()
         } else {
@@ -523,46 +558,6 @@ fn build_account_envelope(
             protocols,
         });
     }
-    if nodes.is_empty() {
-        return None;
-    }
-
-    let default_node_id = account
-        .node_policy
-        .preferred_node
-        .as_deref()
-        .filter(|id| nodes.iter().any(|n| n.id == *id))
-        .or_else(|| {
-            state
-                .settings
-                .default_node
-                .as_deref()
-                .filter(|id| nodes.iter().any(|n| n.id == *id))
-        })
-        .or_else(|| {
-            let portal_id = state.settings.portal_node_id();
-            nodes.iter().any(|n| n.id == portal_id).then_some(portal_id)
-        })
-        .unwrap_or(nodes[0].id.as_str())
-        .to_string();
-
-    let default_node_held = nodes
-        .iter()
-        .find(|n| n.id == default_node_id)
-        .map(|n| n.protocols.enabled_protocols())
-        .unwrap_or_default();
-    let default_protocol = if default_node_held.contains(&state.settings.default_protocol) {
-        state.settings.default_protocol
-    } else if let Some(&first) = default_node_held.first() {
-        first
-    } else {
-        *held_set.iter().next()?
-    };
-
-    let held: Vec<Protocol> = SUPPORTED_PROTOCOLS
-        .into_iter()
-        .filter(|p| default_node_held.contains(p))
-        .collect();
 
     let mut exception_hosts = Vec::with_capacity(nodes.len() + 1);
     exception_hosts.push(state.settings.portal.host.as_str());
@@ -610,7 +605,7 @@ fn build_account_envelope(
         nodes,
     };
 
-    Some((envelope, held, default_protocol))
+    Some(envelope)
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -770,8 +765,7 @@ async fn subscription(
         Ok(data) => data,
         Err(status) => return status.into_response(),
     };
-    let Some((envelope, _held, _default_protocol)) = build_account_envelope(&state, &snapshot)
-    else {
+    let Some(envelope) = build_account_envelope(&state, &snapshot) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
@@ -890,25 +884,175 @@ async fn subscription_usage(
     (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response()
 }
 
+async fn quota_banner(
+    state: &AppState,
+    a: &AccountRecord,
+    database_identity: String,
+    node_override: Option<crate::store::NodeQuotaOverride>,
+) -> Result<Option<sbm_model::PortalQuotaBanner>, String> {
+    use crate::quota::{AccountPolicyInput, MonthlyQuota, PolicyInput, evaluate_access_policy};
+    use crate::reconcile::{Identity, ReconcileStatus, current_cycle, observe, sample};
+    let s = &state.settings;
+    if !a.enabled || !a.node_policy.allows_node(s.portal_node_id()) {
+        return Ok(None);
+    }
+    let now = Utc::now();
+    let identity = Identity {
+        format_version: 1,
+        node_id: s.portal_node_id().into(),
+        database_identity,
+        cycle_identity: current_cycle(s, now)?,
+    };
+    let path = s.reconcile_status_path.clone();
+    let receipt = tokio::task::spawn_blocking(move || ReconcileStatus::read(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|p| {
+            p.identity.node_id == identity.node_id
+                && p.identity.database_identity == identity.database_identity
+        });
+    let subject_to_auto = s.traffic_stats.enabled
+        && ((!a.privileged && s.traffic_stats.privileged_reserve.is_some())
+            || a.monthly_quota_bytes.is_some());
+    let reading = if s.traffic_stats.enabled
+        && (s.traffic_stats.privileged_reserve.is_some() || a.monthly_quota_bytes.is_some())
+    {
+        let settings = Arc::clone(s);
+        let initialized = identity.initialized(receipt.as_ref());
+        state
+            .telemetry
+            .read_optional(move |t| sample(t, &settings, now, initialized))
+            .await
+    } else {
+        Ok(None)
+    };
+    let accounts = vec![AccountPolicyInput {
+        account_id: a.id,
+        privileged: a.privileged,
+        monthly_quota: a.monthly_quota_bytes.map(MonthlyQuota::new).transpose()?,
+    }];
+    let (input, observation) = observe(s, reading, &identity, receipt.as_ref(), &accounts, now);
+    let d = evaluate_access_policy(&PolicyInput {
+        cycle: identity.cycle_identity.clone(),
+        accounts,
+        node_override: node_override.map(|o| (o.cycle, o.mode)),
+        observation: input,
+        plan_and_reserve: s.resolved_plan_reserve()?,
+    });
+    let personal = d.accounts[&a.id].personal_blocked;
+    let node_blocked = d.node_protected && !a.privileged;
+    let suspended = node_blocked || personal;
+    let recovering = !suspended
+        && receipt
+            .as_ref()
+            .is_some_and(|p| p.decision.suspended_account_ids.contains(&a.id));
+    if !(d.node_protected || personal || recovering || subject_to_auto) {
+        return Ok(None);
+    }
+    // Global roster digests include other tenants. Only compare this user's causes.
+    let enforcement = match receipt.as_ref().filter(|p| p.verified_for(&identity, now)) {
+        None => "unknown",
+        Some(p)
+            if p.identity == identity
+                && (a.privileged || p.decision.node_protected == d.node_protected)
+                && p.decision.personal_exceeded_ids.contains(&a.id) == personal
+                && p.decision.suspended_account_ids.contains(&a.id) == suspended =>
+        {
+            "verified"
+        }
+        Some(_) => "pending",
+    };
+    let exempt = d.node_protected && a.privileged && !personal;
+    let date = crate::time::resume_date_after(identity.cycle_identity.cycle_end);
+    let mut parts = vec![];
+    match enforcement {
+        "pending" if recovering => parts.push("流量限制恢复处理中".into()),
+        _ if exempt && (enforcement != "unknown" || (!recovering && !subject_to_auto)) => {
+            parts.push("节点处于流量保护期，当前账户不受此次限制".into());
+        }
+        "verified" => {
+            if node_blocked {
+                parts.push(format!("该节点当前处于流量保护期，预计于 {date} 恢复"));
+            }
+            if personal {
+                parts.push(format!(
+                    "当前账户本月门户节点流量配额已达上限，预计于 {date} 恢复"
+                ));
+            }
+        }
+        "pending" if suspended => parts.push("流量保护策略生效中，等待执行确认".into()),
+        "pending" => {}
+        _ => parts.push("流量保护执行回执未知，尚无法确认当前限制".into()),
+    }
+    if subject_to_auto && observation.health() == "degraded" {
+        parts.push(
+            if observation.last_known_node_billed_bytes.is_some() {
+                "流量统计降级，按最近已知计量判断"
+            } else {
+                "流量统计降级，本周期暂无可用计量"
+            }
+            .into(),
+        );
+    }
+    Ok((!parts.is_empty()).then(|| sbm_model::PortalQuotaBanner {
+        message: parts.join("；"),
+    }))
+}
+
 async fn subscription_page(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let snapshot = match state
+    let (snapshot, database_identity, node_override) = match state
         .authenticated(token.clone(), |store, settings, row| {
-            SubscriptionSnapshot::load(store, settings, row)
+            Ok((
+                row,
+                store.database_identity()?,
+                store.get_node_quota_override(settings.portal_node_id())?,
+            ))
         })
         .await
     {
         Ok(data) => data,
         Err(status) => return status.into_response(),
     };
-    let Some((_envelope, held, default_protocol)) = build_account_envelope(&state, &snapshot)
+    let Some((_, held, default_protocol)) =
+        subscription_defaults(&state.settings, &snapshot.account, &snapshot.credentials)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Preserve the profile-readiness gate without reading any secret values or
+    // holding the authentication snapshot while checking deployment metadata.
+    let Ok(metadata) = state.readers.read(Store::list_node_secrets).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let available: HashSet<_> = metadata
+        .iter()
+        .map(|m| (m.node_id.as_str(), m.kind.as_str()))
+        .collect();
+    for id in state
+        .settings
+        .nodes
+        .keys()
+        .filter(|id| snapshot.account.node_policy.allows_node(id))
+    {
+        if crate::store::NodeSecretKind::ALL
+            .iter()
+            .any(|kind| !available.contains(&(id.as_str(), kind.as_str())))
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
 
+    let quota_banner =
+        match quota_banner(&state, &snapshot.account, database_identity, node_override).await {
+            Ok(banner) => banner,
+            Err(e) => {
+                eprintln!("sbm portal quota unavailable: {e}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
     let ua = req_headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -982,6 +1126,7 @@ async fn subscription_page(
     };
 
     let model = PortalViewModel {
+        quota_banner,
         username: snapshot.account.username,
         origin,
         subscription_url: Secret::new(subscription_url),

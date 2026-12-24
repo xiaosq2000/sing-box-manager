@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::quota::{PrivilegeReserve, ResolvedPlanReserve};
 use sbm_config::ServerTlsConfig;
 use sbm_model::{Protocol, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/sing-box-manager";
 pub const DEFAULT_TLS_DIR: &str = "/var/lib/sing-box-manager/tls";
 pub const DEFAULT_DB_PATH: &str = "/var/lib/sing-box-manager/sbm.db";
 pub const DEFAULT_SYNC_TRIGGER_PATH: &str = "/var/lib/sing-box-manager/node-sync.trigger";
+pub const DEFAULT_RECONCILE_STATUS_DIR: &str = "/var/lib/sbm-reconcile";
+pub const DEFAULT_RECONCILE_STATUS_PATH: &str = "/var/lib/sbm-reconcile/status.json";
 pub const DEFAULT_SERVER_CONFIG_PATH: &str = "/usr/local/etc/sing-box/config.json";
 pub const DEFAULT_SING_BOX_BINARY: &str = "/usr/local/bin/sing-box";
 pub const DEFAULT_SING_BOX_SERVICE: &str = "sing-box.service";
@@ -204,6 +207,11 @@ pub struct ServerSettings {
     )]
     pub server_config_path: PathBuf,
     #[serde(
+        default = "default_reconcile_status_path",
+        skip_serializing_if = "is_default_reconcile_status_path"
+    )]
+    pub reconcile_status_path: PathBuf,
+    #[serde(
         default = "default_sing_box_binary",
         skip_serializing_if = "is_default_sing_box_binary"
     )]
@@ -249,6 +257,12 @@ fn default_sync_trigger() -> PathBuf {
     PathBuf::from(DEFAULT_SYNC_TRIGGER_PATH)
 }
 
+fn default_reconcile_status_path() -> PathBuf {
+    DEFAULT_RECONCILE_STATUS_PATH.into()
+}
+fn is_default_reconcile_status_path(path: &Path) -> bool {
+    path == Path::new(DEFAULT_RECONCILE_STATUS_PATH)
+}
 fn default_server_config_path() -> PathBuf {
     PathBuf::from(DEFAULT_SERVER_CONFIG_PATH)
 }
@@ -297,6 +311,8 @@ pub struct TrafficStatsSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub plan_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileged_reserve: Option<PrivilegeReserve>,
     #[serde(default)]
     pub record_domains: bool,
     #[serde(default)]
@@ -312,6 +328,7 @@ impl Default for TrafficStatsSettings {
             timezone: default_timezone(),
             billing_day: default_billing_day(),
             plan_total_bytes: None,
+            privileged_reserve: None,
             record_domains: false,
             show_user_domains: false,
             domain_top_n: default_domain_top_n(),
@@ -707,6 +724,22 @@ pub fn generate_hex_secret(n_bytes: usize) -> Result<String, String> {
 }
 
 impl ServerSettings {
+    pub fn resolved_plan_reserve(&self) -> Result<Option<ResolvedPlanReserve>, String> {
+        let stats = &self.traffic_stats;
+        let Some(reserve) = stats.privileged_reserve else {
+            return Ok(None);
+        };
+        if !stats.enabled {
+            return Err("traffic_stats.privileged_reserve requires traffic_stats.enabled".into());
+        }
+        let total = stats
+            .plan_total_bytes
+            .ok_or("traffic_stats.privileged_reserve requires plan_total")?;
+        ResolvedPlanReserve::new(total, reserve)
+            .map(Some)
+            .map_err(|e| format!("traffic_stats.privileged_reserve: {e}"))
+    }
+
     /// Resolve the runtime/inventory config path from `--config`, `SBM_CONFIG`,
     /// bound operator defaults (`~/.config/sbm/config.toml` when `SBM_LOCAL` is unset),
     /// or installed VPS runtime paths (`/opt/sing-box-manager/config/inventory/runtime.yaml`).
@@ -917,6 +950,31 @@ impl ServerSettings {
             }
         }
 
+        // Publication changes the directory's owner and permissions, not just the file's.
+        let dedicated = || "reconcile_status_path requires a dedicated directory".to_string();
+        let parent = self.reconcile_status_path.parent().ok_or_else(dedicated)?;
+        if self.reconcile_status_path.file_name().is_none()
+            || parent.file_name().is_none()
+            || self
+                .reconcile_status_path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || [
+                "/tmp", "/var/lib", "/var", "/etc", "/run", "/usr", "/opt", "/home", "/var/tmp",
+            ]
+            .iter()
+            .any(|p| parent == Path::new(p))
+            || [
+                self.database_path.parent(),
+                self.server_config_path.parent(),
+                self.sync_trigger_path.parent(),
+                Some(Path::new(DEFAULT_STATE_DIR)),
+            ]
+            .contains(&Some(parent))
+        {
+            return Err(dedicated());
+        }
+
         // Validate nodes map (non-empty, valid node IDs).
         if self.nodes.is_empty() {
             return Err("nodes must define at least one VPS node".to_string());
@@ -1052,6 +1110,7 @@ impl ServerSettings {
         if !(1..=31).contains(&self.traffic_stats.billing_day) {
             return Err("traffic_stats.billing_day must be between 1 and 31".to_string());
         }
+        self.resolved_plan_reserve()?;
         if let Some(cap) = self.traffic_stats.plan_total_bytes
             && cap == 0
         {
@@ -1378,6 +1437,7 @@ impl ServerSettings {
         remote.upstream_cache_root = default_upstream_cache_root();
         remote.sync_trigger_path = default_sync_trigger();
         remote.server_config_path = default_server_config_path();
+        remote.reconcile_status_path = default_reconcile_status_path();
         remote.sing_box_binary = default_sing_box_binary();
         remote.sing_box_service = default_sing_box_service();
         if !remote.config_root.is_relative() {
@@ -1597,6 +1657,40 @@ nodes:
         assert_eq!(parsed.portal_node_id(), "main");
         assert_eq!(parsed.portal.host, "vpn.example.com");
 
+        for parent in [
+            Path::new("/"),
+            Path::new("/tmp"),
+            Path::new("/var/lib"),
+            Path::new("/tmp/sub/.."),
+            parsed.database_path.parent().unwrap(),
+            parsed.server_config_path.parent().unwrap(),
+        ] {
+            let mut bad = parsed.clone();
+            bad.reconcile_status_path = parent.join("status.json");
+            assert!(
+                bad.validate()
+                    .unwrap_err()
+                    .contains("reconcile_status_path")
+            );
+        }
+        for path in [
+            "/var/lib/sbm-reconcile/..",
+            "/var/lib/sing-box-manager/status.json",
+            "/custom/trigger/status.json",
+        ] {
+            let mut bad = parsed.clone();
+            bad.sync_trigger_path = "/custom/trigger/sync".into();
+            bad.reconcile_status_path = path.into();
+            assert!(
+                bad.validate()
+                    .unwrap_err()
+                    .contains("reconcile_status_path")
+            );
+        }
+        let mut dedicated = parsed.clone();
+        dedicated.reconcile_status_path = "/tmp/reconcile/status.json".into();
+        dedicated.validate().unwrap();
+
         for bad_rel_db in [
             "sbm.db",
             "config/sbm.db",
@@ -1774,6 +1868,7 @@ nodes:
         with_overrides.sing_box_binary = PathBuf::from("/tmp/unprivileged/sing-box");
         with_overrides.server_config_path = PathBuf::from("/tmp/unprivileged/config.json");
         with_overrides.sync_trigger_path = PathBuf::from("/tmp/unprivileged/trigger");
+        with_overrides.reconcile_status_path = PathBuf::from("/tmp/unprivileged/status.json");
         let derived_custom = with_overrides
             .to_remote_runtime_yaml_for_root("/srv/sbm")
             .unwrap();
@@ -1844,6 +1939,53 @@ nodes:
         let err = ServerSettings::load_from_yaml_str(bad_yaml, "prod.sops.yaml", None)
             .expect_err("string port must fail typed parse");
         assert!(!err.contains("111111111111"), "leaked scalar value: {err}");
+    }
+
+    #[test]
+    fn reserve_requires_enabled_plan_and_round_trips() {
+        for (enabled, total, reserve, expected) in [
+            (true, "1000", "12.5%", Some(125)),
+            (true, "2KiB", "1.5KiB", Some(1536)),
+            (false, "1000", "10%", None),
+            (true, "null", "10%", None),
+            (true, "1", "1%", None),
+            (true, "10", "10B", None),
+            (true, "10", "11B", None),
+        ] {
+            let yaml = format!(
+                "sing_box_version: 1.14.10
+traffic_stats:
+  enabled: {enabled}
+  plan_total: {total}
+  privileged_reserve: '{reserve}'
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls: {{enabled: false}}"
+            );
+            let result = ServerSettings::load_from_yaml_str(&yaml, "test.yaml", None);
+            let Some(bytes) = expected else {
+                assert!(result.is_err(), "{yaml}");
+                continue;
+            };
+            let settings = result.unwrap();
+            let runtime = settings.to_remote_runtime_yaml().unwrap();
+            let remote =
+                ServerSettings::load_existing_remote_yaml_str(&runtime, "runtime.yaml").unwrap();
+            assert_eq!(
+                settings.traffic_stats.privileged_reserve,
+                remote.traffic_stats.privileged_reserve
+            );
+            assert_eq!(
+                remote
+                    .resolved_plan_reserve()
+                    .unwrap()
+                    .unwrap()
+                    .reserve_bytes(),
+                bytes
+            );
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{HttpsMode, SERVICE_USER, ServerSettings};
 use crate::provision::{
     DEFAULT_REMOTE_ROOT, ProvisionOptions, install_managed_units, loopback_url_host,
-    provision_remote, validate_remote_root,
+    prepare_remote, start_sync_activators, validate_remote_root,
 };
 use crate::release::{
     MANIFEST_FILENAME, ManifestMember, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, RELEASE_ID_SHORT_LEN,
@@ -164,7 +164,7 @@ pub fn deploy_remote(
     let remote_deployments_root = format!("{remote_root}/{DEPLOYMENTS_DIR_NAME}");
 
     // 2. Probe live VPS state BEFORE optional `--bootstrap` provisioning so a failed first-ever
-    //    bootstrap deploy never misclassifies `provision_remote`'s newly created `runtime.yaml`
+    //    bootstrap deploy never misclassifies `prepare_remote`'s newly created `runtime.yaml`
     //    as an existing healthy deployment.
     let live_before = probe_remote_live_state(
         session,
@@ -243,7 +243,7 @@ pub fn deploy_remote(
     let migrating = maintenance_plan.is_some();
     // 3. Optional bootstrap provisioning.
     if opts.bootstrap {
-        provision_remote(
+        prepare_remote(
             session,
             settings,
             &ProvisionOptions {
@@ -353,43 +353,46 @@ pub fn deploy_remote(
         &mut mutated,
         migrating,
     );
-    if let Err(deploy_err) = cutover_res {
-        if migrating {
-            return Err(format!(
-                "{deploy_err}; migration committed, retained {generation_id}; {RESUME}; {RECOVERY}"
-            ));
-        }
-        if !opts.dry_run {
-            let staged_gen_dir = format!("{remote_deployments_root}/{generation_id}");
-            let _ = session.run_remote(
-                &format!("sudo rm -rf {}", shell_quote(&staged_gen_dir)),
-                None,
-            );
-        }
-        if !opts.dry_run && live_before.has_previous_live_state() && mutated.any() {
-            match auto_rollback_live_cutover(
-                session,
-                settings,
-                &remote_root,
-                &remote_releases_root,
-                &remote_deployments_root,
-                &live_before,
-                &mutated,
-            ) {
-                Ok(target_note) => {
-                    return Err(format!(
-                        "{deploy_err}; automatically rolled back live services ({target_note})"
-                    ));
-                }
-                Err(rb_err) => {
-                    return Err(format!(
-                        "{deploy_err}; automatic rollback ALSO failed: {rb_err}"
-                    ));
+    let capable = match cutover_res {
+        Ok(capable) => capable,
+        Err(deploy_err) => {
+            if migrating {
+                return Err(format!(
+                    "{deploy_err}; migration committed, retained {generation_id}; {RESUME}; {RECOVERY}"
+                ));
+            }
+            if !opts.dry_run {
+                let staged_gen_dir = format!("{remote_deployments_root}/{generation_id}");
+                let _ = session.run_remote(
+                    &format!("sudo rm -rf {}", shell_quote(&staged_gen_dir)),
+                    None,
+                );
+            }
+            if !opts.dry_run && live_before.has_previous_live_state() && mutated.any() {
+                match auto_rollback_live_cutover(
+                    session,
+                    settings,
+                    &remote_root,
+                    &remote_releases_root,
+                    &remote_deployments_root,
+                    &live_before,
+                    &mutated,
+                ) {
+                    Ok(target_note) => {
+                        return Err(format!(
+                            "{deploy_err}; automatically rolled back live services ({target_note})"
+                        ));
+                    }
+                    Err(rb_err) => {
+                        return Err(format!(
+                            "{deploy_err}; automatic rollback ALSO failed: {rb_err}"
+                        ));
+                    }
                 }
             }
+            return Err(deploy_err);
         }
-        return Err(deploy_err);
-    }
+    };
 
     if migrating {
         session
@@ -403,6 +406,7 @@ pub fn deploy_remote(
                 )
             })?;
     }
+    start_sync_activators(session, capable, opts.dry_run)?;
     mutated.discard_backup(session);
     Ok(DeployResult {
         hostname: session.hostname().to_string(),
@@ -876,12 +880,12 @@ pub(crate) fn require_matching_schema(
     session: &SshSession,
     db: &str,
     binary: &str,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let status = probe_schema(session, db, Candidate::Remote(binary))?;
     if status.user_version != status.schema_version {
         return Err(format!("recovery requires matching schemas; {RECOVERY}"));
     }
-    Ok(())
+    Ok(status.user_version)
 }
 
 pub(crate) const RESUME: &str = "unfinished migration or incompatible current release; resume maintenance with sbm deploy --migrate";
@@ -932,7 +936,7 @@ fn migrate_remote(
         mark()?;
     }
     let prepare = || -> Result<(), String> {
-        session.run_remote("sudo systemctl stop sbm-sync.path sbm-sync.service", None)?;
+        crate::provision::drain_sync(session)?;
         session.run_remote(
             "set -eu; sudo systemctl stop sing-box.service; ! sudo systemctl is-active --quiet sing-box.service",
             None,
@@ -959,7 +963,7 @@ fn migrate_remote(
             return Err(err);
         }
         // Nothing irreversible was requested. Bring the collector up before accepting traffic.
-        let restart = "sudo systemctl start sbm.service sbm-sync.path && sudo systemctl start sing-box.service";
+        let restart = "sudo systemctl start sbm.service && sudo systemctl start sing-box.service && sudo systemctl start sbm-sync.path && if test -f /etc/systemd/system/sbm-sync.timer; then sudo systemctl start sbm-sync.timer; fi";
         session.run_remote(restart, None).map_err(|restore| {
             format!("{err}; failed to restart pre-migration services: {restore}")
         })?;
@@ -1298,7 +1302,10 @@ fn run_live_cutover(
     rsync_path: Option<&str>,
     mutated: &mut CutoverMutations,
     migrating: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    if !dry_run && !migrating {
+        crate::provision::drain_sync(session)?;
+    }
     install_sbm_binary_for_cutover(session, remote_release_dir, dry_run)?;
 
     sync_remote_runtime_config(
@@ -1323,7 +1330,7 @@ fn run_live_cutover(
     // Start & verify `sbm.service` (including TLS readiness) BEFORE `sing-box` so cold-boot ACME
     // issues `/var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem` before `sing-box check`.
     mutated.units = true;
-    install_managed_units(session, settings, remote_root, dry_run)?;
+    let capable = install_managed_units(session, settings, remote_root, dry_run)?;
 
     restart_and_verify_sbm(session, settings, dry_run)?;
 
@@ -1351,7 +1358,7 @@ fn run_live_cutover(
         )?;
     }
 
-    Ok(())
+    Ok(capable)
 }
 
 pub(crate) fn restart_and_verify_sbm(
@@ -1406,6 +1413,7 @@ pub(crate) fn auto_rollback_live_cutover(
     live_before: &RemoteLiveState,
     mutated: &CutoverMutations,
 ) -> Result<String, String> {
+    crate::provision::drain_sync(session)?;
     let mut notes = Vec::new();
     let runtime_target = format!("{remote_root}/config/inventory/runtime.yaml");
 
@@ -1444,10 +1452,16 @@ pub(crate) fn auto_rollback_live_cutover(
         notes.push("restored runtime.yaml");
     }
 
+    let mut restored_capability = None;
     if (mutated.units || mutated.sbm_backup.is_some() || mutated.runtime_yaml)
         && live_before.has_sbm
     {
-        install_managed_units(session, restore_settings, remote_root, false)?;
+        restored_capability = Some(install_managed_units(
+            session,
+            restore_settings,
+            remote_root,
+            false,
+        )?);
         restart_and_verify_sbm(session, restore_settings, false)?;
         notes.push("restarted healthy sbm.service");
     }
@@ -1477,6 +1491,9 @@ pub(crate) fn auto_rollback_live_cutover(
         notes.push("restored generation symlinks");
     }
 
+    if let Some(capable) = restored_capability {
+        start_sync_activators(session, capable, false)?;
+    }
     mutated.discard_backup(session);
     if let Some(ref prev_gen) = live_before.current_generation {
         Ok(format!("{prev_gen}: {}", notes.join(", ")))
@@ -1633,6 +1650,13 @@ mod tests {
             _stdin_data: Option<&[u8]>,
         ) -> Result<CmdOutput, String> {
             let line = format!("{program} {}", args.join(" "));
+            if line.contains("sync --help") {
+                return Ok(CmdOutput {
+                    exit_code: 0,
+                    stdout: "supported".into(),
+                    stderr: String::new(),
+                });
+            }
             self.calls.lock().unwrap().push(line.clone());
 
             use std::sync::atomic::Ordering::SeqCst;
@@ -1677,7 +1701,7 @@ mod tests {
                     original
                 };
                 if self.old_binary.is_some_and(|needle| line.contains(needle)) {
-                    schema_version = 1;
+                    schema_version -= 1;
                 }
                 return Ok(CmdOutput {
                     stdout: serde_json::to_string(&crate::store::DbStatus {
@@ -1828,6 +1852,31 @@ nodes:
     }
 
     #[test]
+    fn failed_publication_restores_generation_before_resuming_sync() {
+        let dir = std::env::temp_dir().join(format!("sbm-restore-sync-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (settings, _) = setup_fixture_repo(&dir);
+        let runner = Arc::new(live_runner(&settings, (2, 2)));
+        *runner.fail_once.lock().unwrap() = Some("ln -sfn 'dep-000004'");
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        let opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        let err = deploy_remote(&session, &settings, &opts).unwrap_err();
+        assert!(err.contains("automatically rolled back"), "{err}");
+        let calls = runner.calls.lock().unwrap();
+        let last = |needle: &str| calls.iter().rposition(|c| c.contains(needle)).unwrap();
+        let sync = calls
+            .iter()
+            .position(|c| c.contains("enable --now sbm-sync.path"))
+            .unwrap();
+        assert!(last("ln -sfn 'dep-000004'") < last("/health/"));
+        assert!(last("/health/") < last("_apply-node"));
+        assert!(last("_apply-node") < last("ln -sfn 'dep-000003'"));
+        assert!(last("ln -sfn 'dep-000003'") < sync);
+        assert!(calls[sync].contains("sbm-sync.timer"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn recovery_only_installs_this_operations_confirmed_compatible_backup() {
         let dir = std::env::temp_dir().join(format!("sbm-recovery-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1938,6 +1987,12 @@ nodes:
             assert!(last("_apply-node") < last("/health/") && last("/health/") < last("ln -sfn"));
             assert!(last("ln -sfn") < last(".sbm-migration-in-progress"));
             assert!(calls[last(".sbm-migration-in-progress")].contains("rm -f"));
+            let first_sync = calls
+                .iter()
+                .position(|c| c.contains("enable --now sbm-sync.path"))
+                .unwrap();
+            assert!(last(".sbm-migration-in-progress") < first_sync);
+            assert!(last("/health/") < first_sync && last("_apply-node") < first_sync);
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1997,7 +2052,7 @@ nodes:
         );
         assert!(
             calls.last().unwrap().contains(
-                "start sbm.service sbm-sync.path && sudo systemctl start sing-box.service"
+                "start sbm.service && sudo systemctl start sing-box.service && sudo systemctl start sbm-sync.path"
             )
         );
         fs::remove_dir_all(dir).unwrap();
@@ -2116,7 +2171,7 @@ nodes:
         );
         assert!(
             calls.last().unwrap().contains(
-                "start sbm.service sbm-sync.path && sudo systemctl start sing-box.service"
+                "start sbm.service && sudo systemctl start sing-box.service && sudo systemctl start sbm-sync.path"
             )
         );
         for (target, from) in [(3, 2), (3, 1), (4, 3)] {
@@ -2130,7 +2185,7 @@ nodes:
                 };
                 let order = [
                     "db status --json",
-                    "stop sbm-sync.path",
+                    "sbm-sync.path sbm-sync.timer sbm-sync.service",
                     "stop sing-box.service",
                     "stop sbm.service",
                     "_backup-db",
@@ -2169,23 +2224,23 @@ nodes:
                 }
             }
         }
-        // Equal-v3 database with stale current release still requires maintenance resume without re-running db migrate.
-        let mut stale_v3 = live_runner(&settings, (3, 3));
-        stale_v3.old_binary = Some("/current/server/sbm");
-        let stale_v3 = Arc::new(stale_v3);
-        let session_v3 = SshSession::with_runner("fixture.example.com", stale_v3.clone()).unwrap();
-        let mut opts_v3 = DeployOptions::production(dir.clone(), BTreeMap::new());
+        // SSH lost after the v4 commit: current still runs v3. Resume without migrating twice.
+        let mut stale = live_runner(&settings, (4, 4));
+        stale.old_binary = Some("/current/server/sbm");
+        let stale = Arc::new(stale);
+        let session = SshSession::with_runner("fixture.example.com", stale.clone()).unwrap();
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
         assert!(
-            deploy_remote(&session_v3, &settings, &opts_v3)
+            deploy_remote(&session, &settings, &opts)
                 .unwrap_err()
                 .contains("--migrate")
         );
-        opts_v3.migrate = true;
-        deploy_remote(&session_v3, &settings, &opts_v3).unwrap();
-        let v3_calls = stale_v3.calls.lock().unwrap();
-        assert!(v3_calls.iter().any(|c| c.contains("--after-migration")));
+        opts.migrate = true;
+        deploy_remote(&session, &settings, &opts).unwrap();
+        let calls = stale.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("--after-migration")));
         assert!(
-            !v3_calls
+            !calls
                 .iter()
                 .any(|c| c.contains("db migrate --json") || c.contains("_backup-db"))
         );
@@ -2260,7 +2315,10 @@ nodes:
         assert!(idx_backup < idx_store);
         assert!(idx_store < idx_chown);
         assert!(idx_chown < idx_gen_stage);
-        assert!(idx_gen_stage < idx_sbm);
+        let drain = pos("sbm-sync.path sbm-sync.timer sbm-sync.service");
+        assert!(idx_gen_stage < drain && drain < idx_sbm);
+        assert!(!calls[idx_units].contains("sbm-sync"));
+        assert!(idx_gen_publish < pos("enable --now sbm-sync.path sbm-sync.timer"));
         assert!(idx_sbm < idx_runtime);
         assert!(idx_runtime < idx_units);
         assert!(idx_units < idx_health);

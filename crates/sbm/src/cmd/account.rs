@@ -3,7 +3,8 @@ use chrono::Utc;
 use clap::Subcommand;
 use sbm::config::ServerSettings;
 use sbm::operator::render_terminal_qr;
-use sbm::store::{AccountNodePolicy, Store};
+use sbm::quota::MonthlyQuota;
+use sbm::store::{AccountNodePolicy, AccountRecord, Store};
 use sbm::telemetry::{TelemetryStore, telemetry_db_path};
 use sbm_model::{
     NodeSelectionMode, Protocol, SUPPORTED_PROTOCOLS, build_mobile_import_links, validate_node_id,
@@ -32,12 +33,33 @@ pub(super) enum AccountAction {
         /// Comma-separated protocols or "all" (default: all).
         #[arg(long, default_value = "all")]
         protocols: String,
+        /// Exempt this account from portal shared-plan protection.
+        #[arg(long)]
+        privileged: bool,
+        /// Monthly portal-node limit (for example 100GiB).
+        #[arg(long, value_name = "SIZE", value_parser = parse_quota)]
+        quota: Option<MonthlyQuota>,
         /// Print portal, subscription, and mobile import URLs immediately after creation.
         #[arg(long)]
         show_link: bool,
         /// Also render a compact terminal QR code (implies --show-link).
         #[arg(long)]
         qr: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the shared-plan exemption without changing the personal quota.
+    Privilege {
+        username: String,
+        #[arg(value_enum)]
+        state: Privilege,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a monthly portal-node limit (e.g. 100GiB) or clear it with unlimited.
+    Quota {
+        username: String,
+        limit: String,
         #[arg(long)]
         json: bool,
     },
@@ -87,6 +109,51 @@ pub(super) enum AccountAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum Privilege {
+    #[value(alias = "enable", alias = "true")]
+    On,
+    #[value(alias = "disable", alias = "false")]
+    Off,
+}
+
+fn parse_quota(size: &str) -> Result<MonthlyQuota, String> {
+    MonthlyQuota::new(sbm::quota::parse_quota_bytes(size)?)
+}
+
+fn parse_limit(limit: &str) -> Result<Option<MonthlyQuota>, String> {
+    match limit.trim().to_ascii_lowercase().as_str() {
+        "unlimited" | "none" | "clear" => Ok(None),
+        _ => parse_quota(limit).map(Some),
+    }
+}
+
+#[test]
+fn strict_quota_sizes_and_clear_aliases() {
+    for bad in ["12.5", "0.5", "12.5B", " 0.5 b "] {
+        assert!(parse_quota(bad).is_err());
+        assert!(bad.parse::<sbm::quota::PrivilegeReserve>().is_err());
+    }
+    assert_eq!(parse_quota("1.5KiB").unwrap().bytes(), 1536);
+    for clear in [" unlimited ", " NONE ", " clear\t"] {
+        assert!(parse_limit(clear).unwrap().is_none());
+    }
+}
+
+fn quota_text(account: &AccountRecord) -> String {
+    account
+        .monthly_quota_bytes
+        .map_or_else(|| "unlimited".into(), |bytes| bytes.to_string())
+}
+
+fn print_quota(ui: &Ui, account: &AccountRecord) {
+    println!(
+        "{}",
+        ui.kv("Privileged", &account.privileged.to_string(), 14)
+    );
+    println!("{}", ui.kv("Quota (bytes)", &quota_text(account), 14));
 }
 
 fn parse_protocol_list(spec: &str) -> Result<Vec<Protocol>, String> {
@@ -149,7 +216,37 @@ pub(super) fn run_account_command(
         }
         _ => Store::open(&settings.database_path)?,
     };
+    let finish_policy = |record: AccountRecord, json: bool| -> Result<(), String> {
+        let message = format!("updated account {}", record.username);
+        trigger_sync_or_err(&settings.sync_trigger_path, &message)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("{}", ui.ok(&message));
+            print_quota(ui, &record);
+        }
+        Ok(())
+    };
     match action {
+        AccountAction::Privilege {
+            username,
+            state,
+            json,
+        } => finish_policy(
+            store.set_account_privilege(&username, matches!(state, Privilege::On))?,
+            json,
+        ),
+        AccountAction::Quota {
+            username,
+            limit,
+            json,
+        } => {
+            let quota = parse_limit(&limit)?;
+            finish_policy(store.set_account_quota(&username, quota)?, json)
+        }
         AccountAction::List { json } => {
             let accounts = store.list_accounts()?;
             if json {
@@ -176,12 +273,24 @@ pub(super) fn run_account_command(
                                 protos
                             },
                             format_node_policy(&a.node_policy),
+                            a.privileged.to_string(),
+                            quota_text(a),
                         ]
                     })
                     .collect();
                 println!(
                     "{}",
-                    ui.table(&["Username", "State", "Protocols", "Node Policy"], &rows)
+                    ui.table(
+                        &[
+                            "Username",
+                            "State",
+                            "Protocols",
+                            "Node Policy",
+                            "Privileged",
+                            "Quota (bytes)"
+                        ],
+                        &rows
+                    )
                 );
             }
             Ok(())
@@ -212,6 +321,8 @@ pub(super) fn run_account_command(
                 let payload = serde_json::json!({
                     "username": acc.username,
                     "enabled": acc.enabled,
+                    "privileged": acc.privileged,
+                    "monthly_quota_bytes": acc.monthly_quota_bytes,
                     "protocols": acc.protocols,
                     "node_policy": acc.node_policy,
                     "created_at": acc.created_at,
@@ -247,6 +358,7 @@ pub(super) fn run_account_command(
                         14
                     )
                 );
+                print_quota(ui, &acc);
                 println!("{}", ui.kv("Protocols", &protos, 14));
                 println!(
                     "{}",
@@ -291,12 +403,15 @@ pub(super) fn run_account_command(
         AccountAction::Add {
             username,
             protocols,
+            privileged,
+            quota,
             show_link,
             qr,
             json,
         } => {
             let protos = parse_protocol_list(&protocols)?;
-            let record = store.create_account(&username, &protos)?;
+            let record =
+                store.create_account_with_options(&username, &protos, privileged, quota)?;
             trigger_sync_or_err(
                 &settings.sync_trigger_path,
                 &format!("created account {}", record.username),
@@ -315,6 +430,8 @@ pub(super) fn run_account_command(
                         "id": record.id,
                         "username": record.username,
                         "enabled": record.enabled,
+                        "privileged": record.privileged,
+                        "monthly_quota_bytes": record.monthly_quota_bytes,
                         "created_at": record.created_at,
                         "updated_at": record.updated_at,
                         "protocols": record.protocols,
@@ -338,6 +455,7 @@ pub(super) fn run_account_command(
                         record.protocols.len()
                     ))
                 );
+                print_quota(ui, &record);
                 if let Some(l) = links {
                     print_links_and_optional_qr(ui, &l, qr)?;
                 }

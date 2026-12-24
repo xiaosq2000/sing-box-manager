@@ -896,9 +896,16 @@ impl DomainTrafficRow {
     }
 }
 
+/// Portal-only notice, independent of subscription and usage wire formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalQuotaBanner {
+    pub message: String,
+}
+
 /// Complete domain view model rendered by `crates/sbm-web` for `GET /sub/<token>/`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalViewModel {
+    pub quota_banner: Option<PortalQuotaBanner>,
     pub username: String,
     pub origin: String,
     pub subscription_url: Secret<String>,

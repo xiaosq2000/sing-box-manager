@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     DEFAULT_SERVER_CONFIG_PATH, DEFAULT_SING_BOX_BINARY, SERVICE_USER, ServerSettings,
 };
+use crate::reconcile::{
+    Decision, EffectiveRoster, Execution, Identity, Observation, ReconcileStatus,
+    VerificationLevel, execution_digest, read_public_cert_pem_digest,
+};
 use crate::store::{NodeSecretSet, Store};
 use crate::systemd::{DEFAULT_SING_BOX_STATE_DIR, render_sing_box_unit};
 
@@ -34,9 +38,7 @@ pub fn request_node_sync(trigger_path: &Path) -> Result<(), String> {
         .map_err(|err| format!("write sync trigger {}: {err}", trigger_path.display()))
 }
 
-fn snell_enabled_in(settings: &ServerSettings) -> bool {
-    settings.portal_node().snell_port.is_some()
-}
+const ZERO_PRIVILEGED_WARNING: &str = "node protected with zero effective privileged users";
 
 #[derive(Serialize, Deserialize)]
 struct WireCredential {
@@ -128,60 +130,185 @@ impl From<WireNodeSecrets> for NodeSecretSet {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireSyncSnapshot {
-    node_secrets: WireNodeSecrets,
-    roster: WireRoster,
+// Classify lexically: even resolving a service-controlled symlink must not run as root.
+fn cert_owned_by_service_user(settings: &ServerSettings, cert_path: &Path) -> bool {
+    settings.portal.https.mode == crate::config::HttpsMode::Acme
+        || cert_path.starts_with(crate::config::DEFAULT_STATE_DIR)
+        || settings
+            .database_path
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty() && cert_path.starts_with(p))
 }
 
-/// Export `{ node_secrets, roster }` as wire JSON (only for internal `runuser -u sbm` IPC pipe).
+#[derive(Serialize, Deserialize)]
+struct WireSyncSnapshot {
+    cert_pem_sha256: Option<String>,
+    node_secrets: WireNodeSecrets,
+    roster: WireRoster,
+    #[serde(flatten)]
+    identity: Identity,
+    decision: Decision,
+    observation: Observation,
+    warnings: Vec<String>,
+}
+impl WireSyncSnapshot {
+    fn load(settings: &ServerSettings, store: &Store, dry_run: bool) -> Result<Self, String> {
+        let view = EffectiveRoster::load(settings, store)?;
+        let secrets = match view.secrets {
+            Some(s) => s,
+            None if dry_run => NodeSecretSet::synthetic_for_validation(),
+            None => return Err("portal node_secrets missing; initialize before reconcile".into()),
+        };
+        let mut warnings = vec![];
+        if view.decision.zero_privileged_warning {
+            warnings.push(ZERO_PRIVILEGED_WARNING.into());
+        }
+        if let Some(reason) = &view.observation.degraded_reason {
+            warnings.push(format!("degraded quota observation: {reason}"));
+        }
+        let tls = settings.server_tls();
+        let cert_pem_sha256 = match tls.certificate_path.as_deref().map(Path::new) {
+            Some(path) if tls.enabled && cert_owned_by_service_user(settings, path) => {
+                read_public_cert_pem_digest(path)?
+            }
+            _ => None,
+        };
+        Ok(Self {
+            cert_pem_sha256,
+            node_secrets: secrets.into(),
+            roster: view.roster.into(),
+            identity: view.identity,
+            decision: view.decision,
+            observation: view.observation,
+            warnings,
+        })
+    }
+    fn prepare(
+        self,
+        settings: &ServerSettings,
+        record_execution: bool,
+    ) -> Result<(String, ReconcileStatus), String> {
+        let input = build_server_input_from_roster(
+            settings,
+            &self.node_secrets.into(),
+            self.roster.into(),
+        )?;
+        let rendered = synthesize_server(&input)
+            .map_err(|e| e.to_string())?
+            .to_json_pretty()
+            .map_err(|e| e.to_string())?;
+        let execution_digest = if record_execution {
+            let cert = match input.tls.certificate_path.as_deref().map(Path::new) {
+                Some(path) if input.tls.enabled => {
+                    if cert_owned_by_service_user(settings, path) {
+                        self.cert_pem_sha256
+                    } else {
+                        read_public_cert_pem_digest(path)?
+                    }
+                }
+                _ => None,
+            };
+            execution_digest(&rendered, cert.as_deref())
+        } else {
+            String::new()
+        };
+        let prior = ReconcileStatus::read(&settings.reconcile_status_path);
+        for warning in self.warnings {
+            if warning != ZERO_PRIVILEGED_WARNING
+                || !prior.as_ref().is_some_and(|p| {
+                    p.identity == self.identity && p.decision.zero_privileged_warning
+                })
+            {
+                eprintln!("warning: {warning}");
+            }
+        }
+        Ok((
+            rendered,
+            ReconcileStatus {
+                identity: self.identity,
+                decision: self.decision,
+                observation: self.observation,
+                execution: Execution {
+                    execution_digest,
+                    service_instance: None,
+                    verification_level: VerificationLevel::Unverified,
+                    verified_at: None,
+                },
+            },
+        ))
+    }
+}
+fn commit_restart(
+    mut receipt: ReconcileStatus,
+    path: &Path,
+    service: &str,
+    previous: Option<&str>,
+) -> Result<(), String> {
+    let instance = service_instance(service)?;
+    if Some(instance.as_str()) == previous {
+        return Err("restart did not change InvocationID".into());
+    }
+    receipt.execution.service_instance = Some(instance);
+    receipt.execution.verification_level = VerificationLevel::VerifiedRestarted;
+    receipt.execution.verified_at = Some(Utc::now().to_rfc3339());
+    receipt.publish(path)
+}
+fn service_instance(service: &str) -> Result<String, String> {
+    let output = Command::new("systemctl")
+        .args(["show", "--property=InvocationID", "--value", service])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || id.is_empty() || id.chars().all(|c| c == '0') {
+        return Err("missing systemd InvocationID".into());
+    }
+    Ok(id)
+}
+fn active(service: &str) -> Result<bool, String> {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", service])
+        .status()
+        .map(|s| s.success())
+        .map_err(|e| e.to_string())
+}
+
+/// Export secrets, effective roster, policy evidence and warnings only over the internal IPC pipe.
 /// When `dry_run` is true, never mutates or creates SQLite state.
-pub fn export_roster_json(settings: &ServerSettings, dry_run: bool) -> Result<String, String> {
-    let (node_secrets, roster) = load_local_snapshot(settings, dry_run)?;
-    let snapshot = WireSyncSnapshot {
-        node_secrets: WireNodeSecrets::from(node_secrets),
-        roster: WireRoster::from(roster),
-    };
+pub fn export_roster_json(
+    settings: &ServerSettings,
+    dry_run: bool,
+    reconcile: bool,
+) -> Result<String, String> {
+    let snapshot = load_local_snapshot(settings, dry_run, reconcile)?;
     serde_json::to_string(&snapshot).map_err(|err| format!("serialize roster snapshot: {err}"))
 }
 
 fn load_local_snapshot(
     settings: &ServerSettings,
     dry_run: bool,
-) -> Result<(NodeSecretSet, ServerRoster), String> {
-    if dry_run {
-        if !settings.database_path.is_file() {
-            return Ok((
-                NodeSecretSet::synthetic_for_validation(),
-                ServerRoster::default(),
-            ));
-        }
-        let store = Store::open_read_only(&settings.database_path)?;
-        let secrets = store
-            .get_node_secrets(settings.portal_node_id())?
-            .unwrap_or_else(NodeSecretSet::synthetic_for_validation);
-        let roster =
-            store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-        return Ok((secrets, roster));
-    }
-    let mut store = Store::open(&settings.database_path)?;
-    store.ensure_all_nodes_secrets(settings)?;
-    let node_secrets = store
-        .get_node_secrets(settings.portal_node_id())?
-        .ok_or_else(|| "portal node_secrets missing after initialization".to_string())?;
-    let roster =
-        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-    Ok((node_secrets, roster))
+    reconcile: bool,
+) -> Result<WireSyncSnapshot, String> {
+    let store = if dry_run && !reconcile && !settings.database_path.is_file() {
+        Store::open_in_memory()?
+    } else if dry_run || reconcile {
+        Store::open_read_only(&settings.database_path)?
+    } else {
+        let mut store = Store::open(&settings.database_path)?;
+        store.ensure_all_nodes_secrets(settings)?;
+        store
+    };
+    WireSyncSnapshot::load(settings, &store, dry_run)
 }
 
-/// Load `(NodeSecretSet, ServerRoster)` for node sync. When invoked as root, drops to
+/// Load one coherent snapshot for node sync. When invoked as root, drop to
 /// `SERVICE_USER` (`sbm`) via `runuser` so root never opens SQLite WAL files or creates
 /// root-owned `-shm`/`-wal` sidecars inside `/var/lib/sing-box-manager`.
-pub fn load_roster_for_sync(
+fn load_roster_for_sync(
     settings: &ServerSettings,
     config_path: Option<&Path>,
     dry_run: bool,
-) -> Result<(NodeSecretSet, ServerRoster), String> {
+    reconcile: bool,
+) -> Result<WireSyncSnapshot, String> {
     #[cfg(unix)]
     if is_running_as_root() {
         let exe =
@@ -192,6 +319,9 @@ pub fn load_roster_for_sync(
             cmd.arg("--config").arg(cfg);
         }
         cmd.arg("_export-roster");
+        if reconcile {
+            cmd.arg("--reconcile");
+        }
         if dry_run {
             cmd.arg("--dry-run");
         }
@@ -208,11 +338,11 @@ pub fn load_roster_for_sync(
         }
         let wire: WireSyncSnapshot = serde_json::from_slice(&output.stdout)
             .map_err(|err| format!("parse roster snapshot JSON: {err}"))?;
-        return Ok((wire.node_secrets.into(), wire.roster.into()));
+        return Ok(wire);
     }
 
     let _ = config_path;
-    load_local_snapshot(settings, dry_run)
+    load_local_snapshot(settings, dry_run, reconcile)
 }
 
 #[cfg(unix)]
@@ -256,10 +386,13 @@ pub fn build_server_input(
     settings: &ServerSettings,
     store: &mut Store,
 ) -> Result<ServerConfigInput, String> {
-    let secrets = store.ensure_node_secrets(settings.portal_node_id())?;
-    let roster =
-        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-    build_server_input_from_roster(settings, &secrets, roster)
+    store.ensure_node_secrets(settings.portal_node_id())?;
+    let view = EffectiveRoster::load(settings, store)?;
+    build_server_input_from_roster(
+        settings,
+        &view.secrets.ok_or("missing node secrets")?,
+        view.roster,
+    )
 }
 
 /// Options controlling [`sync_node`] and [`sync_node_from_settings`].
@@ -270,6 +403,8 @@ pub struct SyncOptions<'a> {
     pub systemd_service: &'a str,
     pub dry_run: bool,
     pub reload_service: bool,
+    pub force: bool,
+    pub reconcile: bool,
 }
 
 /// Acquire the shared `.sync.lock` exclusive file lock (coordinating `sbm sync` and `sbm _apply-node`)
@@ -304,7 +439,7 @@ fn acquire_sync_lock(config_dir: &Path) -> Result<fs::File, String> {
 
 /// CLI sync entrypoint: acquires `.sync.lock`, loads the roster safely under `sbm` identity
 /// when invoked as root, validates via `sing-box check`, swaps atomically, and rolls back on
-/// reload failure.
+/// restart failure.
 pub fn sync_node_from_settings(
     settings: &ServerSettings,
     config_path: Option<&Path>,
@@ -319,12 +454,76 @@ pub fn sync_node_from_settings(
             .ok_or_else(|| format!("invalid server config path: {}", opts.output_path.display()))?;
         Some(acquire_sync_lock(parent)?)
     };
-    let (secrets, roster) = load_roster_for_sync(settings, config_path, opts.dry_run)?;
-    apply_sync_locked(settings, &secrets, roster, opts)
+    let current = config_path
+        .map(|path| ServerSettings::load(Some(path)))
+        .transpose()?;
+    let fresh = current.as_ref().unwrap_or(settings);
+    if !opts.dry_run && maintenance(fresh)? {
+        return if opts.reconcile {
+            Ok(String::new())
+        } else {
+            Err("migration in progress; refusing manual sync".into())
+        };
+    }
+    if fresh.server_config_path != settings.server_config_path
+        || fresh.sing_box_binary != settings.sing_box_binary
+        || fresh.sing_box_service != settings.sing_box_service
+    {
+        return Err("runtime paths changed while waiting for sync lock".into());
+    }
+    if !opts.dry_run
+        && let Some(path) = config_path
+    {
+        verify_generation(path)?;
+    }
+    if opts.reconcile && !active(opts.systemd_service)? {
+        return Ok(String::new());
+    }
+    let snapshot = load_roster_for_sync(fresh, config_path, opts.dry_run, opts.reconcile)?;
+    apply_sync_locked(fresh, snapshot, opts)
+}
+fn maintenance(s: &ServerSettings) -> Result<bool, String> {
+    for path in [
+        s.database_path.with_added_extension("migrating"),
+        s.database_path.with_file_name(".sbm-migration-in-progress"),
+    ] {
+        if path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+fn verify_generation(path: &Path) -> Result<(), String> {
+    if path.ends_with("config/inventory/runtime.yaml")
+        && let Some(root) = path.ancestors().nth(3)
+    {
+        let generations = root.join("deployments");
+        if !generations.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        let runtime = |file: &Path| -> Result<serde_yaml_ng::Value, String> {
+            let bytes = fs::read(file)
+                .map_err(|e| format!("read deployed runtime {}: {e}", file.display()))?;
+            serde_yaml_ng::from_slice(&bytes).map_err(|_| "invalid deployment runtime".into())
+        };
+        let live = runtime(path)?;
+        let mut deployed = runtime(&generations.join("current/runtime.yaml"))?;
+        // Explicit rollback keeps the live database path, not the historic snapshot's path.
+        if let Some(db) = live.get("database_path") {
+            deployed
+                .as_mapping_mut()
+                .ok_or("invalid deployment runtime")?
+                .insert("database_path".into(), db.clone());
+        }
+        if live != deployed {
+            return Err("runtime does not match current deployment generation".into());
+        }
+    }
+    Ok(())
 }
 
 /// Synthesize server config from an already-open `Store`, validate via `sing-box check`,
-/// atomically swap with mode `0600`, and optionally reload `sing-box.service`.
+/// atomically swap with mode `0600`, and optionally restart `sing-box.service`.
 pub fn sync_node(
     settings: &ServerSettings,
     store: &mut Store,
@@ -339,26 +538,53 @@ pub fn sync_node(
             .ok_or_else(|| format!("invalid server config path: {}", opts.output_path.display()))?;
         Some(acquire_sync_lock(parent)?)
     };
-    let secrets = store.ensure_node_secrets(settings.portal_node_id())?;
-    let roster =
-        store.build_server_roster(settings.portal_node_id(), snell_enabled_in(settings))?;
-    apply_sync_locked(settings, &secrets, roster, opts)
+    if opts.reconcile && (maintenance(settings)? || !active(opts.systemd_service)?) {
+        return Ok(String::new());
+    }
+    if !opts.reconcile && !opts.dry_run {
+        store.ensure_node_secrets(settings.portal_node_id())?;
+    }
+    apply_sync_locked(
+        settings,
+        WireSyncSnapshot::load(settings, store, opts.dry_run)?,
+        opts,
+    )
 }
 
 fn apply_sync_locked(
     settings: &ServerSettings,
-    secrets: &NodeSecretSet,
-    roster: ServerRoster,
+    snapshot: WireSyncSnapshot,
     opts: &SyncOptions<'_>,
 ) -> Result<String, String> {
-    let input = build_server_input_from_roster(settings, secrets, roster)?;
-    let config = synthesize_server(&input).map_err(|err| err.to_string())?;
-    let rendered = config.to_json_pretty().map_err(|err| err.to_string())?;
+    let production =
+        !opts.dry_run && opts.reload_service && opts.output_path == settings.server_config_path;
+    let (rendered, mut receipt) = snapshot.prepare(settings, production)?;
 
     if opts.dry_run {
         return Ok(rendered);
     }
 
+    let path = &settings.reconcile_status_path;
+    let previous = if production && active(opts.systemd_service)? {
+        Some(service_instance(opts.systemd_service)?)
+    } else {
+        None
+    };
+    if production
+        && !opts.force
+        && let Some(prior) = ReconcileStatus::read(path)
+        && prior.identity.database_identity == receipt.identity.database_identity
+        && prior.identity.node_id == receipt.identity.node_id
+        && prior.execution.verified()
+        && prior.execution.service_instance == previous
+        && prior.execution.execution_digest == receipt.execution.execution_digest
+        && fs::read(opts.output_path).is_ok_and(|data| data == rendered.as_bytes())
+    {
+        receipt.execution = prior.execution;
+        receipt.execution.verification_level = VerificationLevel::VerifiedUnchanged;
+        receipt.publish(path)?;
+        return Ok(rendered);
+    }
     let parent = opts
         .output_path
         .parent()
@@ -403,6 +629,11 @@ fn apply_sync_locked(
         false
     };
 
+    if opts.reconcile && (maintenance(settings)? || !active(opts.systemd_service)?) {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&backup);
+        return Ok(String::new());
+    }
     fs::rename(&staged, opts.output_path).map_err(|err| {
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_file(&backup);
@@ -410,7 +641,13 @@ fn apply_sync_locked(
     })?;
 
     if opts.reload_service
-        && let Err(err) = reload_and_verify_service(opts.systemd_service)
+        && let Err(err) = restart_and_verify_service(opts.systemd_service).and_then(|()| {
+            if production {
+                commit_restart(receipt, path, opts.systemd_service, previous.as_deref())
+            } else {
+                Ok(())
+            }
+        })
     {
         if had_previous {
             if let Err(restore_err) = fs::rename(&backup, opts.output_path) {
@@ -438,6 +675,7 @@ fn apply_sync_locked(
                 }
             }
         }
+        let _ = fs::remove_file(opts.output_path);
         return Err(err);
     }
 
@@ -448,26 +686,20 @@ fn apply_sync_locked(
     Ok(rendered)
 }
 
-fn reload_and_verify_service(service_name: &str) -> Result<(), String> {
-    let reload = Command::new("systemctl")
-        .args(["reload-or-restart", service_name])
+fn restart_and_verify_service(service_name: &str) -> Result<(), String> {
+    let restart = Command::new("systemctl")
+        .args(["restart", service_name])
         .status()
-        .map_err(|err| format!("run systemctl reload-or-restart: {err}"))?;
-    if !reload.success() {
+        .map_err(|e| e.to_string())?;
+    if !restart.success() {
         return Err(format!(
-            "systemctl reload-or-restart {service_name} failed with status {reload}"
+            "systemctl restart {service_name} failed ({restart})"
         ));
     }
-    // Give SIGHUP reload a brief moment to settle, then verify the unit is still active.
+    // Naive clients cannot reliably reconnect after a reload.
     thread::sleep(Duration::from_millis(500));
-    let active = Command::new("systemctl")
-        .args(["is-active", "--quiet", service_name])
-        .status()
-        .map_err(|err| format!("run systemctl is-active: {err}"))?;
-    if !active.success() {
-        return Err(format!(
-            "{service_name} is not active after reload (status {active})"
-        ));
+    if !active(service_name)? {
+        return Err(format!("{service_name} is not active after restart"));
     }
     Ok(())
 }
@@ -589,7 +821,7 @@ fn write_mode_file(path: &Path, content: &[u8], mode: u32) -> Result<(), String>
 /// - Validates the staged binary + staged config via `sing-box check` BEFORE stopping or mutating live state.
 /// - Writes Hysteria2 UDP buffer sysctl (`99-sing-box-hysteria2.conf`).
 /// - Atomically installs `/usr/local/bin/sing-box`, `/usr/local/etc/sing-box/config.json` (`0600`),
-///   and `/etc/systemd/system/sing-box.service` (`0644`), reloads & verifies `sing-box.service`,
+///   and `/etc/systemd/system/sing-box.service` (`0644`), restarts & verifies `sing-box.service`,
 ///   and rolls back on failure only outside a schema migration.
 pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Result<(), String> {
     #[cfg(unix)]
@@ -639,12 +871,13 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
 
     let _lock = acquire_sync_lock(&config_dir)?;
 
-    let (secrets, roster) = load_roster_for_sync(settings, opts.config_path, false)?;
-    let input = build_server_input_from_roster(settings, &secrets, roster)?;
-    let rendered = synthesize_server(&input)
-        .map_err(|err| err.to_string())?
-        .to_json_pretty()
-        .map_err(|err| err.to_string())?;
+    let mut scoped = settings.clone();
+    if let Some(root) = opts.sysroot {
+        scoped.reconcile_status_path =
+            sysroot_join(Some(root), crate::config::DEFAULT_RECONCILE_STATUS_PATH);
+    }
+    let (rendered, receipt) =
+        load_roster_for_sync(&scoped, opts.config_path, false, false)?.prepare(&scoped, true)?;
 
     let work_dir = config_dir.join(format!(
         ".apply-{}-{}",
@@ -713,11 +946,12 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
     let prev_cfg = read_optional_backup(&config_target)?;
     let prev_unit = read_optional_backup(&unit_target)?;
     let prev_sysctl = read_optional_backup(&sysctl_target)?;
-    let was_active = Command::new("systemctl")
-        .args(["is-active", "--quiet", unit_name])
-        .status()
-        .map_err(|err| format!("probe systemctl is-active {unit_name}: {err}"))?
-        .success();
+    let was_active = active(unit_name)?;
+    let previous = if was_active {
+        Some(service_instance(unit_name)?)
+    } else {
+        None
+    };
     let was_enabled = Command::new("systemctl")
         .args(["is-enabled", "--quiet", unit_name])
         .status()
@@ -776,11 +1010,7 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
                 .status();
         }
 
-        for args in [
-            vec!["daemon-reload"],
-            vec!["enable", unit_name],
-            vec!["restart", unit_name],
-        ] {
+        for args in [vec!["daemon-reload"], vec!["enable", unit_name]] {
             let st = Command::new("systemctl")
                 .args(&args)
                 .status()
@@ -789,22 +1019,13 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
                 return Err(format!("systemctl {} failed ({st})", args.join(" ")));
             }
         }
-        let settle = if opts.sysroot.is_some() {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(500)
-        };
-        thread::sleep(settle);
-        let active = Command::new("systemctl")
-            .args(["is-active", "--quiet", unit_name])
-            .status()
-            .map_err(|err| format!("systemctl is-active {unit_name}: {err}"))?;
-        if !active.success() {
-            return Err(format!(
-                "{unit_name} is not active after restart ({active})"
-            ));
-        }
-        Ok(())
+        restart_and_verify_service(unit_name)?;
+        commit_restart(
+            receipt,
+            &scoped.reconcile_status_path,
+            unit_name,
+            previous.as_deref(),
+        )
     })();
 
     if let Err(apply_err) = apply_res {

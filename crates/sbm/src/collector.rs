@@ -236,6 +236,7 @@ type SourceKey = (NaiveDate, i64, String);
 /// Drained independent rollup tables emitted by [`ConnectionTracker`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelemetryRollup {
+    pub dropped_usage: bool,
     pub usage: Vec<UsageRowDelta>,
     pub domains: Vec<DomainRowDelta>,
     pub sources: Vec<SourceIpRowDelta>,
@@ -263,6 +264,7 @@ pub struct ConnectionTracker {
     record_domains: bool,
     max_seen_closed: usize,
     initialized: bool,
+    dropped_usage: bool,
     active: HashMap<String, ActiveConnection>,
     seen_closed: HashSet<String>,
     seen_closed_order: VecDeque<String>,
@@ -279,6 +281,7 @@ impl ConnectionTracker {
             record_domains,
             max_seen_closed: DEFAULT_MAX_SEEN_CLOSED,
             initialized: false,
+            dropped_usage: false,
             active: HashMap::new(),
             seen_closed: HashSet::new(),
             seen_closed_order: VecDeque::new(),
@@ -292,6 +295,10 @@ impl ConnectionTracker {
         self.max_seen_closed = max_seen_closed.max(1);
         self.prune_seen_closed();
         self
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.initialized
     }
 
     pub fn has_pending(&self) -> bool {
@@ -340,6 +347,8 @@ impl ConnectionTracker {
             } else if self.pending_usage.len() < MAX_PENDING_USAGE_KEYS {
                 self.pending_usage
                     .insert(key, (upload_bytes, download_bytes));
+            } else {
+                self.dropped_usage = true;
             }
         }
         if self.record_domains
@@ -891,6 +900,7 @@ impl ConnectionTracker {
             )
             .collect();
         TelemetryRollup {
+            dropped_usage: std::mem::take(&mut self.dropped_usage),
             usage,
             domains,
             sources,
@@ -1162,11 +1172,14 @@ type PendingDomainKey = (String, NaiveDate, i64, String);
 type PendingSourceKey = (String, NaiveDate, i64, String);
 
 struct WriterMailboxState {
+    dropped_usage: bool,
     pending_usage: HashMap<RetainedUsageKey, (u64, u64)>,
     pending_domains: HashMap<PendingDomainKey, (u64, u64, u64)>,
     pending_sources: HashMap<PendingSourceKey, (u64, u64, u64)>,
     pending_recorded_at: Option<String>,
     flush_requested: bool,
+    connected_node: Option<String>,
+    heartbeat: Option<(String, DateTime<Utc>)>,
     prune_requested: Option<NaiveDate>,
     shutdown: bool,
     exited: bool,
@@ -1176,11 +1189,14 @@ struct WriterMailboxState {
 impl WriterMailboxState {
     fn new() -> Self {
         Self {
+            dropped_usage: false,
             pending_usage: HashMap::new(),
             pending_domains: HashMap::new(),
             pending_sources: HashMap::new(),
             pending_recorded_at: None,
             flush_requested: false,
+            connected_node: None,
+            heartbeat: None,
             prune_requested: None,
             shutdown: false,
             exited: false,
@@ -1254,6 +1270,7 @@ impl WriterMailboxState {
                 dropped_sources += 1;
             }
         }
+        self.dropped_usage |= rollup.dropped_usage || dropped_usage > 0;
         if dropped_usage > 0 || dropped_domains > 0 || dropped_sources > 0 {
             self.warn_rate_limited(&format!(
                 "writer mailbox saturated; dropped {dropped_usage} usage, {dropped_domains} domain, and {dropped_sources} source keys"
@@ -1326,6 +1343,7 @@ impl WriterMailboxState {
             .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         (
             TelemetryRollup {
+                dropped_usage: std::mem::take(&mut self.dropped_usage),
                 usage,
                 domains,
                 sources,
@@ -1349,7 +1367,13 @@ impl WriterMailbox {
         }
     }
 
-    fn submit_flush(&self, rollup: TelemetryRollup, recorded_at: String) {
+    fn set_connected_node(&self, node: Option<String>) {
+        let mut mb = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        mb.connected_node = node;
+        mb.heartbeat = None;
+    }
+
+    fn submit_flush(&self, rollup: TelemetryRollup, now: DateTime<Utc>) {
         let mut mb = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         if mb.exited {
             if !rollup.is_empty() {
@@ -1357,7 +1381,11 @@ impl WriterMailbox {
             }
             return;
         }
-        mb.merge_rollup(rollup, recorded_at);
+        mb.heartbeat = mb.connected_node.clone().map(|node| (node, now));
+        mb.merge_rollup(
+            rollup,
+            now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
         mb.flush_requested = true;
         self.inner.1.notify_one();
     }
@@ -1500,7 +1528,7 @@ impl TelemetryWriterState {
         Ok(self.store.as_mut().expect("telemetry store initialized"))
     }
 
-    fn merge_retained_usage(&mut self, deltas: Vec<UsageRowDelta>) {
+    fn merge_retained_usage(&mut self, deltas: Vec<UsageRowDelta>) -> bool {
         let mut dropped = 0usize;
         for d in deltas {
             if d.upload_bytes == 0 && d.download_bytes == 0 {
@@ -1522,9 +1550,40 @@ impl TelemetryWriterState {
                 "retained usage retry buffer saturated; dropped {dropped} usage keys"
             ));
         }
+        dropped > 0
     }
 
-    fn flush(&mut self, rollup: TelemetryRollup, recorded_at: &str) {
+    fn heartbeat(&mut self, pending: Option<(String, DateTime<Utc>)>) {
+        let Some((node, now)) = pending else { return };
+        if !self.has_lock() {
+            return;
+        }
+        let result = match self.ensure_store() {
+            Ok(store) => store.record_collector_health(&node, now, true),
+            Err(UsageCommitError::RetryablePreCommit(err)) => {
+                self.warn_rate_limited(&format!("collector heartbeat deferred: {err}"));
+                return;
+            }
+            Err(UsageCommitError::UncertainOrPermanent(err)) => Err(err),
+        };
+        if let Err(err) = result {
+            self.warn_rate_limited(&format!("collector heartbeat failed: {err}"));
+            self.close_store();
+        }
+    }
+
+    fn flush_and_heartbeat(
+        &mut self,
+        rollup: TelemetryRollup,
+        recorded_at: &str,
+        heartbeat: Option<(String, DateTime<Utc>)>,
+    ) {
+        if self.flush(rollup, recorded_at) {
+            self.heartbeat(heartbeat);
+        }
+    }
+
+    fn flush(&mut self, rollup: TelemetryRollup, recorded_at: &str) -> bool {
         #[cfg(test)]
         if let Some(ref hook) = self.on_flush_hook {
             hook();
@@ -1537,15 +1596,12 @@ impl TelemetryWriterState {
                     "dropping telemetry rollup while writer lock is held by another process",
                 );
             }
-            return;
+            return false;
         }
-        self.merge_retained_usage(rollup.usage);
-        if self.retained_usage.is_empty() && rollup.domains.is_empty() && rollup.sources.is_empty()
-        {
-            return;
-        }
-
-        if !self.retained_usage.is_empty() {
+        let dropped_usage = self.merge_retained_usage(rollup.usage) || rollup.dropped_usage;
+        // Idle ticks can report health; dropped or retained usage cannot.
+        let mut usage_ok = self.retained_usage.is_empty();
+        if !usage_ok {
             let batch: Vec<UsageRowDelta> = self
                 .retained_usage
                 .iter()
@@ -1565,7 +1621,10 @@ impl TelemetryWriterState {
                 Err(err) => Err(err),
             };
             match result {
-                Ok(()) => self.retained_usage.clear(),
+                Ok(()) => {
+                    self.retained_usage.clear();
+                    usage_ok = true;
+                }
                 Err(UsageCommitError::RetryablePreCommit(err)) => {
                     // Definitely uncommitted; retain bounded buffer for next flush tick.
                     self.warn_rate_limited(&format!(
@@ -1622,6 +1681,7 @@ impl TelemetryWriterState {
                 }
             }
         }
+        !dropped_usage && usage_ok && self.retained_usage.is_empty()
     }
 
     fn prepare_prune(&mut self) -> Result<bool, PruneBatchOutcome> {
@@ -1757,7 +1817,7 @@ pub async fn run_telemetry_service(
             let mut sources_backlog: Option<NaiveDate> = None;
 
             loop {
-                let (rollup, recorded_at, flush_requested, prune_today, shutting_down) = {
+                let (batch, flush_requested, heartbeat, prune_today, shutting_down) = {
                     let mut mb = worker_mailbox
                         .inner
                         .0
@@ -1796,11 +1856,12 @@ pub async fn run_telemetry_service(
                         || !mb.pending_usage.is_empty()
                         || !mb.pending_domains.is_empty()
                         || !mb.pending_sources.is_empty();
-                    let (rollup, recorded_at) = mb.take_rollup();
+                    let batch = mb.take_rollup();
+                    let heartbeat = mb.heartbeat.take();
                     let prune_today = mb.prune_requested.take();
-                    let shutting_down = mb.shutdown;
-                    (rollup, recorded_at, flush_req, prune_today, shutting_down)
+                    (batch, flush_req, heartbeat, prune_today, mb.shutdown)
                 };
+                let (rollup, recorded_at) = batch;
 
                 if let Some(today) = prune_today {
                     domains_backlog = Some(domains_backlog.map_or(today, |d| d.max(today)));
@@ -1812,7 +1873,7 @@ pub async fn run_telemetry_service(
                 }
 
                 if flush_requested || !rollup.is_empty() || !state.retained_usage.is_empty() {
-                    state.flush(rollup, &recorded_at);
+                    state.flush_and_heartbeat(rollup, &recorded_at, heartbeat);
                 }
 
                 if shutting_down {
@@ -1887,6 +1948,7 @@ pub async fn run_telemetry_service(
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut backoff = Duration::from_secs(1);
             let mut stream: Option<ConnectionStream> = None;
+            let mut connected = false;
             let mut delay = Duration::ZERO;
             // Consume initial immediate tick so first flush waits one interval.
             flush_tick.tick().await;
@@ -1903,7 +1965,7 @@ pub async fn run_telemetry_service(
                             )
                             .await?,
                         );
-                        backoff = Duration::from_secs(1);
+                        connected = false;
                     }
                     stream.as_mut().unwrap().next_frame().await
                 };
@@ -1914,8 +1976,7 @@ pub async fn run_telemetry_service(
                             _ = shutdown.changed() => break 'collect,
                             _ = flush_tick.tick() => {
                                 let rollup = tracker_inst.drain_rollups();
-                                let recorded_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                                mailbox.submit_flush(rollup, recorded_at);
+                                mailbox.submit_flush(rollup, Utc::now());
                             }
                             _ = prune_tick.tick() => {
                                 let today = local_date(Utc::now(), &writer_cfg.timezone)
@@ -1929,23 +1990,28 @@ pub async fn run_telemetry_service(
                 match frame {
                     Ok(Some(events)) => {
                         tracker_inst.apply_frame(&events, Utc::now());
+                        if !connected && tracker_inst.is_initialized() {
+                            mailbox.set_connected_node(Some(cfg.node_id.clone()));
+                            backoff = Duration::from_secs(1);
+                            connected = true;
+                        }
                     }
                     disconnected => {
                         if let Err(err) = disconnected {
                             eprintln!("sbm collector stream error (retry in {backoff:?}): {err}");
                         }
+                        mailbox.set_connected_node(None);
                         stream = None;
                         if tracker_inst.has_pending() {
                             let rollup = tracker_inst.drain_rollups();
-                            let recorded_at =
-                                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                            mailbox.submit_flush(rollup, recorded_at);
+                            mailbox.submit_flush(rollup, Utc::now());
                         }
                         delay = backoff;
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
                 }
             }
+            mailbox.set_connected_node(None);
             tracker = Some(tracker_inst);
         }
     } else {
@@ -2075,6 +2141,7 @@ mod tests {
         );
         assert!(tracker.drain_rollups().is_empty());
 
+        assert!(!tracker.is_initialized());
         let mut old_closed = sample_conn("closed1", "trojan", "u.1", "old.example:443", 900, 1200);
         old_closed.closed_at = now.timestamp_millis();
 
@@ -2108,6 +2175,7 @@ mod tests {
         );
         assert!(tracker.drain_rollups().is_empty());
 
+        assert!(tracker.is_initialized());
         // Update on active1 charges only incremental bytes.
         tracker.apply_frame(
             &ConnectionEvents {
@@ -2338,6 +2406,86 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_requires_connected_stream_and_writer_lock_even_when_idle() {
+        let dir = std::env::temp_dir().join(format!("sbm-heartbeat-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telemetry.db");
+        let mut writer = TelemetryWriterState::new(path.clone(), None);
+        let mailbox = WriterMailbox::new();
+        let tick = || {
+            mailbox.submit_flush(TelemetryRollup::default(), Utc::now());
+            mailbox.inner.0.lock().unwrap().heartbeat.take()
+        };
+        assert!(tick().is_none());
+        mailbox.set_connected_node(Some("main".into()));
+        writer.heartbeat(tick());
+        assert!(!path.exists());
+        assert!(writer.ensure_lock());
+        writer.heartbeat(tick());
+        let reader = TelemetryStore::open_read_only(&path).unwrap().unwrap();
+        let first = reader.collector_health().unwrap().unwrap();
+        assert!(first.connected);
+        assert_eq!(first.node_id, "main");
+        mailbox.set_connected_node(None);
+        writer.heartbeat(tick());
+        assert_eq!(reader.collector_health().unwrap(), Some(first));
+        drop(reader);
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_usage_flush_does_not_refresh_collector_health() {
+        let dir = std::env::temp_dir().join(format!("sbm-failed-flush-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telemetry.db");
+        let mut writer = TelemetryWriterState::new(path.clone(), None);
+        let now = Utc::now();
+        let tick = |at| Some(("main".into(), at));
+        writer.flush_and_heartbeat(TelemetryRollup::default(), &now.to_rfc3339(), tick(now));
+        let reader = TelemetryStore::open_read_only(&path).unwrap().unwrap();
+        let first = reader.collector_health().unwrap().unwrap();
+        let mut invalid = TelemetryRollup::default();
+        invalid.usage.push(UsageRowDelta {
+            node_id: String::new(),
+            usage_date: now.date_naive(),
+            account_id: 1,
+            protocol: "trojan".into(),
+            upload_bytes: 1,
+            download_bytes: 0,
+        });
+        let later = now + chrono::Duration::seconds(60);
+        writer.flush_and_heartbeat(invalid, &later.to_rfc3339(), tick(later));
+        assert_eq!(reader.collector_health().unwrap().as_ref(), Some(&first));
+
+        // A successful commit of the surviving rows must not mask either buffer's loss.
+        let mut overflow = TelemetryRollup::default();
+        for id in 1..=MAX_PENDING_USAGE_KEYS + 1 {
+            overflow.usage.push(UsageRowDelta {
+                node_id: "main".into(),
+                usage_date: now.date_naive(),
+                account_id: id as i64,
+                protocol: "trojan".into(),
+                upload_bytes: 1,
+                download_bytes: 0,
+            });
+        }
+        let mut mailbox = WriterMailboxState::new();
+        mailbox.merge_rollup(overflow.clone(), later.to_rfc3339());
+        let (limited, recorded_at) = mailbox.take_rollup();
+        assert!(limited.dropped_usage);
+        assert!(!mailbox.take_rollup().0.dropped_usage);
+        for rollup in [limited, overflow] {
+            writer.flush_and_heartbeat(rollup, &recorded_at, tick(later));
+            assert!(writer.retained_usage.is_empty());
+            assert_eq!(reader.collector_health().unwrap().as_ref(), Some(&first));
+        }
+        drop(reader);
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn writer_retention_policy_across_lock_busy_corrupt_unwritable_and_commit_failure() {
         let dir = std::env::temp_dir().join(format!(
             "sbm-tw-{}-{}",
@@ -2357,8 +2505,7 @@ mod tests {
                 upload_bytes: up,
                 download_bytes: down,
             }],
-            domains: vec![],
-            sources: vec![],
+            ..Default::default()
         };
 
         // 1. Unowned advisory lock MUST NOT buffer or retain usage (prevents F01 double-charge).
@@ -2397,8 +2544,7 @@ mod tests {
                     upload_bytes: 77,
                     download_bytes: 0,
                 }],
-                domains: vec![],
-                sources: vec![],
+                ..Default::default()
             },
             "2026-12-23T00:04:00Z",
         );

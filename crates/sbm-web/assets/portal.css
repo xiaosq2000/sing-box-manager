@@ -1,3 +1,10 @@
+.quota-banner {
+  background: var(--callout-bg);
+  border-left: 3px solid var(--gold);
+  border-radius: 6px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
 :root,
 :root[data-theme="light"] {
   --bg: #faf4ed;

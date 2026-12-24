@@ -1,5 +1,5 @@
 //! Native Rust integration tests for `sbm`:
-//! - Split SQLite WAL credentials (`sbm.db v3`) & telemetry (`telemetry.db`) constraints
+//! - Split SQLite WAL credentials (`sbm.db v4`) & telemetry (`telemetry.db`) constraints
 //! - Strictly read-only `sbm serve` HTTP lifecycle (envelope, /usage ETag isolation, mobile, portal, files)
 //! - Real upstream `sing-box 1.14.10` `sbm sync` + live HTTP/2 gRPC `SubscribeConnections` stream test
 
@@ -99,6 +99,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
             timezone: "Asia/Shanghai".to_string(),
             billing_day: 1,
             plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
+            privileged_reserve: None,
             record_domains: true,
             show_user_domains: true,
             domain_top_n: 20,
@@ -107,6 +108,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
         database_path: dir.join("sbm.db"),
         sync_trigger_path: dir.join("node-sync.trigger"),
         server_config_path: dir.join("server-config.json"),
+        reconcile_status_path: dir.join("receipt/status.json"),
         sing_box_binary: PathBuf::from("/usr/local/bin/sing-box"),
         sing_box_service: "sing-box.service".to_string(),
         config_path: None,
@@ -748,6 +750,13 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[path = "server_integration/quota_policy.rs"]
+mod quota_policy;
+
+#[cfg(target_os = "linux")]
+#[path = "server_integration/quota_kernel.rs"]
+mod quota_kernel;
+
 fn find_sing_box_binary() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("SBM_TEST_SING_BOX") {
         let p = PathBuf::from(explicit);
@@ -835,6 +844,8 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
             systemd_service: "sing-box.service",
             dry_run: false,
             reload_service: false,
+            force: false,
+            reconcile: false,
         },
     )
     .expect("sync_node must validate and write server config");
@@ -2124,7 +2135,7 @@ fn cli_db_status_and_explicit_migration() {
     };
     assert_eq!(
         invoke("status"),
-        serde_json::json!({"schema_version":3,"user_version":1})
+        serde_json::json!({"schema_version":4,"user_version":1})
     );
     let report = invoke("migrate");
     assert_eq!(
@@ -2134,12 +2145,12 @@ fn cli_db_status_and_explicit_migration() {
         1
     );
     assert!(Path::new(report["telemetry_db"].as_str().unwrap()).is_file());
-    assert_eq!(invoke("status")["user_version"], 3);
+    assert_eq!(invoke("status")["user_version"], 4);
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("PRAGMA user_version=4")
+        .execute_batch("PRAGMA user_version=5")
         .unwrap();
-    assert_eq!(invoke("status")["user_version"], 4);
+    assert_eq!(invoke("status")["user_version"], 5);
     assert!(Store::open_read_only(&db).err().unwrap().contains("future"));
     assert!(Store::open(&db).is_err());
     assert!(Store::migrate_file(&db).is_err());
@@ -2653,7 +2664,16 @@ nodes:
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .env_remove("SBM_CONFIG")
         .env("NO_COLOR", "1")
-        .args(["account", "add", "alice", "--show-link", "--json"])
+        .args([
+            "account",
+            "add",
+            "alice",
+            "--privileged",
+            "--quota",
+            "1.5KiB",
+            "--show-link",
+            "--json",
+        ])
         .output()
         .expect("run sbm account add");
     assert!(
@@ -2664,6 +2684,8 @@ nodes:
     let added: serde_json::Value =
         serde_json::from_slice(&add_out.stdout).expect("parse account add json");
     assert_eq!(added["username"], "alice");
+    assert_eq!(added["privileged"], true);
+    assert_eq!(added["monthly_quota_bytes"], 1536);
     let sub_url = added["subscription_url"]
         .as_str()
         .expect("subscription_url")
@@ -2696,6 +2718,49 @@ nodes:
     );
     let list_val: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
     assert_eq!(list_val[0]["subscription_token"], "[REDACTED]");
+    assert_eq!(list_val[0]["privileged"], true);
+    assert_eq!(list_val[0]["monthly_quota_bytes"], 1536);
+    let account = |args: &[&str]| {
+        Command::new(sbm_bin)
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .env_remove("SBM_CONFIG")
+            .arg("account")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&["list"][..], &["show", "alice"]] {
+        let out = account(args);
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("Privileged") && text.contains("true") && text.contains("1536"));
+    }
+    for invalid in ["0", "9223372036854775808"] {
+        assert!(!account(&["quota", "alice", invalid]).status.success());
+        assert!(
+            !account(&["add", "invalid", "--quota", invalid])
+                .status
+                .success()
+        );
+    }
+    for (args, privileged, limit) in [
+        (vec!["show", "alice"], true, Some(1536)),
+        (vec!["privilege", "alice", "off"], false, Some(1536)),
+        (vec!["quota", "alice", "1GiB"], false, Some(1 << 30)),
+        (vec!["quota", "alice", "unlimited"], false, None),
+    ] {
+        let mut args = args;
+        args.push("--json");
+        let out = account(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["privileged"], privileged);
+        assert_eq!(row["monthly_quota_bytes"], serde_json::json!(limit));
+    }
 
     // `sbm secret list --json` and `sbm secret rotate snell_psk --json` manage node_secrets without leaking values.
     let sec_list = Command::new(sbm_bin)
@@ -3088,6 +3153,7 @@ fn sbm_check_validates_zero_secret_inventory_and_rejects_untrusted_signing_keys(
     fs::write(
         &valid_cfg,
         r#"sing_box_version: 1.14.3
+traffic_stats: {enabled: true, plan_total: 1000, privileged_reserve: '12.5%'}
 default_protocol: snell
 default_node: n1
 portal:
@@ -3131,6 +3197,20 @@ nodes:
     assert_eq!(parsed["nodes"][0]["snell_enabled"], true);
     assert_eq!(parsed["nodes"][0]["ssh_target_configured"], true);
     assert_eq!(parsed["nodes"][0]["ports"]["hysteria2"], 443);
+
+    assert_eq!(parsed["traffic_stats"]["privileged_reserve_bytes"], 125);
+    assert_eq!(parsed["traffic_stats"]["protection_trigger_bytes"], 875);
+    let human = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CLIENT_SIGNING_KEY")
+        .args(["check", "--config", valid_cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    assert!(
+        String::from_utf8_lossy(&human.stdout)
+            .contains("reserve 125 bytes, trigger at 875 billed bytes")
+    );
 
     // Untrusted signing key is caught immediately by `sbm check` without leaking the seed!
     let seed = [0x42u8; 32];

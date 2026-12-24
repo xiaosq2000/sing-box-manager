@@ -6,8 +6,19 @@ use sbm_model::{
 };
 use sbm_web::{PORTAL_JS, THEME_BOOT_JS, render_portal_html};
 
+#[test]
+fn independent_quota_banner_is_escaped() {
+    let mut m = base_model();
+    m.usage = None;
+    m.quota_banner = Some(sbm_model::PortalQuotaBanner {
+        message: "保护期 <script>".into(),
+    });
+    let html = sbm_web::render_portal_html(&m).unwrap();
+    assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
+}
 fn base_model() -> PortalViewModel {
     PortalViewModel {
+        quota_banner: None,
         username: "alice".to_string(),
         origin: "https://portal.example.com".to_string(),
         subscription_url: Secret::from("https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w"),

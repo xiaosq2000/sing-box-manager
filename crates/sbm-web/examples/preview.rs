@@ -33,6 +33,7 @@ fn main() {
             "normal-macos.html",
             "Normal usage · macOS UA · 4 protocols",
             PortalViewModel {
+                quota_banner: None,
                 username: "alice".to_string(),
                 origin: "https://portal.example.com".to_string(),
                 subscription_url: Secret::from(
@@ -71,6 +72,7 @@ fn main() {
             "near-quota-linux-domains.html",
             "Near quota warning (96%) · Linux UA · Top domains enabled",
             PortalViewModel {
+                quota_banner: None,
                 username: "research-lab".to_string(),
                 origin: "https://portal.example.com".to_string(),
                 subscription_url: Secret::from(
@@ -123,6 +125,7 @@ fn main() {
             "empty-telemetry-windows.html",
             "Empty telemetry · Windows UA · Single protocol",
             PortalViewModel {
+                quota_banner: None,
                 username: "carol".to_string(),
                 origin: "https://portal.example.com".to_string(),
                 subscription_url: Secret::from(
@@ -156,6 +159,7 @@ fn main() {
             "mobile-ios.html",
             "Mobile iOS UA · QR privacy blur & deep link",
             PortalViewModel {
+                quota_banner: None,
                 username: "dave".to_string(),
                 origin: "https://portal.example.com".to_string(),
                 subscription_url: Secret::from(

@@ -29,14 +29,16 @@ use crate::telemetry::{
     existing_telemetry_artifact, telemetry_db_path, try_acquire_telemetry_lock,
 };
 
-pub const SCHEMA_VERSION: i64 = 3;
+use crate::quota::{CycleIdentity, MonthlyQuota, OverrideMode};
+
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug
 /// (3.51.3+ mainline excludes all vulnerable 3.50.x and 3.51.0–3.51.2 releases).
 pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 
 /// Pure 3-table credentials schema (`v3`).
-const SCHEMA_SQL: &str = r#"
+const SCHEMA_V3_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
@@ -70,7 +72,7 @@ CREATE TABLE IF NOT EXISTS node_secrets (
 "#;
 
 /// Frozen `v2` schema used exclusively by `migrate_v1_to_v2` so chained `v1 -> v2 -> v3`
-/// migrations remain exact and independent of `SCHEMA_SQL`.
+/// migrations remain exact and independent of `SCHEMA_V3_SQL`.
 const SCHEMA_V2_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -258,11 +260,40 @@ pub struct AccountRecord {
     pub id: i64,
     pub username: String,
     pub enabled: bool,
+    pub privileged: bool,
+    pub monthly_quota_bytes: Option<u64>,
     pub subscription_token: Secret<String>,
     pub node_policy: AccountNodePolicy,
     pub created_at: String,
     pub updated_at: String,
     pub protocols: Vec<Protocol>,
+}
+
+const ACCOUNT_SELECT: &str = "SELECT id, username, enabled, subscription_token, node_policy,
+    created_at, updated_at, privileged, monthly_quota_bytes FROM accounts";
+
+fn account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
+    Ok(AccountRecord {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        enabled: row.get(2)?,
+        subscription_token: Secret::new(row.get(3)?),
+        node_policy: parse_node_policy(&row.get::<_, String>(4)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, e.into())
+        })?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        privileged: row.get(7)?,
+        monthly_quota_bytes: row.get::<_, Option<i64>>(8)?.map(|bytes| bytes as u64),
+        protocols: Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeQuotaOverride {
+    pub cycle: CycleIdentity,
+    pub mode: OverrideMode,
+    pub updated_at: String,
 }
 
 /// Stored per-protocol credential (master seed; per-node credentials are derived via HMAC).
@@ -812,6 +843,25 @@ DROP TABLE connection_checkpoints;",
     Ok(())
 }
 
+fn migrate_v3_to_v4(tx: &Connection) -> Result<(), String> {
+    tx.execute_batch("
+        ALTER TABLE accounts ADD COLUMN privileged INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE accounts ADD COLUMN monthly_quota_bytes INTEGER CHECK (monthly_quota_bytes IS NULL OR monthly_quota_bytes > 0);
+        CREATE TABLE node_quota_overrides (
+            node_id TEXT PRIMARY KEY, timezone TEXT NOT NULL, billing_day INTEGER NOT NULL,
+            cycle_start TEXT NOT NULL, cycle_end TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK (mode IN ('protect', 'allow')), updated_at TEXT NOT NULL
+        );
+        CREATE TABLE database_identity (id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL);
+    ").map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO database_identity VALUES (1, ?1)",
+        [generate_hex_secret(16)?],
+    )
+    .map_err(|e| format!("initialize database identity: {e}"))?;
+    Ok(())
+}
+
 impl Store {
     fn from_connection(conn: Connection) -> Self {
         Self {
@@ -877,7 +927,9 @@ impl Store {
                 telemetry_path.display()
             )
         })?;
-        if let Some(existing) = existing_telemetry_artifact(&telemetry_path)? {
+        if version < 3
+            && let Some(existing) = existing_telemetry_artifact(&telemetry_path)?
+        {
             return Err(format!(
                 "refusing to overwrite existing telemetry artifact {} during migration; stop services, inspect or move aside old telemetry files ({}*), and retry sbm db migrate",
                 existing.display(),
@@ -906,20 +958,34 @@ impl Store {
         drop(saved);
         report.backup = Some(backup);
 
-        while version < SCHEMA_VERSION {
-            match version {
-                1 => migrate_v1_to_v2(&tx, &mut report)
-                    .map_err(|e| format!("migrate v1 to v2: {e}"))?,
-                2 => migrate_v2_to_v3(&tx, &telemetry_path, &mut report)
-                    .map_err(|e| format!("migrate v2 to v3: {e}"))?,
-                _ => return Err(format!("no migration from version {version}")),
+        let splitting = version < 3;
+        let migrate = || -> Result<(), String> {
+            while version < SCHEMA_VERSION {
+                match version {
+                    1 => migrate_v1_to_v2(&tx, &mut report)
+                        .map_err(|e| format!("migrate v1 to v2: {e}"))?,
+                    2 => migrate_v2_to_v3(&tx, &telemetry_path, &mut report)
+                        .map_err(|e| format!("migrate v2 to v3: {e}"))?,
+                    3 => migrate_v3_to_v4(&tx).map_err(|e| format!("migrate v3 to v4: {e}"))?,
+                    _ => return Err(format!("no migration from version {version}")),
+                }
+                check_foreign_keys(&tx)?;
+                version += 1;
+                tx.pragma_update(None, "user_version", version)
+                    .map_err(|e| e.to_string())?;
             }
-            check_foreign_keys(&tx)?;
-            version += 1;
-            tx.pragma_update(None, "user_version", version)
-                .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| format!("commit migration: {e}"))?;
+            tx.commit().map_err(|e| format!("commit migration: {e}"))
+        };
+        migrate().map_err(|err| {
+            if !splitting {
+                return err;
+            }
+            format!(
+                "{err}; keep services stopped, check sbm db status; if still below v3, \
+                 inspect and move aside any published {}* before retrying sbm db migrate",
+                telemetry_path.display()
+            )
+        })?;
         Ok(report)
     }
 
@@ -944,7 +1010,7 @@ impl Store {
         Ok(())
     }
 
-    /// Open `sbm.db` read-write (initializing `v3` when empty).
+    /// Open `sbm.db` read-write (initializing `v4` when empty).
     ///
     /// Refuses to initialize a brand-new `sbm.db` next to an orphaned `telemetry.db*` artifact
     /// so fresh `AUTOINCREMENT` account IDs can never silently inherit prior accounts' telemetry.
@@ -1134,8 +1200,9 @@ impl Store {
                         ));
                     }
                 }
-                tx.execute_batch(SCHEMA_SQL)
+                tx.execute_batch(SCHEMA_V3_SQL)
                     .map_err(|e| format!("initialize sbm.db schema: {e}"))?;
+                migrate_v3_to_v4(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(|e| e.to_string())?;
             } else {
@@ -1302,6 +1369,16 @@ impl Store {
         username: &str,
         protocols: &[Protocol],
     ) -> Result<AccountRecord, String> {
+        self.create_account_with_options(username, protocols, false, None)
+    }
+
+    pub fn create_account_with_options(
+        &mut self,
+        username: &str,
+        protocols: &[Protocol],
+        privileged: bool,
+        monthly_quota: Option<MonthlyQuota>,
+    ) -> Result<AccountRecord, String> {
         validate_username(username)?;
         let token = random_subscription_token()?;
         let ts = now_rfc3339();
@@ -1311,9 +1388,9 @@ impl Store {
             .map_err(|err| format!("begin create_account tx: {err}"))?;
 
         tx.execute(
-            "INSERT INTO accounts (username, enabled, subscription_token, created_at, updated_at)
-             VALUES (?1, 1, ?2, ?3, ?4)",
-            params![username, token.expose_secret(), &ts, &ts],
+            "INSERT INTO accounts (username, enabled, subscription_token, created_at, updated_at, privileged, monthly_quota_bytes)
+             VALUES (?1, 1, ?2, ?3, ?3, ?4, ?5)",
+            params![username, token.expose_secret(), &ts, privileged, monthly_quota.map(|q| q.bytes() as i64)],
         )
         .map_err(|err| format!("insert account {username}: {err}"))?;
         let account_id = tx.last_insert_rowid();
@@ -1332,6 +1409,160 @@ impl Store {
             .map_err(|err| format!("commit create_account: {err}"))?;
         self.get_account(username)?
             .ok_or_else(|| "created account disappeared".to_string())
+    }
+
+    pub fn database_identity(&self) -> Result<String, String> {
+        self.conn
+            .query_row(
+                "SELECT identity FROM database_identity WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("read database identity: {e}"))
+    }
+
+    pub fn set_account_privilege(
+        &mut self,
+        username: &str,
+        privileged: bool,
+    ) -> Result<AccountRecord, String> {
+        self.conn
+            .execute(
+                "UPDATE accounts SET privileged=?1, updated_at=?2 WHERE username=?3",
+                params![privileged, now_rfc3339(), username],
+            )
+            .map_err(|e| format!("update privilege: {e}"))?;
+        self.get_account(username)?
+            .ok_or_else(|| format!("account not found: {username}"))
+    }
+
+    pub fn set_account_quota(
+        &mut self,
+        username: &str,
+        monthly_quota: Option<MonthlyQuota>,
+    ) -> Result<AccountRecord, String> {
+        self.conn
+            .execute(
+                "UPDATE accounts SET monthly_quota_bytes=?1, updated_at=?2 WHERE username=?3",
+                params![
+                    monthly_quota.map(|q| q.bytes() as i64),
+                    now_rfc3339(),
+                    username
+                ],
+            )
+            .map_err(|e| format!("update quota: {e}"))?;
+        self.get_account(username)?
+            .ok_or_else(|| format!("account not found: {username}"))
+    }
+
+    pub fn get_node_quota_override(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<NodeQuotaOverride>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT timezone, billing_day, cycle_start, cycle_end, mode, updated_at
+             FROM node_quota_overrides WHERE node_id=?1",
+            )
+            .map_err(|e| format!("prepare quota override: {e}"))?;
+        let mut rows = stmt.query([node_id]).map_err(|e| e.to_string())?;
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let text = |i: usize| row.get::<_, String>(i).map_err(|e| e.to_string());
+        let date = |i| chrono::NaiveDate::from_str(&text(i)?).map_err(|e| e.to_string());
+        let cycle = CycleIdentity {
+            node_id: node_id.into(),
+            timezone: text(0)?,
+            billing_day: row.get(1).map_err(|e| e.to_string())?,
+            cycle_start: date(2)?,
+            cycle_end: date(3)?,
+        };
+        let mode = match text(4)?.as_str() {
+            "protect" => OverrideMode::Protect,
+            "allow" => OverrideMode::Allow,
+            _ => return Err("invalid quota override mode".into()),
+        };
+        Ok(Some(NodeQuotaOverride {
+            cycle,
+            mode,
+            updated_at: text(5)?,
+        }))
+    }
+
+    pub fn set_node_quota_override(
+        &mut self,
+        cycle: &CycleIdentity,
+        mode: OverrideMode,
+    ) -> Result<NodeQuotaOverride, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let updated_at = now_rfc3339();
+        let value = match mode {
+            OverrideMode::Protect => "protect",
+            OverrideMode::Allow => "allow",
+        };
+        tx.execute(
+            "INSERT INTO node_quota_overrides
+             (node_id, timezone, billing_day, cycle_start, cycle_end, mode, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(node_id) DO UPDATE SET timezone=?2, billing_day=?3,
+             cycle_start=?4, cycle_end=?5, mode=?6, updated_at=?7",
+            params![
+                cycle.node_id,
+                cycle.timezone,
+                cycle.billing_day,
+                cycle.cycle_start.to_string(),
+                cycle.cycle_end.to_string(),
+                value,
+                updated_at
+            ],
+        )
+        .map_err(|e| format!("set quota override: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(NodeQuotaOverride {
+            cycle: cycle.clone(),
+            mode,
+            updated_at,
+        })
+    }
+
+    pub fn clear_node_quota_override(
+        &mut self,
+        node_id: &str,
+        expected_cycle: Option<&CycleIdentity>,
+    ) -> Result<bool, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let changed = if let Some(c) = expected_cycle {
+            if c.node_id != node_id {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM node_quota_overrides WHERE node_id=?1 AND timezone=?2
+                 AND billing_day=?3 AND cycle_start=?4 AND cycle_end=?5",
+                params![
+                    node_id,
+                    c.timezone,
+                    c.billing_day,
+                    c.cycle_start.to_string(),
+                    c.cycle_end.to_string()
+                ],
+            )
+        } else {
+            tx.execute(
+                "DELETE FROM node_quota_overrides WHERE node_id=?1",
+                [node_id],
+            )
+        }
+        .map_err(|e| format!("clear quota override: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(changed != 0)
     }
 
     pub fn account_names(&self) -> Result<HashMap<i64, String>, String> {
@@ -1356,48 +1587,34 @@ impl Store {
             .map_err(|err| format!("lookup account id: {err}"))
     }
 
-    /// Fetch a single account by username.
-    pub fn get_account(&self, username: &str) -> Result<Option<AccountRecord>, String> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, username, enabled, subscription_token, node_policy, created_at, updated_at
-                 FROM accounts WHERE username = ?1",
-                params![username],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)? != 0,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|err| format!("query account {username}: {err}"))?;
-
-        let Some((id, uname, enabled, sub_token, policy_raw, created_at, updated_at)) = row else {
-            return Ok(None);
-        };
-        let creds = self.account_credentials(id)?;
-        let protocols = creds
-            .into_iter()
-            .filter(|c| enabled && c.enabled)
+    fn with_credentials(
+        &self,
+        mut account: AccountRecord,
+    ) -> Result<AccountWithCredentials, String> {
+        let credentials = self.account_credentials(account.id)?;
+        account.protocols = credentials
+            .iter()
+            .filter(|c| account.enabled && c.enabled)
             .map(|c| c.protocol)
             .collect();
-        Ok(Some(AccountRecord {
-            id,
-            username: uname,
-            enabled,
-            subscription_token: Secret::new(sub_token),
-            node_policy: parse_node_policy(&policy_raw)?,
-            created_at,
-            updated_at,
-            protocols,
-        }))
+        Ok(AccountWithCredentials {
+            account,
+            credentials,
+        })
+    }
+
+    /// Fetch a single account by username.
+    pub fn get_account(&self, username: &str) -> Result<Option<AccountRecord>, String> {
+        self.conn
+            .query_row(
+                &format!("{ACCOUNT_SELECT} WHERE username=?1"),
+                [username],
+                account_row,
+            )
+            .optional()
+            .map_err(|e| format!("query account {username}: {e}"))?
+            .map(|account| self.with_credentials(account).map(|row| row.account))
+            .transpose()
     }
 
     /// List all accounts ordered by ID.
@@ -1409,54 +1626,15 @@ impl Store {
             .collect())
     }
 
-    fn accounts_with_credentials(&self) -> Result<Vec<AccountWithCredentials>, String> {
+    pub(crate) fn accounts_with_credentials(&self) -> Result<Vec<AccountWithCredentials>, String> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, username, enabled, subscription_token, node_policy, created_at, updated_at
-                 FROM accounts ORDER BY id ASC",
-            )
+            .prepare(&format!("{ACCOUNT_SELECT} ORDER BY id"))
             .map_err(|err| format!("prepare list_accounts: {err}"))?;
-
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(|err| format!("query list_accounts: {err}"))?;
-
-        let mut out = Vec::new();
-        for item in rows {
-            let (id, username, enabled, sub_token, policy_raw, created_at, updated_at) =
-                item.map_err(|err| format!("read account row: {err}"))?;
-            let creds = self.account_credentials(id)?;
-            let protocols = creds
-                .iter()
-                .filter(|c| enabled && c.enabled)
-                .map(|c| c.protocol)
-                .collect();
-            out.push(AccountWithCredentials {
-                credentials: creds,
-                account: AccountRecord {
-                    id,
-                    username,
-                    enabled,
-                    subscription_token: Secret::new(sub_token),
-                    node_policy: parse_node_policy(&policy_raw)?,
-                    created_at,
-                    updated_at,
-                    protocols,
-                },
-            });
-        }
-        Ok(out)
+        stmt.query_map([], account_row)
+            .map_err(|e| e.to_string())?
+            .map(|row| self.with_credentials(row.map_err(|e| format!("read account row: {e}"))?))
+            .collect()
     }
 
     /// Update per-account node authorization & selection policy.
@@ -1681,57 +1859,19 @@ impl Store {
         }
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, username, enabled, subscription_token, node_policy, created_at, updated_at
-                 FROM accounts
-                 WHERE enabled = 1
-                 ORDER BY id ASC",
-            )
+            .prepare(&format!("{ACCOUNT_SELECT} WHERE enabled=1 ORDER BY id"))
             .map_err(|err| format!("prepare find_account_by_token: {err}"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(|err| format!("query find_account_by_token: {err}"))?;
-
-        let mut matched: Option<(i64, String, bool, String, String, String, String)> = None;
-        for item in rows {
-            let row = item.map_err(|err| format!("read enabled account row: {err}"))?;
-            if constant_time_eq(row.3.as_bytes(), token.as_bytes()) {
-                matched = Some(row);
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut matched = None;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let stored: String = row.get("subscription_token").map_err(|e| e.to_string())?;
+            if constant_time_eq(stored.as_bytes(), token.as_bytes()) {
+                matched = Some(account_row(row).map_err(|e| e.to_string())?);
             }
         }
-        let Some((id, username, enabled, sub_token, policy_raw, created_at, updated_at)) = matched
-        else {
-            return Ok(None);
-        };
-        let creds = self.account_credentials(id)?;
-        let protocols = creds
-            .iter()
-            .filter(|c| enabled && c.enabled)
-            .map(|c| c.protocol)
-            .collect();
-        Ok(Some(AccountWithCredentials {
-            credentials: creds,
-            account: AccountRecord {
-                id,
-                username,
-                enabled,
-                subscription_token: Secret::new(sub_token),
-                node_policy: parse_node_policy(&policy_raw)?,
-                created_at,
-                updated_at,
-                protocols,
-            },
-        }))
+        matched
+            .map(|account| self.with_credentials(account))
+            .transpose()
     }
 
     /// Project accounts authorized for `node_id` into a `ServerRoster` using per-node
@@ -1742,6 +1882,14 @@ impl Store {
         snell_enabled: bool,
     ) -> Result<ServerRoster, String> {
         let accounts = self.read_snapshot(Self::accounts_with_credentials)?;
+        Ok(Self::project_roster(accounts, node_id, snell_enabled))
+    }
+
+    pub(crate) fn project_roster(
+        accounts: Vec<AccountWithCredentials>,
+        node_id: &str,
+        snell_enabled: bool,
+    ) -> ServerRoster {
         let mut roster = ServerRoster::default();
         for AccountWithCredentials {
             account,
@@ -1773,7 +1921,7 @@ impl Store {
                 }
             }
         }
-        Ok(roster)
+        roster
     }
 
     /// rusqlite's default transaction is BEGIN DEFERRED. An early return rolls it back.
@@ -2031,8 +2179,190 @@ mod tests {
     }
 
     #[test]
-    fn chained_v1_to_v3_migration_splits_telemetry_and_isolates_reused_names() {
-        let path = fixture_db("migration-v1-v3");
+    fn v3_upgrade_preserves_live_telemetry_wal_or_absence_and_resumes_after_commit() {
+        for live in [true, false] {
+            let path = fixture_db("upgrade-v3");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V3_SQL).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version=3;
+              INSERT INTO accounts VALUES(1,'alice',1,'tok','{}','t','t');
+              INSERT INTO credentials VALUES(8,1,'naive','seed',1);
+              UPDATE sqlite_sequence SET seq=50 WHERE name IN ('accounts','credentials');
+              CREATE INDEX preserved ON credentials(account_id);",
+            )
+            .unwrap();
+            drop(conn);
+            let tpath = telemetry_db_path(&path);
+            let wal = tpath.with_file_name("telemetry.db-wal");
+            let telemetry = live.then(|| {
+                let t = TelemetryStore::open(&tpath).unwrap();
+                t.conn()
+                    .execute_batch(
+                        "PRAGMA wal_autocheckpoint=0;
+                    INSERT INTO daily_usage VALUES ('main','2026-01-01',1,'naive',1,2,'t');
+                    PRAGMA wal_checkpoint(TRUNCATE);
+                    UPDATE daily_usage SET upload_bytes=42;",
+                    )
+                    .unwrap();
+                assert!(fs::metadata(&wal).unwrap().len() > 32);
+                t
+            });
+            let snapshot = || (fs::read(&tpath).ok(), fs::read(&wal).ok());
+            let before = snapshot();
+            let report = Store::migrate_file(&path).unwrap();
+            assert!(report.telemetry_db.is_none());
+            assert_eq!(
+                Store::status(&report.backup.unwrap()).unwrap().user_version,
+                3
+            );
+            let mut store = Store::open(&path).unwrap();
+            let identity = store.database_identity().unwrap();
+            assert_eq!(identity.len(), 32);
+            assert!(identity.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(Store::status(&path).unwrap().user_version, 4);
+            assert!(Store::migrate_file(&path).unwrap().backup.is_none());
+            assert_eq!(
+                Store::open_read_only(&path)
+                    .unwrap()
+                    .database_identity()
+                    .unwrap(),
+                identity
+            );
+            assert_eq!(snapshot(), before);
+            if let Some(t) = telemetry {
+                assert_eq!(
+                    t.conn()
+                        .query_row("SELECT upload_bytes FROM daily_usage", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    42
+                );
+            }
+            let alice = store.get_account("alice").unwrap().unwrap();
+            assert!(!alice.privileged && alice.monthly_quota_bytes.is_none());
+            assert_eq!(alice.protocols, [Protocol::Naive]);
+            assert_eq!(
+                store.create_account("bob", &[Protocol::Naive]).unwrap().id,
+                51
+            );
+            assert_eq!(
+                store
+                    .conn
+                    .query_row(
+                        "SELECT max(id) FROM credentials INDEXED BY preserved",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                51
+            );
+            drop(store);
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn v2_split_failures_before_and_after_publication_roll_back_with_recovery_guidance() {
+        for published in [false, true] {
+            let path = fixture_db("split-fault");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
+                .unwrap();
+            // Fail export before publication, or force v4 DDL to fail after publication.
+            conn.execute_batch(if published {
+                "CREATE TABLE database_identity (dummy TEXT)"
+            } else {
+                "DROP TABLE daily_domains"
+            })
+            .unwrap();
+            drop(conn);
+            let error = Store::migrate_file(&path).unwrap_err();
+            assert!(
+                error.contains("keep services stopped") && error.contains("move aside"),
+                "{error}"
+            );
+            assert_eq!(Store::status(&path).unwrap().user_version, 2);
+            assert_eq!(telemetry_db_path(&path).exists(), published);
+            if published {
+                assert!(
+                    Store::migrate_file(&path)
+                        .unwrap_err()
+                        .contains("refusing to overwrite")
+                );
+            }
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn account_options_are_atomic_and_overrides_match_full_cycle() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert_ne!(
+            store.database_identity().unwrap(),
+            Store::open_in_memory()
+                .unwrap()
+                .database_identity()
+                .unwrap()
+        );
+        let quota = Some(MonthlyQuota::new(i64::MAX as u64).unwrap());
+        assert!(
+            store
+                .create_account_with_options("alice", &[Protocol::Naive; 2], true, quota)
+                .is_err()
+        );
+        assert!(store.list_accounts().unwrap().is_empty());
+        let a = store
+            .create_account_with_options("alice", &[Protocol::Naive], true, quota)
+            .unwrap();
+        assert!(a.privileged);
+        assert_eq!(a.monthly_quota_bytes, Some(i64::MAX as u64));
+        assert_eq!(
+            store
+                .find_account_by_token(a.subscription_token.expose_secret())
+                .unwrap()
+                .unwrap(),
+            a
+        );
+        assert_eq!(store.list_accounts().unwrap(), [a]);
+        assert!(store.delete_account("alice").unwrap());
+        let b = store.create_account("alice", &[Protocol::Naive]).unwrap();
+        assert!(!b.privileged && b.monthly_quota_bytes.is_none());
+        let mut cycle = CycleIdentity {
+            node_id: "main".into(),
+            timezone: "UTC".into(),
+            billing_day: 1,
+            cycle_start: "2026-01-01".parse().unwrap(),
+            cycle_end: "2026-01-31".parse().unwrap(),
+        };
+        let initial = store
+            .set_node_quota_override(&cycle, OverrideMode::Protect)
+            .unwrap();
+        assert_eq!(
+            store.get_node_quota_override("main").unwrap(),
+            Some(initial.clone())
+        );
+        cycle.timezone = "Asia/Shanghai".into();
+        let next = store
+            .set_node_quota_override(&cycle, OverrideMode::Allow)
+            .unwrap();
+        assert!(
+            !store
+                .clear_node_quota_override("main", Some(&initial.cycle))
+                .unwrap()
+        );
+        assert_eq!(store.get_node_quota_override("main").unwrap(), Some(next));
+        assert!(
+            store
+                .clear_node_quota_override("main", Some(&cycle))
+                .unwrap()
+        );
+        assert!(!store.clear_node_quota_override("main", None).unwrap());
+    }
+
+    #[test]
+    fn chained_v1_to_v4_migration_splits_telemetry_and_isolates_reused_names() {
+        let path = fixture_db("migration-v1-v4");
         let c = Connection::open(&path).unwrap();
         c.execute_batch(include_str!("../tests/fixtures/sbm-v1.sql"))
             .unwrap();
@@ -2066,7 +2396,7 @@ INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','examp
         assert_eq!((report.migrated_bytes, report.orphan_bytes), (50, 7));
 
         let fresh = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        assert_eq!(user_version(&fresh).unwrap(), 3);
+        assert_eq!(user_version(&fresh).unwrap(), 4);
         for dropped in [
             "daily_usage",
             "daily_domains",
@@ -2079,7 +2409,7 @@ INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','examp
             );
         }
         drop(fresh);
-        // Repeated migration on v3 is a pure no-op and never touches telemetry.db.
+        // Repeated migration on v4 is a pure no-op and never touches telemetry.db.
         let noop = Store::migrate_file(&path).unwrap();
         assert!(noop.backup.is_none());
         assert!(noop.telemetry_db.is_none());
@@ -2153,8 +2483,8 @@ INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','examp
     }
 
     #[test]
-    fn v2_to_v3_migration_coalesces_protocols_and_validates_fk_before_drop() {
-        let path = fixture_db("migration-v2-v3");
+    fn v2_to_v4_migration_coalesces_protocols_and_validates_fk_before_drop() {
+        let path = fixture_db("migration-v2-v4");
         let c = Connection::open(&path).unwrap();
         c.execute_batch(include_str!("../tests/fixtures/sbm-v2.sql"))
             .unwrap();
@@ -2321,7 +2651,7 @@ nodes:
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
         tx.execute_batch(
-            "INSERT INTO accounts VALUES(1,'alice',1,'token','{}','t','t');
+            "INSERT INTO accounts VALUES(1,'alice',1,'token','{}','t','t',0,NULL);
 INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'naive','old');",
         )
         .unwrap();
@@ -2361,7 +2691,7 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'naive','old');",
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("sbm-migration-v1-to-v3-")
+                .starts_with("sbm-migration-v1-to-v4-")
         );
         let original = fs::read(&archive).unwrap();
         let dir = archive.parent().unwrap();
@@ -2443,7 +2773,7 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'trojan','sec');",
         assert_eq!(Store::status(&link_db).unwrap().user_version, 2);
         let report = Store::migrate_file(&link_db).unwrap();
         assert!(report.telemetry_db.unwrap().is_file());
-        assert_eq!(Store::status(&link_db).unwrap().user_version, 3);
+        assert_eq!(Store::status(&link_db).unwrap().user_version, 4);
         let ro = Store::open_read_only(&link_db).unwrap();
         assert_eq!(ro.list_accounts().unwrap().len(), 1);
         drop(ro);
@@ -2555,11 +2885,11 @@ INSERT INTO daily_domains VALUES
     }
 
     #[test]
-    fn migrate_file_on_v3_is_pure_read_only_noop_under_active_writer() {
-        let path = fixture_db("f13-v3-noop");
+    fn migrate_file_on_v4_is_pure_read_only_noop_under_active_writer() {
+        let path = fixture_db("f13-v4-noop");
         drop(Store::open(&path).unwrap());
 
-        // Hold an external BEGIN IMMEDIATE writer transaction on v3 sbm.db.
+        // Hold an external BEGIN IMMEDIATE writer transaction on v4 sbm.db.
         let mut blocker = Connection::open(&path).unwrap();
         let tx = blocker
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -2569,7 +2899,7 @@ INSERT INTO daily_domains VALUES
         let report = Store::migrate_file(&path).unwrap();
         assert!(
             start.elapsed() < std::time::Duration::from_secs(1),
-            "v3 migrate_file must return immediately without contending on WAL writer"
+            "v4 migrate_file must return immediately without contending on WAL writer"
         );
         assert!(report.backup.is_none());
         assert!(report.telemetry_db.is_none());
