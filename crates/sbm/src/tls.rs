@@ -394,7 +394,24 @@ pub fn load_certified_key_from_pem(
     })
 }
 
-/// Inspect existing PEM files on disk and return their leaf `(notBefore, notAfter)` if valid and matched.
+/// Inspect only public certificate bytes already obtained through a bounded read.
+pub(crate) fn public_cert_health(enabled: bool, pem: Option<&[u8]>) -> (&'static str, Option<i64>) {
+    if !enabled {
+        return ("disabled", None);
+    }
+    let now = Utc::now();
+    let validity = pem
+        .and_then(|b| CertificateDer::from_pem_slice(b).ok())
+        .and_then(|d| parse_cert_validity(d.as_ref()).ok());
+    let status = match validity {
+        None => "missing_or_invalid",
+        Some((start, _)) if start > now => "not_yet_valid",
+        Some((_, end)) if end <= now => "expired",
+        Some(_) => "valid",
+    };
+    (status, validity.map(|(_, end)| (end - now).num_days()))
+}
+/// Return leaf validity after verifying the certificate and key match.
 pub fn inspect_cert_validity(
     cert_path: &Path,
     key_path: &Path,

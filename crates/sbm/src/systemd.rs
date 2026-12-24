@@ -94,6 +94,63 @@ fn systemd_quote_value(raw: &str) -> String {
     }
 }
 
+pub fn render_edge_systemd_units(runtime: &str) -> [(&'static str, String); 3] {
+    let cfg = systemd_quote_value(runtime);
+    [
+        (
+            "sing-box.service",
+            render_sing_box_unit(
+                DEFAULT_SING_BOX_BINARY,
+                DEFAULT_SING_BOX_STATE_DIR,
+                DEFAULT_SERVER_CONFIG_PATH,
+            ),
+        ),
+        (
+            "sbm-tls.service",
+            format!(
+                r#"[Unit]
+Description=Ensure edge TLS certificates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sbm
+Group=sbm
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/sing-box-manager/tls
+TimeoutStartSec=180s
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+ExecStart=/usr/local/bin/sbm --config {cfg} tls ensure --local --no-sync
+ExecStartPost=+/usr/local/bin/sbm --config {cfg} _reconcile-edge-tls
+"#
+            ),
+        ),
+        (
+            "sbm-tls.timer",
+            r#"[Unit]
+Description=Renew edge TLS certificates twice daily
+
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=sbm-tls.service
+
+[Install]
+WantedBy=timers.target
+"#
+            .into(),
+        ),
+    ]
+}
+
 /// Render the standalone `sing-box.service` systemd unit.
 pub fn render_sing_box_unit(sing_box_binary: &str, state_dir: &str, config_path: &str) -> String {
     let bin = systemd_quote_value(sing_box_binary);

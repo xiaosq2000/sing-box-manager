@@ -35,13 +35,20 @@ pub const CONNECTION_FAILURE_MARKERS: &[&str] = &[
 ];
 
 /// Captured process output returned by [`CmdRunner`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CmdOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
 }
 
+impl std::fmt::Debug for CmdOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmdOutput")
+            .field("exit_code", &self.exit_code)
+            .finish_non_exhaustive()
+    }
+}
 impl CmdOutput {
     pub fn success(&self) -> bool {
         self.exit_code == 0
@@ -79,6 +86,41 @@ impl CmdRunner for RealCmdRunner {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("spawn {program}: {err}"))?;
+        // Drain both pipes concurrently, but never buffer unbounded output from a secret channel.
+        if args.iter().any(|s| s == "BatchMode=yes") {
+            use std::io::Read;
+            let read = |stream: &mut dyn Read| -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                stream
+                    .take(crate::edge::MAX_WIRE as u64 + 1)
+                    .read_to_end(&mut buf)?;
+                std::io::copy(stream, &mut std::io::sink())?;
+                Ok(buf)
+            };
+            let mut stdout = child.stdout.take().ok_or("missing stdout")?;
+            let mut stderr = child.stderr.take().ok_or("missing stderr")?;
+            let (out, err) = std::thread::scope(|scope| {
+                let out = scope.spawn(|| read(&mut stdout));
+                let err = scope.spawn(|| read(&mut stderr));
+                if let (Some(data), Some(mut input)) = (stdin_data, child.stdin.take()) {
+                    let _ = input.write_all(data);
+                }
+                (out.join(), err.join())
+            });
+            let status = child.wait().map_err(|_| "SSH wait failed")?;
+            let decode = |r: std::thread::Result<std::io::Result<Vec<u8>>>| {
+                String::from_utf8(
+                    r.map_err(|_| "SSH stream failed")?
+                        .map_err(|_| "SSH read failed")?,
+                )
+                .map_err(|_| "invalid SSH response")
+            };
+            return Ok(CmdOutput {
+                exit_code: status.code().unwrap_or(-1),
+                stdout: decode(out)?,
+                stderr: decode(err)?,
+            });
+        }
         if let Some(data) = stdin_data
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -157,6 +199,8 @@ impl SshSession {
     /// Base SSH options shared across `ssh` and `rsync -e`.
     pub fn ssh_options(&self) -> Vec<String> {
         let mut opts = vec![
+            "-o".into(),
+            "ForwardAgent=no".into(),
             "-o".to_string(),
             "ConnectTimeout=15".to_string(),
             "-o".to_string(),
@@ -187,6 +231,45 @@ impl SshSession {
         parts.join(" ")
     }
 
+    /// Bypass all stderr echoing and generic retries on credential pipes.
+    pub fn run_remote_secret(
+        &self,
+        cmd: &str,
+        input: Option<&[u8]>,
+    ) -> Result<sbm_model::Secret<String>, String> {
+        if input.is_some_and(|v| v.len() > crate::edge::MAX_WIRE) {
+            return Err("edge input exceeds 8 MiB".into());
+        }
+        let mut args = self.ssh_options();
+        args.extend(["-T", "-o", "BatchMode=yes", "--", &self.hostname, cmd].map(str::to_owned));
+        let out = self
+            .runner
+            .run("ssh", &args, input)
+            .map_err(|_| "edge SSH transport failure")?;
+        if !out.success() {
+            return Err(if out.stderr.contains(crate::edge::CONFLICT) {
+                crate::edge::CONFLICT.into()
+            } else if out.stderr.contains("old access may still be valid") {
+                if out.stderr.contains("also failed")
+                    || out.stderr.contains("rollback restart failed")
+                    || out.stderr.contains("rollback ALSO encountered errors")
+                {
+                    "edge restart failed; automatic rollback ALSO failed; old access may still be valid".into()
+                } else {
+                    "edge restart failed; restored previous config; old access may still be valid"
+                        .into()
+                }
+            } else if out.exit_code == 255 {
+                "SSH unavailable".into()
+            } else {
+                "remote edge operation failed (diagnostics withheld)".into()
+            });
+        }
+        if out.stdout.len() > crate::edge::MAX_WIRE {
+            return Err("edge output exceeds 8 MiB".into());
+        }
+        Ok(out.stdout.into())
+    }
     /// Execute a remote shell command over SSH with narrow pre-shell retry.
     pub fn run_remote(
         &self,
@@ -219,6 +302,7 @@ impl SshSession {
         stdin_data: Option<&[u8]>,
     ) -> Result<CmdOutput, String> {
         let mut args = self.ssh_options();
+        args.push("-T".into());
         args.push("--".to_string());
         args.push(self.hostname.clone());
         args.push(remote_cmd.to_string());
@@ -414,6 +498,39 @@ mod tests {
         let session2 = SshSession::with_runner("vps.example.com", runner2.clone()).unwrap();
         assert!(session2.run_remote("echo ok", None).is_err());
         assert_eq!(runner2.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn secret_ssh_redacts_diagnostics_without_hiding_rollback_failures() {
+        let clean = "edge restart failed; restored previous config; old access may still be valid";
+        let failed =
+            "edge restart failed; automatic rollback ALSO failed; old access may still be valid";
+        for (detail, expected) in [
+            ("restored previous server config", clean),
+            ("rollback of backup also failed: rename error", failed),
+            (
+                "restored previous server config but rollback restart failed",
+                failed,
+            ),
+            (
+                "rollback ALSO encountered errors: install_dataplane",
+                failed,
+            ),
+        ] {
+            let runner = Arc::new(ScriptedRunner {
+                responses: Mutex::new(vec![CmdOutput {
+                    exit_code: 1,
+                    stdout: "secret stdout".into(),
+                    stderr: format!("secret stderr; old access may still be valid; {detail}"),
+                }]),
+                calls: Mutex::new(Vec::new()),
+            });
+            let session = SshSession::with_runner("vps", runner).unwrap();
+            let error = session.run_remote_secret("apply", None).unwrap_err();
+            assert_eq!(error, expected, "{detail}");
+            assert!(error.contains("old access may still be valid"));
+            assert!(!error.contains("secret"));
+        }
     }
 
     #[test]

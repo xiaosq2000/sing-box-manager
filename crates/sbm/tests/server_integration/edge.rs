@@ -1,0 +1,692 @@
+use super::*;
+#[cfg(unix)]
+use sbm::edge::{EdgeState, EdgeStatus, Push};
+use sbm::{config::NodeAccessMode, edge::WireNodeRoster, operator::resolve_node_ssh_target};
+#[cfg(unix)]
+use std::io::Write;
+
+fn fixture() -> (PathBuf, ServerSettings) {
+    let (dir, mut s) = quota_policy::fixture();
+    let mut n = s.portal_node().clone();
+    n.access = Some(NodeAccessMode::Explicit);
+    n.ssh_target = Some("edge-alias".into());
+    n.name = "Edge".into();
+    n.host = "edge.example.org".into();
+    n.snell_port = None;
+    n.tls = Default::default();
+    s.nodes.insert("edge".into(), n);
+    s.validate().unwrap();
+    (dir, s)
+}
+
+#[test]
+fn gc_uses_edge_runtime_and_generation_retention() {
+    let (dir, s) = fixture();
+    let runtime = dir.join("runtime.yaml");
+    fs::write(
+        &runtime,
+        serde_yaml_ng::to_string(&s.to_edge_runtime_config("edge").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let manifest =
+        sbm::release::ReleaseManifest::build("1.14.3".into(), vec![], vec![], vec![]).unwrap();
+    let release = format!("rel-{}", &manifest.release_id[..12]);
+    let package = dir.join("releases").join(&release);
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("manifest.json"),
+        manifest.to_pretty_json().unwrap(),
+    )
+    .unwrap();
+    for sequence in 1..=2 {
+        let id = format!("dep-{sequence:06}");
+        let dep = dir.join("deployments").join(&id);
+        fs::create_dir_all(&dep).unwrap();
+        fs::copy(&runtime, dep.join("runtime.yaml")).unwrap();
+        fs::write(dep.join("meta.json"),serde_json::json!({
+            "generation_id":id,"sequence":sequence,"role":"edge","node_id":"edge",
+            "release_dir_name":release,"upstream_version":"1.14.3","deployed_at":"2026-01-01T00:00:00Z"
+        }).to_string()).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+        .arg("--config")
+        .arg(&runtime)
+        .args([
+            "gc",
+            "--local",
+            "--dry-run",
+            "--json",
+            "--keep",
+            "1",
+            "--root",
+        ])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["kept_generations"],
+        serde_json::json!(["dep-000002"])
+    );
+    assert_eq!(
+        result["removed_generations"],
+        serde_json::json!(["dep-000001"])
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn explicit_node_binds_ssh_overrides() {
+    let (dir, mut s) = fixture();
+    for (host, expected) in [
+        (None, "edge-alias"),
+        (Some("edge"), "edge-alias"),
+        (Some("edge-alias"), "edge-alias"),
+        (Some("edge.example.org"), "edge.example.org"),
+        (Some("override"), "override"),
+    ] {
+        assert_eq!(
+            resolve_node_ssh_target(host, &s, Some("edge")).unwrap(),
+            ("edge".into(), expected.into())
+        );
+    }
+    for target in ["edge", "edge-alias", "edge.example.org"] {
+        assert!(
+            resolve_node_ssh_target(Some(target), &s, Some("main"))
+                .unwrap_err()
+                .contains("conflict")
+        );
+    }
+    assert!(resolve_node_ssh_target(Some("edge"), &s, Some("missing")).is_err());
+    s.nodes.get_mut("edge").unwrap().ssh_target = None;
+    assert_eq!(
+        resolve_node_ssh_target(Some("edge"), &s, Some("edge"))
+            .unwrap()
+            .1,
+        "edge.example.org"
+    );
+    s.nodes.remove("edge");
+    assert_eq!(
+        resolve_node_ssh_target(Some("override"), &s, None).unwrap(),
+        ("main".into(), "override".into())
+    );
+    assert_eq!(resolve_node_ssh_target(None, &s, None).unwrap().0, "main");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn edge_spec_binds_runtime_except_staging() {
+    let (dir, s) = fixture();
+    let edge = s.to_edge_runtime_config("edge").unwrap();
+    let digest = edge.node_spec_digest();
+    let changed = |mutate: fn(&mut sbm::edge::EdgeRuntimeConfig)| {
+        let mut cfg = edge.clone();
+        mutate(&mut cfg);
+        assert_ne!(cfg.node_spec_digest(), digest);
+    };
+    changed(|c| c.node.host = "other.example.org".into());
+    changed(|c| c.node.hysteria2_port_range = Some("21000:31000".into()));
+    changed(|c| c.node.tls.certificate_path = Some("/other.crt".into()));
+    changed(|c| c.node.tls.key_path = Some("/other.key".into()));
+    changed(|c| c.acme.mode = sbm::config::HttpsMode::Off);
+    changed(|c| c.acme.challenge = sbm::config::AcmeChallengeMode::Http);
+    changed(|c| c.acme.http_port += 1);
+    changed(|c| c.acme.https_port += 1);
+    let mut staging = edge;
+    staging.acme.staging = !staging.acme.staging;
+    assert_eq!(staging.node_spec_digest(), digest);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn projection_access_resolution_and_acme_plan() {
+    let (dir, mut s) = fixture();
+    let edge = s.to_edge_runtime_config("edge").unwrap();
+    let yaml = serde_yaml_ng::to_string(&edge).unwrap();
+    for field in [
+        "ssh_target",
+        "connection_api",
+        "billing_multiplier",
+        "access:",
+        "portal:",
+        "database_path",
+        "vpn.example.com",
+    ] {
+        assert!(!yaml.contains(field))
+    }
+    assert_eq!(
+        edge.tls_storage_dir,
+        Path::new(sbm::config::DEFAULT_TLS_DIR)
+    );
+    assert!(
+        serde_yaml_ng::from_str::<sbm::edge::EdgeRuntimeConfig>(&format!("{yaml}database_path: x"))
+            .is_err()
+    );
+    for alias in ["edge-alias", "edge.example.org"] {
+        assert_eq!(
+            resolve_node_ssh_target(Some(alias), &s, None).unwrap(),
+            ("edge".into(), alias.into())
+        );
+    }
+    assert!(resolve_node_ssh_target(Some("unlisted"), &s, None).is_err());
+    s.nodes.get_mut("main").unwrap().ssh_target = Some("edge-alias".into());
+    assert!(resolve_node_ssh_target(Some("edge-alias"), &s, None).is_err());
+    assert_eq!(
+        resolve_node_ssh_target(Some("edge"), &s, None).unwrap().1,
+        "edge-alias"
+    );
+    s.default_node = Some("edge".into());
+    assert!(s.validate().is_err());
+    s.default_node = Some("main".into());
+    s.nodes.get_mut("edge").unwrap().access = None;
+    assert!(s.require_explicit_edge_access("edge").is_err());
+    let mut c = edge.clone();
+    c.node.hysteria2_port = 443;
+    assert_eq!(c.listen_plan().unwrap().alpn_port, Some(443));
+    c.node.trojan_port = 443;
+    let plan = c.listen_plan().unwrap();
+    assert_eq!((plan.alpn_port, plan.http_port), (None, Some(80)));
+    let rules = sbm::provision::render_edge_ufw_command(&c).unwrap();
+    assert!(rules.contains("443/udp") && rules.contains("80/tcp") && !rules.contains("health"));
+    c.node.snell_port = Some(80);
+    assert!(c.validate().is_err());
+    c = edge.clone();
+    c.acme.https_port = 8443;
+    assert!(c.validate().is_err());
+    s.nodes.get_mut("edge").unwrap().tls = Default::default();
+    s.nodes.get_mut("edge").unwrap().host = "192.0.2.1".into();
+    assert!(s.validate().is_err());
+    s.portal.https.mode = sbm::config::HttpsMode::Off;
+    // A previous ACME validation may have filled managed paths, not manual credentials.
+    assert!(s.validate().is_err());
+    s.nodes.get_mut("edge").unwrap().tls = Default::default();
+    assert!(s.validate().is_err());
+    let tls = &mut s.nodes.get_mut("edge").unwrap().tls;
+    tls.certificate_path = Some("/manual/edge.crt".into());
+    tls.key_path = Some("/manual/edge.key".into());
+    s.validate().unwrap();
+    let manual = s
+        .to_edge_runtime_config("edge")
+        .unwrap()
+        .listen_plan()
+        .unwrap();
+    assert_eq!((manual.alpn_port, manual.http_port), (None, None));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn authorization_policy_and_export_are_consistent() {
+    let (dir, s) = fixture();
+    let mut db = Store::open(&s.database_path).unwrap();
+    assert!(
+        WireNodeRoster::export(&s, "edge")
+            .unwrap_err()
+            .contains("deploy")
+    );
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let _telemetry = TelemetryStore::open(&telemetry_db_path(&s.database_path)).unwrap();
+    let path = dir.join("fixture.yaml");
+    fs::write(&path, serde_yaml_ng::to_string(&s).unwrap()).unwrap();
+    let local = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .current_dir(&dir)
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("SBM_LOCAL", "1")
+            .args(["--config"])
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check = local(&["check", "--json"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let labels = checked["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["access"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["explicit", "default (implicit)"]);
+    let cli = |args: &[&str], success: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(&path)
+            .arg("account")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    cli(
+        &[
+            "add",
+            "alice",
+            "--protocols",
+            "trojan",
+            "--nodes",
+            "default",
+        ],
+        true,
+    );
+    cli(
+        &["add", "invalid", "--protocols", "snell", "--nodes", "edge"],
+        false,
+    );
+    assert!(db.get_account("invalid").unwrap().is_none());
+    // An update after INSERT (even in the same transaction) must not pass.
+    rusqlite::Connection::open(&s.database_path).unwrap().execute_batch("CREATE TRIGGER initial_policy BEFORE INSERT ON accounts WHEN NEW.username='bob' AND instr(NEW.node_policy,'edge')=0 BEGIN SELECT RAISE(ABORT,'initial policy omitted'); END;").unwrap();
+    cli(
+        &["add", "bob", "--protocols", "trojan", "--nodes", "edge"],
+        true,
+    );
+    let alice = db.get_account("alice").unwrap().unwrap();
+    let bob = db.get_account("bob").unwrap().unwrap();
+    assert_eq!(bob.node_policy.allowed_nodes, ["edge"]);
+    let (port, server) = wal_server(&s).await;
+    for (account, allowed) in [(&alice, false), (&bob, true)] {
+        for suffix in ["?format=sbc", "?format=mobile", "/"] {
+            let (code, _, body) = http_request(
+                port,
+                "GET",
+                &format!(
+                    "/sub/{}{suffix}",
+                    account.subscription_token.expose_secret()
+                ),
+                &[],
+            )
+            .await;
+            assert_eq!(code, 200, "{suffix}");
+            if suffix != "/" {
+                assert_eq!(body.contains("edge.example.org"), allowed, "{suffix}")
+            } else if !allowed {
+                assert!(!body.contains("edge.example.org"))
+            }
+            if suffix == "?format=sbc" {
+                let env: Envelope = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    env.routing
+                        .direct_exceptions
+                        .domains
+                        .contains(&"edge.example.org".into()),
+                    allowed
+                )
+            }
+        }
+    }
+    let export = || WireNodeRoster::export(&s, "edge").unwrap();
+    let digest_only = local(&["_export-node", "--node", "edge", "--digest-only"]);
+    assert!(digest_only.status.success());
+    let summary: sbm::edge::NodeRosterDigest = serde_json::from_slice(&digest_only.stdout).unwrap();
+    let wire = export();
+    assert_eq!(summary.roster_digest, wire.roster_digest);
+    let data = serde_json::to_string(&wire).unwrap();
+    for field in [
+        "alice",
+        "bob",
+        "username",
+        "connection_api",
+        "snell_psk",
+        "subscription_token",
+        "enabled",
+    ] {
+        assert!(!data.contains(field))
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&data).unwrap()["roster"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let digest = wire.roster_digest.clone();
+    let secret = db
+        .account_credentials(bob.id)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .secret;
+    assert!(!data.contains(secret.expose_secret()));
+    assert!(!format!("{wire:?}").contains(&digest));
+    let sql = rusqlite::Connection::open(&s.database_path).unwrap();
+    sql.execute(
+        "UPDATE credentials SET enabled=0 WHERE account_id=?1",
+        [bob.id],
+    )
+    .unwrap();
+    assert_ne!(digest, export().roster_digest);
+    sql.execute(
+        "UPDATE credentials SET enabled=1 WHERE account_id=?1",
+        [bob.id],
+    )
+    .unwrap();
+    assert_eq!(digest, export().roster_digest);
+    let policy = || db.get_account("alice").unwrap().unwrap().node_policy;
+    cli(&["policy", "alice", "--prefer", "edge"], false);
+    assert!(policy().preferred_node.is_none());
+    let legacy = AccountNodePolicy {
+        mode: NodeSelectionMode::Pinned,
+        allowed_nodes: vec![],
+        preferred_node: Some("edge".into()),
+    };
+    assert!(!legacy.allows_node("edge", NodeAccessMode::Explicit));
+    cli(
+        &["policy", "alice", "--mode", "pinned", "--prefer", "edge"],
+        false,
+    );
+    cli(
+        &[
+            "policy", "alice", "--mode", "pinned", "--nodes", "default", "--prefer", "edge",
+        ],
+        false,
+    );
+    assert!(
+        cli(
+            &[
+                "policy",
+                "alice",
+                "--mode",
+                "pinned",
+                "--nodes",
+                "main,edge",
+                "--prefer",
+                "main"
+            ],
+            false
+        )
+        .contains("only one node")
+    );
+    assert_eq!(policy(), alice.node_policy);
+    let note = cli(
+        &[
+            "policy",
+            "alice",
+            "--mode",
+            "auto",
+            "--add-node",
+            "edge,edge",
+            "--prefer",
+            "edge",
+        ],
+        true,
+    );
+    assert!(note.contains("dynamic default") && note.contains("manual"));
+    assert_eq!(policy().allowed_nodes, ["edge", "main"]);
+    assert_eq!(policy().mode, NodeSelectionMode::Auto);
+    cli(
+        &[
+            "policy",
+            "alice",
+            "--remove-node",
+            "edge",
+            "--prefer",
+            "edge",
+        ],
+        false,
+    );
+    assert!(cli(&["policy", "alice", "--remove-node", "edge"], true).contains("cleared"));
+    assert_eq!(policy().preferred_node, None);
+    cli(&["policy", "alice", "--mode", "pinned"], true);
+    cli(&["policy", "alice", "--add-node", "edge"], false);
+    cli(&["policy", "alice", "--remove-node", "main"], false);
+    cli(
+        &["policy", "alice", "--mode", "manual", "--add-node", "edge"],
+        true,
+    );
+    assert!(cli(&["policy", "alice", "--nodes", "all"], true).contains("not explicit"));
+    assert!(policy().allowed_nodes.is_empty());
+    cli(
+        &[
+            "policy", "bob", "--mode", "pinned", "--nodes", "edge", "--prefer", "edge",
+        ],
+        true,
+    );
+    cli(
+        &["policy", "alice", "--mode", "pinned", "--prefer", "main"],
+        true,
+    );
+    let mut expanded = s.clone();
+    let mut extra = s.nodes["edge"].clone();
+    extra.host = "extra.example.org".into();
+    extra.tls = Default::default();
+    extra.ssh_target = None;
+    extra.access = Some(NodeAccessMode::Default);
+    expanded.nodes.insert("extra".into(), extra);
+    fs::write(&path, serde_yaml_ng::to_string(&expanded).unwrap()).unwrap();
+    rusqlite::Connection::open(&s.database_path)
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET node_policy=? WHERE username='alice'",
+            [r#"{"mode":"pinned","allowed_nodes":[],"preferred_node":"main"}"#],
+        )
+        .unwrap();
+    cli(
+        &["policy", "alice", "--mode", "manual", "--add-node", "edge"],
+        true,
+    );
+    assert_eq!(policy().allowed_nodes, ["edge", "main"]);
+    db.create_account("snellonly", &[Protocol::Snell]).unwrap();
+    cli(&["policy", "snellonly", "--nodes", "edge"], false);
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn real_check_cas_and_tls_fingerprint_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(binary) = find_sing_box_binary() else {
+        assert_ne!(env::var("SBM_REQUIRE_SING_BOX").as_deref(), Ok("1"));
+        return;
+    };
+    let (dir, mut s) = fixture();
+    let root = dir.join("vps");
+    fs::create_dir(&root).unwrap();
+    let (cert, key) = generate_ephemeral_tls(&binary, &root);
+    let node = s.nodes.get_mut("edge").unwrap();
+    node.tls.certificate_path = Some(cert.display().to_string());
+    node.tls.key_path = Some(key.display().to_string());
+    node.snell_port = Some(18446);
+    let cfg = s.to_edge_runtime_config("edge").unwrap();
+    let runtime = root.join("config/inventory/runtime.yaml");
+    let pending = root.join("deployments/.edge-cutover");
+    let generation = root.join("deployments/dep-000001");
+    let package = root.join("releases/rel-0123456789ab/server");
+    for d in [runtime.parent().unwrap(), &pending, &generation, &package] {
+        fs::create_dir_all(d).unwrap()
+    }
+    std::os::unix::fs::symlink(&binary, package.join("sing-box")).unwrap();
+    fs::write(pending.join("target"), "dep-000001").unwrap();
+    fs::write(generation.join("meta.json"),r#"{"generation_id":"dep-000001","sequence":1,"role":"edge","node_id":"edge","release_dir_name":"rel-0123456789ab","upstream_version":"1.14.3","deployed_at":"2026-01-01T00:00:00Z"}"#).unwrap();
+    fs::write(
+        generation.join("runtime.yaml"),
+        serde_yaml_ng::to_string(&cfg).unwrap(),
+    )
+    .unwrap();
+    fs::write(&runtime, serde_yaml_ng::to_string(&cfg).unwrap()).unwrap();
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let mut p = AccountNodePolicy::default();
+    p.allowed_nodes.push("edge".into());
+    db.create_account_with_policy("alice", &[Protocol::Trojan], false, None, Some((&s, p)))
+        .unwrap();
+    let export = || WireNodeRoster::export(&s, "edge").unwrap();
+    let systemctl = root.join("systemctl");
+    fs::write(
+        &systemctl,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+is-active) test -e instance ;;
+is-enabled) exit 1 ;;
+show) cat instance ;;
+restart) if test -f fail; then exit 1; fi; echo "$$" > instance ;;
+stop) rm -f instance ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let call = |cmd: &str, push: Option<Push>, ok: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sbm"));
+        c.current_dir(&root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("--config")
+            .arg(&runtime)
+            .arg(cmd)
+            .arg("--sysroot")
+            .arg(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if cmd == "_apply-edge" {
+            c.arg("--package-dir").arg(&package);
+        }
+        let mut child = c.spawn().unwrap();
+        if let Some(push) = push {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&push).unwrap())
+                .unwrap()
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let push = |revision| Push {
+        expected_revision: revision,
+        force: false,
+        roster: export(),
+    };
+    let receipt = root.join("var/lib/sbm-reconcile/status.json");
+    let status = || serde_json::from_slice::<EdgeStatus>(&fs::read(&receipt).unwrap()).unwrap();
+    let config = root.join("usr/local/etc/sing-box/config.json");
+    for args in [
+        &["tls", "ensure", "--local", "--no-sync"][..],
+        &["tls", "status", "--local", "--json"][..],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .current_dir(&root)
+            .arg("--config")
+            .arg(&runtime)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    assert!(!root.join("node-sync.trigger").exists());
+    call("_reconcile-edge-tls", None, true);
+    call("_apply-edge", Some(push(0)), true);
+    assert!(!pending.exists());
+    assert_eq!(
+        fs::read_link(root.join("releases/current")).unwrap(),
+        Path::new("rel-0123456789ab")
+    );
+    assert_eq!(status().revision, 1);
+    assert_eq!(
+        fs::metadata(&receipt).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::metadata(receipt.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let rendered = fs::read_to_string(&config).unwrap();
+    assert!(
+        !rendered.contains("snell")
+            && !rendered.contains("connection_api")
+            && rendered.contains("u.")
+    );
+    let stale = push(1);
+    let before = status();
+    db.set_account_enabled("alice", false).unwrap();
+    assert_ne!(before.roster_digest, export().roster_digest);
+    fs::write(root.join("fail"), "").unwrap();
+    let failed = call("_sync-edge", Some(push(1)), false);
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("old access may still be valid"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), rendered);
+    assert_eq!(status().roster_digest, before.roster_digest);
+    assert_eq!(status().revision, before.revision);
+    fs::remove_file(root.join("fail")).unwrap();
+    call("_sync-edge", Some(push(1)), true);
+    assert_eq!(status().revision, 2);
+    assert!(
+        String::from_utf8_lossy(&call("_sync-edge", Some(stale), false).stderr)
+            .contains("EDGE_REVISION_CONFLICT")
+    );
+    call("_sync-edge", Some(push(2)), true);
+    assert_eq!(status().revision, 2);
+    assert!(!fs::read_to_string(&config).unwrap().contains("u.1"));
+    let mut state: EdgeState =
+        serde_json::from_slice(&call("_edge-state", None, true).stdout).unwrap();
+    assert_eq!(state.current_generation.as_deref(), Some("dep-000001"));
+    assert!(sbm::edge::remote::compare(&export().summary(), &state).is_empty());
+    state.runtime_node_spec_digest.clear();
+    assert!(sbm::edge::remote::compare(&export().summary(), &state).contains(&"node_spec_digest"));
+    let old = status().cert_pem_sha256;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&cert)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    fs::write(root.join("fail"), "").unwrap();
+    call("_reconcile-edge-tls", None, false);
+    assert_eq!(status().cert_pem_sha256, old);
+    fs::remove_file(root.join("fail")).unwrap();
+    call("_reconcile-edge-tls", None, true);
+    assert_ne!(status().cert_pem_sha256, old);
+    assert_eq!(status().revision, 3);
+    fs::write(&config, "{}").unwrap();
+    call("_reconcile-edge-tls", None, false);
+    fs::remove_file(root.join("instance")).unwrap();
+    call("_reconcile-edge-tls", None, true);
+    assert!(!root.join("instance").exists());
+    for path in [
+        "var/lib/sing-box-manager/sbm.db",
+        "var/lib/sing-box-manager/telemetry.db",
+        "etc/systemd/system/sbm.service",
+        "etc/systemd/system/sbm-sync.path",
+        "etc/systemd/system/sbm-sync.timer",
+    ] {
+        assert!(!root.join(path).exists())
+    }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}

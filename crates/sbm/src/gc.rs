@@ -618,6 +618,8 @@ mod tests {
             let gdir = deps.join(gname);
             fs::create_dir_all(&gdir).unwrap();
             let meta = DeploymentGenerationMeta {
+                role: Default::default(),
+                node_id: None,
                 generation_id: gname.to_string(),
                 sequence: seq,
                 release_dir_name: rel.clone(),

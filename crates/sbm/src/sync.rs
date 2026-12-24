@@ -253,7 +253,7 @@ fn commit_restart(
     receipt.execution.verified_at = Some(Utc::now().to_rfc3339());
     receipt.publish(path)
 }
-fn service_instance(service: &str) -> Result<String, String> {
+pub(crate) fn service_instance(service: &str) -> Result<String, String> {
     let output = Command::new("systemctl")
         .args(["show", "--property=InvocationID", "--value", service])
         .output()
@@ -264,7 +264,7 @@ fn service_instance(service: &str) -> Result<String, String> {
     }
     Ok(id)
 }
-fn active(service: &str) -> Result<bool, String> {
+pub(crate) fn active(service: &str) -> Result<bool, String> {
     Command::new("systemctl")
         .args(["is-active", "--quiet", service])
         .status()
@@ -346,7 +346,7 @@ fn load_roster_for_sync(
 }
 
 #[cfg(unix)]
-fn is_running_as_root() -> bool {
+pub(crate) fn is_running_as_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
@@ -368,17 +368,32 @@ pub fn build_server_input_from_roster(
         None
     };
 
-    Ok(ServerConfigInput {
+    Ok(dataplane_input(
+        &node.into(),
+        secrets.hysteria2_obfs.clone(),
+        node.snell_port.map(|_| secrets.snell_psk.clone()),
+        roster,
+        api_service,
+    ))
+}
+pub fn dataplane_input(
+    node: &crate::edge::EdgeNodeConfig,
+    hysteria2_obfs_password: Secret<String>,
+    snell_psk: Option<Secret<String>>,
+    roster: ServerRoster,
+    api_service: Option<ServerApiServiceConfig>,
+) -> ServerConfigInput {
+    ServerConfigInput {
         trojan_port: node.trojan_port,
         hysteria2_port: node.hysteria2_port,
         naive_port: node.naive_port,
         snell_port: node.snell_port,
-        tls: settings.server_tls(),
-        hysteria2_obfs_password: secrets.hysteria2_obfs.clone(),
-        snell_psk: node.snell_port.map(|_| secrets.snell_psk.clone()),
+        tls: (&node.tls).into(),
+        hysteria2_obfs_password,
+        snell_psk,
         roster,
         api_service,
-    })
+    }
 }
 
 /// Build the full `ServerConfigInput` from settings + SQLite store.
@@ -409,7 +424,7 @@ pub struct SyncOptions<'a> {
 
 /// Acquire the shared `.sync.lock` exclusive file lock (coordinating `sbm sync` and `sbm _apply-node`)
 /// before reading roster state or touching `/usr/local/etc/sing-box/config.json`.
-fn acquire_sync_lock(config_dir: &Path) -> Result<fs::File, String> {
+pub(crate) fn acquire_sync_lock(config_dir: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(config_dir)
         .map_err(|err| format!("create config dir {}: {err}", config_dir.display()))?;
     let lock_path = config_dir.join(".sync.lock");
@@ -474,6 +489,15 @@ pub fn sync_node_from_settings(
     if !opts.dry_run
         && let Some(path) = config_path
     {
+        if path.ends_with("config/inventory/runtime.yaml")
+            && Path::new(crate::identity::FILE).exists()
+        {
+            crate::identity::HostIdentity::new(
+                crate::deploy::DeploymentRole::Portal,
+                fresh.portal_node_id(),
+            )
+            .check(&fs::read_to_string(crate::identity::FILE).map_err(|e| e.to_string())?)?;
+        }
         verify_generation(path)?;
     }
     if opts.reconcile && !active(opts.systemd_service)? {
@@ -493,20 +517,48 @@ fn maintenance(s: &ServerSettings) -> Result<bool, String> {
     }
     Ok(false)
 }
-fn verify_generation(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_generation(path: &Path) -> Result<(), String> {
     if path.ends_with("config/inventory/runtime.yaml")
         && let Some(root) = path.ancestors().nth(3)
     {
         let generations = root.join("deployments");
-        if !generations.try_exists().map_err(|e| e.to_string())? {
-            return Ok(());
-        }
+
         let runtime = |file: &Path| -> Result<serde_yaml_ng::Value, String> {
             let bytes = fs::read(file)
                 .map_err(|e| format!("read deployed runtime {}: {e}", file.display()))?;
             serde_yaml_ng::from_slice(&bytes).map_err(|_| "invalid deployment runtime".into())
         };
         let live = runtime(path)?;
+        let edge = live.get("role").and_then(|v| v.as_str()) == Some("edge");
+        if !edge && !generations.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        let meta_path = generations.join("current/meta.json");
+        if edge || meta_path.try_exists().map_err(|e| e.to_string())? {
+            let meta: crate::deploy::DeploymentGenerationMeta =
+                serde_json::from_slice(&fs::read(meta_path).map_err(|e| e.to_string())?)
+                    .map_err(|_| "invalid generation metadata")?;
+            if edge
+                && (fs::read_link(generations.join("current")).map_err(|e| e.to_string())?
+                    != Path::new(&meta.generation_id)
+                    || crate::deploy::validate_generation_dir_name(&meta.generation_id)?
+                        != meta.sequence)
+            {
+                return Err("invalid current edge generation".into());
+            }
+            let node = if edge {
+                live.get("node_id")
+            } else {
+                live.get("portal").and_then(|v| v.get("node"))
+            }
+            .and_then(|v| v.as_str());
+            if edge != (meta.role == crate::deploy::DeploymentRole::Edge)
+                || meta.node_id.as_deref().is_some_and(|id| node != Some(id))
+                || edge && meta.node_id.is_none()
+            {
+                return Err("runtime role or node_id does not match generation".into());
+            }
+        }
         let mut deployed = runtime(&generations.join("current/runtime.yaml"))?;
         // Explicit rollback keeps the live database path, not the historic snapshot's path.
         if let Some(db) = live.get("database_path") {
@@ -585,6 +637,28 @@ fn apply_sync_locked(
         receipt.publish(path)?;
         return Ok(rendered);
     }
+    if !replace_config(
+        opts,
+        &rendered,
+        || Ok(!opts.reconcile || (!maintenance(settings)? && active(opts.systemd_service)?)),
+        || {
+            if production {
+                commit_restart(receipt, path, opts.systemd_service, previous.as_deref())
+            } else {
+                Ok(())
+            }
+        },
+    )? {
+        return Ok(String::new());
+    }
+    Ok(rendered)
+}
+pub(crate) fn replace_config(
+    opts: &SyncOptions<'_>,
+    rendered: &str,
+    may_apply: impl FnOnce() -> Result<bool, String>,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
     let parent = opts
         .output_path
         .parent()
@@ -629,10 +703,10 @@ fn apply_sync_locked(
         false
     };
 
-    if opts.reconcile && (maintenance(settings)? || !active(opts.systemd_service)?) {
+    if !may_apply()? {
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_file(&backup);
-        return Ok(String::new());
+        return Ok(false);
     }
     fs::rename(&staged, opts.output_path).map_err(|err| {
         let _ = fs::remove_file(&staged);
@@ -641,18 +715,12 @@ fn apply_sync_locked(
     })?;
 
     if opts.reload_service
-        && let Err(err) = restart_and_verify_service(opts.systemd_service).and_then(|()| {
-            if production {
-                commit_restart(receipt, path, opts.systemd_service, previous.as_deref())
-            } else {
-                Ok(())
-            }
-        })
+        && let Err(err) = restart_and_verify_service(opts.systemd_service).and_then(|()| commit())
     {
         if had_previous {
             if let Err(restore_err) = fs::rename(&backup, opts.output_path) {
                 return Err(format!(
-                    "{err}; rollback of {} also failed: {restore_err}",
+                    "{err}; old access may still be valid; rollback of {} also failed: {restore_err}",
                     opts.output_path.display()
                 ));
             }
@@ -661,16 +729,18 @@ fn apply_sync_locked(
                 .status();
             match restart_res {
                 Ok(status) if status.success() => {
-                    return Err(format!("{err}; restored previous server config"));
+                    return Err(format!(
+                        "{err}; old access may still be valid; restored previous server config"
+                    ));
                 }
                 Ok(status) => {
                     return Err(format!(
-                        "{err}; restored previous server config but rollback restart failed ({status})"
+                        "{err}; old access may still be valid; restored previous server config but rollback restart failed ({status})"
                     ));
                 }
                 Err(restart_err) => {
                     return Err(format!(
-                        "{err}; restored previous server config but rollback restart failed: {restart_err}"
+                        "{err}; old access may still be valid; restored previous server config but rollback restart failed: {restart_err}"
                     ));
                 }
             }
@@ -683,10 +753,10 @@ fn apply_sync_locked(
         let _ = fs::remove_file(&backup);
     }
 
-    Ok(rendered)
+    Ok(true)
 }
 
-fn restart_and_verify_service(service_name: &str) -> Result<(), String> {
+pub(crate) fn restart_and_verify_service(service_name: &str) -> Result<(), String> {
     let restart = Command::new("systemctl")
         .args(["restart", service_name])
         .status()
@@ -770,7 +840,7 @@ pub struct ApplyNodeOptions<'a> {
     pub sysroot: Option<&'a Path>,
 }
 
-fn sysroot_join(sysroot: Option<&Path>, abs_path: &str) -> PathBuf {
+pub(crate) fn sysroot_join(sysroot: Option<&Path>, abs_path: &str) -> PathBuf {
     match sysroot {
         Some(root) => root.join(abs_path.trim_start_matches('/')),
         None => PathBuf::from(abs_path),
@@ -829,6 +899,30 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
         return Err("sbm _apply-node must run as root".to_string());
     }
 
+    let config_target = sysroot_join(opts.sysroot, DEFAULT_SERVER_CONFIG_PATH);
+    let _lock = acquire_sync_lock(config_target.parent().ok_or("invalid config path")?)?;
+    let mut scoped = settings.clone();
+    if let Some(root) = opts.sysroot {
+        scoped.reconcile_status_path =
+            sysroot_join(Some(root), crate::config::DEFAULT_RECONCILE_STATUS_PATH);
+    }
+    let (rendered, receipt) =
+        load_roster_for_sync(&scoped, opts.config_path, false, false)?.prepare(&scoped, true)?;
+    install_dataplane(opts, &settings.sing_box_service, &rendered, |previous| {
+        commit_restart(
+            receipt,
+            &scoped.reconcile_status_path,
+            &settings.sing_box_service,
+            previous,
+        )
+    })
+}
+pub(crate) fn install_dataplane(
+    opts: &ApplyNodeOptions<'_>,
+    unit_name: &str,
+    rendered: &str,
+    commit: impl FnOnce(Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
     let pkg_sing_box = opts.package_dir.join("sing-box");
     if !pkg_sing_box.is_file() {
         return Err(format!(
@@ -847,7 +941,7 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
         .parent()
         .ok_or_else(|| format!("invalid binary target: {}", binary_target.display()))?;
     let units_dir = sysroot_join(opts.sysroot, "/etc/systemd/system");
-    let unit_name = settings.sing_box_service.as_str();
+
     let unit_target = units_dir.join(unit_name);
     let state_dir = sysroot_join(opts.sysroot, DEFAULT_SING_BOX_STATE_DIR);
     let sysctl_dir = sysroot_join(opts.sysroot, "/etc/sysctl.d");
@@ -868,16 +962,6 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
         fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700))
             .map_err(|err| format!("chmod 0700 {}: {err}", config_dir.display()))?;
     }
-
-    let _lock = acquire_sync_lock(&config_dir)?;
-
-    let mut scoped = settings.clone();
-    if let Some(root) = opts.sysroot {
-        scoped.reconcile_status_path =
-            sysroot_join(Some(root), crate::config::DEFAULT_RECONCILE_STATUS_PATH);
-    }
-    let (rendered, receipt) =
-        load_roster_for_sync(&scoped, opts.config_path, false, false)?.prepare(&scoped, true)?;
 
     let work_dir = config_dir.join(format!(
         ".apply-{}-{}",
@@ -1020,12 +1104,7 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
             }
         }
         restart_and_verify_service(unit_name)?;
-        commit_restart(
-            receipt,
-            &scoped.reconcile_status_path,
-            unit_name,
-            previous.as_deref(),
-        )
+        commit(previous.as_deref())
     })();
 
     if let Err(apply_err) = apply_res {
@@ -1106,11 +1185,11 @@ pub fn apply_node(settings: &ServerSettings, opts: &ApplyNodeOptions<'_>) -> Res
 
         if rb_errors.is_empty() {
             return Err(format!(
-                "{apply_err}; restored previous files and {unit_name} service state"
+                "{apply_err}; old access may still be valid; restored previous files and {unit_name} service state"
             ));
         }
         return Err(format!(
-            "{apply_err}; rollback ALSO encountered errors: {}",
+            "{apply_err}; old access may still be valid; rollback ALSO encountered errors: {}",
             rb_errors.join("; ")
         ));
     }

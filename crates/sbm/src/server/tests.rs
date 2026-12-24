@@ -412,9 +412,9 @@ async fn rotation_between_account_and_credentials_preserves_profile_and_roster()
     assert_ne!(first, second);
     rotate();
     let roster = || {
-        state
-            .readers
-            .read(|store| store.build_server_roster("main", false))
+        state.readers.read(|store| {
+            store.build_server_roster("main", crate::config::NodeAccessMode::Default, false)
+        })
     };
     assert_eq!(roster().await.unwrap().trojan[0].secret, second);
     let third = roster().await.unwrap().trojan[0].secret.clone();

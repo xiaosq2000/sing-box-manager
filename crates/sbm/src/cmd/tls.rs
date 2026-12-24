@@ -1,6 +1,7 @@
 use chrono::Utc;
 use clap::Subcommand;
 use sbm::config::{HttpsMode, ServerSettings};
+use sbm::edge::{AcmeListenPlan, EdgeAcmeConfig, EdgeRuntimeConfig};
 use sbm::sync::request_node_sync;
 use sbm::tls::{
     AcmeEnsureOptions, RENEWAL_WINDOW_DAYS, TlsRuntime, acme_cert_needs_renewal,
@@ -26,6 +27,8 @@ pub(super) enum TlsAction {
         /// Force immediate re-issuance even if the existing certificate is still valid.
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        no_sync: bool,
     },
 }
 
@@ -34,10 +37,48 @@ pub(super) fn run_tls_command(
     action: TlsAction,
     ui: &Ui,
 ) -> Result<(), String> {
+    let h = &settings.portal.https;
+    run(
+        &EdgeAcmeConfig::from(h),
+        resolve_acme_targets(settings),
+        AcmeListenPlan {
+            alpn_port: Some(h.https_port),
+            http_port: (h.http_port > 0).then_some(h.http_port),
+        },
+        settings.canonical_public_origin(),
+        settings.tls_storage_dir(),
+        Some(&settings.sync_trigger_path),
+        action,
+        ui,
+    )
+}
+pub(super) fn edge(cfg: &EdgeRuntimeConfig, action: TlsAction, ui: &Ui) -> Result<(), String> {
+    run(
+        &cfg.acme,
+        cfg.target().into_iter().collect(),
+        cfg.listen_plan()?,
+        format!("https://{}", cfg.node.host),
+        cfg.tls_storage_dir.clone(),
+        None,
+        action,
+        ui,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn run(
+    https: &EdgeAcmeConfig,
+    targets: Vec<sbm::tls::TlsDomainTarget>,
+    plan: AcmeListenPlan,
+    canonical_origin: String,
+    storage: std::path::PathBuf,
+    trigger: Option<&std::path::Path>,
+    action: TlsAction,
+    ui: &Ui,
+) -> Result<(), String> {
     match action {
         TlsAction::Status { json } => {
             let now = Utc::now();
-            let targets = resolve_acme_targets(settings);
+
             let mut entries = Vec::new();
             for t in &targets {
                 let inspection = inspect_cert_expiry(&t.cert_path, &t.key_path);
@@ -69,17 +110,14 @@ pub(super) fn run_tls_command(
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "mode": settings.portal.https.mode.as_str(),
-                        "staging": settings.portal.https.staging,
+                        "mode": https.mode.as_str(),
+                        "staging": https.staging,
                         "targets": entries,
                     }))
                     .map_err(|e| e.to_string())?
                 );
             } else {
-                println!(
-                    "{}",
-                    ui.kv("HTTPS Mode", settings.portal.https.mode.as_str(), 14)
-                );
+                println!("{}", ui.kv("HTTPS Mode", https.mode.as_str(), 14));
                 let rows: Vec<Vec<String>> = entries
                     .iter()
                     .map(|e| {
@@ -101,15 +139,22 @@ pub(super) fn run_tls_command(
             }
             Ok(())
         }
-        TlsAction::Ensure { staging, force } => {
-            if settings.portal.https.mode != HttpsMode::Acme {
+        TlsAction::Ensure {
+            staging,
+            force,
+            no_sync,
+        } => {
+            if trigger.is_none() && plan.http_port.is_none() && plan.alpn_port.is_none() {
+                return Ok(());
+            }
+            if https.mode != HttpsMode::Acme {
                 return Err(format!(
                     "sbm tls ensure requires portal.https.mode: acme (got {})",
-                    settings.portal.https.mode.as_str()
+                    https.mode.as_str()
                 ));
             }
-            let targets = resolve_acme_targets(settings);
-            let dir_url = acme_directory_url(staging || settings.portal.https.staging);
+
+            let dir_url = acme_directory_url(staging || https.staging);
             let now = Utc::now();
             if !force
                 && targets.iter().all(|t| {
@@ -130,35 +175,25 @@ pub(super) fn run_tls_command(
 
             rt.block_on(async move {
                 let tls_runtime = TlsRuntime::new(HttpsMode::Acme);
-                let https_listener = bind_dual_stack(settings.portal.https.https_port).map_err(
-                    |err| {
-                        format!(
-                            "{err} (if sbm.service is running, stop it first or let sbm.service handle automatic renewal)"
-                        )
-                    },
-                )?;
-                let http_listener = if settings.portal.https.http_port > 0 {
-                    Some(bind_dual_stack(settings.portal.https.http_port).map_err(|err| {
-                        format!(
-                            "{err} (if sbm.service is running, stop it first or let sbm.service handle automatic renewal)"
-                        )
-                    })?)
-                } else {
-                    None
-                };
+                let https_listener = plan.alpn_port.map(bind_dual_stack).transpose()?;
+                let http_listener = plan.http_port.map(bind_dual_stack).transpose()?;
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
 
-                let resolver = Arc::clone(&tls_runtime.resolver);
-                let rx_https = shutdown_rx.clone();
-                handles.push(tokio::spawn(async move {
-                    let _ =
-                        serve_https(https_listener, resolver, axum::Router::new(), rx_https).await;
-                }));
+                let alpn_available = https_listener.is_some();
+                if let Some(https_listener) = https_listener {
+                    let resolver = Arc::clone(&tls_runtime.resolver);
+                    let rx_https = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _ =
+                            serve_https(https_listener, resolver, axum::Router::new(), rx_https)
+                                .await;
+                    }));
+                }
                 let http_available = http_listener.is_some();
                 if let Some(listener) = http_listener {
                     let challenges = Arc::clone(&tls_runtime.http_challenges);
-                    let canonical_origin = settings.canonical_public_origin();
+
                     let rx_http = shutdown_rx.clone();
                     handles.push(tokio::spawn(async move {
                         let _ =
@@ -167,15 +202,19 @@ pub(super) fn run_tls_command(
                     }));
                 }
 
-                let account_file = settings.tls_storage_dir().join("acme-account.json");
+                let account_file = storage.join("acme-account.json");
                 let mut any_renewed = false;
                 let mut result = Ok(());
                 for target in &targets {
                     let ensure_opts = AcmeEnsureOptions {
                         directory_url: dir_url,
-                        email: settings.portal.https.email.as_deref(),
-                        challenge_mode: settings.portal.https.challenge,
-                        alpn_available: true,
+                        email: https.email.as_deref(),
+                        challenge_mode: if alpn_available {
+                            https.challenge
+                        } else {
+                            sbm::config::AcmeChallengeMode::Http
+                        },
+                        alpn_available,
                         http_available,
                         account_file: &account_file,
                         custom_ca_roots: &[],
@@ -201,7 +240,9 @@ pub(super) fn run_tls_command(
                 result?;
 
                 if any_renewed {
-                    let _ = request_node_sync(&settings.sync_trigger_path);
+                    if !no_sync && let Some(path) = trigger {
+                        request_node_sync(path)?;
+                    }
                     println!("{}", ui.ok("TLS certificate(s) issued and installed"));
                 } else {
                     println!("{}", ui.ok("TLS certificate(s) already up to date"));

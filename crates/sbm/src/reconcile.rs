@@ -141,7 +141,7 @@ fn group_id(groups: &str, name: &str) -> io::Result<u32> {
 #[cfg(unix)]
 use rustix::process::Gid;
 
-fn publish_file(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn publish_file(path: &Path, data: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     let group_gid = if rustix::process::geteuid().is_root() {
         let groups = fs::read_to_string("/etc/group").map_err(|e| e.to_string())?;
@@ -213,6 +213,9 @@ fn publish_file_with_group(
 const MAX_CERT_PEM_BYTES: u64 = 1024 * 1024;
 
 pub fn read_public_cert_pem_digest(path: &Path) -> Result<Option<String>, String> {
+    Ok(read_public_cert(path)?.map(|pem| format!("{:x}", Sha256::digest(pem))))
+}
+pub(crate) fn read_public_cert(path: &Path) -> Result<Option<Vec<u8>>, String> {
     #[cfg(unix)]
     let opened = {
         use rustix::fs::{Mode, OFlags, open};
@@ -247,7 +250,7 @@ pub fn read_public_cert_pem_digest(path: &Path) -> Result<Option<String>, String
             "public certificate exceeds {MAX_CERT_PEM_BYTES} bytes"
         ));
     }
-    Ok(Some(format!("{:x}", Sha256::digest(pem))))
+    Ok(Some(pem))
 }
 
 pub fn execution_digest(rendered_json: &str, cert_pem_sha256: Option<&str>) -> String {
@@ -438,7 +441,7 @@ impl EffectiveRoster {
         let capped = rows
             .iter()
             .any(|row| row.account.monthly_quota_bytes.is_some());
-        rows.retain(|r| r.account.node_policy.allows_node(node));
+        rows.retain(|r| s.account_allows_node(&r.account.node_policy, node));
         // Store returns rows ordered by account ID; preserve that order for
         // the last-known lookup and the deterministic decision digest.
         let accounts = rows
@@ -497,7 +500,12 @@ impl EffectiveRoster {
                 a.enabled = false;
             }
         }
-        let roster = Store::project_roster(rows, node, s.portal_node().snell_port.is_some());
+        let roster = Store::project_roster(
+            rows,
+            node,
+            s.portal_node().effective_access(),
+            s.portal_node().snell_port.is_some(),
+        );
         let enabled = [
             &roster.trojan,
             &roster.hysteria2,

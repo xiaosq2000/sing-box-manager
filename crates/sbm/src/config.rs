@@ -476,6 +476,16 @@ const fn default_true() -> bool {
     true
 }
 
+impl From<&TlsSettings> for ServerTlsConfig {
+    fn from(t: &TlsSettings) -> Self {
+        Self {
+            enabled: t.enabled,
+            server_name: t.server_name.clone(),
+            key_path: t.key_path.clone(),
+            certificate_path: t.certificate_path.clone(),
+        }
+    }
+}
 impl Default for TlsSettings {
     fn default() -> Self {
         Self {
@@ -487,9 +497,29 @@ impl Default for TlsSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeAccessMode {
+    Default,
+    Explicit,
+}
+impl NodeSettings {
+    pub fn effective_access(&self) -> NodeAccessMode {
+        self.access.unwrap_or(NodeAccessMode::Default)
+    }
+    pub fn access_label(&self) -> &'static str {
+        match self.access {
+            None => "default (implicit)",
+            Some(NodeAccessMode::Default) => "default",
+            Some(NodeAccessMode::Explicit) => "explicit",
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<NodeAccessMode>,
     /// Human-readable display label (defaults to node ID when omitted).
     #[serde(default)]
     pub name: String,
@@ -1131,6 +1161,9 @@ impl ServerSettings {
             .default_node
             .clone()
             .unwrap_or_else(|| portal_node_id.clone());
+        if self.nodes[&default_node_id].effective_access() != NodeAccessMode::Default {
+            return Err("default_node must have access: default".into());
+        }
         let portal_https = self.portal.https.clone();
         let portal_health_port = self.portal.health_port;
         let traffic_enabled = self.traffic_stats.enabled;
@@ -1190,7 +1223,18 @@ impl ServerSettings {
                     } else {
                         portal_host_raw.to_ascii_lowercase()
                     };
-                let (default_cert, default_key) = if portal_https.mode == HttpsMode::Manual
+                let (default_cert, default_key) = if *node_id != portal_node_id {
+                    let present =
+                        |v: &Option<String>| v.as_ref().is_some_and(|s| !s.trim().is_empty());
+                    let cert = present(&node.tls.certificate_path);
+                    let key = present(&node.tls.key_path);
+                    if cert != key || (!cert && portal_https.mode != HttpsMode::Acme) {
+                        return Err(format!(
+                            "nodes.{node_id}: specify both tls.certificate_path and tls.key_path for manual edge TLS"
+                        ));
+                    }
+                    Self::default_tls_paths(&node.host)
+                } else if portal_https.mode == HttpsMode::Manual
                     && node.host == effective_portal_host
                 {
                     (
@@ -1327,6 +1371,13 @@ impl ServerSettings {
             ));
         }
 
+        for id in self
+            .nodes
+            .keys()
+            .filter(|id| id.as_str() != self.portal_node_id())
+        {
+            self.to_edge_runtime_config(id)?;
+        }
         Ok(())
     }
 
@@ -1373,6 +1424,24 @@ impl ServerSettings {
         (dir.join("fullchain.pem"), dir.join("privkey.pem"))
     }
 
+    /// Legacy inventories remain readable, but operators must opt each edge in before deployment.
+    pub fn require_explicit_edge_access(&self, id: &str) -> Result<(), String> {
+        let node = self
+            .nodes
+            .get(id)
+            .ok_or_else(|| format!("unknown node {id}"))?;
+        if id != self.portal_node_id() && node.access.is_none() {
+            return Err(format!(
+                "set nodes.{id}.access: explicit or default in inventory.yaml"
+            ));
+        }
+        Ok(())
+    }
+    pub fn account_allows_node(&self, policy: &crate::store::AccountNodePolicy, id: &str) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|n| policy.allows_node(id, n.effective_access()))
+    }
     /// Portal node identifier (always present after [`Self::validate`]).
     pub fn portal_node_id(&self) -> &str {
         &self.portal.node
@@ -1409,12 +1478,7 @@ impl ServerSettings {
 
     /// Build `ServerTlsConfig` for a given node.
     pub fn node_tls(&self, node: &NodeSettings) -> ServerTlsConfig {
-        ServerTlsConfig {
-            enabled: node.tls.enabled,
-            server_name: node.tls.server_name.clone(),
-            key_path: node.tls.key_path.clone(),
-            certificate_path: node.tls.certificate_path.clone(),
-        }
+        (&node.tls).into()
     }
 
     /// Build `ServerTlsConfig` for the portal node (`sbm-config`).
@@ -1515,7 +1579,7 @@ fn redact_serde_error_values(msg: &str) -> String {
     redact_delimited(&step1, '"')
 }
 
-fn normalize_host(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_host(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("host must not be empty".to_string());
@@ -1549,7 +1613,7 @@ fn normalize_domain_only(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
-fn normalize_port_range(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_port_range(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let Some((start_s, end_s)) = trimmed.split_once(':') else {
         return Err(format!("invalid port range {raw:?}; expected start:end"));
@@ -1568,7 +1632,7 @@ fn normalize_port_range(raw: &str) -> Result<String, String> {
     Ok(format!("{start}:{end}"))
 }
 
-fn version_at_least(raw: &str, min: (u64, u64, u64)) -> bool {
+pub(crate) fn version_at_least(raw: &str, min: (u64, u64, u64)) -> bool {
     let floor = sbm_model::Version::new(min.0, min.1, min.2);
     parse_version(raw).is_some_and(|v| !v.cmp_precedence(&floor).is_lt())
 }

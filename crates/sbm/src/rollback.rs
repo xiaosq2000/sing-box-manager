@@ -48,6 +48,8 @@ impl Default for RollbackOptions {
 /// One retained deployment generation discovered on the VPS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemoteGenerationEntry {
+    pub role: crate::deploy::DeploymentRole,
+    pub node_id: Option<String>,
     pub generation_id: String,
     pub sequence: u64,
     pub release_dir_name: String,
@@ -171,31 +173,37 @@ pub fn list_remote_generations(
     let cmd = format!("sudo sh -eu -c {}", shell_quote(&inner_script));
     let out = session.run_remote(&cmd, None)?;
     let mut inventory = parse_remote_generations(session.hostname(), &remote_root, &out.stdout)?;
-    if inventory.generations.iter().any(|g| g.rollback_ready) {
+    let db = if inventory
+        .generations
+        .iter()
+        .any(|g| g.rollback_ready && g.role == crate::deploy::DeploymentRole::Portal)
+    {
         let raw = read_remote_required_file(
             session,
             &format!("{remote_root}/config/inventory/runtime.yaml"),
         )?;
         let live = ServerSettings::load_existing_remote_yaml_str(&raw, "remote:runtime.yaml")?;
-        let db = resolve_remote_db_path(&live, &remote_root);
-        let mut checked = std::collections::HashMap::new();
-        for g in &mut inventory.generations {
-            if g.rollback_ready {
-                g.rollback_ready =
-                    *checked
-                        .entry(g.release_dir_name.clone())
-                        .or_insert_with(|| {
-                            let dir = format!("{releases_root}/{}", g.release_dir_name);
-                            verify_remote_target_release_integrity(
-                                session,
-                                &dir,
-                                &g.release_dir_name,
-                            )
-                            .and_then(|()| check_rollback_schema(session, &dir, &db))
-                            .is_ok()
-                        });
-            }
-        }
+        Some(resolve_remote_db_path(&live, &remote_root))
+    } else {
+        None
+    };
+    let mut checked = std::collections::HashMap::new();
+    for g in inventory
+        .generations
+        .iter_mut()
+        .filter(|g| g.rollback_ready)
+    {
+        let portal = g.role == crate::deploy::DeploymentRole::Portal;
+        g.rollback_ready = *checked
+            .entry((g.release_dir_name.clone(), portal))
+            .or_insert_with(|| {
+                let dir = format!("{releases_root}/{}", g.release_dir_name);
+                verify_remote_target_release_integrity(session, &dir, &g.release_dir_name).is_ok()
+                    && (!portal
+                        || db
+                            .as_deref()
+                            .is_some_and(|path| check_rollback_schema(session, &dir, path).is_ok()))
+            });
     }
     Ok(inventory)
 }
@@ -278,6 +286,8 @@ fn parse_remote_generations(
                 .unwrap_or((false, false, false));
             let rollback_ready = has_runtime_yaml && has_manifest && has_sbm && has_sing_box;
             RemoteGenerationEntry {
+                role: meta.role,
+                node_id: meta.node_id,
                 active: current_generation.as_deref() == Some(gname.as_str()),
                 is_previous: previous_generation.as_deref() == Some(gname.as_str()),
                 generation_id: gname,
@@ -415,6 +425,13 @@ pub fn select_rollback_generation<'a>(
         })
 }
 
+fn supports_edge_access(session: &SshSession, binary: &str) -> Result<bool, String> {
+    let out = session.run_remote(
+        &format!("sudo -n -u sbm {} sync --help", shell_quote(binary)),
+        None,
+    )?;
+    Ok(out.stdout.split_whitespace().any(|s| s == "--node"))
+}
 fn check_rollback_schema(session: &SshSession, dir: &str, db: &str) -> Result<i64, String> {
     let binary = format!("{dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
     require_matching_schema(session, db, &binary)
@@ -442,6 +459,9 @@ pub fn rollback_remote(
     let inventory = list_remote_generations(session, &remote_root)?;
     let target = select_rollback_generation(&inventory, opts.target.as_deref())?.clone();
 
+    if target.role != crate::deploy::DeploymentRole::Portal {
+        return Err("edge rollback is not enabled until PR 2".into());
+    }
     if !target.rollback_ready {
         return Err(format!(
             "generation {} ({}) on {} is incomplete or incompatible (runtime.yaml={}, manifest={}, server/sbm={}, server/sing-box={}); {RECOVERY}",
@@ -469,6 +489,11 @@ pub fn rollback_remote(
     let live_settings =
         ServerSettings::load_existing_remote_yaml_str(&live_yaml, "remote:runtime.yaml")?;
 
+    crate::identity::HostIdentity::new(
+        crate::deploy::DeploymentRole::Portal,
+        live_settings.portal_node_id(),
+    )
+    .verify(session)?;
     let db_path = resolve_remote_db_path(&live_settings, &remote_root);
     if migration_pending(session, &db_path)? {
         return Err(RESUME.into());
@@ -481,6 +506,21 @@ pub fn rollback_remote(
         "remote:merged-rollback-runtime.yaml",
     )?;
     let target_binary = format!("{target_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+    if live_settings.portal_node_id() != target_settings.portal_node_id()
+        || target
+            .node_id
+            .as_deref()
+            .is_some_and(|id| id != live_settings.portal_node_id())
+    {
+        return Err("rollback node_id differs from live Portal".into());
+    }
+    if (live_settings.nodes.len() > 1
+        || target_settings.nodes.len() > 1
+        || target_settings.portal_node().access.is_some())
+        && !supports_edge_access(session, &target_binary)?
+    {
+        return Err("unsafe downgrade: database v4 compatibility does not imply runtime or authorization compatibility. Stop and verify all Edge dataplanes, remove edges and access fields from inventory, deploy the single-node Portal, then roll back to a compatible single-node generation.".into());
+    }
     if !crate::provision::supports_reconcile(session, &target_binary)? {
         // Only pre-v4 databases are guaranteed not to contain quota intent.
         let configured = if schema >= 4 {
@@ -735,10 +775,16 @@ mod tests {
             if line.contains("sync --help") {
                 return Ok(CmdOutput {
                     exit_code: 0,
-                    stdout: if self.legacy.load(std::sync::atomic::Ordering::SeqCst) {
-                        "legacy"
+                    stdout: if line.contains("case ") {
+                        if self.legacy.load(std::sync::atomic::Ordering::SeqCst) {
+                            "legacy"
+                        } else {
+                            "supported"
+                        }
+                    } else if self.legacy.load(std::sync::atomic::Ordering::SeqCst) {
+                        "sync --dry-run"
                     } else {
-                        "supported"
+                        "sync --node --reconcile"
                     }
                     .into(),
                     stderr: String::new(),
@@ -866,6 +912,8 @@ mod tests {
         // proving config-only deployments roll back cleanly!
         let (same_rel, manifest_json) = sample_verified_manifest();
         let meta_2 = DeploymentGenerationMeta {
+            role: Default::default(),
+            node_id: None,
             generation_id: "dep-000002".to_string(),
             sequence: 2,
             release_dir_name: same_rel.clone(),
@@ -875,6 +923,8 @@ mod tests {
             previous_generation: Some("dep-000001".to_string()),
         };
         let meta_1 = DeploymentGenerationMeta {
+            role: Default::default(),
+            node_id: None,
             generation_id: "dep-000001".to_string(),
             sequence: 1,
             release_dir_name: same_rel.clone(),
@@ -928,6 +978,52 @@ mod tests {
                     || c.contains("systemctl")
                     || c.contains("sudo mv"))
         );
+        for (live, snapshot, access_only, modern) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (true, true, false, true),
+        ] {
+            let runtime = |port, include| {
+                let mut yaml = sample_runtime_yaml(port);
+                if include {
+                    yaml = yaml.replace("portal:\n", "portal:\n  node: main\n");
+                    yaml.push_str("  edge:\n    access: explicit\n    host: edge.example.org\n    ip: 192.0.2.3\n    tls: {enabled: false}\n");
+                }
+                yaml
+            };
+            let legacy = Arc::new(ScriptedRollbackRunner {
+                target_schema: crate::store::SCHEMA_VERSION,
+                legacy: (!modern).into(),
+                fail_binary_backup: false.into(),
+                inventory_stdout: inv_stdout.clone(),
+                target_manifest_json: manifest_json.clone(),
+                live_runtime_yaml: runtime(47072, live),
+                snap_runtime_yaml: if access_only {
+                    sample_runtime_yaml(47071)
+                        .replace("  main:\n", "  main:\n    access: default\n")
+                } else {
+                    runtime(47071, snapshot)
+                },
+                calls: Default::default(),
+                stdin_payloads: Default::default(),
+            });
+            let ssh = SshSession::with_runner("rollback", legacy.clone()).unwrap();
+            if modern {
+                rollback_remote(&ssh, &RollbackOptions::default()).unwrap();
+                continue;
+            }
+            let err = rollback_remote(&ssh, &RollbackOptions::default()).unwrap_err();
+            assert!(err.contains("unsafe downgrade"), "{err}");
+            assert!(
+                legacy
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|c| !c.contains("systemctl") && !c.contains("_backup-db"))
+            );
+        }
         let runner = Arc::new(ScriptedRollbackRunner {
             target_schema: crate::store::SCHEMA_VERSION,
             legacy: std::sync::atomic::AtomicBool::new(true),

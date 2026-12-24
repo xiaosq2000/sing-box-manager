@@ -104,7 +104,16 @@ pub(crate) fn prepare_remote(
         ));
     }
 
+    for id in settings.nodes.keys() {
+        settings.require_explicit_edge_access(id)?;
+    }
     let mut effective_settings = settings.clone();
+
+    let identity = crate::identity::HostIdentity::new(
+        crate::deploy::DeploymentRole::Portal,
+        settings.portal_node_id(),
+    );
+    let claimed = identity.verify(session)?;
     if opts.acme_staging {
         effective_settings.portal.https.staging = true;
     }
@@ -114,9 +123,17 @@ pub(crate) fn prepare_remote(
 
     // 2. Create `sbm` system user and root:sbm 0750 deploy root.
     create_service_user_and_root(session, &remote_root, opts.dry_run)?;
+    if !claimed && !opts.dry_run {
+        identity.claim(session)?;
+    }
 
     // 3. Ship initial derived runtime.yaml (write-once if absent; strips client_signing_key & ssh_target).
-    ship_initial_config(session, &effective_settings, &remote_root, opts.dry_run)?;
+    ship_initial_config(
+        session,
+        &effective_settings.to_remote_runtime_yaml_for_root(&remote_root)?,
+        &remote_root,
+        opts.dry_run,
+    )?;
 
     // 4. Configure UFW + optional Hysteria2 port-hopping NAT redirect in one batched SSH call.
     configure_ufw(session, &effective_settings, opts.dry_run)?;
@@ -194,7 +211,7 @@ fn create_service_user_and_root(
 
 fn ship_initial_config(
     session: &SshSession,
-    settings: &ServerSettings,
+    yaml: &str,
     remote_root: &str,
     dry_run: bool,
 ) -> Result<(), String> {
@@ -230,11 +247,11 @@ fn ship_initial_config(
             ));
         }
     }
-    let yaml = settings.to_remote_runtime_yaml_for_root(remote_root)?;
+
     ssh_write_file(
         session,
         &runtime_path,
-        &yaml,
+        yaml,
         &format!("root:{SERVICE_USER}"),
         "0640",
         false,
@@ -257,6 +274,18 @@ pub fn render_ufw_command(settings: &ServerSettings) -> String {
             settings.portal.https.https_port
         ));
     }
+    proxy_rules(&node.into(), rules)
+}
+pub fn render_edge_ufw_command(cfg: &crate::edge::EdgeRuntimeConfig) -> Result<String, String> {
+    let plan = cfg.listen_plan()?;
+    let rules = [plan.alpn_port, plan.http_port]
+        .into_iter()
+        .flatten()
+        .map(|port| format!("sudo ufw allow {port}/tcp comment 'ACME'"))
+        .collect();
+    Ok(proxy_rules(&cfg.node, rules))
+}
+fn proxy_rules(node: &crate::edge::EdgeNodeConfig, mut rules: Vec<String>) -> String {
     rules.push(format!(
         "sudo ufw allow {}/tcp comment 'Trojan'",
         node.trojan_port
@@ -330,6 +359,41 @@ pub fn render_ufw_command(settings: &ServerSettings) -> String {
     )
 }
 
+pub fn provision_edge(
+    session: &SshSession,
+    settings: &ServerSettings,
+    id: &str,
+    opts: &ProvisionOptions,
+) -> Result<(), String> {
+    settings.require_explicit_edge_access(id)?;
+    let mut cfg = settings.to_edge_runtime_config(id)?;
+    cfg.acme.staging |= opts.acme_staging;
+    let root = validate_remote_root(&opts.remote_root)?;
+    let identity = crate::identity::HostIdentity::new(crate::deploy::DeploymentRole::Edge, id);
+    let claimed = identity.verify(session)?;
+    require_ubuntu_debian(session)?;
+    create_service_user_and_root(session, &root, opts.dry_run)?;
+    if !opts.dry_run {
+        if !claimed {
+            identity.claim(session)?
+        }
+        session.run_remote(
+            "sudo install -d -o sbm -g sbm -m 0700 /var/lib/sing-box-manager/tls",
+            None,
+        )?;
+    }
+    ship_initial_config(
+        session,
+        &serde_yaml_ng::to_string(&cfg).map_err(|e| e.to_string())?,
+        &root,
+        opts.dry_run,
+    )?;
+    let cmd = render_edge_ufw_command(&cfg)?;
+    if !opts.dry_run {
+        session.run_remote(&cmd, None)?;
+    }
+    Ok(())
+}
 fn configure_ufw(
     session: &SshSession,
     settings: &ServerSettings,
@@ -485,6 +549,15 @@ mod tests {
             args: &[String],
             stdin_data: Option<&[u8]>,
         ) -> Result<CmdOutput, String> {
+            if args
+                .join(" ")
+                .contains("mktemp /var/lib/sbm-reconcile/identity.json")
+            {
+                return Ok(CmdOutput {
+                    stdout: String::from_utf8_lossy(stdin_data.unwrap()).into_owned(),
+                    ..Default::default()
+                });
+            }
             let joined = format!("{program} {}", args.join(" "));
             if let Some(data) = stdin_data {
                 self.commands

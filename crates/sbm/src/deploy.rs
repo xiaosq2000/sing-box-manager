@@ -6,6 +6,8 @@
 //! From the migration request onward, preserve recovery material even on a lost
 //! SSH reply. Start the new dataplane before sbm; publish only after health checks.
 
+mod edge;
+pub use edge::deploy_edge;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -66,9 +68,25 @@ pub fn normalize_release_dir_arg(raw: &str) -> Result<String, String> {
     Ok(candidate)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeploymentRole {
+    #[default]
+    Portal,
+    Edge,
+}
+impl DeploymentRole {
+    fn is_portal(&self) -> bool {
+        *self == Self::Portal
+    }
+}
 /// Immutable metadata stored inside `<remote_root>/deployments/dep-<seq>/meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentGenerationMeta {
+    #[serde(default, skip_serializing_if = "DeploymentRole::is_portal")]
+    pub role: DeploymentRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub generation_id: String,
     pub sequence: u64,
     pub release_dir_name: String,
@@ -150,6 +168,12 @@ pub fn deploy_remote(
     let manifest =
         verify_local_release_artifacts(&release_dir_name, &local_release_dir, &local_store_dir)?;
 
+    for id in settings.nodes.keys() {
+        settings.require_explicit_edge_access(id)?;
+    }
+    let identity =
+        crate::identity::HostIdentity::new(DeploymentRole::Portal, settings.portal_node_id());
+    let claimed = identity.verify(session)?;
     let mut effective_settings = settings.clone();
     if opts.acme_staging {
         effective_settings.portal.https.staging = true;
@@ -254,6 +278,9 @@ pub fn deploy_remote(
         )?;
     }
 
+    if !opts.bootstrap && !claimed && !opts.dry_run {
+        identity.claim(session)?;
+    }
     // 4. Remote preflight (detects whether `--rsync-path=sudo rsync` is needed) & pre-deploy SQLite backup.
     let rsync_path = remote_preflight(
         session,
@@ -281,6 +308,7 @@ pub fn deploy_remote(
         &local_store_dir,
         &local_release_dir,
         &manifest.payload_digests,
+        false,
         &remote_payload_dir,
         &remote_release_dir,
         opts.dry_run,
@@ -290,6 +318,8 @@ pub fn deploy_remote(
 
     let derived_runtime_yaml = settings.to_remote_runtime_yaml_for_root(&remote_root)?;
     let gen_meta = DeploymentGenerationMeta {
+        role: DeploymentRole::Portal,
+        node_id: Some(settings.portal_node_id().into()),
         generation_id: generation_id.clone(),
         sequence: next_seq,
         release_dir_name: release_dir_name.clone(),
@@ -1061,6 +1091,7 @@ fn sync_referenced_payloads_and_release_dir(
     local_store_dir: &Path,
     local_release_dir: &Path,
     payload_digests: &[String],
+    server_only: bool,
     remote_payload_dir: &str,
     remote_release_dir: &str,
     dry_run: bool,
@@ -1094,19 +1125,25 @@ fn sync_referenced_payloads_and_release_dir(
         res?;
     }
 
-    session.run_rsync(
-        &[
-            "-a".into(),
-            "-z".into(),
-            "-s".into(),
-            "--delete".into(),
-            "--delay-updates".into(),
-            format!("{}/", local_release_dir.to_string_lossy()),
-            format!("{host}:{remote_release_dir}/"),
-        ],
-        dry_run,
-        rsync_path,
-    )?;
+    let mut filters: Vec<String> = if server_only {
+        vec![
+            "--include=/server/***".into(),
+            "--include=/manifest.json".into(),
+            "--exclude=*".into(),
+        ]
+    } else {
+        vec![]
+    };
+    filters.extend([
+        "-a".into(),
+        "-z".into(),
+        "-s".into(),
+        "--delete".into(),
+        "--delay-updates".into(),
+        format!("{}/", local_release_dir.to_string_lossy()),
+        format!("{host}:{remote_release_dir}/"),
+    ]);
+    session.run_rsync(&filters, dry_run, rsync_path)?;
     Ok(())
 }
 
@@ -1647,8 +1684,17 @@ mod tests {
             &self,
             program: &str,
             args: &[String],
-            _stdin_data: Option<&[u8]>,
+            stdin_data: Option<&[u8]>,
         ) -> Result<CmdOutput, String> {
+            if args
+                .join(" ")
+                .contains("mktemp /var/lib/sbm-reconcile/identity.json")
+            {
+                return Ok(CmdOutput {
+                    stdout: String::from_utf8_lossy(stdin_data.unwrap()).into_owned(),
+                    ..Default::default()
+                });
+            }
             let line = format!("{program} {}", args.join(" "));
             if line.contains("sync --help") {
                 return Ok(CmdOutput {
@@ -1771,9 +1817,12 @@ mod tests {
         }
     }
 
+    #[path = "edge.rs"]
+    mod edge_tests;
+
     fn setup_fixture_repo(dir: &Path) -> (ServerSettings, String) {
         let releases = dir.join("releases");
-        let digest = "a".repeat(64);
+        let digest = sbm_crypto::sha256_hex(b"fake-sing-box-binary");
         let store_payload = releases.join("store/payload").join(&digest);
         fs::create_dir_all(&store_payload).unwrap();
         let sb_bytes = b"fake-sing-box-binary";
@@ -1953,11 +2002,9 @@ nodes:
             );
             {
                 let calls = runner.calls.lock().unwrap();
-                assert!(
-                    calls[before..]
-                        .iter()
-                        .all(|c| c.contains("CURRENT_REL=%s") || c.contains("echo PENDING"))
-                );
+                assert!(calls[before..].iter().all(|c| c.contains("LEGACY_PORTAL")
+                    || c.contains("CURRENT_REL=%s")
+                    || c.contains("echo PENDING")));
             }
             opts.migrate = true;
             *runner.fail_once.lock().unwrap() = Some("_apply-node");
@@ -2158,7 +2205,8 @@ nodes:
         ] {
             let (res, calls) = run(schema, migrate, false, false, bad_yaml);
             assert!(res.unwrap_err().contains(hint));
-            assert!(calls.iter().all(|c| c.contains("CURRENT_REL=%s")
+            assert!(calls.iter().all(|c| c.contains("LEGACY_PORTAL")
+                || c.contains("CURRENT_REL=%s")
                 || c.contains("db status --json")
                 || c.contains("echo PENDING")));
         }
