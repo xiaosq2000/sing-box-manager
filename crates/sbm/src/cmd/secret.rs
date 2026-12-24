@@ -30,9 +30,9 @@ pub(super) fn run_secret_command(
     ui: &Ui,
 ) -> Result<(), String> {
     let mut store = Store::open(&settings.database_path)?;
-    store.ensure_all_nodes_secrets(settings)?;
     match action {
         SecretAction::List { json } => {
+            store.ensure_all_nodes_secrets(settings)?;
             let list = store.list_node_secrets()?;
             if json {
                 println!(
@@ -55,28 +55,39 @@ pub(super) fn run_secret_command(
                     if !settings.nodes.contains_key(id) {
                         return Err(format!("unknown node '{id}' in inventory"));
                     }
-                    if id != settings.portal_node_id() {
-                        return Err(format!(
-                            "`sbm secret rotate` currently targets only portal.node ({:?}); non-portal node {id:?} cannot be locally synced yet",
-                            settings.portal_node_id()
-                        ));
-                    }
                     id.to_string()
                 }
                 None => settings.portal_node_id().to_string(),
             };
+            let edge = node_id != settings.portal_node_id();
             let kinds: Vec<NodeSecretKind> = if kind.trim().eq_ignore_ascii_case("all") {
-                NodeSecretKind::ALL.to_vec()
+                if edge {
+                    let mut kinds = vec![NodeSecretKind::Hysteria2Obfs];
+                    if settings.nodes[&node_id].snell_port.is_some() {
+                        kinds.push(NodeSecretKind::SnellPsk)
+                    }
+                    kinds
+                } else {
+                    NodeSecretKind::ALL.to_vec()
+                }
             } else {
                 vec![kind.parse::<NodeSecretKind>()?]
             };
+            if edge && kinds.contains(&NodeSecretKind::ConnectionApi) {
+                return Err("connection_api is Portal-only".into());
+            }
             let rotated = store.rotate_node_secrets(&node_id, &kinds)?;
-            if node_id == settings.portal_node_id() {
+            let trigger = if !edge {
                 trigger_sync_or_err(
                     &settings.sync_trigger_path,
                     &format!("rotated node secret(s) on {node_id}"),
-                )?;
-            }
+                )
+            } else {
+                if std::env::var_os("SBM_FORWARDED").is_none() {
+                    eprintln!("run sbm sync --node {node_id} from the workstation");
+                }
+                Ok(())
+            };
             let rotated_api = kinds.contains(&NodeSecretKind::ConnectionApi);
             if json {
                 println!(
@@ -88,7 +99,9 @@ pub(super) fn run_secret_command(
                     }))
                     .map_err(|e| e.to_string())?
                 );
+                return trigger;
             } else {
+                trigger?;
                 let label = kinds
                     .iter()
                     .map(|k| k.as_str())
@@ -97,7 +110,8 @@ pub(super) fn run_secret_command(
                 println!(
                     "{}",
                     ui.ok(&format!(
-                        "rotated {label} on node {node_id} and requested node sync"
+                        "rotated {label} on node {node_id}{}",
+                        if edge { "" } else { " and requested node sync" }
                     ))
                 );
                 if rotated_api {

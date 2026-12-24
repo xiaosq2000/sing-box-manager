@@ -84,7 +84,7 @@ pub struct WireNodeRoster {
         skip_serializing_if = "Option::is_none",
         serialize_with = "optional_secret"
     )]
-    snell_psk: Option<Secret<String>>,
+    pub(super) snell_psk: Option<Secret<String>>,
     roster: Vec<Grant>,
 }
 impl fmt::Debug for WireNodeRoster {
@@ -180,10 +180,27 @@ impl WireNodeRoster {
     }
 
     pub fn render(self, cfg: &EdgeRuntimeConfig) -> Result<String, String> {
+        self.render_for(cfg, false)
+    }
+
+    pub(crate) fn render_for(
+        self,
+        cfg: &EdgeRuntimeConfig,
+        rollback: bool,
+    ) -> Result<String, String> {
+        if cfg.node.snell_port.is_some()
+            && self
+                .snell_psk
+                .as_ref()
+                .is_none_or(|p| p.expose_secret().is_empty())
+        {
+            return Err("live Portal roster lacks required snell_psk".into());
+        }
         if self.format_version != 1
             || self.node_id != cfg.node_id
-            || self.node_spec_digest != cfg.node_spec_digest()
-            || self.snell_psk.is_some() != cfg.node.snell_port.is_some()
+            || (!rollback
+                && (self.node_spec_digest != cfg.node_spec_digest()
+                    || self.snell_psk.is_some() != cfg.node.snell_port.is_some()))
         {
             return Err(
                 "edge node_spec_digest, wire version or node_id mismatch; deploy Portal then Edge"
@@ -210,6 +227,7 @@ impl WireNodeRoster {
                 Protocol::Trojan => &mut roster.trojan,
                 Protocol::Hysteria2 => &mut roster.hysteria2,
                 Protocol::Naive => &mut roster.naive,
+                Protocol::Snell if cfg.node.snell_port.is_none() => continue,
                 Protocol::Snell => &mut roster.snell,
             };
             users.push(ServerUserCredential {

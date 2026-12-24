@@ -2,6 +2,7 @@ mod account;
 mod check;
 mod db;
 mod deploy;
+mod fanout;
 mod live;
 mod operator;
 mod quota;
@@ -61,6 +62,9 @@ struct Cli {
     /// Force local execution even when SBM_REMOTE or ~/.config/sbm/config.toml is configured.
     #[arg(long, global = true)]
     local: bool,
+    /// Defer automatic edge sync after account or secret changes.
+    #[arg(long, global = true)]
+    no_edge_sync: bool,
 
     /// Print version and exit.
     #[arg(short = 'V', long = "version")]
@@ -155,6 +159,8 @@ enum Commands {
     },
     #[command(name = "_apply-edge", hide = true)]
     ApplyEdge {
+        #[arg(long)]
+        allow_spec_drift: bool,
         #[arg(long)]
         package_dir: PathBuf,
         #[arg(long)]
@@ -266,7 +272,10 @@ enum Commands {
         /// Inspect Portal and Edge health without pushing credentials.
         #[arg(long,conflicts_with_all=["reconcile","output","sing_box","no_reload","dry_run","force"])]
         status: bool,
-        #[arg(long, requires = "status")]
+        /// Push the current Portal roster to every configured Edge in sequence.
+        #[arg(long, conflicts_with_all=["node","status","reconcile","output","sing_box","no_reload","dry_run","remote"])]
+        all_edges: bool,
+        #[arg(long)]
         json: bool,
         #[arg(long,default_value=sbm::provision::DEFAULT_REMOTE_ROOT)]
         remote_root: String,
@@ -327,36 +336,55 @@ enum Commands {
     },
 }
 
+fn forwarding_ssh(host: &str, args: &[String]) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.args([
+        "-T",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        host,
+        &remote_command(args),
+    ]);
+    ssh
+}
+
 /// Forward a remote CLI command over SSH as unprivileged `SERVICE_USER` so SQLite
 /// `-wal`/`-shm` sidecars never become root-owned.
 fn forward_over_ssh(remote_host: &str, forwarded_args: &[String]) -> Result<(), String> {
     let host = validate_remote_host(remote_host)?;
-    let mut remote_cmd = vec![
-        "sudo".to_string(),
-        "-u".to_string(),
-        SERVICE_USER.to_string(),
-        "env".to_string(),
-        format!("{OPERATOR_LOCAL_GUARD_ENV}=1"),
-    ];
-    if ColorPolicy::detect() == ColorPolicy::Disabled {
-        remote_cmd.push("NO_COLOR=1".to_string());
-    }
-    remote_cmd.push("/usr/local/bin/sbm".to_string());
-    remote_cmd.extend(forwarded_args.iter().cloned());
-    let quoted = remote_cmd
-        .iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let status = Command::new("ssh")
-        .args(["--", &host, &quoted])
+    let status = forwarding_ssh(&host, forwarded_args)
         .status()
         .map_err(|err| format!("spawn ssh to {host}: {err}"))?;
     if !status.success() {
         return Err(format!("remote sbm exited with status {status}"));
     }
     Ok(())
+}
+
+fn remote_command(forwarded_args: &[String]) -> String {
+    let mut remote_cmd = vec![
+        "sudo".to_string(),
+        "-u".to_string(),
+        SERVICE_USER.to_string(),
+        "env".to_string(),
+        format!("{OPERATOR_LOCAL_GUARD_ENV}=1"),
+        "SBM_FORWARDED=1".into(),
+    ];
+    if ColorPolicy::detect() == ColorPolicy::Disabled {
+        remote_cmd.push("NO_COLOR=1".to_string());
+    }
+    remote_cmd.push("/usr/local/bin/sbm".to_string());
+    remote_cmd.extend(forwarded_args.iter().cloned());
+    remote_cmd
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -370,6 +398,7 @@ fn forward_args_without_remote() -> Vec<String> {
 
 fn trigger_sync_or_err(trigger_path: &std::path::Path, action_desc: &str) -> Result<(), String> {
     request_node_sync(trigger_path).map_err(|err| {
+        eprintln!("{}", fanout::COMMITTED_TRIGGER_FAILED);
         format!(
             "{action_desc} in database, but failed to request node sync ({err}); run `sudo /usr/local/bin/sbm sync` to apply on sing-box"
         )
@@ -381,13 +410,20 @@ fn trigger_sync_or_err(trigger_path: &std::path::Path, action_desc: &str) -> Res
 /// Returns `Ok(None)` when the command was already executed remotely over SSH, or
 /// `Ok(Some(settings))` when it should execute locally.
 fn forward_or_load_local_settings(cli: &Cli) -> Result<Option<ServerSettings>, String> {
+    forward_or_load(cli, fanout::Targets::None)
+}
+
+fn forward_or_load(
+    cli: &Cli,
+    targets: fanout::Targets<'_>,
+) -> Result<Option<ServerSettings>, String> {
     if cli.local && cli.remote.is_some() {
         return Err("cannot combine --local and --remote".to_string());
     }
     if let Some((host, _)) =
         resolve_command_remote_with(cli.remote.as_deref(), cli.local, None, |k| env::var(k).ok())?
     {
-        forward_over_ssh(&host, &forward_args_without_remote())?;
+        fanout::forward(cli, &host, None, targets)?;
         return Ok(None);
     }
     let settings = ServerSettings::load(cli.config.as_deref())?;
@@ -396,7 +432,7 @@ fn forward_or_load_local_settings(cli: &Cli) -> Result<Option<ServerSettings>, S
             env::var(k).ok()
         })?
     {
-        forward_over_ssh(&host, &forward_args_without_remote())?;
+        fanout::forward(cli, &host, Some(&settings), targets)?;
         return Ok(None);
     }
     Ok(Some(settings))
@@ -465,12 +501,13 @@ pub(super) fn run() -> Result<(), String> {
             sbm::edge::Operation::Sync,
         ),
         Commands::ApplyEdge {
+            allow_spec_drift,
             package_dir,
             sysroot,
         } => sbm::edge::run(
             &ServerSettings::resolve_config_path(cli.config.as_deref())?,
             sysroot.as_deref(),
-            sbm::edge::Operation::Apply(&package_dir),
+            sbm::edge::Operation::Apply(&package_dir, allow_spec_drift),
         ),
         Commands::ReconcileEdgeTls { sysroot } => sbm::edge::run(
             &ServerSettings::resolve_config_path(cli.config.as_deref())?,
@@ -516,13 +553,19 @@ pub(super) fn run() -> Result<(), String> {
         Commands::Config { action } => operator::config(&cli, action, &ui),
         Commands::Key { action } => operator::key(action, &ui),
         Commands::Secret { action } => {
-            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+            let targets = match &action {
+                SecretAction::Rotate { node: Some(id), .. } if !id.trim().is_empty() => {
+                    fanout::Targets::One(id.trim())
+                }
+                _ => fanout::Targets::None,
+            };
+            let Some(settings) = forward_or_load(&cli, targets)? else {
                 return Ok(());
             };
             secret::run_secret_command(&settings, action, &ui)
         }
         Commands::Account { action } => {
-            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+            let Some(settings) = forward_or_load(&cli, fanout::account_targets(&action))? else {
                 return Ok(());
             };
             account::run_account_command(&settings, action, &ui)
@@ -552,6 +595,7 @@ pub(super) fn run() -> Result<(), String> {
         }
         Commands::Sync {
             node,
+            all_edges,
             status,
             json,
             remote_root,
@@ -562,16 +606,22 @@ pub(super) fn run() -> Result<(), String> {
             sing_box,
             no_reload,
         } => {
-            if (node.is_some() || status) && cli.remote.is_some() {
+            if (node.is_some() || status || all_edges) && cli.remote.is_some() {
                 return Err(
-                    "sbm sync --node and --status select hosts from inventory; omit --remote"
+                    "sbm sync --node, --all-edges and --status select hosts from inventory; omit --remote"
                         .into(),
                 );
             }
             let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
             let settings = ServerSettings::load(Some(&resolved_cfg))?;
-            if node.is_some() || status {
+            if json && !(status || all_edges) {
+                return Err("--json requires --status or --all-edges".into());
+            }
+            if node.is_some() || status || all_edges {
                 let root = sbm::provision::validate_remote_root(&remote_root)?;
+                if all_edges {
+                    return sbm::edge::remote::fanout(&settings, None, None, &root, force, json);
+                }
                 if let Some(id) = node {
                     return sbm::edge::remote::sync(&settings, &id, &root, force);
                 }
@@ -669,6 +719,25 @@ pub(super) fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_edges_disallows_ambiguous_or_local_sync_options() {
+        for flag in [
+            "--node=edge",
+            "--status",
+            "--reconcile",
+            "--output=out",
+            "--sing-box=bin",
+            "--no-reload",
+            "--remote=host",
+            "--dry-run",
+        ] {
+            assert!(
+                Cli::try_parse_from(["sbm", "sync", "--all-edges", flag]).is_err(),
+                "{flag}"
+            );
+        }
+    }
 
     #[test]
     fn quota_forwarding_boundaries() {

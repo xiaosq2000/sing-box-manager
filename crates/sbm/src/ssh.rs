@@ -118,7 +118,11 @@ impl CmdRunner for RealCmdRunner {
             return Ok(CmdOutput {
                 exit_code: status.code().unwrap_or(-1),
                 stdout: decode(out)?,
-                stderr: decode(err)?,
+                stderr: String::from_utf8_lossy(
+                    &err.map_err(|_| "SSH stream failed")?
+                        .map_err(|_| "SSH read failed")?,
+                )
+                .into_owned(),
             });
         }
         if let Some(data) = stdin_data
@@ -531,6 +535,14 @@ mod tests {
             assert!(error.contains("old access may still be valid"));
             assert!(!error.contains("secret"));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn truncated_secret_stderr_preserves_conflict_marker() {
+        let output=RealCmdRunner.run("sh",&["-c".into(),r#"printf 'EDGE_REVISION_CONFLICT' >&2; head -c 8388586 /dev/zero >&2; printf '界' >&2; exit 1"#.into(),"BatchMode=yes".into()],None).unwrap();
+        assert!(output.stderr.starts_with(crate::edge::CONFLICT));
+        assert!(output.stderr.ends_with('\u{fffd}'));
     }
 
     #[test]

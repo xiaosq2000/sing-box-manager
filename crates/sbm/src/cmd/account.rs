@@ -97,7 +97,7 @@ pub(super) enum AccountAction {
         #[arg(long)]
         json: bool,
     },
-    /// Configure account access. Push updated edge grants separately with `sbm sync --node <id>`.
+    /// Configure account access. Workstation changes sync edges automatically unless --no-edge-sync is set.
     Policy {
         username: String,
         /// Node selection mode: manual, auto, or pinned.
@@ -435,10 +435,10 @@ pub(super) fn run_account_command(
                     },
                 )),
             )?;
-            trigger_sync_or_err(
+            let trigger = trigger_sync_or_err(
                 &settings.sync_trigger_path,
                 &format!("created account {}", record.username),
-            )?;
+            );
             let want_link = show_link || qr;
             let links = want_link.then(|| {
                 build_account_links(
@@ -470,7 +470,9 @@ pub(super) fn run_account_command(
                     "{}",
                     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
                 );
+                return trigger;
             } else {
+                trigger?;
                 println!(
                     "{}",
                     ui.ok(&format!(
@@ -746,12 +748,14 @@ pub(super) fn run_account_command(
                 eprintln!("{notice}");
             }
 
-            if changed {
+            let trigger = if changed {
                 trigger_sync_or_err(
                     &settings.sync_trigger_path,
                     &format!("updated node policy for {username}"),
-                )?;
-            }
+                )
+            } else {
+                Ok(())
+            };
 
             if json {
                 println!(
@@ -763,7 +767,9 @@ pub(super) fn run_account_command(
                     }))
                     .map_err(|e| e.to_string())?
                 );
+                return trigger;
             } else if changed {
+                trigger?;
                 println!(
                     "{}",
                     ui.ok(&format!(

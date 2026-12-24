@@ -229,6 +229,53 @@ pub(crate) fn read_public_cert(path: &Path) -> Result<Option<Vec<u8>>, String> {
     };
     #[cfg(not(unix))]
     let opened = fs::File::open(path);
+    read_cert_file(path, opened)
+}
+
+pub(crate) fn read_public_cert_pem_digest_confined(
+    base_dir: &Path,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    Ok(read_public_cert_confined(base_dir, path)?.map(|pem| format!("{:x}", Sha256::digest(pem))))
+}
+
+pub(crate) fn read_public_cert_confined(
+    base_dir: &Path,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::path::Component;
+    let relative = path
+        .strip_prefix(base_dir)
+        .map_err(|_| "certificate outside state directory")?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("invalid relative certificate path".into());
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        // Pin each directory before looking up the next name; never re-open by path.
+        let opened = (|| -> io::Result<fs::File> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut dir = open(base_dir, flags, Mode::empty())?;
+            let mut parts = relative.iter();
+            let leaf = parts.next_back().expect("nonempty relative path");
+            for part in parts {
+                dir = openat(&dir, part, flags, Mode::empty())?;
+            }
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            Ok(openat(&dir, leaf, flags, Mode::empty())?.into())
+        })();
+        read_cert_file(path, opened)
+    }
+    #[cfg(not(unix))]
+    read_public_cert(path)
+}
+
+fn read_cert_file(path: &Path, opened: io::Result<fs::File>) -> Result<Option<Vec<u8>>, String> {
     let error = |e| format!("read public certificate {}: {e}", path.display());
     let file = match opened {
         Ok(file) => file,
@@ -581,6 +628,27 @@ mod tests {
             .cert
             .pem();
         fs::write(&path, &pem).unwrap();
+        use std::os::unix::fs::symlink;
+        let base = dir.join("state");
+        fs::create_dir(&base).unwrap();
+        symlink(&dir, base.join("domain")).unwrap();
+        symlink(&path, base.join("leaf.pem")).unwrap();
+        symlink(&base, dir.join("alias")).unwrap();
+        fs::write(base.join("cert.pem"), &pem).unwrap();
+        for name in ["domain/cert.pem", "leaf.pem", "../cert.pem"] {
+            assert!(read_public_cert_confined(&base, &base.join(name)).is_err());
+        }
+        let alias = dir.join("alias");
+        assert!(read_public_cert_confined(&alias, &alias.join("cert.pem")).is_err());
+        let link = dir.join("manual.pem");
+        symlink(&path, &link).unwrap();
+        assert_eq!(read_public_cert(&link).unwrap().unwrap(), pem.as_bytes());
+        assert_eq!(
+            read_public_cert_confined(&base, &base.join("cert.pem"))
+                .unwrap()
+                .unwrap(),
+            pem.as_bytes()
+        );
         let digest = read_public_cert_pem_digest(&path).unwrap().unwrap();
         assert_eq!(digest, format!("{:x}", Sha256::digest(pem)));
         assert_ne!(

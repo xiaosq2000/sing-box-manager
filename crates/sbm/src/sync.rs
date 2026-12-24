@@ -131,13 +131,26 @@ impl From<WireNodeSecrets> for NodeSecretSet {
 }
 
 // Classify lexically: even resolving a service-controlled symlink must not run as root.
-fn cert_owned_by_service_user(settings: &ServerSettings, cert_path: &Path) -> bool {
-    settings.portal.https.mode == crate::config::HttpsMode::Acme
-        || cert_path.starts_with(crate::config::DEFAULT_STATE_DIR)
-        || settings
-            .database_path
-            .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty() && cert_path.starts_with(p))
+pub(crate) fn service_cert_base<'a>(
+    settings: &'a ServerSettings,
+    path: &'a Path,
+) -> Option<&'a Path> {
+    let state = Path::new(crate::config::DEFAULT_STATE_DIR);
+    if path.starts_with(state) {
+        return Some(state);
+    }
+    if let Some(dir) = settings
+        .database_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && path.starts_with(p))
+    {
+        return Some(dir);
+    }
+    // ACME may also write to a custom certificate directory.
+    if settings.portal.https.mode == crate::config::HttpsMode::Acme {
+        return path.parent();
+    }
+    None
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,8 +181,11 @@ impl WireSyncSnapshot {
         }
         let tls = settings.server_tls();
         let cert_pem_sha256 = match tls.certificate_path.as_deref().map(Path::new) {
-            Some(path) if tls.enabled && cert_owned_by_service_user(settings, path) => {
-                read_public_cert_pem_digest(path)?
+            Some(path)
+                if tls.enabled
+                    && let Some(base) = service_cert_base(settings, path) =>
+            {
+                crate::reconcile::read_public_cert_pem_digest_confined(base, path)?
             }
             _ => None,
         };
@@ -200,7 +216,7 @@ impl WireSyncSnapshot {
         let execution_digest = if record_execution {
             let cert = match input.tls.certificate_path.as_deref().map(Path::new) {
                 Some(path) if input.tls.enabled => {
-                    if cert_owned_by_service_user(settings, path) {
+                    if service_cert_base(settings, path).is_some() {
                         self.cert_pem_sha256
                     } else {
                         read_public_cert_pem_digest(path)?
@@ -554,7 +570,9 @@ pub(crate) fn verify_generation(path: &Path) -> Result<(), String> {
             .and_then(|v| v.as_str());
             if edge != (meta.role == crate::deploy::DeploymentRole::Edge)
                 || meta.node_id.as_deref().is_some_and(|id| node != Some(id))
-                || edge && meta.node_id.is_none()
+                // Older Edge metadata may omit node_id. The live and retained
+                // runtimes must still carry the same identity (compared below).
+                || edge && node.is_none()
             {
                 return Err("runtime role or node_id does not match generation".into());
             }

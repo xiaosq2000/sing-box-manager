@@ -120,7 +120,7 @@ fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
     match n.enforcement {
         QuotaEnforcement::Pending if n.recovering => parts.push("流量限制恢复处理中".into()),
         _ if n.privileged_exempt && !n.recovering => {
-            parts.push("节点处于流量保护期，当前账户不受此次限制".into());
+            parts.push("门户节点处于流量保护期，当前账户不受此次限制".into());
             if b.subject_to_auto && n.enforcement == QuotaEnforcement::Unknown {
                 parts.push("个人配额执行回执未知".into());
             }
@@ -132,7 +132,7 @@ fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
                 .map(|date| format!("，预计于 {date} 恢复"))
                 .unwrap_or_default();
             if n.node_blocked {
-                parts.push(format!("该节点当前处于流量保护期{reset}"));
+                parts.push(format!("门户节点当前处于流量保护期{reset}"));
             }
             if n.personal_exceeded {
                 parts.push(format!("当前账户本月门户节点流量配额已达上限{reset}"));
