@@ -130,6 +130,7 @@ impl Candidate {
         }
         self.commit.usage = match remote.usage {
             UsageFetch::Available => UsageCommit::Replace,
+            UsageFetch::Disabled => UsageCommit::Clear,
             _ if new_link.is_some() => UsageCommit::Clear,
             _ => UsageCommit::Preserve,
         };

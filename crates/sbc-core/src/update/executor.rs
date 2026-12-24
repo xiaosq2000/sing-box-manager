@@ -7,7 +7,7 @@ use serde::Serialize;
 use super::*;
 use crate::model::{ArtifactCatalog, SubscriptionSnapshot, build_version};
 use crate::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
-use crate::portal::{PortalClient, ProgressObserver, TransferEvent};
+use crate::portal::{PortalClient, ProgressObserver, TransferEvent, UsageFetchResult};
 use crate::service::ServiceManager;
 use crate::storage::{
     ClientConfig, ClientState, ClientStorage, CredentialsStore, PendingUpgrade, SelectionFallback,
@@ -54,6 +54,9 @@ impl From<&PendingUpgrade> for UpgradeNotice {
 #[derive(Debug, Default, Serialize)]
 pub struct UpdateReport {
     pub disk_committed: bool,
+    /// Only populated for a fresh, accepted usage response from this refresh.
+    #[serde(skip)]
+    pub usage_fetched_at: Option<String>,
     pub activation: ActivationStatus,
     pub activation_error: Option<String>,
     pub pending_activation_retry: bool,
@@ -227,17 +230,15 @@ impl<'a> UpdateExecutor<'a> {
                 )
                 .await?;
             next.reconcile_selection(&cfg, &fetched.snapshot)?;
-            if !same_link {
-                next.usage = None;
-                if (replacement.is_some() || original.link_id.is_some())
-                    && (cfg.active_node.is_some() || cfg.active_protocol.is_some())
-                    && next.fallback(&cfg).is_none()
-                {
-                    next.invalidated_selection =
-                        Some((cfg.selection_revision, SelectionFallback::PolicyChanged));
-                }
+            if !same_link
+                && (replacement.is_some() || original.link_id.is_some())
+                && (cfg.active_node.is_some() || cfg.active_protocol.is_some())
+                && next.fallback(&cfg).is_none()
+            {
+                next.invalidated_selection =
+                    Some((cfg.selection_revision, SelectionFallback::PolicyChanged));
             }
-            next.link_id = Some(link_id.clone());
+            next.select_link(link_id.clone());
             next.envelope = Some(fetched.envelope);
             next.etag = fetched.etag;
             usage = Some(portal.fetch_usage(&link).await);
@@ -269,15 +270,14 @@ impl<'a> UpdateExecutor<'a> {
             link_id: link_id.clone(),
             subscription,
             manifest,
-            usage: match &usage {
-                Some(Ok(_)) => UsageFetch::Available,
+            usage: match usage.as_ref().map(|u| &u.result) {
+                Some(Ok(UsageFetchResult::Available(..))) => UsageFetch::Available,
+                Some(Ok(UsageFetchResult::Disabled)) => UsageFetch::Disabled,
                 Some(Err(_)) => UsageFetch::Failed,
                 None => UsageFetch::Skipped,
             },
         };
-        if let Some(Ok(usage)) = usage {
-            next.usage = usage;
-        }
+
         let local_core = storage.resolve_active_core_binary(&original);
         let roles = original.effective_rule_role_digests().unwrap_or_default();
         let input = Inputs {
@@ -365,6 +365,15 @@ impl<'a> UpdateExecutor<'a> {
         report.subscription_verified = verified && next.envelope.is_some();
         report.updated = !software && verified;
         report.upgraded = intent == UpdateIntent::Upgrade && verified;
+        let commit_usage = actions.iter().any(|action| {
+            matches!(action, Action::CommitState(change) if change.usage != UsageCommit::Preserve)
+        });
+        if commit_usage
+            && let Some(outcome) = usage
+            && next.apply_usage_commit(outcome)
+        {
+            report.usage_fetched_at = next.usage_fetched_at.clone();
+        }
         let (mut activation, host) = staged.publish(
             layout,
             actions,
@@ -757,9 +766,6 @@ impl Prepared {
                 }
                 Action::CommitState(change) => {
                     report.disk_committed = true;
-                    if change.usage == UsageCommit::Clear {
-                        next.usage = None;
-                    }
                     if update_notice {
                         next.pending_upgrade = change.pending_upgrade.map(|p| PendingUpgrade {
                             sbc_version: p.sbc_version,

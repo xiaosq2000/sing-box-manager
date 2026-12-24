@@ -26,7 +26,7 @@ pub const DEFAULT_SERVER_CONFIG_PATH: &str = "/usr/local/etc/sing-box/config.jso
 pub const DEFAULT_SING_BOX_BINARY: &str = "/usr/local/bin/sing-box";
 pub const DEFAULT_SING_BOX_SERVICE: &str = "sing-box.service";
 /// Explicit `sbc` compatibility floor (bumped ONLY on breaking Envelope/client changes).
-pub const DEFAULT_MINIMUM_SBC_VERSION: &str = "0.7.0";
+pub use sbm_model::DEFAULT_MINIMUM_SBC_VERSION;
 /// Default installed runtime config search order when `--config` and `SBM_CONFIG` are omitted.
 pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
     "/opt/sing-box-manager/config/inventory/runtime.yaml",

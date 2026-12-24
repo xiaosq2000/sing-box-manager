@@ -583,6 +583,10 @@ async fn serve_with_archive(
                 ("200 OK", signature.as_bytes())
             } else if path.ends_with("/usage") && etag == "usage" {
                 ("200 OK", br#"{"version":1,"cycle_start":"start","cycle_end":"end","timezone":"UTC","upload_bytes":1,"download_bytes":2,"total_bytes":3,"updated_at":"new"}"#)
+            } else if path.ends_with("/usage") && etag == "disabled" {
+                ("404 Not Found", &[])
+            } else if path.ends_with("/usage") && etag == "malformed" {
+                ("200 OK", b"invalid")
             } else if path.ends_with("/usage") {
                 ("503 Service Unavailable", &[])
             } else if path.ends_with(&host_suffix) && etag == "tampered-sbc" {
@@ -1022,6 +1026,61 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         assert_eq!(state.etag.as_deref(), Some("\"second\""));
         assert!(state.usage.is_none());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn status_and_refresh_share_usage_cache_rules() {
+        for case in ["usage", "disabled", "unavailable", "malformed"] {
+            let f = Fixture::new(case, true).await;
+            let mut old = f.storage.load_state().unwrap();
+            old.usage_fetched_at = Some("2026-01-01T00:00:00Z".into());
+            old.usage = Some(serde_json::from_value(json!({
+                "version": 1, "cycle_start": "start", "cycle_end": "end", "timezone": "UTC",
+                "upload_bytes": 0, "download_bytes": 2, "total_bytes": 2, "updated_at": "2025-12-31T00:00:00Z",
+                "quota_protected_nodes": [{
+                    "node_id": "main", "decision": "suspended", "enforcement": "verified",
+                    "observation": "degraded", "resume_date": "2000-01-01"
+                }]
+            })).unwrap());
+            f.storage.save_state(&old).unwrap();
+            let status = sbc::commands::collect_status(&f.storage, true)
+                .await
+                .unwrap();
+            assert_eq!(status.usage_fresh, case == "usage");
+            assert!(
+                status
+                    .usage
+                    .as_ref()
+                    .is_none_or(|u| u.quota_protected_nodes.is_empty())
+            );
+            let check = |state: ClientState| match case {
+                "usage" => {
+                    let usage = state.usage.unwrap();
+                    assert_eq!(usage.total_bytes, 3);
+                    assert_ne!(state.usage_fetched_at.as_ref().unwrap(), &usage.updated_at);
+                    assert!(state.usage_fetch_started_at.is_some());
+                }
+                "disabled" => assert!(
+                    state.usage.is_none()
+                        && state.usage_fetched_at.is_none()
+                        && state.usage_fetch_started_at.is_some()
+                ),
+                _ => {
+                    assert_eq!(state.usage, old.usage);
+                    assert_eq!(state.usage_fetched_at, old.usage_fetched_at);
+                }
+            };
+            let state = f.storage.load_state().unwrap();
+            assert_eq!(status.usage_fetched_at, state.usage_fetched_at);
+            check(state);
+            f.storage.save_state(&old).unwrap();
+            let svc = Service::default();
+            executor(&f.storage, &svc, &f.key)
+                .scheduled(UpdateIntent::ScheduledRefresh)
+                .await
+                .unwrap();
+            check(f.storage.load_state().unwrap());
+        }
     }
 
     #[tokio::test]
@@ -1826,6 +1885,8 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     cfg.capture_mode = CaptureMode::Tun;
     storage.save_config(&cfg).unwrap();
     let mut before = storage.load_state().unwrap();
+    before.usage_fetched_at = Some("2026-01-01T00:00:01Z".into());
+    before.usage_fetch_started_at = Some("2026-01-01T00:00:00Z".into());
     before.usage = Some(serde_json::from_value(json!({
         "version": ENVELOPE_VERSION, "cycle_start":"start", "cycle_end":"end",
         "timezone":"UTC", "upload_bytes":1, "download_bytes":2, "total_bytes":3, "updated_at":"old"
@@ -1886,6 +1947,7 @@ async fn signed_refresh_validates_before_commit_repairs_snapshots_and_reconciles
     let state = storage.load_state().unwrap();
     assert_eq!(state.etag.as_deref(), Some("\"second\""));
     assert!(state.usage.is_none());
+    assert!(state.usage_fetched_at.is_none() && state.usage_fetch_started_at.is_none());
     assert_eq!(state.link_id, Some(next.link_id()));
     assert!(
         !fs::read_to_string(layout.state_file())

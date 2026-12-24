@@ -229,6 +229,9 @@ pub struct StatusSnapshot {
     pub pending_activation_retry: bool,
     pub active_tun: Option<sbc_core::storage::ActiveTunState>,
     pub usage: Option<Usage>,
+    pub usage_fresh: bool,
+    pub usage_fetched_at: Option<String>,
+    pub quota_stale: bool,
     pub last_refresh_at: Option<String>,
 }
 
@@ -237,15 +240,50 @@ pub async fn collect_status(
     storage: &ClientStorage,
     fetch_live_usage: bool,
 ) -> Result<StatusSnapshot, String> {
+    let fetched = refresh_usage(storage, fetch_live_usage).await;
     let cfg = storage.load_config().unwrap_or_default();
     let state = storage.load_state().unwrap_or_default();
-    status_for(storage, fetch_live_usage, &cfg, &state).await
+    status_for(storage, fetched, &cfg, &state).await
+}
+
+/// Fetch outside the lock, then merge into the latest state. Read status only after
+/// the merge so a concurrent switch cannot pair a new account with an old response.
+pub(crate) async fn refresh_usage(storage: &ClientStorage, live: bool) -> Option<String> {
+    if !live {
+        return None;
+    }
+    let creds = storage.load_credentials().ok()??;
+    let link = SubscriptionLink::parse(creds.subscription_link.expose_secret()).ok()?;
+    let portal = PortalClient {
+        timeout: Duration::from_secs(3),
+        ..PortalClient::default()
+    };
+    let outcome = portal.fetch_usage(&link).await;
+    if outcome.result.is_err() {
+        return None;
+    }
+    let storage = storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let _lock = FileLock::acquire(&storage.layout().lock_file()).ok()?;
+        if storage.load_credentials().ok()??.subscription_link != creds.subscription_link {
+            return None;
+        }
+        let mut state = storage.load_state().ok()?;
+        let before = state.usage_fetch_started_at.clone();
+        let fresh = state.apply_usage_commit(outcome);
+        if before != state.usage_fetch_started_at {
+            storage.save_state(&state).ok()?;
+        }
+        if fresh { state.usage_fetched_at } else { None }
+    })
+    .await
+    .ok()?
 }
 
 // Keep the displayed choices and selector readback on the same subscription.
 pub(crate) async fn status_for(
     storage: &ClientStorage,
-    fetch_live_usage: bool,
+    fetched: Option<String>,
     cfg: &sbc_core::storage::ClientConfig,
     state: &sbc_core::storage::ClientState,
 ) -> Result<StatusSnapshot, String> {
@@ -298,30 +336,9 @@ pub(crate) async fn status_for(
             .map(|p| p.as_str().to_string())
             .collect();
 
-    let mut usage = state.usage.clone();
-    if fetch_live_usage
-        && let Some(ref c) = creds
-        && let Ok(link) = SubscriptionLink::parse(c.subscription_link.expose_secret())
-    {
-        let portal = PortalClient {
-            timeout: Duration::from_secs(3),
-            ..PortalClient::default()
-        };
-        if let Ok(Some(fresh)) = portal.fetch_usage(&link).await {
-            usage = Some(fresh.clone());
-            // Merge ONLY `usage` under a non-blocking lock after verifying subscription identity
-            // so concurrent mutations (refresh/upgrade/mode) are never overwritten.
-            if let Ok(Some(_lock)) = FileLock::try_acquire(&layout.lock_file())
-                && let Ok(Some(current_creds)) = storage.load_credentials()
-                && current_creds.subscription_link.expose_secret()
-                    == c.subscription_link.expose_secret()
-                && let Ok(mut fresh_state) = storage.load_state()
-            {
-                fresh_state.usage = Some(fresh);
-                let _ = storage.save_state(&fresh_state);
-            }
-        }
-    }
+    let usage_fresh =
+        fetched.is_some() && fetched == state.usage_fetched_at && state.usage.is_some();
+    let projected = state.display_usage(usage_fresh);
 
     let shell_scope_active = if Layout::current_os() == ClientOs::Windows {
         cfg.capture_mode == CaptureMode::Proxy && cfg.proxy_scopes.shell
@@ -359,9 +376,114 @@ pub(crate) async fn status_for(
         pending_upgrade: state.pending_upgrade.clone(),
         pending_activation_retry: state.pending_activation_retry,
         active_tun: state.active_tun.clone(),
-        usage,
+        quota_stale: projected.as_ref().is_some_and(|p| p.quota_stale),
+        usage: projected.map(|p| p.usage),
+        usage_fresh,
+        usage_fetched_at: state.usage_fetched_at.clone(),
         last_refresh_at: state.last_refresh_at.clone(),
     })
+}
+
+impl StatusSnapshot {
+    /// Shared wording for status and the subscription popup. Receipt and telemetry
+    /// describe different things: a verified restriction can use degraded data.
+    pub(crate) fn usage_lines(&self, zh: bool, compact: bool) -> Vec<String> {
+        use sbm_model::{QuotaDecision as D, QuotaEnforcement as E, QuotaObservation as O};
+        let Some(u) = &self.usage else { return vec![] };
+        let t = |z: &'static str, e: &'static str| if zh { z } else { e };
+        let freshness = if self.usage_fresh {
+            t("最新", "fresh")
+        } else {
+            t("缓存", "cached")
+        };
+        let mut lines = vec![format!("{} ({freshness})", t("流量", "Usage"))];
+        if let Some(q) = &u.account_quota
+            && let Some(pct) = q.quota_percent()
+        {
+            let label = if self.quota_stale {
+                t("旧周期缓存", "Past cycle")
+            } else if compact {
+                t("个人月配额", "Personal")
+            } else {
+                t("门户节点个人月配额", "Personal monthly quota")
+            };
+            if compact {
+                lines.push(format!("{label} {pct:.1}%"));
+            } else {
+                lines.push(format!(
+                    "{label} · {}: {} / {} ({pct:.1}%) · {} {}",
+                    q.node_id,
+                    format_bytes(q.billed_bytes),
+                    format_bytes(q.limit_bytes),
+                    t("重置", "reset"),
+                    q.resume_date
+                ));
+            }
+        }
+        for n in &u.quota_protected_nodes {
+            let status = match (n.decision, n.enforcement) {
+                (D::Unknown, _) => t("限制未知", "Decision unknown"),
+                (_, E::Unknown) if n.privileged_exempt && !n.recovering => {
+                    t("节点保护豁免 · 回执未知", "Exempt · unconfirmed")
+                }
+                (_, E::Unknown) => t("执行回执未知", "Receipt unknown"),
+                (_, E::Pending) if n.recovering => t("恢复处理中", "Recovering"),
+                (_, E::Pending) if n.privileged_exempt && !n.recovering => {
+                    t("节点保护豁免", "Exempt")
+                }
+                (D::Suspended, E::Pending) => t("等待生效", "Pending"),
+                (D::Allowed, E::Pending) => t("已允许 · 待确认", "Allowed · pending"),
+                (D::Suspended, E::Verified) => t("已暂停", "Suspended"),
+                (D::Allowed, _) if n.privileged_exempt => t("节点保护豁免", "Exempt"),
+                (D::Allowed, _) => t("已允许", "Allowed"),
+            };
+            let health = match n.observation {
+                O::Healthy => "",
+                O::Degraded => t(" · 统计降级", " · degraded"),
+                O::Disabled => t(" · 统计关闭", " · stats off"),
+            };
+            lines.push(format!("{status}{health} · {}", n.node_id));
+            if !compact && n.decision == D::Suspended {
+                if n.node_blocked {
+                    lines.push(t("节点流量保护", "Node protection").into());
+                }
+                if n.personal_exceeded {
+                    lines.push(t("个人月配额已达上限", "Personal quota reached").into());
+                }
+            }
+            if let Some(date) = &n.resume_date {
+                let label = if n.decision == D::Suspended && n.enforcement == E::Verified {
+                    t("预计恢复", "Resume")
+                } else {
+                    t("周期重置", "Reset")
+                };
+                lines.push(format!("{label} {date}"));
+            }
+        }
+        if compact
+            && let Some(q) = &u.account_quota
+            && q.limit_bytes > 0
+        {
+            lines.push(format!(
+                "{} {} / {}",
+                t("个人", "Personal"),
+                format_bytes(q.billed_bytes),
+                format_bytes(q.limit_bytes)
+            ));
+            if u.quota_protected_nodes.is_empty() {
+                lines.push(format!(
+                    "{} {} · {}",
+                    t("重置", "Reset"),
+                    q.resume_date,
+                    q.node_id
+                ));
+            }
+        }
+        if let Some(at) = &self.usage_fetched_at {
+            lines.push(format!("{} {at}", t("获取于", "Fetched")));
+        }
+        lines
+    }
 }
 
 /// Execute `sbc status [--json]`.
@@ -416,6 +538,14 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
     println!("{}", ui.kv("Scopes", &scopes, 12));
 
     if let Some(ref usage) = snap.usage {
+        let zh = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.is_empty())
+            .is_some_and(|v| v.starts_with("zh"));
+        for line in snap.usage_lines(zh, false) {
+            println!("{}", safe_text(&line));
+        }
         let billed = usage.billed_bytes();
         let quota = match usage.plan_total_bytes {
             Some(cap) if cap > 0 => {
@@ -435,7 +565,10 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
                 usage.cycle_end
             ),
         };
-        println!("{}", ui.kv("Quota", &quota, 12));
+        println!(
+            "{}",
+            ui.kv(if zh { "全节点参考" } else { "All nodes" }, &quota, 12)
+        );
     }
 
     let ver = match &snap.sing_box_version {

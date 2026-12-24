@@ -230,7 +230,7 @@ async fn metadata_timeout_names_resource_and_phase() {
         ..Default::default()
     };
     let link = serve(vec![(String::new(), None)]).await;
-    let err = client.fetch_usage(&link).await.unwrap_err();
+    let err = client.fetch_usage(&link).await.result.unwrap_err();
     assert_eq!(err, "usage: response headers timed out");
     let link = serve(vec![(String::new(), None)]).await;
     let https = SubscriptionLink::parse(&link.base_url().replacen("http:", "https:", 1)).unwrap();

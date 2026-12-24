@@ -123,7 +123,12 @@ fn populated_state() -> AppState {
         pending_upgrade: state.pending_upgrade.clone(),
         pending_activation_retry: state.pending_activation_retry,
         active_tun: state.active_tun.clone(),
+        usage_fresh: true,
+        quota_stale: false,
+        usage_fetched_at: None,
         usage: Some(Usage {
+            account_quota: None,
+            quota_protected_nodes: vec![],
             version: ENVELOPE_VERSION,
             cycle_start: "2026-12-01".to_string(),
             cycle_end: "2026-12-31".to_string(),
@@ -167,6 +172,169 @@ fn screen(a: &mut AppState, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[test]
+fn status_reports_only_account_specific_suspension_causes() {
+    let mut status = populated_state().status.unwrap();
+    status.usage.as_mut().unwrap().quota_protected_nodes = vec![sbm_model::QuotaProtectedNode {
+        node_id: "main".into(),
+        decision: sbm_model::QuotaDecision::Suspended,
+        enforcement: sbm_model::QuotaEnforcement::Verified,
+        observation: sbm_model::QuotaObservation::Healthy,
+        resume_date: None,
+        node_protected: true,
+        node_blocked: false,
+        personal_exceeded: true,
+        privileged_exempt: false,
+        recovering: false,
+    }];
+    for blocked in [false, true] {
+        status.usage.as_mut().unwrap().quota_protected_nodes[0].node_blocked = blocked;
+        for (zh, personal, node) in [
+            (true, "个人月配额已达上限", "节点流量保护"),
+            (false, "Personal quota reached", "Node protection"),
+        ] {
+            let text = status.usage_lines(zh, false).join("\n");
+            assert!(text.contains(personal));
+            assert_eq!(text.contains(node), blocked);
+        }
+    }
+}
+
+#[test]
+fn pending_receipt_does_not_imply_suspension() {
+    for (decision, zh, en) in [
+        ("allowed", "已允许 · 待确认", "Allowed · pending"),
+        ("unknown", "限制未知", "Decision unknown"),
+    ] {
+        let mut status = populated_state().status.unwrap();
+        status.usage.as_mut().unwrap().quota_protected_nodes.push(
+            serde_json::from_value(serde_json::json!({
+                "node_id": "main", "decision": decision, "enforcement": "pending",
+                "observation": "degraded", "recovering": false
+            }))
+            .unwrap(),
+        );
+        for (lang, label, pending) in [(true, zh, "等待生效"), (false, en, "Pending")] {
+            let text = status.usage_lines(lang, false).join("\n");
+            assert!(text.contains(label) && !text.contains(pending), "{text}");
+        }
+    }
+}
+
+#[test]
+fn pending_privileged_exemption_survives_rollover() {
+    let mut status = populated_state().status.unwrap();
+    status.usage.as_mut().unwrap().quota_protected_nodes.push(
+        serde_json::from_value(serde_json::json!({
+            "node_id": "main", "decision": "allowed", "enforcement": "pending",
+            "observation": "healthy", "node_protected": true, "privileged_exempt": true
+        }))
+        .unwrap(),
+    );
+    for (zh, exempt, pending) in [
+        (true, "节点保护豁免", "等待生效"),
+        (false, "Exempt", "Pending"),
+    ] {
+        let text = status.usage_lines(zh, false).join("\n");
+        assert!(text.contains(exempt) && !text.contains(pending));
+    }
+}
+
+#[test]
+fn compact_usage_omits_zero_limit_quota() {
+    let mut status = populated_state().status.unwrap();
+    let before = status.usage_lines(true, true);
+    status.usage.as_mut().unwrap().account_quota = Some(sbm_model::AccountQuotaUsage {
+        node_id: "main".into(),
+        billed_bytes: 12,
+        limit_bytes: 0,
+        resume_date: "2026-02-01".into(),
+    });
+    assert_eq!(status.usage_lines(true, true), before);
+}
+
+#[test]
+fn subscription_quota_is_bilingual_and_fits_compact_dialog() {
+    let mut app = populated_state();
+    app.popup = Some(Popup::Subscription);
+    let status = app.status.as_mut().unwrap();
+    status.usage_fresh = false;
+    status.usage_fetched_at = Some("2026-01-11T10:00:00Z".into());
+    let usage = status.usage.as_mut().unwrap();
+    usage.account_quota = Some(sbm_model::AccountQuotaUsage {
+        node_id: "main".into(),
+        billed_bytes: 12,
+        limit_bytes: 10,
+        resume_date: "2026-02-01".into(),
+    });
+    usage.quota_protected_nodes.push(
+        serde_json::from_value(serde_json::json!({
+            "node_id": "main", "decision": "suspended", "enforcement": "verified",
+            "observation": "degraded", "resume_date": "2026-02-01"
+        }))
+        .unwrap(),
+    );
+    for (zh, cached, personal, suspended, degraded) in [
+        (true, "缓存", "个人月配额", "已暂停", "统计降级"),
+        (false, "cached", "Personal", "Suspended", "degraded"),
+    ] {
+        app.ui.zh = zh;
+        let cli = app
+            .status
+            .as_ref()
+            .unwrap()
+            .usage_lines(zh, false)
+            .join("\n");
+        let narrow = screen(&mut app, 32, 10);
+        for label in [
+            cached,
+            personal,
+            "120.0%",
+            suspended,
+            degraded,
+            "2026-02-01",
+        ] {
+            assert!(cli.contains(label), "{cli}");
+            assert!(narrow.contains(label), "{narrow}");
+        }
+        assert!(screen(&mut app, 80, 24).contains("2026-01-11T10:00:00Z"));
+    }
+    let status = app.status.as_mut().unwrap();
+    status.usage_fresh = true;
+    for (enforcement, recovering, zh, en) in [
+        (
+            sbm_model::QuotaEnforcement::Pending,
+            false,
+            "等待生效",
+            "Pending",
+        ),
+        (
+            sbm_model::QuotaEnforcement::Pending,
+            true,
+            "恢复处理中",
+            "Recovering",
+        ),
+        (
+            sbm_model::QuotaEnforcement::Unknown,
+            false,
+            "执行回执未知",
+            "Receipt unknown",
+        ),
+    ] {
+        let node = &mut status.usage.as_mut().unwrap().quota_protected_nodes[0];
+        node.enforcement = enforcement;
+        node.recovering = recovering;
+        for (lang, label, fresh, suspended) in [
+            (true, zh, "最新", "已暂停"),
+            (false, en, "fresh", "Suspended"),
+        ] {
+            let text = status.usage_lines(lang, false).join("\n");
+            assert!(text.contains(label) && text.contains(fresh) && !text.contains(suspended));
+        }
+    }
+}
+
 fn multi() -> AppState {
     let mut a = populated_state();
     let mut state = a.state.clone();

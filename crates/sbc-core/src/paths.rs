@@ -22,8 +22,8 @@ pub fn hide_background_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
-/// Format a UTC `SystemTime` as ISO-8601 / RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) without
-/// pulling in `chrono`/`iana-time-zone` (which link `-framework CoreFoundation` on macOS).
+/// Format a UTC `SystemTime` as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Chrono's `now` feature avoids `iana-time-zone` and its macOS CoreFoundation dependency.
 pub fn format_utc_rfc3339(ts: SystemTime) -> String {
     let secs = ts.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     format_unix_secs_rfc3339(secs)

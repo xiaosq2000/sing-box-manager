@@ -127,6 +127,7 @@ pub enum ManifestFetch {
 pub enum UsageFetch {
     Skipped,
     Available,
+    Disabled,
     Failed,
 }
 

@@ -211,6 +211,157 @@ fn observation_matrix_re_evaluates_current_intent_without_crossing_identity_boun
 }
 
 #[tokio::test]
+async fn usage_scopes_personal_bytes_and_reports_evidence_independently() {
+    let (dir, mut s) = fixture();
+    let mut other = s.portal_node().clone();
+    other.host = "other.example.com".into();
+    other.billing_multiplier = 1.0;
+    s.nodes.insert("other".into(), other);
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let a = db
+        .create_account_with_options(
+            "alice",
+            &[Protocol::Trojan],
+            false,
+            Some(MonthlyQuota::new(5).unwrap()),
+        )
+        .unwrap();
+    let url = format!("/sub/{}/usage", a.subscription_token.expose_secret());
+    let now = Utc::now();
+    let cycle = current_cycle(&s, now).unwrap();
+    let path = telemetry_db_path(&s.database_path);
+    let mut t = TelemetryStore::open(&path).unwrap();
+    t.apply_usage_deltas(
+        &["main", "other"].map(|id| UsageRowDelta {
+            node_id: id.into(),
+            usage_date: cycle.cycle_start,
+            account_id: a.id,
+            protocol: "trojan".into(),
+            upload_bytes: 4,
+            download_bytes: 0,
+        }),
+        &now.to_rfc3339(),
+    )
+    .unwrap();
+    t.record_collector_health("main", now, false).unwrap();
+    let (port, server) = wal_server(&s).await;
+    let usage = || async {
+        let (code, _, body) = http_request(port, "GET", &url, &[]).await;
+        assert_eq!(code, 200);
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let first = usage().await;
+    assert_eq!(first["billed_bytes"], 12);
+    assert_eq!(
+        first["account_quota"],
+        serde_json::json!({"node_id":"main","limit_bytes":5,"billed_bytes":8,"resume_date":cycle.cycle_end.succ_opt().unwrap().to_string()})
+    );
+    assert_eq!(first["quota_protected_nodes"][0]["enforcement"], "unknown");
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    let verified = usage().await;
+    let n = &verified["quota_protected_nodes"][0];
+    assert_eq!(n["decision"], "suspended");
+    assert_eq!(n["personal_exceeded"], true);
+    assert_eq!(n["enforcement"], "verified");
+    assert_eq!(n["observation"], "degraded");
+    db.set_account_quota("alice", Some(MonthlyQuota::new(20).unwrap()))
+        .unwrap();
+    let recovering = usage().await;
+    let n = &recovering["quota_protected_nodes"][0];
+    assert_eq!(n["decision"], "allowed");
+    assert_eq!(n["enforcement"], "pending");
+    assert_eq!(n["recovering"], true);
+    db.set_account_node_policy(
+        "alice",
+        &AccountNodePolicy {
+            mode: NodeSelectionMode::Pinned,
+            allowed_nodes: vec!["other".into()],
+            preferred_node: Some("other".into()),
+        },
+    )
+    .unwrap();
+    let excluded = usage().await;
+    assert!(
+        excluded.get("account_quota").is_none() && excluded.get("quota_protected_nodes").is_none()
+    );
+    assert_eq!(excluded["billed_bytes"], 12);
+    server.abort();
+    drop(t);
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn privileged_personal_suspension_uses_last_known_bytes_when_telemetry_falls_back() {
+    let (dir, s) = fixture();
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let a = db
+        .create_account_with_options(
+            "alice",
+            &[Protocol::Trojan],
+            true,
+            Some(MonthlyQuota::new(5).unwrap()),
+        )
+        .unwrap();
+    let now = Utc::now();
+    let cycle = current_cycle(&s, now).unwrap();
+    db.set_node_quota_override(&cycle, OverrideMode::Protect)
+        .unwrap();
+    let path = telemetry_db_path(&s.database_path);
+    let record = |upload_bytes| {
+        let mut t = TelemetryStore::open(&path).unwrap();
+        t.apply_usage_deltas(
+            &[UsageRowDelta {
+                node_id: "main".into(),
+                usage_date: cycle.cycle_start,
+                account_id: a.id,
+                protocol: "trojan".into(),
+                upload_bytes,
+                download_bytes: 0,
+            }],
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+        t.record_collector_health("main", now, true).unwrap();
+    };
+    record(4);
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    fs::rename(&path, dir.join("previous.db")).unwrap();
+    let url = format!("/sub/{}/", a.subscription_token.expose_secret());
+    for expected in [MissingAfterInitialized, Regressed] {
+        if expected == Regressed {
+            record(1);
+        }
+        let observation = EffectiveRoster::load(&s, &db).unwrap().observation;
+        assert_eq!(observation.state, expected);
+        let billed = observation.last_known_account_billed_bytes[&a.id];
+        assert_eq!(billed, 8);
+        let (port, server) = wal_server(&s).await;
+        let (code, _, body) = http_request(port, "GET", &format!("{url}usage"), &[]).await;
+        assert_eq!(code, 200);
+        let usage: sbm_model::Usage = serde_json::from_str(&body).unwrap();
+        assert_eq!(usage.account_quota.unwrap().billed_bytes, billed);
+        let n = &usage.quota_protected_nodes[0];
+        assert_eq!(n.decision, sbm_model::QuotaDecision::Suspended);
+        assert_eq!(n.enforcement, sbm_model::QuotaEnforcement::Verified);
+        assert!(n.node_protected && !n.node_blocked && n.personal_exceeded && !n.privileged_exempt);
+        let (code, _, html) = http_request(port, "GET", &url, &[]).await;
+        assert_eq!(code, 200);
+        assert!(html.contains("当前账户本月门户节点流量配额已达上限"));
+        assert!(!html.contains("流量保护期"));
+        assert!(html.contains("门户节点个人月配额") && html.contains(">8 B</div>"));
+        assert!(html.contains("160.0%</span>"));
+        assert!(html.contains("<title>8 B / 5 B (160.0%)</title>"));
+        assert!(html.contains("width=\"600.00\""));
+        server.abort();
+    }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss() {
     let (dir, mut s) = fixture();
     let mut other = s.portal_node().clone();
@@ -247,7 +398,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     t.record_collector_health("main", now, true).unwrap();
     drop(t);
     publish(&s, EffectiveRoster::load(&s, &db).unwrap());
-    fs::rename(path, dir.join("unavailable.db")).unwrap();
+    fs::rename(&path, dir.join("unavailable.db")).unwrap();
     let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
     let (port, server) = wal_server(&s).await;
     let html = || async {
@@ -255,6 +406,13 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
         assert_eq!(code, 200);
         html
     };
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        http_request(port, "GET", &format!("{url}usage"), &[])
+            .await
+            .0,
+        503
+    );
     let both = html().await;
     assert!(
         both.contains("该节点当前处于流量保护期")
@@ -317,6 +475,7 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     let rollover = html().await;
     assert!(rollover.contains("流量统计降级，本周期暂无可用计量"));
     assert!(!rollover.contains("执行回执未知"));
+    assert!(!rollover.contains("等待执行确认"));
     publish(&s, EffectiveRoster::load(&s, &db).unwrap());
     db.set_account_enabled("bob", false).unwrap();
     assert_eq!(
@@ -348,6 +507,15 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     let date = cycle.cycle_end.succ_opt().unwrap();
     assert!(suspended.contains(&format!("该节点当前处于流量保护期，预计于 {date} 恢复")));
     assert!(!suspended.contains("等待执行确认"));
+    db.set_node_quota_override(&cycle, OverrideMode::Allow)
+        .unwrap();
+    let allowed = html().await;
+    assert!(allowed.contains("流量限制恢复处理中"));
+    assert!(!allowed.contains("流量统计降级"));
+    let (code, _, body) = http_request(port, "GET", &format!("{url}usage"), &[]).await;
+    assert_eq!(code, 200);
+    let usage: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(usage["quota_protected_nodes"][0]["decision"], "allowed");
     server.abort();
     drop(db);
     fs::remove_dir_all(dir).unwrap();
