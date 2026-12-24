@@ -33,6 +33,9 @@ pub(super) enum AccountAction {
         /// Comma-separated protocols or "all" (default: all).
         #[arg(long, default_value = "all")]
         protocols: String,
+        /// Dynamic default or comma-separated initial node IDs.
+        #[arg(long)]
+        nodes: Option<String>,
         /// Exempt this account from portal shared-plan protection.
         #[arg(long)]
         privileged: bool,
@@ -94,13 +97,17 @@ pub(super) enum AccountAction {
         #[arg(long)]
         json: bool,
     },
-    /// Configure per-account node authorization and selection policy (triggers node sync).
+    /// Configure account access. Push updated edge grants separately with `sbm sync --node <id>`.
     Policy {
         username: String,
         /// Node selection mode: manual, auto, or pinned.
         #[arg(long)]
         mode: Option<String>,
-        /// Comma-separated allowed node IDs, or "all" to authorize all configured nodes.
+        #[arg(long, conflicts_with = "nodes")]
+        add_node: Option<String>,
+        #[arg(long, conflicts_with = "nodes")]
+        remove_node: Option<String>,
+        /// Comma-separated node IDs, or dynamic default (alias: all).
         #[arg(long)]
         nodes: Option<String>,
         /// Preferred (or pinned) node ID, or "none" to clear.
@@ -403,6 +410,7 @@ pub(super) fn run_account_command(
         AccountAction::Add {
             username,
             protocols,
+            nodes,
             privileged,
             quota,
             show_link,
@@ -410,8 +418,23 @@ pub(super) fn run_account_command(
             json,
         } => {
             let protos = parse_protocol_list(&protocols)?;
-            let record =
-                store.create_account_with_options(&username, &protos, privileged, quota)?;
+            let record = store.create_account_with_policy(
+                &username,
+                &protos,
+                privileged,
+                quota,
+                Some((
+                    settings,
+                    AccountNodePolicy {
+                        allowed_nodes: nodes
+                            .as_deref()
+                            .map(|s| parse_nodes(settings, s, true))
+                            .transpose()?
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    },
+                )),
+            )?;
             trigger_sync_or_err(
                 &settings.sync_trigger_path,
                 &format!("created account {}", record.username),
@@ -434,6 +457,7 @@ pub(super) fn run_account_command(
                         "monthly_quota_bytes": record.monthly_quota_bytes,
                         "created_at": record.created_at,
                         "updated_at": record.updated_at,
+                        "node_policy": record.node_policy,
                         "protocols": record.protocols,
                         "portal_url": l.portal_url,
                         "subscription_url": l.subscription_url,
@@ -569,6 +593,8 @@ pub(super) fn run_account_command(
             username,
             mode,
             nodes,
+            add_node,
+            remove_node,
             prefer,
             json,
         } => {
@@ -576,37 +602,23 @@ pub(super) fn run_account_command(
                 Some(ref raw) => Some(parse_node_selection_mode(raw)?),
                 None => None,
             };
-            let parsed_nodes = match nodes {
-                Some(ref raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        return Err(
-                            "--nodes must not be empty; pass 'all' or a comma-separated list of node ids"
-                                .to_string(),
-                        );
-                    }
-                    if trimmed.eq_ignore_ascii_case("all") {
-                        Some(Vec::new())
-                    } else {
-                        let mut list = Vec::new();
-                        for raw_id in trimmed.split(',') {
-                            let id = raw_id.trim();
-                            if id.is_empty() {
-                                return Err("--nodes contains an empty node id entry".to_string());
-                            }
-                            validate_node_id(id)?;
-                            if !settings.nodes.contains_key(id) {
-                                return Err(format!("unknown node id '{id}' in inventory"));
-                            }
-                            if !list.iter().any(|existing: &String| existing == id) {
-                                list.push(id.to_string());
-                            }
-                        }
-                        Some(list)
-                    }
-                }
-                None => None,
-            };
+            let parsed_nodes = nodes
+                .as_deref()
+                .map(|s| parse_nodes(settings, s, true))
+                .transpose()?;
+            let additions = add_node
+                .as_deref()
+                .map(|s| parse_nodes(settings, s, false))
+                .transpose()?
+                .unwrap_or_default();
+            let removals = remove_node
+                .as_deref()
+                .map(|s| parse_nodes(settings, s, false))
+                .transpose()?
+                .unwrap_or_default();
+            if additions.iter().any(|id| removals.contains(id)) {
+                return Err("cannot add and remove the same node".into());
+            }
             let parsed_prefer = match prefer {
                 Some(ref raw) => {
                     let trimmed = raw.trim();
@@ -630,7 +642,9 @@ pub(super) fn run_account_command(
                 None => None,
             };
 
-            let (policy, changed) = store.update_account_node_policy(&username, |policy| {
+            let mut notices = Vec::new();
+            let edit = |policy: &mut AccountNodePolicy| -> Result<bool, String> {
+                let before = policy.clone();
                 let mut mutated = false;
                 if let Some(m) = parsed_mode {
                     policy.mode = m;
@@ -640,19 +654,61 @@ pub(super) fn run_account_command(
                     policy.allowed_nodes = allowed;
                     mutated = true;
                 }
+                if !additions.is_empty() || !removals.is_empty() {
+                    if policy.mode == NodeSelectionMode::Pinned {
+                        return Err(
+                            "pinned: switch to --mode manual or auto before editing nodes".into(),
+                        );
+                    }
+                    if policy.allowed_nodes.is_empty() {
+                        policy.allowed_nodes = settings
+                            .nodes
+                            .keys()
+                            .filter(|id| settings.account_allows_node(&before, id))
+                            .cloned()
+                            .collect();
+                        notices.push("dynamic default access converted to an explicit node list");
+                    }
+                    policy.allowed_nodes.extend(additions);
+                    policy.allowed_nodes.retain(|id| !removals.contains(id));
+                    policy.allowed_nodes.sort();
+                    policy.allowed_nodes.dedup();
+                    if policy.allowed_nodes.is_empty() {
+                        return Err("cannot remove last node; use --nodes default to reset".into());
+                    }
+                    if parsed_prefer.is_none()
+                        && policy
+                            .preferred_node
+                            .as_ref()
+                            .is_some_and(|id| removals.contains(id))
+                    {
+                        policy.preferred_node = None;
+                        notices.push("cleared removed preferred node");
+                    }
+                    mutated = true;
+                }
                 if let Some(pref) = parsed_prefer {
                     policy.preferred_node = pref;
                     mutated = true;
                 }
 
                 if policy.mode == NodeSelectionMode::Pinned {
+                    if policy.allowed_nodes.len() > 1 {
+                        return Err("pinned mode allows only one node; switch to --mode manual or auto for multiple nodes".into());
+                    }
                     let pin = if let Some(ref pref) = policy.preferred_node {
-                        if !policy.allowed_nodes.is_empty()
-                            && !policy.allowed_nodes.iter().any(|n| n == pref)
-                        {
+                        let access = AccountNodePolicy {
+                            mode: NodeSelectionMode::Manual,
+                            allowed_nodes: policy.allowed_nodes.clone(),
+                            preferred_node: None,
+                        };
+                        if !settings.account_allows_node(&access, pref) {
                             return Err(format!(
                                 "pinned preferred node '{pref}' is not in allowed_nodes ({})",
-                                policy.allowed_nodes.join(",")
+                                policy
+                                    .allowed_nodes
+                                    .first()
+                                    .map_or("default", String::as_str)
                             ));
                         }
                         pref.clone()
@@ -675,8 +731,20 @@ pub(super) fn run_account_command(
                         policy.allowed_nodes.join(",")
                     ));
                 }
+                if policy.mode != NodeSelectionMode::Manual
+                    && settings.nodes.keys().any(|id| {
+                        !settings.account_allows_node(&before, id)
+                            && settings.account_allows_node(policy, id)
+                    })
+                {
+                    notices.push("desktop sbc multi-node selection requires --mode manual");
+                }
                 Ok(mutated)
-            })?;
+            };
+            let (policy, changed) = store.update_account_node_policy(&username, settings, edit)?;
+            for notice in notices {
+                eprintln!("{notice}");
+            }
 
             if changed {
                 trigger_sync_or_err(
@@ -722,6 +790,31 @@ fn parse_node_selection_mode(raw: &str) -> Result<NodeSelectionMode, String> {
     }
 }
 
+fn parse_nodes(settings: &ServerSettings, raw: &str, dynamic: bool) -> Result<Vec<String>, String> {
+    let raw = raw.trim();
+    if dynamic && (raw.eq_ignore_ascii_case("all") || raw.eq_ignore_ascii_case("default")) {
+        if raw.eq_ignore_ascii_case("all")
+            && settings
+                .nodes
+                .values()
+                .any(|n| n.effective_access() == sbm::config::NodeAccessMode::Explicit)
+        {
+            eprintln!("--nodes all grants dynamic default nodes only, not explicit nodes");
+        }
+        return Ok(vec![]);
+    }
+    let mut ids = vec![];
+    for id in raw.split(',').map(str::trim) {
+        validate_node_id(id)?;
+        if !settings.nodes.contains_key(id) {
+            return Err(format!("unknown node id '{id}' in inventory"));
+        }
+        if !ids.iter().any(|s| s == id) {
+            ids.push(id.to_owned())
+        }
+    }
+    Ok(ids)
+}
 fn format_node_policy(policy: &AccountNodePolicy) -> String {
     let mode = match policy.mode {
         NodeSelectionMode::Manual => "manual",
@@ -729,7 +822,7 @@ fn format_node_policy(policy: &AccountNodePolicy) -> String {
         NodeSelectionMode::Pinned => "pinned",
     };
     let nodes = if policy.allowed_nodes.is_empty() {
-        "all".to_string()
+        "default".to_string()
     } else {
         policy.allowed_nodes.join(",")
     };

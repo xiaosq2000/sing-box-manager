@@ -23,7 +23,7 @@ use sbm_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{NodeSettings, ServerSettings, generate_hex_secret};
+use crate::config::{NodeAccessMode, NodeSettings, ServerSettings, generate_hex_secret};
 use crate::telemetry::{
     TelemetryStore, ensure_distinct_telemetry_path, ensure_not_same_file, existing_sqlite_sidecar,
     existing_telemetry_artifact, telemetry_db_path, try_acquire_telemetry_lock,
@@ -221,7 +221,7 @@ pub struct NodeSecretMeta {
 
 /// Per-account node authorization & selection policy persisted as JSON in `accounts.node_policy`.
 ///
-/// Empty `allowed_nodes` authorizes all configured nodes.
+/// Empty `allowed_nodes` authorizes only default-access nodes in manual/auto modes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountNodePolicy {
     #[serde(default)]
@@ -233,16 +233,36 @@ pub struct AccountNodePolicy {
 }
 
 impl AccountNodePolicy {
-    pub fn allows_node(&self, node_id: &str) -> bool {
+    fn validate_access(&self, s: &ServerSettings, protocols: &[Protocol]) -> Result<(), String> {
+        if let Some(p) = &self.preferred_node
+            && !s.account_allows_node(self, p)
+        {
+            return Err(format!("preferred node '{p}' is not authorized"));
+        }
+        if !s.nodes.iter().any(|(id, n)| {
+            self.allows_node(id, n.effective_access())
+                && protocols
+                    .iter()
+                    .any(|p| *p != Protocol::Snell || n.snell_port.is_some())
+        }) {
+            return Err("no authorized node supports an enabled protocol credential".into());
+        }
+        Ok(())
+    }
+    pub fn allows_node(&self, node_id: &str, access: NodeAccessMode) -> bool {
         if self.mode == NodeSelectionMode::Pinned {
             return match (&self.preferred_node, self.allowed_nodes.as_slice()) {
-                (Some(pref), []) => pref == node_id,
+                (Some(pref), []) => pref == node_id && access == NodeAccessMode::Default,
                 (Some(pref), allowed) => pref == node_id && allowed.iter().any(|n| n == pref),
                 (None, [only]) => only == node_id,
                 (None, _) => false,
             };
         }
-        self.allowed_nodes.is_empty() || self.allowed_nodes.iter().any(|n| n == node_id)
+        if self.allowed_nodes.is_empty() {
+            access == NodeAccessMode::Default
+        } else {
+            self.allowed_nodes.iter().any(|n| n == node_id)
+        }
     }
 }
 
@@ -1379,18 +1399,35 @@ impl Store {
         privileged: bool,
         monthly_quota: Option<MonthlyQuota>,
     ) -> Result<AccountRecord, String> {
+        self.create_account_with_policy(username, protocols, privileged, monthly_quota, None)
+    }
+    pub fn create_account_with_policy(
+        &mut self,
+        username: &str,
+        protocols: &[Protocol],
+        privileged: bool,
+        monthly_quota: Option<MonthlyQuota>,
+        initial: Option<(&ServerSettings, AccountNodePolicy)>,
+    ) -> Result<AccountRecord, String> {
         validate_username(username)?;
         let token = random_subscription_token()?;
         let ts = now_rfc3339();
         let tx = self
             .conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|err| format!("begin create_account tx: {err}"))?;
+        let policy = if let Some((settings, policy)) = initial {
+            policy.validate_access(settings, protocols)?;
+            policy
+        } else {
+            AccountNodePolicy::default()
+        };
+        let encoded = serde_json::to_string(&policy).map_err(|e| e.to_string())?;
 
         tx.execute(
-            "INSERT INTO accounts (username, enabled, subscription_token, created_at, updated_at, privileged, monthly_quota_bytes)
-             VALUES (?1, 1, ?2, ?3, ?3, ?4, ?5)",
-            params![username, token.expose_secret(), &ts, privileged, monthly_quota.map(|q| q.bytes() as i64)],
+            "INSERT INTO accounts (username, enabled, subscription_token, created_at, updated_at, privileged, monthly_quota_bytes,node_policy)
+             VALUES (?1, 1, ?2, ?3, ?3, ?4, ?5,?6)",
+            params![username, token.expose_secret(), &ts, privileged, monthly_quota.map(|q| q.bytes() as i64),encoded],
         )
         .map_err(|err| format!("insert account {username}: {err}"))?;
         let account_id = tx.last_insert_rowid();
@@ -1659,6 +1696,7 @@ impl Store {
     pub fn update_account_node_policy<F>(
         &mut self,
         username: &str,
+        settings: &ServerSettings,
         mutator: F,
     ) -> Result<(AccountNodePolicy, bool), String>
     where
@@ -1668,20 +1706,26 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|err| format!("begin node_policy tx for {username}: {err}"))?;
-        let raw: Option<String> = tx
+        let raw: Option<(i64, String)> = tx
             .query_row(
-                "SELECT node_policy FROM accounts WHERE username = ?1",
+                "SELECT id,node_policy FROM accounts WHERE username = ?1",
                 params![username],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|err| format!("read node_policy for {username}: {err}"))?;
-        let Some(policy_raw) = raw else {
+        let Some((id, policy_raw)) = raw else {
             return Err(format!("account not found: {username}"));
         };
         let mut policy = parse_node_policy(&policy_raw)?;
         let changed = mutator(&mut policy)?;
         if changed {
+            let protocols = Self::credentials_for(&tx, id)?
+                .into_iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.protocol)
+                .collect::<Vec<_>>();
+            policy.validate_access(settings, &protocols)?;
             let encoded = serde_json::to_string(&policy)
                 .map_err(|err| format!("serialize node_policy for {username}: {err}"))?;
             tx.execute(
@@ -1879,15 +1923,22 @@ impl Store {
     pub fn build_server_roster(
         &self,
         node_id: &str,
+        access: NodeAccessMode,
         snell_enabled: bool,
     ) -> Result<ServerRoster, String> {
         let accounts = self.read_snapshot(Self::accounts_with_credentials)?;
-        Ok(Self::project_roster(accounts, node_id, snell_enabled))
+        Ok(Self::project_roster(
+            accounts,
+            node_id,
+            access,
+            snell_enabled,
+        ))
     }
 
     pub(crate) fn project_roster(
         accounts: Vec<AccountWithCredentials>,
         node_id: &str,
+        access: NodeAccessMode,
         snell_enabled: bool,
     ) -> ServerRoster {
         let mut roster = ServerRoster::default();
@@ -1896,7 +1947,7 @@ impl Store {
             credentials,
         } in accounts
         {
-            if !account.node_policy.allows_node(node_id) {
+            if !account.node_policy.allows_node(node_id, access) {
                 continue;
             }
             for cred in credentials {
@@ -2434,7 +2485,9 @@ INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','examp
 
         // Delete & recreate username -> new AUTOINCREMENT id > 42, old account telemetry invisible.
         let mut store = Store::open(&path).unwrap();
-        let roster = store.build_server_roster("main", false).unwrap();
+        let roster = store
+            .build_server_roster("main", NodeAccessMode::Default, false)
+            .unwrap();
         assert_eq!(roster.naive[0].principal, "u.42");
         assert!(store.delete_account("u_123").unwrap());
         let replacement = store.create_account("u_123", &[Protocol::Naive]).unwrap();

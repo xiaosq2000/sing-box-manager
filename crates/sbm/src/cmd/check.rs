@@ -12,17 +12,38 @@ pub(super) fn run_check_command(
     json: bool,
     ui: &Ui,
 ) -> Result<(), String> {
-    // Verify portal-node server config synthesizes cleanly via `sbm-config`.
-    let input = build_server_input_from_roster(
-        settings,
-        &NodeSecretSet::synthetic_for_validation(),
-        ServerRoster::default(),
-    )?;
-    let synthesized =
-        synthesize_server(&input).map_err(|err| format!("synthesize server config: {err}"))?;
-    let _ = synthesized
-        .to_value()
-        .map_err(|err| format!("serialize synthesized server config: {err}"))?;
+    for (id, node) in &settings.nodes {
+        let secrets = NodeSecretSet::synthetic_for_validation();
+        let user = || sbm_config::ServerUserCredential {
+            account_id: 1,
+            principal: sbm_config::principal(1),
+            username: "validation".into(),
+            secret: "validation-placeholder".into(),
+            enabled: true,
+        };
+        let roster = ServerRoster {
+            trojan: vec![user()],
+            hysteria2: vec![user()],
+            naive: vec![user()],
+            snell: node.snell_port.iter().map(|_| user()).collect(),
+        };
+        let input = if id == settings.portal_node_id() {
+            build_server_input_from_roster(settings, &secrets, roster)?
+        } else {
+            let edge = settings.to_edge_runtime_config(id)?;
+            sbm::sync::dataplane_input(
+                &edge.node,
+                secrets.hysteria2_obfs,
+                node.snell_port.map(|_| secrets.snell_psk),
+                roster,
+                None,
+            )
+        };
+        synthesize_server(&input)
+            .map_err(|e| format!("synthesize server config {id}: {e}"))?
+            .to_value()
+            .map_err(|e| e.to_string())?;
+    }
 
     if let Some(key) = signing_key
         && !TRUSTED_MANIFEST_PUBLIC_KEYS.contains(&key.public_key_b64.as_str())
@@ -44,6 +65,7 @@ pub(super) fn run_check_command(
                 "name": node.name,
                 "host": node.host,
                 "ip": node.ip,
+                "access": node.access_label(),
                 "billing_multiplier": node.billing_multiplier,
                 "tls_enabled": node.tls.enabled,
                 "tls_cert_path": node.tls.certificate_path,
@@ -216,6 +238,7 @@ pub(super) fn run_check_command(
             }
             vec![
                 id.clone(),
+                node.access_label().into(),
                 node.host.clone(),
                 node.ip.clone(),
                 format!("{:.2}x", node.billing_multiplier),
@@ -225,7 +248,7 @@ pub(super) fn run_check_command(
         .collect();
     println!(
         "{}",
-        ui.table(&["Node", "Host", "IP", "Rate", "Ports"], &rows)
+        ui.table(&["Node", "Access", "Host", "IP", "Rate", "Ports"], &rows)
     );
     Ok(())
 }

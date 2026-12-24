@@ -259,6 +259,14 @@ where
     Ok(None)
 }
 
+fn normalized_ssh_host(token: &str) -> String {
+    let token = token.trim();
+    let host = token.rsplit_once('@').map_or(token, |(_, host)| host);
+    host.trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase()
+}
+
 /// Resolve the SSH host for `sbm provision` / `sbm deploy` / `sbm rollback`:
 /// explicit target/flag > `node.ssh_target` > `node.host`.
 pub fn resolve_node_ssh_target(
@@ -266,39 +274,76 @@ pub fn resolve_node_ssh_target(
     settings: &ServerSettings,
     node_id: Option<&str>,
 ) -> Result<(String, String), String> {
-    let resolved_node_id = match node_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => {
-            if !settings.nodes.contains_key(id) {
-                return Err(format!("unknown node '{id}' in inventory"));
-            }
-            id.to_string()
-        }
-        None => settings.portal_node_id().to_string(),
-    };
-    if let Some(explicit) = explicit_target.map(str::trim).filter(|s| !s.is_empty()) {
-        // Also allow passing a configured `node_id` directly as the target argument!
-        if let Some(node) = settings.nodes.get(explicit) {
-            let ssh = node
-                .ssh_target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(node.host.as_str());
-            return Ok((explicit.to_string(), validate_remote_host(ssh)?));
-        }
-        return Ok((resolved_node_id, validate_remote_host(explicit)?));
+    let node_id = node_id.map(str::trim);
+    if node_id == Some("") {
+        return Err("node id must not be empty".into());
     }
-    let node = settings
-        .nodes
-        .get(&resolved_node_id)
-        .ok_or_else(|| format!("node '{resolved_node_id}' missing from inventory"))?;
-    let ssh = node
-        .ssh_target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(node.host.as_str());
-    Ok((resolved_node_id, validate_remote_host(ssh)?))
+    let target = explicit_target.map(str::trim);
+    if target == Some("") {
+        return Err("target host must not be empty".into());
+    }
+    let configured = |id: &str| {
+        let node = settings
+            .nodes
+            .get(id)
+            .ok_or_else(|| format!("unknown node '{id}' in inventory"))?;
+        let ssh = node
+            .ssh_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&node.host);
+        Ok::<_, String>((id.to_string(), validate_remote_host(ssh)?))
+    };
+    if let Some(id) = node_id {
+        if !settings.nodes.contains_key(id) {
+            return Err(format!("unknown node '{id}' in inventory"));
+        }
+        if let Some(host) = target {
+            let normalized = normalized_ssh_host(host);
+            let matches_host =
+                |token: &str| token.trim() == host || normalized_ssh_host(token) == normalized;
+            if let Some((other, _)) = settings.nodes.iter().find(|(key, n)| {
+                key.as_str() != id
+                    && (matches_host(key)
+                        || matches_host(&n.host)
+                        || matches_host(&n.ip)
+                        || n.ssh_target.as_deref().is_some_and(matches_host))
+            }) {
+                return Err(format!(
+                    "SSH target '{host}' conflicts with node '{id}': matches node '{other}'"
+                ));
+            }
+            if host != id {
+                return Ok((id.into(), validate_remote_host(host)?));
+            }
+        }
+        return configured(id);
+    }
+    if let Some(explicit) = target {
+        if settings.nodes.contains_key(explicit) {
+            return configured(explicit);
+        }
+        let mut matches = settings.nodes.iter().filter(|(_, n)| {
+            n.host == explicit || n.ssh_target.as_deref().map(str::trim) == Some(explicit)
+        });
+        let id = match (matches.next(), matches.next()) {
+            (Some((id, _)), None) => id.as_str(),
+            (None, None) if settings.nodes.len() == 1 => settings.portal_node_id(),
+            (None, None) => {
+                return Err(format!(
+                    "unknown SSH target {explicit}; specify an explicit node_id"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "ambiguous SSH target {explicit}; specify an explicit node_id"
+                ));
+            }
+        };
+        return Ok((id.into(), validate_remote_host(explicit)?));
+    }
+    configured(settings.portal_node_id())
 }
 
 /// Remove workstation-only flags (`--remote`, `--local`, `--config`) before forwarding argv over SSH
@@ -627,6 +672,53 @@ pub fn render_terminal_qr(content: &str, color_enabled: bool) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_ssh_target_rejects_blank_inputs_and_other_node_hosts() {
+        let yaml = r#"
+portal:
+  node: main
+nodes:
+  main:
+    host: main.example.org
+    ip: 198.51.100.1
+  edge:
+    host: edge.example.org
+    ip: 198.51.100.2
+    ssh_target: root@edge-alias
+"#;
+        let s = ServerSettings::load_from_yaml_str(yaml, "inv.yaml", None).unwrap();
+        for (target, id) in [(None, ""), (Some("edge-alias"), "   ")] {
+            assert_eq!(
+                resolve_node_ssh_target(target, &s, Some(id)).unwrap_err(),
+                "node id must not be empty"
+            );
+        }
+        for target in ["", "   "] {
+            assert_eq!(
+                resolve_node_ssh_target(Some(target), &s, None).unwrap_err(),
+                "target host must not be empty"
+            );
+        }
+        for host in [
+            "root@edge.example.org",
+            "198.51.100.2",
+            "root@198.51.100.2",
+            "root@edge-alias",
+            "EDGE.EXAMPLE.ORG",
+            "edge.example.org.",
+            "edge-alias",
+            "user@EDGE",
+        ] {
+            let err = resolve_node_ssh_target(Some(host), &s, Some("main")).unwrap_err();
+            assert!(err.contains("matches node 'edge'"), "{host}: {err}");
+        }
+        let host = "root@203.0.113.10";
+        assert_eq!(
+            resolve_node_ssh_target(Some(host), &s, Some("main")).unwrap(),
+            ("main".into(), host.into())
+        );
+    }
 
     #[test]
     fn validates_remote_host_and_rejects_option_injection() {

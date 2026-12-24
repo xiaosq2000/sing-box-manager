@@ -472,7 +472,7 @@ impl SubscriptionSnapshot {
         for id in settings
             .nodes
             .keys()
-            .filter(|id| account.node_policy.allows_node(id))
+            .filter(|id| settings.account_allows_node(&account.node_policy, id))
         {
             let secret = store.get_node_secrets(id)?.ok_or_else(|| {
                 format!("missing node_secrets for {id}; initialize with sbm serve or sbm sync")
@@ -496,7 +496,7 @@ fn subscription_defaults(
 ) -> Option<(String, Vec<Protocol>, Protocol)> {
     let protocols = |id: &str| {
         let node = settings.nodes.get(id)?;
-        if !account.node_policy.allows_node(id) {
+        if !settings.account_allows_node(&account.node_policy, id) {
             return None;
         }
         let held: Vec<_> = SUPPORTED_PROTOCOLS
@@ -908,7 +908,7 @@ async fn portal_traffic(
     };
     let s = &state.settings;
     let a = &account.row.account;
-    let authorized = a.enabled && a.node_policy.allows_node(s.portal_node_id());
+    let authorized = a.enabled && s.account_allows_node(&a.node_policy, s.portal_node_id());
     let now = Utc::now();
     let identity = Identity {
         format_version: 1,
@@ -1125,12 +1125,11 @@ async fn subscription_page(
         .iter()
         .map(|m| (m.node_id.as_str(), m.kind.as_str()))
         .collect();
-    for id in state
-        .settings
-        .nodes
-        .keys()
-        .filter(|id| snapshot.account.node_policy.allows_node(id))
-    {
+    for id in state.settings.nodes.keys().filter(|id| {
+        state
+            .settings
+            .account_allows_node(&snapshot.account.node_policy, id)
+    }) {
         if crate::store::NodeSecretKind::ALL
             .iter()
             .any(|kind| !available.contains(&(id.as_str(), kind.as_str())))

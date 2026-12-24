@@ -7,7 +7,7 @@ use sbm::{
     },
     sync::export_roster_json,
 };
-fn fixture() -> (PathBuf, ServerSettings) {
+pub(super) fn fixture() -> (PathBuf, ServerSettings) {
     let dir = env::temp_dir().join(format!(
         "sbm-quota-{}-{}",
         std::process::id(),
@@ -215,6 +215,7 @@ async fn usage_scopes_personal_bytes_and_reports_evidence_independently() {
     let (dir, mut s) = fixture();
     let mut other = s.portal_node().clone();
     other.host = "other.example.com".into();
+    other.access = Some(sbm::config::NodeAccessMode::Explicit);
     other.billing_multiplier = 1.0;
     s.nodes.insert("other".into(), other);
     let mut db = Store::open(&s.database_path).unwrap();
@@ -366,6 +367,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     let (dir, mut s) = fixture();
     let mut other = s.portal_node().clone();
     other.host = "other.example.com".into();
+    other.access = Some(sbm::config::NodeAccessMode::Explicit);
     s.nodes.insert("other".into(), other);
     let mut db = Store::open(&s.database_path).unwrap();
     db.ensure_all_nodes_secrets(&s).unwrap();
@@ -445,7 +447,10 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
         },
     )
     .unwrap();
+    db.set_account_quota("alice", Some(MonthlyQuota::new(5).unwrap()))
+        .unwrap();
     let excluded = html().await;
+    assert!(!excluded.contains("当前账户本月门户节点流量配额已达上限"));
     assert!(!excluded.contains("流量保护期") && !excluded.contains("流量统计降级"));
     server.abort();
     drop(db);

@@ -128,8 +128,18 @@ impl GcArgs {
             return Ok(());
         }
         let base_root = root.unwrap_or_else(resolve_project_root);
-        let settings = ServerSettings::load(cli.config.as_deref())?;
-        let res = run_local_gc(&settings, &base_root, keep, dry_run)?;
+        let path = ServerSettings::resolve_config_path(cli.config.as_deref())?;
+        let res = if sbm::edge::EdgeRuntimeConfig::load(&path).is_ok() {
+            sbm::gc::collect_releases(
+                &base_root.join("releases"),
+                Some(&base_root.join(sbm::deploy::DEPLOYMENTS_DIR_NAME)),
+                keep,
+                dry_run,
+            )?
+        } else {
+            let settings = ServerSettings::load(Some(&path))?;
+            run_local_gc(&settings, &base_root, keep, dry_run)?
+        };
         if json {
             println!(
                 "{}",
@@ -175,22 +185,18 @@ impl ProvisionArgs {
             ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
         let (resolved_node_id, target_host) =
             resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
-        if resolved_node_id != settings.portal_node_id() {
-            return Err(format!(
-                "`sbm provision` currently supports only portal.node ({:?}); got non-portal node {resolved_node_id:?}",
-                settings.portal_node_id()
-            ));
-        }
+        settings.require_explicit_edge_access(&resolved_node_id)?;
         let session = SshSession::connect(&target_host)?;
-        provision_remote(
-            &session,
-            &settings,
-            &ProvisionOptions {
-                remote_root: remote_root.clone(),
-                acme_staging,
-                dry_run,
-            },
-        )?;
+        let opts = ProvisionOptions {
+            remote_root: remote_root.clone(),
+            acme_staging,
+            dry_run,
+        };
+        if resolved_node_id == settings.portal_node_id() {
+            provision_remote(&session, &settings, &opts)?
+        } else {
+            sbm::provision::provision_edge(&session, &settings, &resolved_node_id, &opts)?
+        }
         println!(
             "{}",
             ui.ok(&format!(
@@ -254,14 +260,15 @@ impl DeployArgs {
             ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
         let (resolved_node_id, target_host) =
             resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
-        if resolved_node_id != settings.portal_node_id() {
-            return Err(format!(
-                "`sbm deploy` currently supports only portal.node ({:?}); got non-portal node {resolved_node_id:?}",
-                settings.portal_node_id()
-            ));
-        }
-
-        let selected_release = if inputs.from_release.is_some() || inputs.prebuilt_dir.is_some() {
+        settings.require_explicit_edge_access(&resolved_node_id)?;
+        let edge = resolved_node_id != settings.portal_node_id();
+        let from_release = inputs.from_release.clone();
+        let selected_release = if edge {
+            if migrate || inputs.prebuilt_dir.is_some() || inputs.signing_key.is_some() {
+                return Err("Edge deploy reuses a verified Portal release; build or migrate on Portal first".into());
+            }
+            release
+        } else if inputs.from_release.is_some() || inputs.prebuilt_dir.is_some() {
             let rel_opts = inputs.configure(ReleaseBuilderOptions::production(
                 project_root.clone(),
                 dotenv.clone(),
@@ -280,7 +287,19 @@ impl DeployArgs {
         opts.bootstrap = bootstrap;
         opts.acme_staging = acme_staging;
         opts.dry_run = dry_run;
-        let res = deploy_remote(&session, &settings, &opts)?;
+        let res = if edge {
+            let portal = sbm::edge::remote::session(&settings, settings.portal_node_id())?;
+            sbm::deploy::deploy_edge(
+                &session,
+                &portal,
+                &settings,
+                &resolved_node_id,
+                &opts,
+                from_release.as_deref(),
+            )?
+        } else {
+            deploy_remote(&session, &settings, &opts)?
+        };
         if json {
             println!(
                 "{}",
@@ -346,17 +365,16 @@ impl RollbackArgs {
             &dotenv,
             default_operator_dir().as_deref(),
         )?;
+        let mut expected_portal = None;
         let target_host = match discovered_inv {
             Some(inv_path) => {
                 let settings = ServerSettings::load_file_with_dotenv(&inv_path, &dotenv)?;
                 let (resolved_node_id, ssh_host) =
                     resolve_node_ssh_target(hostname.as_deref(), &settings, None)?;
-                if resolved_node_id != settings.portal_node_id() {
-                    return Err(format!(
-                        "`sbm rollback` currently supports only portal.node ({:?}); got non-portal node {resolved_node_id:?}",
-                        settings.portal_node_id()
-                    ));
+                if !list && resolved_node_id != settings.portal_node_id() {
+                    return Err("edge rollback is not enabled until PR 2".into());
                 }
+                expected_portal = Some(resolved_node_id);
                 ssh_host
             }
             None => match hostname {
@@ -370,6 +388,10 @@ impl RollbackArgs {
             },
         };
         let session = SshSession::connect(&target_host)?;
+        if !list && let Some(id) = expected_portal {
+            sbm::identity::HostIdentity::new(sbm::deploy::DeploymentRole::Portal, &id)
+                .verify(&session)?;
+        }
         if list {
             let inv = list_remote_generations(&session, &remote_root)?;
             if json {

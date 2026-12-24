@@ -51,6 +51,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
     nodes.insert(
         "main".to_string(),
         NodeSettings {
+            access: None,
             name: "Main Node".to_string(),
             host: "vpn.example.com".to_string(),
             ip: "127.0.0.1".to_string(),
@@ -402,7 +403,9 @@ async fn wal_auth_usage_credentials_and_roster_follow_one_generation() {
     let mut expected = HashMap::new();
     for old in [false, true] {
         switch(old);
-        let roster = store.build_server_roster("main", false).unwrap();
+        let roster = store
+            .build_server_roster("main", sbm::config::NodeAccessMode::Default, false)
+            .unwrap();
         let user = &roster.trojan[0];
         expected.insert(
             user.username.clone(),
@@ -422,7 +425,9 @@ async fn wal_auth_usage_credentials_and_roster_follow_one_generation() {
         }
     });
     for _ in 0..64 {
-        let roster = store.build_server_roster("main", false).unwrap();
+        let roster = store
+            .build_server_roster("main", sbm::config::NodeAccessMode::Default, false)
+            .unwrap();
         let user = &roster.trojan[0];
         let (secret, id) = &expected[&user.username];
         assert_eq!(user.secret.expose_secret(), secret.expose_secret());
@@ -750,6 +755,8 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[path = "server_integration/edge.rs"]
+mod edge;
 #[path = "server_integration/quota_policy.rs"]
 mod quota_policy;
 
@@ -1005,7 +1012,9 @@ async fn real_sing_box_server_sync_and_subscribe_connections_grpc_stream() {
 
     // Exercise a real proxied connection (sing-box client -> Trojan server -> echo.invalid)
     // and verify active -> live view -> update -> closed -> reconnect replay on the real stream.
-    let roster = store.build_server_roster("main", false).unwrap();
+    let roster = store
+        .build_server_roster("main", sbm::config::NodeAccessMode::Default, false)
+        .unwrap();
     let trojan_pw = roster.trojan[0].secret.expose_secret().clone();
     let client_socks_port = free_loopback_port();
     let client_cfg_path = dir.join("client.json");
@@ -2270,6 +2279,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     settings.nodes.clear();
 
     let base_node = |name: &str, host: &str, ip: &str, mult: f64, has_snell: bool| NodeSettings {
+        access: None,
         name: name.to_string(),
         host: host.to_string(),
         ip: ip.to_string(),
@@ -2331,8 +2341,12 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         .unwrap();
 
     // 1. Server roster isolation & derived credentials match Envelope per node.
-    let jp_roster = store.build_server_roster("jp-1", true).unwrap();
-    let us_roster = store.build_server_roster("us-1", false).unwrap();
+    let jp_roster = store
+        .build_server_roster("jp-1", sbm::config::NodeAccessMode::Default, true)
+        .unwrap();
+    let us_roster = store
+        .build_server_roster("us-1", sbm::config::NodeAccessMode::Default, false)
+        .unwrap();
     assert_eq!(jp_roster.trojan.len(), 2);
     assert_eq!(us_roster.trojan.len(), 1);
     assert_eq!(us_roster.trojan[0].username, "alice");
@@ -2519,7 +2533,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         allowed_nodes: Vec::new(),
         preferred_node: None,
     };
-    assert!(!orphan_pin.allows_node("jp-1"));
+    assert!(!orphan_pin.allows_node("jp-1", sbm::config::NodeAccessMode::Default));
     assert!(sbm_model::validate_node_id("all").is_err());
     assert!(sbm_model::validate_node_id("none").is_err());
     assert!(

@@ -129,6 +129,37 @@ enum Commands {
         json: bool,
     },
 
+    #[command(name = "_portal-state", hide = true)]
+    PortalState,
+    #[command(name = "_export-node", hide = true)]
+    ExportNode {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        digest_only: bool,
+    },
+    #[command(name = "_edge-state", hide = true)]
+    EdgeState {
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+    },
+    #[command(name = "_sync-edge", hide = true)]
+    SyncEdge {
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+    },
+    #[command(name = "_reconcile-edge-tls", hide = true)]
+    ReconcileEdgeTls {
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+    },
+    #[command(name = "_apply-edge", hide = true)]
+    ApplyEdge {
+        #[arg(long)]
+        package_dir: PathBuf,
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+    },
     /// Internal roster snapshot helper invoked via `runuser -u sbm`.
     #[command(name = "_export-roster", hide = true)]
     ExportRoster {
@@ -229,6 +260,16 @@ enum Commands {
 
     /// Render, validate and atomically install server config; restart only when needed.
     Sync {
+        /// Push current Portal grants to one explicit edge.
+        #[arg(long,conflicts_with_all=["reconcile","output","sing_box","no_reload","dry_run","status"])]
+        node: Option<String>,
+        /// Inspect Portal and Edge health without pushing credentials.
+        #[arg(long,conflicts_with_all=["reconcile","output","sing_box","no_reload","dry_run","force"])]
+        status: bool,
+        #[arg(long, requires = "status")]
+        json: bool,
+        #[arg(long,default_value=sbm::provision::DEFAULT_REMOTE_ROOT)]
+        remote_root: String,
         /// Print redacted synthesized server JSON to stdout without writing or reloading.
         #[arg(long)]
         dry_run: bool,
@@ -392,6 +433,50 @@ pub(super) fn run() -> Result<(), String> {
             )?;
             check::run_check_command(&settings, loaded_key.as_ref(), json, &ui)
         }
+        Commands::PortalState => {
+            let path = ServerSettings::resolve_config_path(cli.config.as_deref())?;
+            let s = ServerSettings::load(Some(&path))?;
+            println!("{}", sbm::edge::remote::portal_report(&s, &path)?);
+            Ok(())
+        }
+        Commands::ExportNode { node, digest_only } => {
+            let s = ServerSettings::load(cli.config.as_deref())?;
+            let roster = sbm::edge::WireNodeRoster::export(&s, &node)?;
+            let data = if digest_only {
+                serde_json::to_string(&roster.summary())
+            } else {
+                serde_json::to_string(&roster)
+            }
+            .map_err(|_| "serialize edge roster")?;
+            if data.len() > sbm::edge::MAX_WIRE {
+                return Err("edge roster exceeds 8 MiB".into());
+            }
+            println!("{data}");
+            Ok(())
+        }
+        Commands::EdgeState { sysroot } => sbm::edge::run(
+            &ServerSettings::resolve_config_path(cli.config.as_deref())?,
+            sysroot.as_deref(),
+            sbm::edge::Operation::State,
+        ),
+        Commands::SyncEdge { sysroot } => sbm::edge::run(
+            &ServerSettings::resolve_config_path(cli.config.as_deref())?,
+            sysroot.as_deref(),
+            sbm::edge::Operation::Sync,
+        ),
+        Commands::ApplyEdge {
+            package_dir,
+            sysroot,
+        } => sbm::edge::run(
+            &ServerSettings::resolve_config_path(cli.config.as_deref())?,
+            sysroot.as_deref(),
+            sbm::edge::Operation::Apply(&package_dir),
+        ),
+        Commands::ReconcileEdgeTls { sysroot } => sbm::edge::run(
+            &ServerSettings::resolve_config_path(cli.config.as_deref())?,
+            sysroot.as_deref(),
+            sbm::edge::Operation::Renew,
+        ),
         Commands::ExportRoster { dry_run, reconcile } => {
             let settings = ServerSettings::load(cli.config.as_deref())?;
             let json = export_roster_json(&settings, dry_run, reconcile)?;
@@ -466,6 +551,10 @@ pub(super) fn run() -> Result<(), String> {
             live::run_live_command(&settings, user, once, json, redact, &ui)
         }
         Commands::Sync {
+            node,
+            status,
+            json,
+            remote_root,
             reconcile,
             force,
             dry_run,
@@ -473,8 +562,21 @@ pub(super) fn run() -> Result<(), String> {
             sing_box,
             no_reload,
         } => {
+            if (node.is_some() || status) && cli.remote.is_some() {
+                return Err(
+                    "sbm sync --node and --status select hosts from inventory; omit --remote"
+                        .into(),
+                );
+            }
             let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
             let settings = ServerSettings::load(Some(&resolved_cfg))?;
+            if node.is_some() || status {
+                let root = sbm::provision::validate_remote_root(&remote_root)?;
+                if let Some(id) = node {
+                    return sbm::edge::remote::sync(&settings, &id, &root, force);
+                }
+                return sbm::edge::remote::status(&settings, &root, json);
+            }
             let out_path = output.unwrap_or_else(|| settings.server_config_path.clone());
             let sb_bin = sing_box.unwrap_or_else(|| settings.sing_box_binary.clone());
             let rendered = sync_node_from_settings(
@@ -506,6 +608,12 @@ pub(super) fn run() -> Result<(), String> {
         Commands::Provision(args) => args.run(&cli, &ui),
         Commands::Deploy(args) => args.run(&cli, &ui),
         Commands::Tls { action } => {
+            if cli.remote.is_none()
+                && let Ok(path) = ServerSettings::resolve_config_path(cli.config.as_deref())
+                && let Ok(edge) = sbm::edge::EdgeRuntimeConfig::load(&path)
+            {
+                return tls::edge(&edge, action, &ui);
+            }
             let Some(settings) = forward_or_load_local_settings(&cli)? else {
                 return Ok(());
             };
