@@ -1,0 +1,439 @@
+use super::*;
+use sbm::{
+    quota::{MonthlyQuota, OverrideMode},
+    reconcile::{
+        EffectiveRoster, Execution, ObservationState::*, ReconcileStatus, VerificationLevel,
+        current_cycle,
+    },
+    sync::export_roster_json,
+};
+fn fixture() -> (PathBuf, ServerSettings) {
+    let dir = env::temp_dir().join(format!(
+        "sbm-quota-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let settings = test_settings(&dir);
+    (dir, settings)
+}
+fn publish(s: &ServerSettings, v: EffectiveRoster) {
+    ReconcileStatus {
+        identity: v.identity,
+        decision: v.decision,
+        execution: Execution {
+            execution_digest: "fixture".into(),
+            verification_level: VerificationLevel::VerifiedRestarted,
+            service_instance: Some("instance".into()),
+            verified_at: Some(Utc::now().to_rfc3339()),
+        },
+        observation: v.observation,
+    }
+    .publish(&s.reconcile_status_path)
+    .unwrap();
+}
+#[cfg(unix)]
+#[test]
+fn locked_sync_reloads_runtime_and_rejects_generation_drift() {
+    let (dir, mut s) = fixture();
+    s.sing_box_binary = "/bin/true".into();
+    let runtime = dir.join("config/inventory/runtime.yaml");
+    let deployed = dir.join("deployments/current/runtime.yaml");
+    for path in [&runtime, &deployed] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    let mut updated = s.clone();
+    updated.nodes.get_mut("main").unwrap().trojan_port = 18449;
+    fs::write(&runtime, serde_yaml_ng::to_string(&updated).unwrap()).unwrap();
+    fs::write(&deployed, serde_yaml_ng::to_string(&s).unwrap()).unwrap();
+    let sync = || {
+        sbm::sync::sync_node_from_settings(
+            &s,
+            Some(&runtime),
+            &SyncOptions {
+                output_path: &s.server_config_path,
+                sing_box_binary: &s.sing_box_binary,
+                systemd_service: &s.sing_box_service,
+                dry_run: false,
+                reload_service: false,
+                force: false,
+                reconcile: false,
+            },
+        )
+    };
+    assert!(sync().unwrap_err().contains("generation"));
+    assert!(!s.database_path.exists() && !s.server_config_path.exists());
+    fs::copy(&runtime, &deployed).unwrap();
+    let rendered: serde_json::Value = serde_json::from_str(&sync().unwrap()).unwrap();
+    assert_eq!(rendered["inbounds"][0]["listen_port"], 18449);
+    assert!(!s.reconcile_status_path.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn roster_exports_only_service_owned_certificate_digests() {
+    use sbm::config::HttpsMode;
+    let (dir, mut s) = fixture();
+    let state = dir.join("state");
+    fs::create_dir(&state).unwrap();
+    s.database_path = state.join("sbm.db");
+    Store::open(&s.database_path)
+        .unwrap()
+        .ensure_all_nodes_secrets(&s)
+        .unwrap();
+    for (mode, parent, exported) in [
+        (HttpsMode::Manual, &dir, false),
+        (HttpsMode::Manual, &state, true),
+        (HttpsMode::Acme, &dir, true),
+    ] {
+        let path = parent.join("cert.pem");
+        fs::write(&path, b"fixture").unwrap();
+        s.portal.https.mode = mode;
+        s.nodes.get_mut("main").unwrap().tls.certificate_path = Some(path.display().to_string());
+        let wire: serde_json::Value =
+            serde_json::from_str(&export_roster_json(&s, false, true).unwrap()).unwrap();
+        let expected = if exported {
+            sbm::reconcile::read_public_cert_pem_digest(&path).unwrap()
+        } else {
+            None
+        };
+        assert_eq!(wire["cert_pem_sha256"].as_str(), expected.as_deref());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn observation_matrix_re_evaluates_current_intent_without_crossing_identity_boundaries() {
+    let (dir, mut s) = fixture();
+    s.traffic_stats.plan_total_bytes = Some(100);
+    s.traffic_stats.privileged_reserve = Some("10B".parse().unwrap());
+    assert!(export_roster_json(&s, false, true).is_err());
+    assert!(!s.database_path.exists());
+    let mut db = Store::open(&s.database_path).unwrap();
+    let alice = db
+        .create_account_with_options(
+            "alice",
+            &[Protocol::Trojan],
+            false,
+            Some(MonthlyQuota::new(60).unwrap()),
+        )
+        .unwrap();
+    let bob = db.create_account("bob", &[Protocol::Trojan]).unwrap();
+    assert!(export_roster_json(&s, false, true).is_err());
+    assert!(db.get_node_secrets("main").unwrap().is_none());
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let load = |db: &Store| EffectiveRoster::load(&s, db).unwrap();
+    assert_eq!(load(&db).observation.state, Uninitialized);
+    let tpath = telemetry_db_path(&s.database_path);
+    let now = Utc::now();
+    let add = |t: &mut TelemetryStore, id, bytes| {
+        t.apply_usage_deltas(
+            &[UsageRowDelta {
+                node_id: "main".into(),
+                usage_date: local_date(now, &s.traffic_stats.timezone).unwrap(),
+                account_id: id,
+                protocol: "trojan".into(),
+                upload_bytes: bytes,
+                download_bytes: 0,
+            }],
+            &now.to_rfc3339(),
+        )
+        .unwrap()
+    };
+    let mut t = TelemetryStore::open(&tpath).unwrap();
+    assert_eq!(load(&db).observation.state, Healthy);
+    add(&mut t, alice.id, 32);
+    add(&mut t, bob.id, 14);
+    assert_eq!(load(&db).observation.state, CollectorUnhealthy);
+    for (connected, age, state) in [
+        (false, 0, CollectorUnhealthy),
+        (true, 181, CollectorUnhealthy),
+        (true, 0, Healthy),
+    ] {
+        t.record_collector_health("main", now - chrono::Duration::seconds(age), connected)
+            .unwrap();
+        assert_eq!(load(&db).observation.state, state);
+    }
+    let view = load(&db);
+    assert!(view.decision.automatic_protection && view.decision.zero_privileged_warning);
+    assert_eq!(view.decision.personal_exceeded_ids, [alice.id]);
+    assert_eq!(
+        view.observation.last_known_account_billed_bytes,
+        BTreeMap::from([(alice.id, 64)])
+    );
+    publish(&s, view);
+    let wire: serde_json::Value =
+        serde_json::from_str(&export_roster_json(&s, false, true).unwrap()).unwrap();
+    assert_eq!(wire["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(wire["roster"]["trojan"][0]["enabled"], false);
+    drop(t);
+    fs::rename(&tpath, dir.join("previous.db")).unwrap();
+    assert_eq!(load(&db).observation.state, MissingAfterInitialized);
+    fs::create_dir(&tpath).unwrap();
+    assert_eq!(load(&db).observation.state, Unreadable);
+    let cycle = current_cycle(&s, now).unwrap();
+    db.set_node_quota_override(&cycle, OverrideMode::Allow)
+        .unwrap();
+    assert_eq!(load(&db).decision.suspended_account_ids, [alice.id]);
+    db.set_account_quota("alice", Some(MonthlyQuota::new(65).unwrap()))
+        .unwrap();
+    assert!(load(&db).decision.suspended_account_ids.is_empty());
+    db.clear_node_quota_override("main", Some(&cycle)).unwrap();
+    db.set_account_privilege("alice", true).unwrap();
+    assert_eq!(load(&db).decision.suspended_account_ids, [bob.id]);
+    fs::remove_dir(&tpath).unwrap();
+    let mut t = TelemetryStore::open(&tpath).unwrap();
+    add(&mut t, bob.id, 60);
+    let view = load(&db);
+    assert_eq!(view.observation.state, Regressed);
+    assert_eq!(view.observation.last_known_node_billed_bytes, Some(120));
+    assert_eq!(
+        view.observation.last_known_account_billed_bytes[&alice.id],
+        64
+    );
+    drop(t);
+    fs::rename(tpath, dir.join("new.db")).unwrap();
+    let receipt = ReconcileStatus::read(&s.reconcile_status_path).unwrap();
+    for field in 0..3 {
+        let mut r = receipt.clone();
+        match field {
+            0 => r.identity.database_identity.push('x'),
+            1 => r.identity.node_id.push('x'),
+            _ => r.identity.cycle_identity.timezone.push('x'),
+        };
+        r.publish(&s.reconcile_status_path).unwrap();
+        let v = load(&db);
+        assert_eq!(v.observation.state, Uninitialized);
+        assert!(v.decision.suspended_account_ids.is_empty());
+    }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss() {
+    let (dir, mut s) = fixture();
+    let mut other = s.portal_node().clone();
+    other.host = "other.example.com".into();
+    s.nodes.insert("other".into(), other);
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db
+        .create_account_with_options(
+            "alice",
+            &[Protocol::Trojan],
+            false,
+            Some(MonthlyQuota::new(5).unwrap()),
+        )
+        .unwrap();
+    let now = Utc::now();
+    let cycle = current_cycle(&s, now).unwrap();
+    db.set_node_quota_override(&cycle, OverrideMode::Protect)
+        .unwrap();
+    let path = telemetry_db_path(&s.database_path);
+    let mut t = TelemetryStore::open(&path).unwrap();
+    t.apply_usage_deltas(
+        &[UsageRowDelta {
+            node_id: "main".into(),
+            usage_date: cycle.cycle_start,
+            account_id: alice.id,
+            protocol: "trojan".into(),
+            upload_bytes: 10,
+            download_bytes: 0,
+        }],
+        &now.to_rfc3339(),
+    )
+    .unwrap();
+    t.record_collector_health("main", now, true).unwrap();
+    drop(t);
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    fs::rename(path, dir.join("unavailable.db")).unwrap();
+    let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let (port, server) = wal_server(&s).await;
+    let html = || async {
+        let (code, _, html) = http_request(port, "GET", &url, &[]).await;
+        assert_eq!(code, 200);
+        html
+    };
+    let both = html().await;
+    assert!(
+        both.contains("该节点当前处于流量保护期")
+            && both.contains("当前账户本月门户节点流量配额已达上限")
+            && both.contains("按最近已知计量判断")
+    );
+    db.set_account_privilege("alice", true).unwrap();
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    let personal = html().await;
+    assert!(personal.contains("已达上限") && !personal.contains("不受此次限制"));
+    db.set_node_quota_override(&cycle, OverrideMode::Allow)
+        .unwrap();
+    let personal = html().await;
+    assert!(personal.contains("已达上限") && !personal.contains("等待执行确认"));
+    db.set_node_quota_override(&cycle, OverrideMode::Protect)
+        .unwrap();
+    db.set_account_quota("alice", None).unwrap();
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    assert!(
+        html()
+            .await
+            .contains("节点处于流量保护期，当前账户不受此次限制")
+    );
+    db.set_account_node_policy(
+        "alice",
+        &AccountNodePolicy {
+            mode: NodeSelectionMode::Pinned,
+            allowed_nodes: vec!["other".into()],
+            preferred_node: Some("other".into()),
+        },
+    )
+    .unwrap();
+    let excluded = html().await;
+    assert!(!excluded.contains("流量保护期") && !excluded.contains("流量统计降级"));
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn portal_receipts_are_scoped_to_this_accounts_causes() {
+    let (dir, mut s) = fixture();
+    s.traffic_stats.privileged_reserve = Some("10B".parse().unwrap());
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    db.create_account("bob", &[Protocol::Trojan]).unwrap();
+    let cycle = current_cycle(&s, Utc::now()).unwrap();
+    let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let (port, server) = wal_server(&s).await;
+    let html = || async {
+        let (code, _, body) = http_request(port, "GET", &url, &[]).await;
+        assert_eq!(code, 200);
+        body
+    };
+    let mut previous = EffectiveRoster::load(&s, &db).unwrap();
+    previous.identity.cycle_identity =
+        current_cycle(&s, Utc::now() - chrono::Duration::days(32)).unwrap();
+    publish(&s, previous);
+    let rollover = html().await;
+    assert!(rollover.contains("流量统计降级，本周期暂无可用计量"));
+    assert!(!rollover.contains("执行回执未知"));
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    db.set_account_enabled("bob", false).unwrap();
+    assert_eq!(
+        EffectiveRoster::load(&s, &db).unwrap().enforcement(),
+        "pending"
+    );
+    let unaffected = html().await;
+    assert!(!unaffected.contains("等待执行确认") && !unaffected.contains("执行回执未知"));
+    db.set_account_privilege("alice", true).unwrap();
+    fs::remove_file(&s.reconcile_status_path).unwrap();
+    let exempt = html().await;
+    assert!(!exempt.contains("执行回执未知") && !exempt.contains("流量统计降级"));
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    db.set_node_quota_override(&cycle, OverrideMode::Protect)
+        .unwrap();
+    let pending = html().await;
+    assert!(pending.contains("节点处于流量保护期，当前账户不受此次限制"));
+    assert!(!pending.contains("等待执行确认") && !pending.contains("流量统计降级"));
+    db.set_account_privilege("alice", false).unwrap();
+    assert!(html().await.contains("等待执行确认"));
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    db.set_account_enabled("bob", true).unwrap();
+    db.set_account_privilege("bob", true).unwrap();
+    assert_eq!(
+        EffectiveRoster::load(&s, &db).unwrap().enforcement(),
+        "pending"
+    );
+    let suspended = html().await;
+    let date = cycle.cycle_end.succ_opt().unwrap();
+    assert!(suspended.contains(&format!("该节点当前处于流量保护期，预计于 {date} 恢复")));
+    assert!(!suspended.contains("等待执行确认"));
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
+    let (dir, mut s) = fixture();
+    s.traffic_stats.enabled = false;
+    s.nodes.get_mut("main").unwrap().ssh_target = Some("example.invalid".into());
+    let path = dir.join("runtime.yaml");
+    fs::write(&path, serde_yaml_ng::to_string(&s).unwrap()).unwrap();
+    let cli = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .env("SBM_LOCAL", "1")
+            .arg("--config")
+            .arg(&path)
+            .args(["quota", action, "--json"])
+            .output()
+            .unwrap()
+    };
+    assert!(!cli("status").status.success());
+    assert!(!s.database_path.exists());
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let (port, server) = wal_server(&s).await;
+    let run = |action: &str| {
+        let out = cli(action);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    db.set_account_quota("alice", Some(MonthlyQuota::new(5).unwrap()))
+        .unwrap();
+    let (code, _, body) = http_request(port, "GET", &url, &[]).await;
+    assert_eq!(code, 200);
+    assert!(!body.contains("执行回执未知") && !body.contains("等待执行确认"));
+    assert_eq!(run("protect")["saved"], true);
+    assert!(s.sync_trigger_path.is_file());
+    assert_eq!(run("status")["enforcement"], "unknown");
+    assert!(
+        http_request(port, "GET", &url, &[])
+            .await
+            .2
+            .contains("执行回执未知")
+    );
+    let confirm = || publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+    confirm();
+    let status = run("status");
+    assert_eq!(status["observation"], "disabled");
+    assert_eq!(status["enforcement"], "verified");
+    assert!(
+        http_request(port, "GET", &url, &[])
+            .await
+            .2
+            .contains("该节点当前处于流量保护期，预计于")
+    );
+    assert_eq!(
+        http_request(port, "GET", &format!("{url}usage"), &[])
+            .await
+            .0,
+        404
+    );
+    run("allow");
+    assert_eq!(run("status")["enforcement"], "pending");
+    assert!(
+        http_request(port, "GET", &url, &[])
+            .await
+            .2
+            .contains("恢复处理中")
+    );
+    run("auto");
+    assert!(db.get_node_quota_override("main").unwrap().is_none());
+    confirm();
+    assert!(
+        !http_request(port, "GET", &url, &[])
+            .await
+            .2
+            .contains("流量保护期")
+    );
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}

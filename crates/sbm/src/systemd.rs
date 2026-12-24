@@ -2,7 +2,7 @@
 //! - `sing-box.service`: proxy dataplane (`CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH`).
 //! - `sbm.service`: unprivileged `sbm` (`CAP_NET_BIND_SERVICE` only), built-in pure-Rust
 //!   TLS 1.3 / HTTP/2 + ACME renewal, 100% read-only `GET` portal, and SQLite WAL writer.
-//! - `sbm-sync.path` & `sbm-sync.service`: root-only trigger unit running `sbm sync`.
+//! - `sbm-sync.path` and `sbm-sync.timer` trigger the same root reconciliation service.
 
 use std::path::Path;
 
@@ -20,6 +20,7 @@ pub struct RenderedSystemdUnits {
     pub sbm_service: String,
     pub sync_path: String,
     pub sync_service: String,
+    pub sync_timer: String,
 }
 
 /// Parameters controlling unit file paths.
@@ -123,7 +124,7 @@ WantedBy=multi-user.target
     )
 }
 
-/// Render hardened `sing-box.service`, `sbm.service`, `sbm-sync.path`, and `sbm-sync.service`.
+/// Render both services and the path, timer and oneshot reconciliation units.
 pub fn render_systemd_units(params: &UnitRenderParams) -> RenderedSystemdUnits {
     let mut rw_paths = vec![systemd_quote_value(&params.state_dir)];
     for extra in &params.extra_read_write_paths {
@@ -202,9 +203,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=120s
 User=root
 WorkingDirectory={workdir}
-ExecStart={bin} --config {cfg} sync
+ExecStart={bin} --config {cfg} sync --reconcile
 UMask=0077
 ProtectHome=true
 PrivateTmp=true
@@ -227,6 +229,19 @@ ProtectControlGroups=true
         sbm_service,
         sync_path,
         sync_service,
+        sync_timer: "[Unit]
+Description=Reconcile portal admission and certificates
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=sbm-sync.service
+
+[Install]
+WantedBy=timers.target
+"
+        .into(),
     }
 }
 
@@ -285,6 +300,13 @@ mod tests {
                 .contains("PathChanged=/var/lib/sing-box-manager/node-sync.trigger")
         );
         assert!(units.sync_service.contains("User=root"));
+        assert!(units.sync_service.contains("sync --reconcile\nUMask=0077"));
+        assert!(
+            units.sync_timer.contains(
+                "OnBootSec=60s\nOnUnitActiveSec=60s\nAccuracySec=1s\nUnit=sbm-sync.service"
+            )
+        );
+        assert!(!units.sbm_service.contains("/var/lib/sbm-reconcile"));
         assert!(units.sync_service.contains(
             "ExecStart=/usr/local/bin/sbm --config /opt/sing-box-manager/config/inventory/runtime.yaml sync"
         ));

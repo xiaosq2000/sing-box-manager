@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sbm_model::{DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, NodeUsageSummary, Usage};
 use serde::Serialize;
 
 use crate::config::ServerSettings;
+use crate::quota::{BilledUsage, CycleIdentity};
 use crate::store::{Store, assert_safe_sqlite_version};
 use crate::time::{BillingCycle, billing_cycle_for_date, local_date, trailing_dates};
 
@@ -41,7 +42,19 @@ pub const PRUNE_BATCH_SIZE: i64 = 5_000;
 /// Defensive upper bound applied to CLI/API `--limit` values before converting to SQLite `i64`.
 pub const MAX_QUERY_LIMIT: usize = 10_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectorHealth {
+    pub node_id: String,
+    pub updated_at: DateTime<Utc>,
+    pub connected: bool,
+}
+
 const TELEMETRY_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS collector_health (
+    id INTEGER PRIMARY KEY CHECK (id = 1), node_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL, connected INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS daily_usage (
     node_id TEXT NOT NULL,
     usage_date TEXT NOT NULL,
@@ -1368,6 +1381,108 @@ impl TelemetryStore {
         Self::rank_domains(rows, capped, |_| true)
     }
 
+    pub fn record_collector_health(
+        &mut self,
+        node_id: &str,
+        now_utc: DateTime<Utc>,
+        connected: bool,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO collector_health (id,node_id,updated_at,connected) VALUES (1,?1,?2,?3)
+                 ON CONFLICT(id) DO UPDATE SET node_id=?1,updated_at=?2,connected=?3",
+                params![node_id, now_utc.to_rfc3339(), connected],
+            )
+            .map_err(|e| format!("record collector health: {e}"))?;
+        Ok(())
+    }
+
+    pub fn collector_health(&self) -> Result<Option<CollectorHealth>, String> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='collector_health')",
+            [], |r| r.get(0),
+        ).map_err(|e| format!("check collector health schema: {e}"))?;
+        if !exists {
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT node_id,updated_at,connected FROM collector_health WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("read collector health: {e}"))?;
+        row.map(|(node_id, stamp, connected)| {
+            Ok(CollectorHealth {
+                node_id,
+                updated_at: stamp
+                    .parse()
+                    .map_err(|e| format!("invalid heartbeat timestamp: {e}"))?,
+                connected,
+            })
+        })
+        .transpose()
+    }
+
+    fn scan_node_cycle(
+        &self,
+        node_id: &str,
+        cycle: &BillingCycle,
+        mut visit: impl FnMut(i64, u64, u64),
+    ) -> Result<CycleUsage, String> {
+        let mut total = CycleUsage::default();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT account_id, upload_bytes, download_bytes FROM daily_usage
+                 WHERE node_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
+            )
+            .map_err(|e| format!("prepare portal summary: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![node_id, cycle.start.to_string(), cycle.end.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
+            )
+            .map_err(|e| format!("query portal summary: {e}"))?;
+        for row in rows {
+            let (id, up, down) = row.map_err(|e| format!("read portal summary: {e}"))?;
+            total.add(up, down);
+            visit(id, up, down);
+        }
+        Ok(total)
+    }
+
+    pub fn portal_cycle_billed_usage(
+        &self,
+        settings: &ServerSettings,
+        cycle: &BillingCycle,
+    ) -> Result<BilledUsage, String> {
+        let node_id = settings.portal_node_id();
+        let stats = &settings.traffic_stats;
+        let mut accounts = BTreeMap::<i64, CycleUsage>::new();
+        let total = self.scan_node_cycle(node_id, cycle, |id, up, down| {
+            accounts.entry(id).or_default().add(up, down)
+        })?;
+        let multiplier = settings.portal_node().billing_multiplier;
+        let bill = |usage: CycleUsage| billed_bytes_for_raw(usage.raw(), multiplier);
+        Ok(BilledUsage {
+            cycle: CycleIdentity::new(node_id, &stats.timezone, stats.billing_day, cycle),
+            node_billed_bytes: bill(total),
+            account_billed_bytes: accounts
+                .into_iter()
+                .map(|(id, usage)| (id, bill(usage)))
+                .collect(),
+        })
+    }
+
     /// Scan the portal node once. Existing (including disabled) accounts get named
     /// rows; deleted IDs still consume the shared plan. Round each scope only once.
     pub fn portal_cycle_summary(
@@ -1385,37 +1500,17 @@ impl TelemetryStore {
         };
         let mut active = HashMap::<i64, CycleUsage>::new();
         let mut deleted = CycleUsage::default();
-        let mut total = CycleUsage::default();
-        if let Some(store) = telemetry {
-            let mut stmt = store
-                .conn
-                .prepare(
-                    "SELECT account_id, upload_bytes, download_bytes FROM daily_usage
-                 WHERE node_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
-                )
-                .map_err(|e| format!("prepare portal summary: {e}"))?;
-            let rows = stmt
-                .query_map(
-                    params![node_id, cycle.start.to_string(), cycle.end.to_string()],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?.max(0) as u64,
-                            r.get::<_, i64>(2)?.max(0) as u64,
-                        ))
-                    },
-                )
-                .map_err(|e| format!("query portal summary: {e}"))?;
-            for row in rows {
-                let (id, up, down) = row.map_err(|e| format!("read portal summary: {e}"))?;
-                total.add(up, down);
+        let total = if let Some(store) = telemetry {
+            store.scan_node_cycle(node_id, cycle, |id, up, down| {
                 if active_accounts.contains_key(&id) {
                     active.entry(id).or_default().add(up, down);
                 } else {
                     deleted.add(up, down);
                 }
-            }
-        }
+            })?
+        } else {
+            CycleUsage::default()
+        };
         let bill = |raw| billed_bytes_for_raw(raw, multiplier);
         // Keep the sum of the reported raw amounts wide: two saturated accounts
         // should each have a 50% share, not 100% each.
@@ -1962,6 +2057,81 @@ mod tests {
             "portal: {node: main}\nnodes: {main: {host: example.test, ip: 192.0.2.1}}",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn portal_billing_rounds_each_scope_once_and_saturates() {
+        let mut settings = portal_settings();
+        settings.nodes.get_mut("main").unwrap().billing_multiplier = 0.5;
+        let store = TelemetryStore::open_in_memory().unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO daily_usage VALUES
+          ('main','2026-01-01',1,'trojan',1,0,'t'),
+          ('main','2026-01-31',1,'naive',0,1,'t'),
+          ('main','2026-01-10',2,'naive',1,0,'t'),
+          ('main','2026-01-10',99,'snell',0,1,'t'),
+          ('main','2026-02-01',1,'naive',100,0,'t'),
+          ('other','2026-01-01',1,'naive',100,0,'t');",
+            )
+            .unwrap();
+        let cycle = billing_cycle_for_date("2026-01-01".parse().unwrap(), 1);
+        let billed = store.portal_cycle_billed_usage(&settings, &cycle).unwrap();
+        assert_eq!(
+            billed.cycle,
+            CycleIdentity::new(
+                "main",
+                &settings.traffic_stats.timezone,
+                settings.traffic_stats.billing_day,
+                &cycle
+            )
+        );
+        assert_eq!(billed.node_billed_bytes, 2);
+        assert_eq!(
+            billed.account_billed_bytes,
+            BTreeMap::from([(1, 1), (2, 1), (99, 1)])
+        );
+        settings.nodes.get_mut("main").unwrap().billing_multiplier = 1.0;
+        store
+            .conn()
+            .execute(
+                "UPDATE daily_usage SET upload_bytes=?1,download_bytes=?1",
+                [i64::MAX],
+            )
+            .unwrap();
+        let billed = store.portal_cycle_billed_usage(&settings, &cycle).unwrap();
+        assert_eq!(billed.node_billed_bytes, u64::MAX);
+        assert_eq!(billed.account_billed_bytes[&1], u64::MAX);
+    }
+
+    #[test]
+    fn legacy_read_only_telemetry_has_no_heartbeat_until_writer_upgrade() {
+        let path =
+            std::env::temp_dir().join(format!("sbm-legacy-health-{}.db", std::process::id()));
+        let store = TelemetryStore::open(&path).unwrap();
+        store
+            .conn()
+            .execute_batch("DROP TABLE collector_health")
+            .unwrap();
+        drop(store);
+        let reader = TelemetryStore::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(reader.collector_health().unwrap(), None);
+        let mut writer = TelemetryStore::open(&path).unwrap();
+        let now = Utc::now();
+        writer.record_collector_health("main", now, true).unwrap();
+        writer.record_collector_health("other", now, false).unwrap();
+        assert_eq!(
+            reader.collector_health().unwrap(),
+            Some(CollectorHealth {
+                node_id: "other".into(),
+                updated_at: now,
+                connected: false
+            })
+        );
+        drop(reader);
+        drop(writer);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

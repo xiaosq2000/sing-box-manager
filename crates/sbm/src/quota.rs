@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::parse_byte_size;
 use crate::time::{BillingCycle, resume_date_after};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CycleIdentity {
     pub node_id: String,
     pub timezone: String,
@@ -67,16 +67,28 @@ impl From<PrivilegeReserve> for ReserveValue {
     }
 }
 
+/// Fractional sizes need an explicit multi-byte unit, never implicit rounding to bytes.
+pub fn parse_quota_bytes(text: &str) -> Result<u64, String> {
+    let unit = text
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '_'))
+        .trim();
+    if text.contains('.') && (unit.is_empty() || unit.eq_ignore_ascii_case("b")) {
+        return Err("fractional size requires a multi-byte unit".into());
+    }
+    let bytes = parse_byte_size(text)?;
+    // Decimal sizes use f64, where u64::MAX rounds up to 2^64.
+    if bytes == u64::MAX && text.contains('.') {
+        return Err("decimal size exceeds the representable byte range".into());
+    }
+    Ok(bytes)
+}
+
 impl FromStr for PrivilegeReserve {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, String> {
         let Some(percent) = text.trim().strip_suffix('%') else {
-            let bytes = parse_byte_size(text)?;
-            // Decimal sizes use f64, where u64::MAX rounds up to 2^64.
-            if bytes == u64::MAX && text.contains('.') {
-                return Err("decimal reserve exceeds the representable byte range".into());
-            }
-            return Self::bytes(bytes);
+            return Self::bytes(parse_quota_bytes(text)?);
         };
         let (whole, fraction) = percent.split_once('.').unwrap_or((percent, "0"));
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -164,7 +176,8 @@ impl ResolvedPlanReserve {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OverrideMode {
     Protect,
     Allow,
@@ -281,6 +294,7 @@ mod tests {
     #[test]
     fn reserve_fixed_point_rounds_down_and_round_trips() {
         for (text, expected) in [
+            ("1.5KiB", 1536),
             ("12.5%", 1250),
             ("12.55%", 1255),
             ("0.01%", 1),
@@ -349,7 +363,16 @@ mod tests {
 
     #[test]
     fn reserve_yaml_rejects_invalid_numbers_and_internal_spaces() {
-        for yaml in ["12.5", "-5", r#""12.5 %""#] {
+        for yaml in [
+            "12.5",
+            "-5",
+            r#""12.5 %""#,
+            "'12.5'",
+            "'0.5'",
+            "'12.5B'",
+            "'12.5b'",
+            "'12.5 B'",
+        ] {
             assert!(
                 serde_yaml_ng::from_str::<PrivilegeReserve>(yaml).is_err(),
                 "{yaml}"

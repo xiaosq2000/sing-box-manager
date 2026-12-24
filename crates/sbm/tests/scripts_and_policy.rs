@@ -530,6 +530,7 @@ set -euo pipefail
 verb=$1
 case "$verb" in
   is-active) [[ -f "$ACTIVE_FLAG" ]] ;;
+  show) echo "fixture-$(<"$RESTART_COUNT")" ;;
   is-enabled) [[ -f "$ENABLED_FLAG" ]] ;;
   stop) rm -f "$ACTIVE_FLAG" ;;
   disable) rm -f "$ENABLED_FLAG" ;;
@@ -618,12 +619,20 @@ esac
         .unwrap()
         .create_account("alice", &sbm_model::SUPPORTED_PROTOCOLS)
         .unwrap();
+    let receipt_path = sysroot.join("var/lib/sbm-reconcile/status.json");
+    assert!(!receipt_path.exists());
     let ok_apply = run_apply(&[]);
     assert!(
         ok_apply.status.success(),
         "_apply-node failed: {}",
         String::from_utf8_lossy(&ok_apply.stderr)
     );
+    let receipt = sbm::reconcile::ReconcileStatus::read(&receipt_path).unwrap();
+    assert_eq!(
+        receipt.execution.verification_level,
+        sbm::reconcile::VerificationLevel::VerifiedRestarted
+    );
+    assert!(receipt.execution.verified());
     let live_cfg = sysroot.join("usr/local/etc/sing-box/config.json");
     let rendered = fs::read_to_string(&live_cfg).unwrap();
     assert!(

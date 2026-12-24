@@ -49,6 +49,7 @@ struct DomainRowView {
 #[derive(Template)]
 #[template(path = "portal.html")]
 struct PortalTemplate<'a> {
+    quota_banner: Option<&'a str>,
     css: &'static str,
     theme_boot_js: &'static str,
     js: &'static str,
@@ -245,6 +246,7 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
     };
 
     let template = PortalTemplate {
+        quota_banner: model.quota_banner.as_ref().map(|b| b.message.as_str()),
         css: PORTAL_CSS,
         theme_boot_js: THEME_BOOT_JS,
         js: PORTAL_JS,

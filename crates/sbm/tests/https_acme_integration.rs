@@ -579,6 +579,7 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
         database_path: dir.join("sbm.db"),
         sync_trigger_path: dir.join("node-sync.trigger"),
         server_config_path: dir.join("server.json"),
+        reconcile_status_path: dir.join("receipt/status.json"),
         sing_box_binary: Path::new("/usr/local/bin/sing-box").to_path_buf(),
         sing_box_service: "sing-box.service".to_string(),
         config_path: None,

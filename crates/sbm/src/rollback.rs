@@ -415,7 +415,7 @@ pub fn select_rollback_generation<'a>(
         })
 }
 
-fn check_rollback_schema(session: &SshSession, dir: &str, db: &str) -> Result<(), String> {
+fn check_rollback_schema(session: &SshSession, dir: &str, db: &str) -> Result<i64, String> {
     let binary = format!("{dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
     require_matching_schema(session, db, &binary)
 }
@@ -460,6 +460,51 @@ pub fn rollback_remote(
     let target_release_dir = format!("{releases_root}/{}", target.release_dir_name);
     let target_gen_dir = format!("{deployments_root}/{}", target.generation_id);
 
+    // 1. Cryptographically verify target release manifest and SHA-256 of `server/sbm` + `server/sing-box`.
+    verify_remote_target_release_integrity(session, &target_release_dir, &target.release_dir_name)?;
+
+    // 2. Read live `runtime.yaml` to preserve `database_path` and capture previous settings for recovery.
+    let live_runtime_path = format!("{remote_root}/config/inventory/runtime.yaml");
+    let live_yaml = read_remote_required_file(session, &live_runtime_path)?;
+    let live_settings =
+        ServerSettings::load_existing_remote_yaml_str(&live_yaml, "remote:runtime.yaml")?;
+
+    let db_path = resolve_remote_db_path(&live_settings, &remote_root);
+    if migration_pending(session, &db_path)? {
+        return Err(RESUME.into());
+    }
+    let schema = check_rollback_schema(session, &target_release_dir, &db_path)?;
+    let snap_yaml = read_remote_required_file(session, &format!("{target_gen_dir}/runtime.yaml"))?;
+    let merged_runtime_yaml = patch_database_path(&snap_yaml, &db_path)?;
+    let target_settings = ServerSettings::load_existing_remote_yaml_str(
+        &merged_runtime_yaml,
+        "remote:merged-rollback-runtime.yaml",
+    )?;
+    let target_binary = format!("{target_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+    if !crate::provision::supports_reconcile(session, &target_binary)? {
+        // Only pre-v4 databases are guaranteed not to contain quota intent.
+        let configured = if schema >= 4 {
+            let cmd = format!(
+                "sudo -u {SERVICE_USER} env SBM_LOCAL=1 /usr/local/bin/sbm --config {} quota status --json",
+                shell_quote(&live_runtime_path)
+            );
+            let out = session.run_remote(&cmd, None)?;
+            serde_json::from_str::<serde_json::Value>(&out.stdout)
+                .map_err(|_| "invalid quota status")?["quota_configured"]
+                .as_bool()
+                .ok_or("cannot verify quota configuration")?
+        } else {
+            false
+        };
+        if configured
+            || live_settings.traffic_stats.privileged_reserve.is_some()
+            || target_settings.traffic_stats.privileged_reserve.is_some()
+        {
+            return Err(
+                "rollback target lacks sync --reconcile; quota enforcement is configured".into(),
+            );
+        }
+    }
     if opts.dry_run {
         eprintln!(
             "[dry-run] rollback {} from {} ({}) to {} ({})",
@@ -481,26 +526,6 @@ pub fn rollback_remote(
         });
     }
 
-    // 1. Cryptographically verify target release manifest and SHA-256 of `server/sbm` + `server/sing-box`.
-    verify_remote_target_release_integrity(session, &target_release_dir, &target.release_dir_name)?;
-
-    // 2. Read live `runtime.yaml` to preserve `database_path` and capture previous settings for recovery.
-    let live_runtime_path = format!("{remote_root}/config/inventory/runtime.yaml");
-    let live_yaml = read_remote_required_file(session, &live_runtime_path)?;
-    let live_settings =
-        ServerSettings::load_existing_remote_yaml_str(&live_yaml, "remote:runtime.yaml")?;
-
-    let db_path = resolve_remote_db_path(&live_settings, &remote_root);
-    if migration_pending(session, &db_path)? {
-        return Err(RESUME.into());
-    }
-    check_rollback_schema(session, &target_release_dir, &db_path)?;
-    let snap_yaml = read_remote_required_file(session, &format!("{target_gen_dir}/runtime.yaml"))?;
-    let merged_runtime_yaml = patch_database_path(&snap_yaml, &db_path)?;
-    let target_settings = ServerSettings::load_existing_remote_yaml_str(
-        &merged_runtime_yaml,
-        "remote:merged-rollback-runtime.yaml",
-    )?;
     backup_remote_db(
         session,
         &remote_root,
@@ -521,13 +546,14 @@ pub fn rollback_remote(
     mutated.backup_sbm(session)?;
     mutated.backup_runtime(session, &remote_root)?;
     let cutover_res: Result<(), String> = (|| {
+        crate::provision::drain_sync(session)?;
         mutated.runtime_yaml = true;
         install_remote_runtime_yaml_with_backup(session, &remote_root, &merged_runtime_yaml)?;
 
         install_sbm_binary_for_cutover(session, &target_release_dir, false)?;
 
         mutated.units = true;
-        install_managed_units(session, &target_settings, &remote_root, false)?;
+        let capable = install_managed_units(session, &target_settings, &remote_root, false)?;
 
         restart_and_verify_sbm(session, &target_settings, false)?;
 
@@ -544,7 +570,7 @@ pub fn rollback_remote(
             inventory.current_generation.as_deref(),
         )?;
 
-        Ok(())
+        crate::provision::start_sync_activators(session, capable, false)
     })();
 
     if let Err(rb_cutover_err) = cutover_res {
@@ -689,6 +715,7 @@ mod tests {
     struct ScriptedRollbackRunner {
         inventory_stdout: String,
         target_schema: i64,
+        legacy: std::sync::atomic::AtomicBool,
         fail_binary_backup: std::sync::atomic::AtomicBool,
         target_manifest_json: String,
         live_runtime_yaml: String,
@@ -705,6 +732,18 @@ mod tests {
             stdin_data: Option<&[u8]>,
         ) -> Result<CmdOutput, String> {
             let line = format!("{program} {}", args.join(" "));
+            if line.contains("sync --help") {
+                return Ok(CmdOutput {
+                    exit_code: 0,
+                    stdout: if self.legacy.load(std::sync::atomic::Ordering::SeqCst) {
+                        "legacy"
+                    } else {
+                        "supported"
+                    }
+                    .into(),
+                    stderr: String::new(),
+                });
+            }
             self.calls.lock().unwrap().push(line.clone());
             if let Some(bytes) = stdin_data {
                 self.stdin_payloads
@@ -723,6 +762,12 @@ mod tests {
             if line.contains("echo PENDING") {
                 return Ok(CmdOutput {
                     stdout: "CLEAR".into(),
+                    ..Default::default()
+                });
+            }
+            if line.contains("quota status --json") {
+                return Ok(CmdOutput {
+                    stdout: serde_json::json!({"quota_configured":true}).to_string(),
                     ..Default::default()
                 });
             }
@@ -850,7 +895,9 @@ mod tests {
         );
 
         let old_runner = Arc::new(ScriptedRollbackRunner {
-            target_schema: crate::store::SCHEMA_VERSION - 1,
+            // A v0.9 binary cannot roll back a migrated v4 database.
+            target_schema: 3,
+            legacy: Default::default(),
             fail_binary_backup: Default::default(),
             inventory_stdout: inv_stdout.clone(),
             target_manifest_json: manifest_json.clone(),
@@ -883,6 +930,7 @@ mod tests {
         );
         let runner = Arc::new(ScriptedRollbackRunner {
             target_schema: crate::store::SCHEMA_VERSION,
+            legacy: std::sync::atomic::AtomicBool::new(true),
             fail_binary_backup: std::sync::atomic::AtomicBool::new(true),
             inventory_stdout: inv_stdout,
             target_manifest_json: manifest_json,
@@ -900,6 +948,28 @@ mod tests {
         assert!(inv.generations[0].active);
         assert!(inv.generations[1].is_previous);
 
+        for dry_run in [true, false] {
+            let refused = rollback_remote(
+                &session,
+                &RollbackOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(refused.contains("quota enforcement is configured"));
+        }
+        assert!(
+            !runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("_backup-db") || c.contains("systemctl"))
+        );
+        runner
+            .legacy
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let err = rollback_remote(&session, &RollbackOptions::default()).unwrap_err();
         assert!(err.contains("SSH failed before binary backup"));
         {
@@ -948,7 +1018,8 @@ mod tests {
 
         assert!(idx_verify < idx_backup);
         let backup = pos("sudo ln -LT");
-        assert!(idx_backup < backup && backup < idx_rt);
+        let drain = pos("sbm-sync.path sbm-sync.timer sbm-sync.service");
+        assert!(idx_backup < backup && backup < drain && drain < idx_rt);
         assert!(calls[backup].contains("/sbm.prev."));
         assert!(idx_flip < pos("sudo rm -f '/usr/local/bin/sbm.prev."));
         assert!(idx_backup < idx_rt);
@@ -956,6 +1027,9 @@ mod tests {
         assert!(idx_sbm < idx_health);
         assert!(idx_health < idx_apply);
         assert!(idx_apply < idx_flip);
+        let sync = pos("enable --now sbm-sync.path");
+        assert!(idx_flip < sync && calls[sync].contains("sbm-sync.timer"));
+        assert!(!calls[pos("enable --now sbm.service")].contains("sbm-sync"));
     }
 
     #[test]

@@ -61,8 +61,12 @@ pub(super) fn run_check_command(
         })
         .collect();
 
+    let reserve = settings.resolved_plan_reserve()?.map(|plan| {
+        let bytes = plan.reserve_bytes();
+        (bytes, plan.plan_total_bytes() - bytes)
+    });
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "ok": true,
             "config_path": settings.config_path,
             "database_path": settings.database_path,
@@ -93,6 +97,10 @@ pub(super) fn run_check_command(
             },
             "nodes": nodes_json,
         });
+        if let Some((bytes, trigger)) = reserve {
+            payload["traffic_stats"]["privileged_reserve_bytes"] = bytes.into();
+            payload["traffic_stats"]["protection_trigger_bytes"] = trigger.into();
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
@@ -122,6 +130,16 @@ pub(super) fn run_check_command(
             16
         )
     );
+    if let Some((bytes, trigger)) = reserve {
+        println!(
+            "{}",
+            ui.kv(
+                "Protection",
+                &format!("reserve {bytes} bytes, trigger at {trigger} billed bytes"),
+                16
+            )
+        );
+    }
     let https_desc = match settings.portal.https.mode {
         HttpsMode::Acme => format!(
             "acme ({}{}, :{} / :{})",

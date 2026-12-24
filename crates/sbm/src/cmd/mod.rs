@@ -4,6 +4,7 @@ mod db;
 mod deploy;
 mod live;
 mod operator;
+mod quota;
 mod secret;
 mod serve;
 mod tls;
@@ -131,6 +132,8 @@ enum Commands {
     /// Internal roster snapshot helper invoked via `runuser -u sbm`.
     #[command(name = "_export-roster", hide = true)]
     ExportRoster {
+        #[arg(long, conflicts_with = "dry_run")]
+        reconcile: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -197,6 +200,11 @@ enum Commands {
         action: AccountAction,
     },
 
+    /// Inspect or override portal quota protection for this billing cycle.
+    Quota {
+        #[command(subcommand)]
+        action: quota::Action,
+    },
     /// Query billing-cycle traffic statistics and top domains.
     Traffic {
         #[command(subcommand)]
@@ -219,7 +227,7 @@ enum Commands {
         redact: bool,
     },
 
-    /// Render, validate (`sing-box check`), atomically install, and reload server config.
+    /// Render, validate and atomically install server config; restart only when needed.
     Sync {
         /// Print redacted synthesized server JSON to stdout without writing or reloading.
         #[arg(long)]
@@ -230,7 +238,13 @@ enum Commands {
         /// Override sing-box binary used for `sing-box check`.
         #[arg(long)]
         sing_box: Option<PathBuf>,
-        /// Skip `systemctl reload-or-restart` after atomic swap.
+        /// Read-only reconciliation of an already active node.
+        #[arg(long,conflicts_with_all=["force","dry_run","output","no_reload","sing_box"])]
+        reconcile: bool,
+        /// Restart even when the verified configuration is unchanged.
+        #[arg(long,conflicts_with_all=["dry_run","no_reload"])]
+        force: bool,
+        /// Skip `systemctl restart` after atomic swap.
         #[arg(long)]
         no_reload: bool,
     },
@@ -256,7 +270,7 @@ enum Commands {
     /// Atomically roll back a deployed VPS to `deployments/previous` or a chosen generation/release.
     Rollback(deploy::RollbackArgs),
 
-    /// Render the 4 hardened systemd units (`sing-box.service`, `sbm.service`, `sbm-sync.path`, `sbm-sync.service`).
+    /// Render the five systemd units for sing-box, sbm, and path/timer reconciliation.
     Units {
         #[arg(long, default_value = "/usr/local/bin/sbm")]
         binary: String,
@@ -378,9 +392,9 @@ pub(super) fn run() -> Result<(), String> {
             )?;
             check::run_check_command(&settings, loaded_key.as_ref(), json, &ui)
         }
-        Commands::ExportRoster { dry_run } => {
+        Commands::ExportRoster { dry_run, reconcile } => {
             let settings = ServerSettings::load(cli.config.as_deref())?;
-            let json = export_roster_json(&settings, dry_run)?;
+            let json = export_roster_json(&settings, dry_run, reconcile)?;
             println!("{json}");
             Ok(())
         }
@@ -428,6 +442,12 @@ pub(super) fn run() -> Result<(), String> {
             };
             account::run_account_command(&settings, action, &ui)
         }
+        Commands::Quota { action } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            quota::run(&settings, action)
+        }
         Commands::Traffic { action } => {
             let Some(settings) = forward_or_load_local_settings(&cli)? else {
                 return Ok(());
@@ -446,6 +466,8 @@ pub(super) fn run() -> Result<(), String> {
             live::run_live_command(&settings, user, once, json, redact, &ui)
         }
         Commands::Sync {
+            reconcile,
+            force,
             dry_run,
             output,
             sing_box,
@@ -464,8 +486,13 @@ pub(super) fn run() -> Result<(), String> {
                     systemd_service: &settings.sing_box_service,
                     dry_run,
                     reload_service: !no_reload,
+                    reconcile,
+                    force,
                 },
             )?;
+            if rendered.is_empty() {
+                return Ok(());
+            }
             if dry_run {
                 let redacted = redact_server_config_json(&rendered)?;
                 println!("{redacted}");
@@ -511,6 +538,8 @@ pub(super) fn run() -> Result<(), String> {
                     .map_err(|err| format!("write sbm.service: {err}"))?;
                 fs::write(dir.join("sbm-sync.path"), &units.sync_path)
                     .map_err(|err| format!("write sbm-sync.path: {err}"))?;
+                fs::write(dir.join("sbm-sync.timer"), &units.sync_timer)
+                    .map_err(|e| e.to_string())?;
                 fs::write(dir.join("sbm-sync.service"), &units.sync_service)
                     .map_err(|err| format!("write sbm-sync.service: {err}"))?;
                 println!(
@@ -522,6 +551,7 @@ pub(super) fn run() -> Result<(), String> {
                 println!("# --- sbm.service ---\n{}", units.sbm_service);
                 println!("# --- sbm-sync.path ---\n{}", units.sync_path);
                 println!("# --- sbm-sync.service ---\n{}", units.sync_service);
+                println!("# --- sbm-sync.timer ---\n{}", units.sync_timer);
             }
             Ok(())
         }
@@ -531,6 +561,39 @@ pub(super) fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_forwarding_boundaries() {
+        for action in ["protect", "allow", "auto", "status"] {
+            let raw = ["--remote", "vps", "quota", action, "--json"].map(String::from);
+            let cli =
+                Cli::try_parse_from(std::iter::once("sbm").chain(raw.iter().map(String::as_str)))
+                    .unwrap();
+            assert!(matches!(cli.command, Some(Commands::Quota { .. })));
+            assert_eq!(
+                resolve_command_remote_with(cli.remote.as_deref(), cli.local, None, |_| None)
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "vps"
+            );
+            assert!(
+                resolve_command_remote_with(cli.remote.as_deref(), false, None, |k| (k
+                    == "SBM_LOCAL")
+                    .then(|| "1".into()))
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(filter_forwarded_args(&raw), ["quota", action, "--json"]);
+            let local = Cli::try_parse_from(["sbm", "--local", "quota", action, "--json"]).unwrap();
+            assert!(
+                resolve_command_remote_with(None, local.local, None, |_| Some("vps".into()))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(Cli::try_parse_from(["sbm", "sync", "--force", "--reconcile"]).is_err());
+    }
 
     #[test]
     fn forwarded_cli_round_trip_preserves_separator_and_hyphen_user_values() {

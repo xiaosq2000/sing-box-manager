@@ -25,6 +25,9 @@
           <button type="button" data-set-theme="dark" aria-pressed="false">深色</button>
         </div>
       </header>
+      {% if let Some(message) = quota_banner %}
+      <aside class="quota-banner" role="status">{{ message }}</aside>
+      {% endif %}
 
       <section class="card" aria-labelledby="sec-cred">
         <div class="card-head">

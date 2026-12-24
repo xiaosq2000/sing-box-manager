@@ -72,6 +72,30 @@ pub fn provision_remote(
     settings: &ServerSettings,
     opts: &ProvisionOptions,
 ) -> Result<(), String> {
+    prepare_remote(session, settings, opts)?;
+    // A fresh bootstrap has no units yet. Only resume an already published deployment.
+    let root = validate_remote_root(&opts.remote_root)?;
+    let probe = format!(
+        "if sudo test -L {}/deployments/current && sudo test -f /etc/systemd/system/sbm-sync.path; then echo installed; fi",
+        shell_quote(&root)
+    );
+    if !opts.dry_run && session.run_remote(&probe, None)?.stdout.trim() != "installed" {
+        return Ok(());
+    }
+    let db = crate::deploy::resolve_remote_db_path(settings, &root);
+    if !opts.dry_run && crate::deploy::migration_pending(session, &db)? {
+        return Err(crate::deploy::RESUME.into());
+    }
+    let capable = opts.dry_run || supports_reconcile(session, "/usr/local/bin/sbm")?;
+    start_sync_activators(session, capable, opts.dry_run)
+}
+
+/// Deploy performs activation itself after publishing the generation.
+pub(crate) fn prepare_remote(
+    session: &SshSession,
+    settings: &ServerSettings,
+    opts: &ProvisionOptions,
+) -> Result<(), String> {
     let remote_root = validate_remote_root(&opts.remote_root)?;
     if settings.portal.health_port < 1024 {
         return Err(format!(
@@ -320,16 +344,86 @@ fn configure_ufw(
     Ok(())
 }
 
-/// Install the 3 managed systemd units (`sbm.service`, `sbm-sync.path`, `sbm-sync.service`),
-/// reload systemd, and enable `sbm.service` + `sbm-sync.path`.
+pub(crate) fn supports_reconcile(session: &SshSession, binary: &str) -> Result<bool, String> {
+    let probe = format!(
+        r#"set -eu
+help=$(sudo -u {SERVICE_USER} {} sync --help)
+case "$help" in *--reconcile*) echo supported ;; *) echo legacy ;; esac"#,
+        shell_quote(binary)
+    );
+    let out = session.run_remote(&probe, None)?;
+    match out.stdout.trim() {
+        "legacy" => Ok(false),
+        "supported" => Ok(true),
+        _ => Err("invalid reconcile capability response".into()),
+    }
+}
+
+/// Stop activators before the worker. Missing units are normal on first install or upgrade.
+pub(crate) fn drain_sync(session: &SshSession) -> Result<(), String> {
+    // A oneshot is 'activating' throughout ExecStart. Do not kill it mid-swap.
+    session.run_remote(
+        r#"set -eu
+for unit in sbm-sync.path sbm-sync.timer sbm-sync.service; do
+  state=$(sudo systemctl show --property=LoadState --value "$unit")
+  if [ "$state" = not-found ]; then continue; fi
+  if [ "$unit" = sbm-sync.service ]; then
+    remaining=120
+    while :; do
+      active=$(sudo systemctl show --property=ActiveState --value "$unit")
+      if [ "$active" != activating ]; then break; fi
+      if [ "$remaining" -eq 0 ]; then
+        echo 'timed out waiting 120s for sbm-sync.service to finish' >&2
+        exit 1
+      fi
+      remaining=$((remaining - 1))
+      sleep 1
+    done
+  fi
+  sudo systemctl stop "$unit"
+done"#,
+        None,
+    )?;
+    Ok(())
+}
+
+/// Install units without activating sync; return the installed binary's capability.
 pub fn install_managed_units(
     session: &SshSession,
     settings: &ServerSettings,
     remote_root: &str,
     dry_run: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let params = UnitRenderParams::for_deployment(remote_root, &settings.database_path);
-    let units = render_systemd_units(&params);
+    let mut units = render_systemd_units(&params);
+    let capable = dry_run || supports_reconcile(session, "/usr/local/bin/sbm")?;
+    if capable {
+        if !dry_run {
+            session.run_remote(
+                &format!(
+                    "sudo install -d -m 0750 -o root -g {SERVICE_USER} {}",
+                    crate::config::DEFAULT_RECONCILE_STATUS_DIR
+                ),
+                None,
+            )?;
+        }
+        ssh_write_file(
+            session,
+            "/etc/systemd/system/sbm-sync.timer",
+            &units.sync_timer,
+            "root:root",
+            "0644",
+            dry_run,
+        )?;
+    } else {
+        units.sync_service = units.sync_service.replace(" sync --reconcile\n", " sync\n");
+        session.run_remote(
+            "set -eu; if test -f /etc/systemd/system/sbm-sync.timer; then \
+            sudo systemctl disable --now sbm-sync.timer; \
+            sudo rm -f /etc/systemd/system/sbm-sync.timer; fi",
+            None,
+        )?;
+    }
     for (name, body) in [
         ("sbm.service", &units.sbm_service),
         ("sbm-sync.path", &units.sync_path),
@@ -345,7 +439,25 @@ pub fn install_managed_units(
         )?;
     }
 
-    let cmd = "set -eu; sudo systemctl daemon-reload; sudo systemctl enable --now sbm.service sbm-sync.path";
+    let cmd = "set -eu; sudo systemctl daemon-reload; sudo systemctl enable --now sbm.service";
+    if dry_run {
+        eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
+    } else {
+        session.run_remote(cmd, None)?;
+    }
+    Ok(capable)
+}
+
+pub fn start_sync_activators(
+    session: &SshSession,
+    reconcile_capable: bool,
+    dry_run: bool,
+) -> Result<(), String> {
+    let cmd = if reconcile_capable {
+        "sudo systemctl enable --now sbm-sync.path sbm-sync.timer"
+    } else {
+        "sudo systemctl enable --now sbm-sync.path"
+    };
     if dry_run {
         eprintln!("[dry-run] ssh {} {cmd}", session.hostname());
         return Ok(());
@@ -362,6 +474,7 @@ mod tests {
     use crate::ssh::{CmdOutput, CmdRunner};
 
     struct RecordingRunner {
+        capability: &'static str,
         commands: Mutex<Vec<String>>,
     }
 
@@ -370,10 +483,22 @@ mod tests {
             &self,
             program: &str,
             args: &[String],
-            _stdin_data: Option<&[u8]>,
+            stdin_data: Option<&[u8]>,
         ) -> Result<CmdOutput, String> {
             let joined = format!("{program} {}", args.join(" "));
-            let stdout = if joined.contains("/etc/os-release") {
+            if let Some(data) = stdin_data {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(data).into_owned());
+            }
+            let stdout = if joined.contains("sync --help") {
+                self.capability.into()
+            } else if joined.contains("then echo installed") {
+                "installed".into()
+            } else if joined.contains(".sbm-migration-in-progress") {
+                "CLEAR".into()
+            } else if joined.contains("/etc/os-release") {
                 "ID=ubuntu\n".to_string()
             } else if joined.contains("then echo PRESENT; else echo ABSENT; fi") {
                 "ABSENT\n".to_string()
@@ -433,13 +558,55 @@ nodes:
         );
         assert!(!ufw_no_hop.contains("REDIRECT --to-ports"));
 
+        for capability in ["supported", "legacy"] {
+            let runner = Arc::new(RecordingRunner {
+                capability,
+                commands: Mutex::default(),
+            });
+            let session = SshSession::with_runner("vps.example.com", runner.clone()).unwrap();
+            drain_sync(&session).unwrap();
+            let capable =
+                install_managed_units(&session, &settings, DEFAULT_REMOTE_ROOT, false).unwrap();
+            assert_eq!(capable, capability == "supported");
+            let commands = runner.commands.lock().unwrap().join("\n");
+            assert!(commands.contains("timed out waiting 120s"));
+            assert!(commands.contains("TimeoutStartSec=120s"));
+            assert!(commands.ends_with("enable --now sbm.service"));
+            assert!(!commands.contains("enable --now sbm-sync"));
+            start_sync_activators(&session, capable, false).unwrap();
+            let commands = runner.commands.lock().unwrap().join("\n");
+            assert!(commands.contains("enable --now sbm-sync.path"));
+            assert_eq!(commands.contains("sync --reconcile\nUMask"), capable);
+            assert_eq!(commands.contains("OnUnitActiveSec=60s"), capable);
+            assert_eq!(
+                commands.contains("enable --now sbm-sync.path sbm-sync.timer"),
+                capable
+            );
+            assert_eq!(commands.contains("disable --now sbm-sync.timer"), !capable);
+            assert_eq!(commands.contains(" sync\nUMask"), !capable);
+        }
         let runner = Arc::new(RecordingRunner {
+            capability: "supported",
             commands: Mutex::new(Vec::new()),
         });
         let session = SshSession::with_runner("vps.example.com", runner.clone()).unwrap();
         provision_remote(&session, &settings, &ProvisionOptions::default()).unwrap();
 
         let cmds = runner.commands.lock().unwrap();
+        assert!(
+            cmds.last()
+                .unwrap()
+                .ends_with("enable --now sbm-sync.path sbm-sync.timer")
+        );
+        let marker = cmds
+            .iter()
+            .position(|cmd| cmd.contains(".sbm-migration-in-progress"))
+            .unwrap();
+        assert!(
+            cmds[..=marker]
+                .iter()
+                .all(|cmd| !cmd.contains("enable --now sbm-sync"))
+        );
         assert!(
             cmds.iter()
                 .all(|c| !c.contains("nginx") && !c.contains("certbot") && !c.contains("python")),
