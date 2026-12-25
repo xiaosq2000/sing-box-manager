@@ -3205,26 +3205,249 @@ nodes:
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("parse check json");
     assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["redacted"], true);
     assert!(parsed["client_signing_public_key"].is_null());
-    assert_eq!(parsed["portal"]["origin"], "https://n1.example.com");
+    assert_eq!(parsed["portal"]["host"], "[redacted]");
+    assert_eq!(parsed["portal"]["origin"], "https://[redacted]");
     assert_eq!(parsed["nodes"][0]["id"], "n1");
+    assert_eq!(parsed["nodes"][0]["host"], "[redacted]");
+    assert_eq!(parsed["nodes"][0]["ip"], "[redacted]");
+    assert_eq!(parsed["nodes"][0]["tls_cert_path"], "[redacted]");
+    assert_eq!(parsed["nodes"][0]["tls_key_path"], "[redacted]");
     assert_eq!(parsed["nodes"][0]["snell_enabled"], true);
     assert_eq!(parsed["nodes"][0]["ssh_target_configured"], true);
     assert_eq!(parsed["nodes"][0]["ports"]["hysteria2"], 443);
+    assert!(!stdout.contains("n1.example.com"));
+    assert!(!stdout.contains("198.51.100.10"));
 
     assert_eq!(parsed["traffic_stats"]["privileged_reserve_bytes"], 125);
     assert_eq!(parsed["traffic_stats"]["protection_trigger_bytes"], 875);
+
+    let revealed = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CLIENT_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .args([
+            "check",
+            "--config",
+            valid_cfg.to_str().unwrap(),
+            "--json",
+            "--reveal",
+        ])
+        .output()
+        .expect("run sbm check --json --reveal");
+    assert!(revealed.status.success());
+    let revealed_json: serde_json::Value =
+        serde_json::from_slice(&revealed.stdout).expect("parse revealed check json");
+    assert_eq!(revealed_json["redacted"], false);
+    assert_eq!(revealed_json["portal"]["host"], "n1.example.com");
+    assert_eq!(revealed_json["portal"]["origin"], "https://n1.example.com");
+    assert_eq!(revealed_json["nodes"][0]["host"], "n1.example.com");
+    assert_eq!(revealed_json["nodes"][0]["ip"], "198.51.100.10");
+
     let human = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .env_remove("SBM_CLIENT_SIGNING_KEY")
+        .env("NO_COLOR", "1")
         .args(["check", "--config", valid_cfg.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("reserve 125 bytes, trigger at 875 billed bytes"));
+    assert!(human_stdout.contains("https://[redacted]"));
+    assert!(human_stdout.contains("--reveal"));
+    assert!(!human_stdout.contains("n1.example.com"));
+    assert!(!human_stdout.contains("198.51.100.10"));
+
+    let human_revealed = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CLIENT_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .args(["check", "--config", valid_cfg.to_str().unwrap(), "--reveal"])
+        .output()
+        .unwrap();
+    assert!(human_revealed.status.success());
+    let human_revealed_stdout = String::from_utf8_lossy(&human_revealed.stdout);
+    assert!(human_revealed_stdout.contains("n1.example.com"));
+    assert!(human_revealed_stdout.contains("198.51.100.10"));
+
+    // `sbm config` exposes plaintext vs SOPS encryption status in both text and JSON.
+    let cfg_json = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args([
+            "config",
+            "--config",
+            valid_cfg.to_str().unwrap(),
+            "show",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cfg_json.status.success());
+    let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_json.stdout).unwrap();
+    assert_eq!(cfg_val["effective_inventory_encrypted"], false);
+    let cfg_human = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args(["config", "--config", valid_cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cfg_human.status.success());
+    assert!(String::from_utf8_lossy(&cfg_human.stdout).contains("plaintext"));
+
+    // `.sops.yaml` reports SOPS encryption; missing/unbound inventories report null and omit `Encryption`.
+    let sops_placeholder = dir.join("prod.sops.yaml");
+    fs::write(&sops_placeholder, "sops: {}\n").unwrap();
+    let sops_cfg_json = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args([
+            "config",
+            "--config",
+            sops_placeholder.to_str().unwrap(),
+            "show",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sops_cfg_json.status.success());
+    let sops_val: serde_json::Value = serde_json::from_slice(&sops_cfg_json.stdout).unwrap();
+    assert_eq!(sops_val["effective_inventory_encrypted"], true);
+    let sops_cfg_human = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args(["config", "--config", sops_placeholder.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sops_cfg_human.status.success());
+    assert!(String::from_utf8_lossy(&sops_cfg_human.stdout).contains("SOPS"));
+
+    let missing_cfg = dir.join("missing.yaml");
+    let missing_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env("NO_COLOR", "1")
+        .args([
+            "config",
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "show",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(missing_out.status.success());
+    let missing_val: serde_json::Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    assert!(missing_val["effective_inventory_encrypted"].is_null());
+
+    let empty_home = dir.join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let unbound = Command::new(sbm_bin)
+        .current_dir(&empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
+        .env("NO_COLOR", "1")
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(unbound.status.success());
+    let unbound_val: serde_json::Value = serde_json::from_slice(&unbound.stdout).unwrap();
+    assert!(unbound_val["effective_inventory_encrypted"].is_null());
+    let unbound_human = Command::new(sbm_bin)
+        .current_dir(&empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
+        .env("NO_COLOR", "1")
+        .args(["config"])
+        .output()
+        .unwrap();
+    assert!(unbound_human.status.success());
+    assert!(!String::from_utf8_lossy(&unbound_human.stdout).contains("Encryption"));
+
+    // Embedded hostnames, IPs, trailing dots, non-443 portal origin, and host-bearing config paths are redacted.
+    let leak_cfg = dir.join("portal.secret.example.yaml");
+    fs::write(
+        &leak_cfg,
+        r#"sing_box_version: 1.14.10
+portal:
+  node: main
+  host: portal.secret.example
+  https:
+    mode: manual
+    https_port: 18443
+    cert_path: /etc/tls/portal.secret.example/fullchain.pem
+    key_path: /etc/tls/portal.secret.example/privkey.pem
+nodes:
+  main:
+    name: "LAX (portal.secret.example.)"
+    host: node-a.secret.example
+    ip: 198.51.100.20
+    snell_port: 10443
+    tls:
+      enabled: true
+      certificate_path: /etc/tls/node-a.secret.example/fullchain.pem
+      key_path: /etc/tls/node-a.secret.example/privkey.pem
+  b:
+    access: explicit
+    name: "US 203.0.113.55"
+    host: node-b.secret.example
+    ip: 203.0.113.55
+    tls:
+      enabled: true
+      certificate_path: /etc/tls/node-b.secret.example/fullchain.pem
+      key_path: /etc/tls/node-b.secret.example/privkey.pem
+  c:
+    access: explicit
+    name: "LAX-C"
+    host: node-c.secret.example
+    ip: 192.0.2.99
+    tls:
+      enabled: true
+      certificate_path: /etc/tls/node-c.secret.example/fullchain.pem
+      key_path: /etc/tls/node-c.secret.example/privkey.pem
+"#,
+    )
+    .unwrap();
+    let redacted_out = Command::new(sbm_bin)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("SBM_CLIENT_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .args(["check", "--config", leak_cfg.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
     assert!(
-        String::from_utf8_lossy(&human.stdout)
-            .contains("reserve 125 bytes, trigger at 875 billed bytes")
+        redacted_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&redacted_out.stderr)
     );
+    let redacted_raw = String::from_utf8(redacted_out.stdout).unwrap();
+    let redacted_val: serde_json::Value = serde_json::from_str(&redacted_raw).unwrap();
+    assert_eq!(redacted_val["portal"]["origin"], "https://[redacted]:18443");
+    assert_eq!(redacted_val["config_path"], "[redacted]");
+    let by_id = |id: &str| {
+        redacted_val["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_id("main")["name"], "[redacted]");
+    assert_eq!(by_id("b")["name"], "[redacted]");
+    assert_eq!(by_id("c")["name"], "LAX-C");
+    for secret in [
+        "portal.secret.example",
+        "node-a.secret.example",
+        "node-b.secret.example",
+        "node-c.secret.example",
+        "198.51.100.20",
+        "203.0.113.55",
+        "192.0.2.99",
+    ] {
+        assert!(!redacted_raw.contains(secret), "leaked {secret}");
+    }
 
     // Untrusted signing key is caught immediately by `sbm check` without leaking the seed!
     let seed = [0x42u8; 32];

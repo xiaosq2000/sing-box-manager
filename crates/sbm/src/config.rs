@@ -1460,6 +1460,50 @@ impl ServerSettings {
         self.nodes.get(node_id)
     }
 
+    /// Return a sanitized human display name for `node_id`, redacting it when `!reveal`
+    /// if it matches or embeds any configured hostname/IP or any IP literal.
+    pub fn redacted_node_name(&self, node_id: &str, reveal: bool) -> String {
+        let Some(node) = self.nodes.get(node_id) else {
+            return String::new();
+        };
+        let trimmed = sbm_ui::safe_text(&node.name).trim().to_string();
+        if trimmed.is_empty() || reveal {
+            return trimmed;
+        }
+        if self.contains_sensitive_endpoint(&trimmed) {
+            "[redacted]".to_string()
+        } else {
+            trimmed
+        }
+    }
+
+    /// Check whether `text` matches or embeds any configured hostname/IP or any IP literal.
+    pub fn contains_sensitive_endpoint(&self, text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        let stripped = lower.trim_end_matches('.');
+        if stripped.parse::<IpAddr>().is_ok() {
+            return true;
+        }
+        for tok in lower.split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '/' | '=')
+        }) {
+            let candidate = tok.trim_end_matches('.');
+            if !candidate.is_empty() && candidate.parse::<IpAddr>().is_ok() {
+                return true;
+            }
+        }
+        let mut needles: Vec<&str> = Vec::with_capacity(self.nodes.len() * 2 + 1);
+        needles.push(self.portal.host.as_str());
+        for n in self.nodes.values() {
+            needles.push(n.host.as_str());
+            needles.push(n.ip.as_str());
+        }
+        needles.into_iter().any(|raw| {
+            let needle = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            !needle.is_empty() && (lower.contains(&needle) || stripped.contains(&needle))
+        })
+    }
+
     /// All hostnames (`portal.host` + every node's `host`) for client `DirectExceptions`.
     pub fn all_direct_exception_hosts(&self) -> Vec<&str> {
         let mut hosts = vec![self.portal.host.as_str()];

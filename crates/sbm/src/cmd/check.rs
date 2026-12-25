@@ -6,10 +6,35 @@ use sbm_config::{ServerRoster, synthesize_server};
 use sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
 use sbm_ui::{Ui, format_bytes};
 
+const REDACTED: &str = "[redacted]";
+
+fn display_portal_origin(settings: &ServerSettings, reveal: bool) -> String {
+    if reveal {
+        return settings.canonical_public_origin();
+    }
+    if settings.portal.https.mode != HttpsMode::Off && settings.portal.https.https_port != 443 {
+        format!("https://{REDACTED}:{}", settings.portal.https.https_port)
+    } else {
+        format!("https://{REDACTED}")
+    }
+}
+
+fn display_config_path(settings: &ServerSettings, reveal: bool) -> Option<String> {
+    settings.config_path.as_ref().map(|p| {
+        let rendered = p.display().to_string();
+        if !reveal && settings.contains_sensitive_endpoint(&rendered) {
+            REDACTED.to_string()
+        } else {
+            rendered
+        }
+    })
+}
+
 pub(super) fn run_check_command(
     settings: &ServerSettings,
     signing_key: Option<&LoadedSigningKey>,
     json: bool,
+    reveal: bool,
     ui: &Ui,
 ) -> Result<(), String> {
     for (id, node) in &settings.nodes {
@@ -60,16 +85,33 @@ pub(super) fn run_check_command(
         .nodes
         .iter()
         .map(|(id, node)| {
+            let name = settings.redacted_node_name(id, reveal);
+            let host = if reveal {
+                node.host.as_str()
+            } else {
+                REDACTED
+            };
+            let ip = if reveal { node.ip.as_str() } else { REDACTED };
+            let tls_cert_path = node
+                .tls
+                .certificate_path
+                .as_deref()
+                .map(|p| if reveal { p } else { REDACTED });
+            let tls_key_path = node
+                .tls
+                .key_path
+                .as_deref()
+                .map(|p| if reveal { p } else { REDACTED });
             serde_json::json!({
                 "id": id,
-                "name": node.name,
-                "host": node.host,
-                "ip": node.ip,
+                "name": name,
+                "host": host,
+                "ip": ip,
                 "access": node.access_label(),
                 "billing_multiplier": node.billing_multiplier,
                 "tls_enabled": node.tls.enabled,
-                "tls_cert_path": node.tls.certificate_path,
-                "tls_key_path": node.tls.key_path,
+                "tls_cert_path": tls_cert_path,
+                "tls_key_path": tls_key_path,
                 "snell_enabled": node.snell_port.is_some(),
                 "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
                 "ports": {
@@ -87,10 +129,18 @@ pub(super) fn run_check_command(
         let bytes = plan.reserve_bytes();
         (bytes, plan.plan_total_bytes() - bytes)
     });
+    let portal_origin = display_portal_origin(settings, reveal);
+    let portal_host = if reveal {
+        settings.portal.host.as_str()
+    } else {
+        REDACTED
+    };
+    let config_path = display_config_path(settings, reveal);
     if json {
         let mut payload = serde_json::json!({
             "ok": true,
-            "config_path": settings.config_path,
+            "redacted": !reveal,
+            "config_path": config_path,
             "database_path": settings.database_path,
             "sing_box_version": settings.sing_box_version,
             "minimum_sbc_version": settings.minimum_sbc_version,
@@ -100,8 +150,8 @@ pub(super) fn run_check_command(
             "client_signing_key_trusted": signing_key.map(|k| TRUSTED_MANIFEST_PUBLIC_KEYS.contains(&k.public_key_b64.as_str())),
             "portal": {
                 "node": settings.portal_node_id(),
-                "host": settings.portal.host,
-                "origin": settings.canonical_public_origin(),
+                "host": portal_host,
+                "origin": portal_origin,
                 "https_mode": settings.portal.https.mode.as_str(),
                 "acme_challenge": settings.portal.https.challenge.as_str(),
                 "acme_staging": settings.portal.https.staging,
@@ -130,11 +180,7 @@ pub(super) fn run_check_command(
         return Ok(());
     }
 
-    let cfg_label = settings
-        .config_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(inline)".to_string());
+    let cfg_label = config_path.unwrap_or_else(|| "(inline)".to_string());
     println!("{}", ui.ok(&format!("configuration valid ({cfg_label})")));
     println!("{}", ui.kv("sing-box", &settings.sing_box_version, 16));
     println!(
@@ -182,10 +228,8 @@ pub(super) fn run_check_command(
         ui.kv(
             "Portal",
             &format!(
-                "{} (node={}, https={})",
-                settings.canonical_public_origin(),
+                "{portal_origin} (node={}, https={https_desc})",
                 settings.portal_node_id(),
-                https_desc
             ),
             16
         )
@@ -236,11 +280,21 @@ pub(super) fn run_check_command(
             if let Some(sp) = node.snell_port {
                 ports.push(format!("snell:{sp}"));
             }
+            let name = settings.redacted_node_name(id, reveal);
             vec![
                 id.clone(),
+                if name.is_empty() { "-".into() } else { name },
                 node.access_label().into(),
-                node.host.clone(),
-                node.ip.clone(),
+                if reveal {
+                    node.host.clone()
+                } else {
+                    REDACTED.into()
+                },
+                if reveal {
+                    node.ip.clone()
+                } else {
+                    REDACTED.into()
+                },
                 format!("{:.2}x", node.billing_multiplier),
                 ports.join(", "),
             ]
@@ -248,7 +302,20 @@ pub(super) fn run_check_command(
         .collect();
     println!(
         "{}",
-        ui.table(&["Node", "Access", "Host", "IP", "Rate", "Ports"], &rows)
+        ui.table(
+            &["Node", "Name", "Access", "Host", "IP", "Rate", "Ports"],
+            &rows
+        )
     );
+    if !reveal {
+        println!(
+            "{}",
+            ui.kv(
+                "Note",
+                "hostnames, IPs, and TLS paths redacted (pass --reveal to inspect)",
+                16
+            )
+        );
+    }
     Ok(())
 }

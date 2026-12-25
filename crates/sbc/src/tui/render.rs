@@ -198,9 +198,14 @@ fn status(a: &AppState, width: usize) -> Row {
         CaptureMode::Proxy => a.t("代理", "Proxy"),
         CaptureMode::Tun => "TUN",
     };
-    let label = a
-        .current()
-        .map_or_else(|| a.t("线路未知", "Line unknown").to_owned(), |l| l.label());
+    let label = a.current().map_or_else(
+        || a.t("线路未知", "Line unknown").to_owned(),
+        |l| {
+            a.status
+                .as_ref()
+                .map_or_else(|| l.label(), |s| s.lines.display_label(l))
+        },
+    );
     let route = if a.enabled()
         && a.status
             .as_ref()
@@ -263,7 +268,7 @@ fn warning(a: &AppState) -> Option<String> {
             .lines
             .saved_line
             .as_ref()
-            .map(|line| format!("{} {}", t("已保存", "Saved"), line.label()));
+            .map(|line| format!("{} {}", t("已保存", "Saved"), s.lines.display_label(line)));
     } else {
         return None;
     };
@@ -615,7 +620,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
             if let Some(s) = &a.status
                 && let Some(l) = &s.lines.saved_line
             {
-                info.push(ui.field(t("已保存", "Saved"), &l.label()));
+                info.push(ui.field(t("已保存", "Saved"), &s.lines.display_label(l)));
             }
             (t("工作模式", "Capture mode"), modes)
         }

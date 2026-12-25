@@ -292,6 +292,58 @@ async fn authorization_policy_and_export_are_consistent() {
         ],
         true,
     );
+    // Privilege on warns on stderr when explicit edges are still ungranted, without breaking JSON stdout.
+    let priv_out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+        .args(["--local", "--config"])
+        .arg(&path)
+        .args(["account", "privilege", "alice", "on", "--json"])
+        .output()
+        .unwrap();
+    assert!(priv_out.status.success());
+    let priv_json: serde_json::Value = serde_json::from_slice(&priv_out.stdout).unwrap();
+    assert_eq!(priv_json["privileged"], true);
+    let priv_err = String::from_utf8_lossy(&priv_out.stderr);
+    assert!(
+        priv_err.contains("explicit node(s) (edge)"),
+        "expected explicit-node hint on stderr, got: {priv_err}"
+    );
+    let priv_off_err = cli(&["privilege", "alice", "off"], true);
+    assert!(
+        !priv_off_err.contains("explicit node"),
+        "privilege off must not emit explicit-node hint: {priv_off_err}"
+    );
+    // Pinned account receives mode-switch guidance rather than `--add-node`.
+    cli(
+        &["policy", "alice", "--mode", "pinned", "--prefer", "main"],
+        true,
+    );
+    let pinned_priv_err = cli(&["privilege", "alice", "on"], true);
+    assert!(
+        pinned_priv_err.contains("switch from pinned mode"),
+        "expected pinned mode guidance on stderr, got: {pinned_priv_err}"
+    );
+    // Once explicit edge is granted, privilege on emits no explicit-node notice.
+    cli(
+        &[
+            "policy",
+            "alice",
+            "--mode",
+            "manual",
+            "--nodes",
+            "main,edge",
+        ],
+        true,
+    );
+    let granted_priv_err = cli(&["privilege", "alice", "on"], true);
+    assert!(
+        !granted_priv_err.contains("explicit node"),
+        "expected no notice once explicit node is granted, got: {granted_priv_err}"
+    );
+    cli(&["privilege", "alice", "off"], true);
+    cli(
+        &["policy", "alice", "--nodes", "default", "--prefer", "none"],
+        true,
+    );
     cli(
         &["add", "invalid", "--protocols", "snell", "--nodes", "edge"],
         false,
@@ -678,6 +730,25 @@ esac
         "unchanged"
     );
     assert_eq!(status().revision, 2);
+    // After a no-op unchanged sync (revision still 2), a concurrent stale push taken at
+    // revision 2 must fail CAS once a real roster change commits revision 3.
+    let stale_after_noop = push(2);
+    db.set_account_enabled("alice", true).unwrap();
+    assert_eq!(
+        receipt_json(call("_sync-edge", Some(push(2)), true))["outcome"],
+        "restarted"
+    );
+    assert_eq!(status().revision, 3);
+    assert!(
+        String::from_utf8_lossy(&call("_sync-edge", Some(stale_after_noop), false).stderr)
+            .contains("EDGE_REVISION_CONFLICT")
+    );
+    db.set_account_enabled("alice", false).unwrap();
+    assert_eq!(
+        receipt_json(call("_sync-edge", Some(push(3)), true))["outcome"],
+        "restarted"
+    );
+    assert_eq!(status().revision, 4);
     assert!(!fs::read_to_string(&config).unwrap().contains("u.1"));
     let mut state: EdgeState =
         serde_json::from_slice(&call("_edge-state", None, true).stdout).unwrap();
@@ -702,15 +773,15 @@ esac
     fs::remove_file(root.join("fail")).unwrap();
     call("_reconcile-edge-tls", None, true);
     assert_ne!(status().cert_pem_sha256, old);
-    assert_eq!(status().revision, 3);
+    assert_eq!(status().revision, 5);
     db.rotate_node_secrets("edge", &[sbm::store::NodeSecretKind::Hysteria2Obfs])
         .unwrap();
     assert!(sbm::edge::remote::compare(&export().summary(), &state).contains(&"roster_digest"));
     assert_eq!(
-        receipt_json(call("_sync-edge", Some(push(3)), true))["outcome"],
+        receipt_json(call("_sync-edge", Some(push(5)), true))["outcome"],
         "restarted"
     );
-    assert_eq!(status().revision, 4);
+    assert_eq!(status().revision, 6);
 
     // Stage a second generation, then restore the first against the newer live spec.
     let mut newer = s.clone();
@@ -730,15 +801,15 @@ esac
     fs::write(second.join("runtime.yaml"), &yaml).unwrap();
     fs::write(&runtime, yaml).unwrap();
     db.set_account_enabled("alice", true).unwrap();
-    call("_apply-edge", Some(latest(4)), true);
+    call("_apply-edge", Some(latest(6)), true);
     assert!(fs::read_to_string(&config).unwrap().contains("u.1"));
     db.set_account_enabled("alice", false).unwrap();
     fs::create_dir(&pending).unwrap();
     fs::write(pending.join("target"), "dep-000001").unwrap();
     fs::write(pending.join("rollback"), "dep-000002").unwrap();
     fs::copy(generation.join("runtime.yaml"), &runtime).unwrap();
-    invoke("_apply-edge", Some(latest(5)), true, true);
-    assert_eq!(status().revision, 6);
+    invoke("_apply-edge", Some(latest(7)), true, true);
+    assert_eq!(status().revision, 8);
     assert_eq!(status().node_spec_digest, cfg.node_spec_digest());
     assert_eq!(
         fs::read_link(root.join("deployments/previous")).unwrap(),
@@ -748,7 +819,7 @@ esac
         serde_json::from_slice(&call("_edge-state", None, true).stdout).unwrap();
     assert_eq!(rolled.current_generation.as_deref(), Some("dep-000001"));
     assert_eq!(
-        sbm::edge::remote::compare(&latest(6).roster.summary(), &rolled),
+        sbm::edge::remote::compare(&latest(8).roster.summary(), &rolled),
         ["node_spec_digest"]
     );
     assert!(!fs::read_to_string(&config).unwrap().contains("u.1"));
@@ -762,7 +833,7 @@ esac
         "{}",
         String::from_utf8_lossy(&checked.stderr)
     );
-    call("_sync-edge", Some(latest(6)), false);
+    call("_sync-edge", Some(latest(8)), false);
     fs::write(&config, "{}").unwrap();
     call("_reconcile-edge-tls", None, false);
     fs::remove_file(root.join("instance")).unwrap();

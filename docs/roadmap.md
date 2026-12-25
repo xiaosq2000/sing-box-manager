@@ -1,15 +1,14 @@
 # sing-box-manager 未来路线图
 
-> 2026-12-24 · 基线 `v0.10.0`（已落地门户节点共享流量保护与特权账户豁免、门户节点单账户月配额 `sbm account quota`、`sbm.db v4` 与线性迁移器、全链路饱和计量与 `collector_health` 心跳、增强只读 `sbm traffic summary`、独立只读执行回执 `/var/lib/sbm-reconcile/status.json`、统一 `sbm-sync.path`/`sbm-sync.timer` → 单一 `sbm-sync.service` 期望态收敛器、Web 门户与 `sbc` 三正交状态及缓存新鲜度契约、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`，以及 `v0.8.x` 桌面免密默认开启桌面代理与 `ai-only` 绕过模型/数据集站点）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
+> 2026-12-25 · 基线 `v0.11.0`（已落地多节点边缘上线与增量授权：`nodes.<id>.access: default | explicit` 准入控制、原子 `account add --nodes` / `policy --add-node|--remove-node`、远端角色锁与隔离 `EdgeRuntimeConfig`、最小化 `WireNodeRoster` + 三正交指纹 + Edge `revision` CAS、权限分离指纹自愈 `sbm-tls.timer|service`、`provision`/`deploy`/`rollback`/`secret rotate` 边缘闭环、运维机自动顺推与 `sync --status` 全网巡检；以及 `v0.10.0` 门户节点共享流量保护、特权账户豁免、单账户月配额、`sbm.db v4` 与统一期望态收敛器，`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`，`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                                                                                                                                                 | 排期依据                                                                                                                         |
-| ------ | --------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| P0     | `v0.11.0` | 多节点边缘上线与增量授权                         | 管理员可将第二台及后续 VPS 部署为独立纯代理边缘节点，通过节点级 `access: explicit` 仅向指定账户开放；用户无需升级 `sbc` 即可刷新订阅并手动切换线路，管理员可核实各边缘节点授权、规格与证书是否已生效。                                                | 生产扩容最刚需：基于 Portal 单一权威状态源 + 运维机 SSH 编排 + 无状态边缘，零 `sbm.db` 迁移、零 `sbc` 升级、零新增门户公网接口。 |
-| P1     | `v0.12.0` | 全端每机设备与版本可观测                         | 管理员可通过 `sbm devices`（总览/`--all`/`<user>`）只读查看各账户每台 `sbc` 机器的派生短 ID、平台、客户端/内核版本与移动端线索，并同步关联门户节点近 7 天来源 IP/网段；客户端在 `sbc status` 只读展示派生短 ID，维持 `0.7.0` 默认兼容下限零破坏上线。 | 复用 `v0.9.0` 的 `telemetry.db` 与单一 `TelemetryWriter`（无 `sbm.db` 维护迁库窗口、仅常规服务重启、可随时回滚 `v0.11.0`）。     |
-| P2     | `v0.13.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。                                                                                                                                                                   | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.14.0` `sbm` TUI 返工。                                                          |
-| P3     | `v0.14.0` | `sbm` 共享运维层、运维 TUI 与运维端安装/自升级   | 管理员可在现代 `sbm` TUI 中安全管理账户、查看多节点同步与设备/配额状态并执行门户与边缘节点部署及回滚，且可在管理机通过独立脚本一键安装并用 `sbm upgrade` 原位自升级。                                                                                 | 直接复用 `v0.8.0` 账户主体、`v0.9.0`–`v0.12.0` 只读与边缘同步契约以及 `v0.13.0` `sbm-ui`，一次成形。                             |
+| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                                                                                                                                                 | 排期依据                                                                                                                     |
+| ------ | --------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| P0     | `v0.12.0` | 全端每机设备与版本可观测                         | 管理员可通过 `sbm devices`（总览/`--all`/`<user>`）只读查看各账户每台 `sbc` 机器的派生短 ID、平台、客户端/内核版本与移动端线索，并同步关联门户节点近 7 天来源 IP/网段；客户端在 `sbc status` 只读展示派生短 ID，维持 `0.7.0` 默认兼容下限零破坏上线。 | 复用 `v0.9.0` 的 `telemetry.db` 与单一 `TelemetryWriter`（无 `sbm.db` 维护迁库窗口、仅常规服务重启、可随时回滚 `v0.11.0`）。 |
+| P1     | `v0.13.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断，支持保密联系方式与隐私遮罩。                                                                                                                                                                   | 先沉淀共享 `sbm-ui` 设计系统与隐私遮罩，避免 `v0.14.0` `sbm` TUI 返工。                                                      |
+| P2     | `v0.14.0` | `sbm` 共享运维层、运维 TUI 与运维端安装/自升级   | 管理员可在现代 `sbm` TUI 中安全管理账户、查看多节点同步与设备/配额状态并执行门户与边缘节点部署及回滚，且可在管理机通过独立脚本一键安装并用 `sbm upgrade` 原位自升级。                                                                                 | 直接复用 `v0.8.0` 账户主体、`v0.9.0`–`v0.12.0` 只读与边缘同步契约以及 `v0.13.0` `sbm-ui`，一次成形。                         |
 
 ## 2. 敏感配置与凭据分层边界
 
@@ -25,47 +24,7 @@
 
 ---
 
-## 3. v0.11.0 · 多节点边缘上线与增量授权
-
-**TL;DR：** 管理员可将第二台及后续 VPS 部署为独立纯代理边缘节点，并通过节点级 `access: explicit` 策略仅向指定账户增量开放；现有 `sbc` 用户无需升级客户端即可刷新订阅并手动切换线路，管理员可通过只读巡检核实各边缘节点的授权、端口规格与证书是否已实际生效（零 `sbm.db` 迁移、零 `sbc` 升级、边缘零常驻控制面）。
-
-### 架构边界
-
-遵循 **Portal 单一权威状态源 + Workstation SSH 编排 + 无状态边缘执行器（Stateless Edge）**：不引入分布式数据库、跨 VPS SSH 密钥、边缘常驻控制面或新的门户公网管理接口。Edge 是独立数据面执行器，不是缩小版 Portal，不依赖门户的 `EffectiveRoster`、账单周期、遥测库或配额覆盖。
-
-- **严格角色隔离、远端身份锁与统一代次布局**：
-  - **零跨 VPS 信任**：门户 VPS（`portal.node`）独占 `sbm.db`、`telemetry.db` 与 `sbm.service`，绝不持有边缘 VPS 的 SSH 密钥或写凭据；边缘 VPS 仅运行 `sing-box.service` 与每 12 小时触发的 `sbm-tls.timer`/`sbm-tls.service`（无 `sbm.service`、`sbm.db`、`telemetry.db`、`sbm-sync.path`/`sbm-sync.timer`）。
-  - **显式目标解析与远端角色锁**：修复 [operator.rs](../crates/sbm/src/operator.rs) 中未知 positional 参数默认回退为 `portal.node` 的隔离隐患——多节点写操作（`provision`/`deploy`/`rollback`/`sync`）以显式 `node_id` 为主（仅唯一反向匹配 `ssh_target`/`host` 才兼容，歧义即拒）；首次 `provision`/`deploy` 写入 root 拥有的远端节点身份标记（`role: portal | edge` + `node_id`），所有后续写操作与名单推送前均核验远端角色与 `node_id`，彻底拒绝跨角色覆盖。
-  - **隔离配置 + 统一 `dep-<seq>` 文件布局**：边缘 VPS 仅存白名单投影的 `EdgeRuntimeConfig`（仅含 `node_id`、`sing_box_version`、本节点协议/端口/TLS 配置、ACME 参数与路径，剔除 `ssh_target`、`connection_api_listen`、`billing_multiplier`、其他节点与门户配置）；继续保持统一的 `deployments/dep-<seq>/{meta.json, runtime.yaml}` 布局，通过 `meta.json` 新增的 `role` 与 `node_id` 字段区分角色（旧代次缺省视为 `portal`），使 `rollback --list`、`gc` 与 `verify_generation` 统一理解角色而不割裂文件约定。
-- **节点级 Fail-Closed 准入与无陷阱策略编辑**：
-  - [config.rs](../crates/sbm/src/config.rs) 的 `NodeSettings` 新增可选字段 **`access: default | explicit`**（序列化时缺省不写以兼容单节点旧配置；`portal.node` 默认 `default`）。为避免漏写字段意外全员放行，**非门户节点在 `provision`/`deploy`/`sync` 门禁强制要求显式声明 `access`**（`explicit` 或 `default`），`sbm check` 展示每个节点的授权范围并校验 `default_node` 必须为 `access: default`。
-  - **编译器强制全库统一判定**：移除单参数 `AccountNodePolicy::allows_node(node_id)`，统一改为显式接收节点准入属性的 **`allows_node(node_id, node.access)`**，覆盖 [store.rs](../crates/sbm/src/store.rs)、[server.rs](../crates/sbm/src/server.rs) 与 [reconcile.rs](../crates/sbm/src/reconcile.rs) 全部 7 处调用点：`allowed_nodes: []` 仅动态授权 `access: default` 节点，`explicit` 节点必须显式列入 `allowed_nodes`（或合法 `Pinned`）；`/sub/{token}` 保持按已过滤节点生成 `direct_exceptions`（绝不向未授权账户泄露边缘域名）。
-  - **封堵 6 个策略编辑语义陷阱**：
-    1. `[]` 对外展示改为 `default`（不再误标为 `all`），新增 `--nodes default`（保留 `--nodes all` 兼容别名并明示其真实语义）；`sbm account policy` 新增 `--add-node` / `--remove-node`，在 `BEGIN IMMEDIATE` 事务内将 `[]` 展开为“当前全部 `default` 节点 + 新增节点”并在输出中明示已由动态授权转为固定列表。
-    2. 拒绝将非授权的 `explicit` 节点设为 `preferred_node`（`preferred_node` 绝不构成隐式授权）。
-    3. `Pinned` 账户拒绝直接 `--add-node`/`--remove-node`（须显式切换 `--mode manual` 或重新 pin）；移除当前 `preferred_node` 时显式拒绝或清除，禁止静默回落。
-    4. 校验编辑后至少存在一个**当前 inventory 有效且具可用协议凭据**的授权节点（防 Snell-only 账户落到无 `snell_port` 节点导致订阅 `404`）。
-    5. `sbm account add --nodes` 在创建账户的同一 SQLite 事务内原子写入 `node_policy`（消除临时获得默认节点访问权的窗口）。
-    6. 对原为 `auto`/`pinned` 模式的账户新增节点授权时输出清晰提示（桌面多节点选择器仅在 `manual` 模式下展示，绝不悄悄修改原模式）；保持现有 `sbc`（`>= 0.7.0`）零改动。
-- **最小化 `WireNodeRoster`、三正交指纹、Edge `revision` CAS 与共用数据面执行**：
-  - **最小化跨机传输 DTO 与加固 SSH 通道**：门户只读内部命令 `_export-node --node <edge>` 导出 **`WireNodeRoster`**（带 `format_version`、`node_id`、`database_identity`、`node_spec_digest`、`roster_digest`），**导出前即过滤全部禁用账户与禁用凭据**，仅携带该节点必需共享密钥（不传 `connection_api`、未配 Snell 不传 `snell_psk`）与以 `u.<account_id>` 为主体的有效派生凭据（不传真实 `username`、主种子或订阅 token）。SSH 秘钥通道强制 `ssh -T -o ForwardAgent=no`、`sudo -n`、受限 stdin 体积、传输前做 wire 能力握手，且 `CmdOutput` 与错误日志绝不打印明文凭据；运维机全程在受限内存中转，绝不落本地磁盘。
-  - **三正交指纹防假健康**：区分 **`node_spec_digest`**（门户声明的节点协议、端口、TLS 身份）、**`roster_digest`**（显式覆盖有效明文派生凭据与共享密钥，绝不对脱敏占位 `Secret<T>` 求摘要）与 **`execution_digest`**（边缘实际 `config_sha256` + 公开 TLS `cert_pem_sha256`）。`sbm sync --status` 使用门户 `--digest-only`（零秘密离机）逐项核对 `database_identity`、`node_spec_digest`、`roster_digest`、当前代次一致性、`sing-box` 存活及 `InvocationID` 匹配与 TLS 剩余天数（SSH 不可达标 `unknown`，绝不误报 `stopped`）。
-  - **Edge 单调 `revision` CAS 杜绝失序复活**：在边缘 `/var/lib/sbm-reconcile/status.json`（`0640 root:sbm`）维护单调 `revision`。任何写入（`sync`/`deploy`/`rollback`）先读边缘当前 `revision` → 再从门户导出最新 `WireNodeRoster` → 边缘持 `.sync.lock` 后验证 `current_revision == expected_revision` 方可应用并递增（冲突则自动重读再导重试，彻底杜绝延迟到达的旧推送覆盖较新 `disable`/`delete` 复活已撤权账户）。
-  - **抽取共用数据面执行机制**：从 [sync.rs](../crates/sbm/src/sync.rs) 拆分 `build_server_input(node, secrets, roster, optional_api)` 与锁内 `sing-box check` → 原子 `0600` 替换 → 受控重启验证 → `status.json` 提交原语，由 Portal 与 Edge 共用（Edge 强制 `api_service: None`）；若撤权/轮换同步因重启失败回退旧配置，必须明确告警**旧访问可能仍然有效**。
-- **统一 `AcmeListenPlan`、指纹自愈续期、对称部署/回滚与诚实运维顺推**：
-  - **唯一 `AcmeListenPlan` 与最小权限自愈续期**：统一 [config.rs](../crates/sbm/src/config.rs) / `sbm check`、UFW 规则（[provision.rs](../crates/sbm/src/provision.rs)）与 [cmd/tls.rs](../crates/sbm/src/cmd/tls.rs) 监听绑定使用同一份 `AcmeListenPlan`（检查 Trojan/Naive/Snell TCP 冲突，允许 Hysteria2 `443/udp` 与 `443/tcp` 共存，ACME 边缘强制要求 DNS hostname 而非 IP；首版支持标准端口 ACME 与 `manual` 证书路径，明确拒绝未支持组合，边缘 TLS 目录不耦合 `database_path`）。`sbm-tls.service` 采用权限分离（`ExecStart` 降权 `User=sbm` + `AmbientCapabilities=CAP_NET_BIND_SERVICE` 签发，`ExecStartPost=+` 以 root 持 `.sync.lock` 比对磁盘实际 `cert_pem_sha256` 与 `status.json` 上次已验证指纹，并核对 `config_sha256` 未漂移且 `sing-box` 处于运行态后才重启并更新 `status.json` 与 `revision`），彻底消除“换证成功但重启失败后永不自愈”的漏洞；部署与回滚前先暂停/排空 `sbm-tls.timer`/`sbm-tls.service`。
-  - **复用同一已验证 Release 与对称部署/回滚**：Portal 与 Edge 复用同一份 verified release（边缘仅传输 server 所需制品及对应 content-addressed payload，绝不以无签名密钥构建覆盖本地默认 `latest`）。`sbm deploy <edge>` 前置校验门户已先部署含 `<edge>` 的配置与 `node_secrets`、先做首签 TLS（不提前启动 `sing-box`）、再经 CAS 拉取实时名单调用共用数据面安装并切代次、启用 `sbm-tls.timer`，失败自动回滚。`sbm rollback <edge>` 恢复目标 `dep-<seq>` 二进制与 `EdgeRuntimeConfig` 后，**强制从门户重拉当前最新 `WireNodeRoster`**（目标节点已从门户 inventory 移除时拒绝启动，绝不从历史 `config.json` 恢复授权）。
-  - **明确四层 `v0.10.0` 降级契约**：`sbm.db v4` 可被 `v0.10.0` 读取，但旧版 `NodeSettings` 启用 `deny_unknown_fields` 且将 `[]` 视为全节点授权。因此不承诺“保留 Edge 在线时无条件降级 Portal”——明确降级规程为**先停用并确认 Edge 数据面停止，再将 Portal 回滚至不含 Edge 的兼容代次**；在 [rollback.rs](../crates/sbm/src/rollback.rs) 复用既有能力门禁，拒绝回滚至会重新暴露 `explicit` 边缘节点或与当前活跃边缘不兼容的旧 Portal 代次。
-  - **运维机默认全量幂等顺推与作用域清晰化**：保持无参数本地 `sbm sync` 与 systemd `sbm sync --reconcile` 语义不变；新增 `sbm sync --node <edge>` / `--all-edges` / `--status`。运维机执行影响数据面凭据/授权的变更（`account add/enable/disable/delete/policy/rotate`）后，区分门户 `not_committed / committed / commit_unknown`（SSH 断线未知态绝不自动重放 `delete`/`rotate`，仅核实并执行幂等同步），默认对全部已部署边缘顺序执行幂等同步（`execution_digest` 未变则跳过重启），提供 `--no-edge-sync` 供批量编辑后统一同步；所有边缘 fan-out 进度统一写入 **`stderr`**，严格保持既有 `--json` 的 `stdout` 单一合法 JSON 契约，任一边缘失败返回非零退出码并给出重试命令。放通 `sbm secret rotate <hysteria2_obfs|snell_psk|all> --node <edge>`（明确拒绝 `connection_api`）。门户配额与遥测维持门户节点作用域，[sbm-web](../crates/sbm-web/src/lib.rs) 横幅文案明确标注“门户节点”，Edge-only 账户不展示门户个人配额与保护横幅。
-
-### 纵向 2-PR 切分（每个 PR 均形成完整闭环、无半成品入口）
-
-- **PR 1 · 节点准入控制、隔离边缘部署与手动同步闭环**：落地 `nodes.<id>.access`、编译器强制迁移的 `allows_node(node_id, access)`、`sbm check` 校验（含 `AcmeListenPlan` 与逐节点合成检查）、原子 `account add --nodes` 与 `account policy --add-node/--remove-node`（封堵全部 6 个策略陷阱）；落地显式目标解析与远端角色身份锁、最小化 `WireNodeRoster` 与门户 `_export-node`、三正交指纹、`EdgeRuntimeConfig`、统一 `dep-<seq>` 角色布局、共用数据面执行事务与 Edge `revision` CAS 防失序复活；落地 `sbm provision <edge>`、`sbm deploy <edge> [--bootstrap]`（含首签 TLS 与权限分离指纹自愈 `sbm-tls.timer|service`）、`sbm sync --node <edge>`、基础 `sbm sync --status`、Portal 降级安全门禁，以及单 Edge 离线端到端验收（覆盖默认账户零泄露、失序推送不复活、换证重启失败自愈、角色误指向拒绝与零库/零门户 unit 隔离）。
-- **PR 2 · 运维自动顺推、安全回滚、密钥轮换与全故障注入门禁**：落地运维机变更默认全量幂等顺推（三态提交语义、`stderr` 进度保 `--json` `stdout` 洁净、`--no-edge-sync`、`--all-edges`）；放通 `sbm secret rotate --node <edge>`（拒绝 `connection_api`）；落地 `sbm rollback <edge> [--list] [--to ...]`（强制重拉实时名单、节点移出 inventory 拒绝启动）、完整漂移巡检、撤权回退诚实告警与 [sbm-web](../crates/sbm-web/src/lib.rs) “门户节点”文案澄清；补齐双机 SSH mock 故障注入、SSH 断线未知态恢复、凭据轮换指纹变化、端口漂移检测、零用户/Snell 空名单回退与混合版本能力握手回归。
-
----
-
-## 4. v0.12.0 · 全端每机设备与版本可观测（草案）
+## 3. v0.12.0 · 全端每机设备与版本可观测（草案）
 
 **TL;DR：** 管理员可通过 `sbm devices`（总览 / `--all` / `<user>`）只读查看各账户每台 `sbc` 机器的派生短 ID、平台、客户端/内核版本与移动端客户端线索，并在总览与单用户视图同步关联门户节点近 7 天来源 IP/网段；客户端零新增配置与主机名采集，在 `sbc status` 只读展示 8 位派生短 ID，并维持代码默认 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"` 零破坏兼容（无 `sbm.db` 维护迁库窗口，仅常规服务重启，可随时回滚 `v0.11.0`；运维可按需通过 `inventory.yaml` 主动抬高 `minimum_sbc_version`）。
 
@@ -98,17 +57,17 @@
 
 ---
 
-## 5. v0.13.0 · `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏（草案）
+## 4. v0.13.0 · `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏（草案）
 
 **TL;DR：** `sbc` TUI 升级为对齐 dotfiles 的细线语义风格与 `ipcheck.ing` 风格诊断仪表盘，并补齐共享隐私遮罩、默认输出脱敏与按需展示的管理员联系方式。
 
 - **共享 `sbm-ui` 视觉系统**：重写 [sbm-ui/src/tui.rs](../crates/sbm-ui/src/tui.rs) 视觉原语，对齐 dotfiles 风格：4 级对比度字体层次（`fg_bright > fg > fg_muted > rule`）、完整语义色板（`primary / accent / ok / warn / error / surface`，真正接通 `ThemeSetting` 深浅色与透明画布）、1 格细线（`─`/`│`）、顶栏高亮下划线导航、底栏 toast、右侧分区 inspector 卡片与鼠标点击区域。内建**一键隐私遮罩模式**（遮罩 IP、域名、端口、订阅链接与联系方式），供 `sbc` 与 `v0.14.0` `sbm` TUI 共用。
 - **`sbc` 现代 TUI 与 `ipcheck.ing` 风格诊断**：基于 [diagnostic.rs](../crates/sbc-core/src/diagnostic.rs) 已有探测数据重构诊断界面，以结构化卡片呈现出口 IPv4/IPv6、国家/城市、ISP/ASN、多站点延迟色阶矩阵与下载吞吐可视化，同时统一换肤 `v0.7.0` 的首页更新提示条与进度展示。
-- **展示层脱敏与管理员联系方式**：在 [config.rs](../crates/sbm/src/config.rs) 的 `portal.contact` 新增可选极简纯文本字段（1–2 行，受益于 `v0.8.0` 的原始 YAML 回滚补丁并配合 `Option` + `skip_serializing_if`），遵循声明式敏感配置边界（存 `inventory.sops.yaml` → `runtime.yaml` → `Envelope` 可选字段，不进 `sbm.db`）；Rust 层以 `Secret<String>` 脱敏，变更不影响 `sing-box` 合成配置与客户端运行指纹。仅向已鉴权订阅者展示（Web 门户 [sbm-web](../crates/sbm-web/src/lib.rs) 默认折叠/点开查看，`sbc` TUI 在帮助与异常区按需展示）；`sbm check` 及常规配置类 CLI 输出默认收口服务器真实 IP/端口/域名（排障时通过显式 `--reveal` 展开），`v0.9.0`/`v0.12.0` 观测查询命令继续默认明文来源 IP 并提供 `--redact`（[README.md](../README.md) 的 SOPS 优先引导作为配套文档一并同步，不单列发版门禁）。
+- **展示层脱敏与管理员联系方式**：在 [config.rs](../crates/sbm/src/config.rs) 的 `portal.contact` 新增可选极简纯文本字段（1–2 行，受益于 `v0.8.0` 的原始 YAML 回滚补丁并配合 `Option` + `skip_serializing_if`），遵循声明式敏感配置边界（存 `inventory.sops.yaml` → `runtime.yaml` → `Envelope` 可选字段，不进 `sbm.db`）；Rust 层以 `Secret<String>` 脱敏，变更不影响 `sing-box` 合成配置与客户端运行指纹。仅向已鉴权订阅者展示（Web 门户 [sbm-web](../crates/sbm-web/src/lib.rs) 默认折叠/点开查看，`sbc` TUI 在帮助与异常区按需展示）；常规配置类 CLI 输出统一默认收口服务器真实 IP/端口/域名并支持显式 `--reveal`（`sbm check` 已在 `v0.11.1` 先行落地），`v0.9.0`/`v0.12.0` 观测查询命令继续默认明文来源 IP 并提供 `--redact`（[README.md](../README.md) 的 SOPS 优先引导作为配套文档一并同步，不单列发版门禁）。
 
 ---
 
-## 6. v0.14.0 · `sbm` 共享运维层、运维 TUI 与运维端安装/自升级（草案）
+## 5. v0.14.0 · `sbm` 共享运维层、运维 TUI 与运维端安装/自升级（草案）
 
 **TL;DR：** 管理员可以在现代 `sbm` TUI 中管理账户、查看多节点同步、设备分布与配额保护状态并执行门户与边缘节点的单节点部署与回滚（分清哪些变更已保存、哪些节点已确认生效），并可通过独立安装脚本与 `sbm upgrade` 在运维机上安全安装和自升级 `sbm`。
 
@@ -147,7 +106,7 @@
 
 ---
 
-## 7. 延后与后续议题
+## 6. 延后与后续议题
 
 - **边缘节点流量统计与独立配额保护（含多节点批量编排）**：每节点独立 `billing_day` / `plan_total` / `privileged_reserve`、边缘流量采集与独立自动熔断，以及跨多节点的并发编排优化，待边缘节点实际运行后另立专题评估，不纳入 `v0.11.0` 或 `v0.14.0` 门禁。
 - **macOS `.app` bundle、原生通知中心、轻量系统托盘与商业签名扩展**：在需要 macOS 原生桌面通知（`UNUserNotificationCenter`）、菜单栏/系统托盘（如独立 `tray-icon` crate）或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时，再引入 macOS `.app` bundle、跨端托盘快捷控制与预留的 CI 商业签名挂钩，并按需扩展 `windows-arm64` 原生构建。

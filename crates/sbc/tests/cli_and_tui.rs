@@ -699,6 +699,120 @@ fn node_cli_persists_pairs_while_off_and_never_exports_endpoint_secrets() {
 }
 
 #[test]
+fn node_cli_displays_human_names_and_selects_by_unambiguous_name() {
+    let env = IsolatedEnv::new("node-names");
+    env.seed_nodes();
+    let mut state = env.storage.load_state().unwrap();
+    let nodes = &mut state.envelope.as_mut().unwrap().nodes;
+    nodes[0].name = "LAX-A".to_string();
+    nodes[1].name = "LAX-B".to_string();
+    nodes[2].name = "Duplicate".to_string();
+    nodes[3].name = "duplicate".to_string();
+    env.storage.save_state(&state).unwrap();
+
+    // Human table and status show display names alongside stable IDs; JSON adds `name`.
+    let listed_json = parse_json(&env.run(&["node", "--json"]));
+    assert_eq!(listed_json["nodes"][0]["id"], "main");
+    assert_eq!(listed_json["nodes"][0]["name"], "LAX-A");
+    assert_eq!(listed_json["nodes"][1]["id"], "edge");
+    assert_eq!(listed_json["nodes"][1]["name"], "LAX-B");
+
+    let listed = env.run(&["node"]);
+    assert!(listed.status.success());
+    let listed_stdout = String::from_utf8(listed.stdout).unwrap();
+    assert!(listed_stdout.contains("LAX-A"));
+    assert!(listed_stdout.contains("main"));
+    assert!(listed_stdout.contains("LAX-B"));
+    assert!(listed_stdout.contains("Duplicate (udp)"));
+    assert!(listed_stdout.contains("duplicate (tcp)"));
+    assert!(listed_stdout.contains("LAX-A / trojan"));
+
+    // Selecting by unambiguous case-insensitive display name resolves to stable node ID.
+    let switched = env.run(&["node", "lax-b", "--json"]);
+    assert!(switched.status.success());
+    let switched_json = parse_json(&switched);
+    assert_eq!(switched_json["node"], "edge");
+    assert_eq!(switched_json["name"], "LAX-B");
+    assert_eq!(
+        env.storage.load_config().unwrap().active_node.as_deref(),
+        Some("edge")
+    );
+
+    let switched_back = env.run(&["node", "lax-a"]);
+    assert!(switched_back.status.success());
+    assert!(
+        String::from_utf8(switched_back.stdout)
+            .unwrap()
+            .contains("LAX-A / trojan")
+    );
+    assert_eq!(
+        env.storage.load_config().unwrap().active_node.as_deref(),
+        Some("main")
+    );
+
+    // Ambiguous display names, whitespace-only, and control characters are rejected without mutating config.
+    let before = env.storage.load_config().unwrap();
+    let ambig = env.run(&["node", "duplicate"]);
+    assert!(!ambig.status.success());
+    let ambig_err = String::from_utf8(ambig.stderr).unwrap();
+    assert!(ambig_err.contains("ambiguous"));
+    assert!(ambig_err.contains("udp") && ambig_err.contains("tcp"));
+    assert!(!env.run(&["node", "   "]).status.success());
+    assert!(!env.run(&["node", "lax\na"]).status.success());
+    assert_eq!(env.storage.load_config().unwrap(), before);
+
+    // `sbc status` and `sbc protocol` show the human display name cleanly (sanitizing whitespace/ANSI).
+    let mut state = env.storage.load_state().unwrap();
+    state.envelope.as_mut().unwrap().nodes[0].name = " \x1b[31mLAX-A\x1b[0m ".to_string();
+    state.envelope.as_mut().unwrap().nodes[1].name = "main".to_string();
+    env.storage.save_state(&state).unwrap();
+    let status_out = env.run(&["status"]);
+    assert!(status_out.status.success());
+    let status_text = String::from_utf8(status_out.stdout).unwrap();
+    assert!(status_text.contains("LAX-A / trojan"), "{status_text}");
+    assert!(!status_text.contains("\x1b[31m"));
+    let proto_out = env.run(&["protocol", "hysteria2", "--json"]);
+    assert!(proto_out.status.success());
+    let proto_json = parse_json(&proto_out);
+    assert_eq!(proto_json["node"], "main");
+    assert_eq!(proto_json["name"], "LAX-A");
+    // Exact ID wins over another node's display name.
+    let exact_id = parse_json(&env.run(&["node", "main", "--json"]));
+    assert_eq!(exact_id["node"], "main");
+    assert_eq!(exact_id["name"], "LAX-A");
+}
+
+#[test]
+fn legacy_single_node_empty_id_still_switches_protocol_and_formats_cleanly() {
+    let env = IsolatedEnv::new("legacy-empty-id");
+    env.seed_installed();
+    let mut state = env.storage.load_state().unwrap();
+    let only = &mut state.envelope.as_mut().unwrap().nodes[0];
+    only.id.clear();
+    only.name.clear();
+    state.envelope.as_mut().unwrap().routing.default_node = None;
+    env.storage.save_state(&state).unwrap();
+
+    let switched = env.run(&["protocol", "hysteria2"]);
+    assert!(switched.status.success());
+    let switched_text = String::from_utf8(switched.stdout).unwrap();
+    assert!(switched_text.contains("hysteria2"), "{switched_text}");
+    assert!(!switched_text.contains("(default) /"));
+
+    // Human labels omit `(default) / ` for legacy empty-id/empty-name nodes.
+    let status_out = env.run(&["status"]);
+    assert!(status_out.status.success());
+    let status_text = String::from_utf8(status_out.stdout).unwrap();
+    assert!(status_text.contains("hysteria2"), "{status_text}");
+    assert!(!status_text.contains("(default) /"));
+    let listed = env.run(&["node"]);
+    assert!(listed.status.success());
+    let listed_text = String::from_utf8(listed.stdout).unwrap();
+    assert!(listed_text.contains("(default)"));
+    assert!(!listed_text.contains("(default) /"));
+}
+
+#[test]
 fn node_cli_respects_auto_and_pinned_even_with_more_nodes_in_the_envelope() {
     let env = IsolatedEnv::new("node-policy");
     env.seed_nodes();
