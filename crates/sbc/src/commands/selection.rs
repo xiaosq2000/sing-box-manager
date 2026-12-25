@@ -8,7 +8,8 @@ use sbc_core::paths::{FileLock, Layout};
 use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, ClientStorage, SelectionFallback};
 use sbc_core::supervisor::{ProxySnapshot, proxy_snapshot};
 use sbm_config::ClientNodes;
-use sbm_model::{NodeSelectionMode, NodeSpec, Protocol, SUPPORTED_PROTOCOLS, validate_node_id};
+use sbm_model::{NodeSelectionMode, NodeSpec, Protocol, SUPPORTED_PROTOCOLS};
+use sbm_ui::safe_text;
 use serde::Serialize;
 use serde_json::json;
 
@@ -38,11 +39,20 @@ pub struct LineStatus {
     pub live_line: Option<Line>,
     pub selection_fallback: Option<SelectionFallback>,
     pub tun_reapply_needed: bool,
+    #[serde(skip)]
+    pub(crate) node_labels: std::collections::BTreeMap<String, String>,
 }
 
 impl LineStatus {
     pub fn current(&self) -> Option<&Line> {
         self.live_line.as_ref().or(self.saved_line.as_ref())
+    }
+
+    pub fn display_label(&self, line: &Line) -> String {
+        match self.node_labels.get(&line.node) {
+            Some(label) if !label.is_empty() => format!("{label} / {}", line.protocol.as_str()),
+            _ => line.label(),
+        }
     }
 
     pub fn notice(&self) -> Option<&'static str> {
@@ -91,6 +101,73 @@ pub(crate) fn current_snapshot(
     }
 }
 
+fn clean_node_name(raw: &str) -> String {
+    safe_text(raw).trim().to_string()
+}
+
+pub(crate) fn node_display_label(node: &NodeSpec, all: &[&NodeSpec]) -> Option<String> {
+    let name = clean_node_name(&node.name);
+    if name.is_empty() {
+        return (!node.id.is_empty()).then(|| node.id.clone());
+    }
+    let ambiguous = all
+        .iter()
+        .filter(|other| clean_node_name(&other.name).eq_ignore_ascii_case(&name))
+        .count()
+        > 1;
+    if ambiguous && !node.id.is_empty() {
+        Some(format!("{name} ({})", node.id))
+    } else {
+        Some(name)
+    }
+}
+
+pub(crate) fn node_table_label(node: &NodeSpec, all: &[&NodeSpec]) -> String {
+    node_display_label(node, all).unwrap_or_else(|| "(default)".to_string())
+}
+
+enum NodeLookup<'a> {
+    ExactId(&'a str),
+    CliTarget(&'a str),
+}
+
+fn resolve_node_target<'a>(
+    nodes: &'a ClientNodes<'a>,
+    target: &str,
+) -> Result<&'a NodeSpec, String> {
+    if target.chars().any(char::is_control) {
+        return Err("invalid node target".into());
+    }
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("node target must not be empty".into());
+    }
+    if let Some(node) = nodes.get(Some(trimmed)) {
+        return Ok(node);
+    }
+    let matches: Vec<&NodeSpec> = nodes
+        .nodes
+        .iter()
+        .copied()
+        .filter(|node| {
+            let name = clean_node_name(&node.name);
+            !name.is_empty() && name.eq_ignore_ascii_case(trimmed)
+        })
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err("node is not available under the current subscription policy".into()),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|n| n.id.as_str()).collect();
+            Err(format!(
+                "node name `{}` is ambiguous; use one of the node IDs: {}",
+                safe_text(trimmed),
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 pub(super) fn line_status(
     cfg: &ClientConfig,
     state: &ClientState,
@@ -107,6 +184,11 @@ pub(super) fn line_status(
     let Ok(nodes) = ClientNodes::desktop(env) else {
         return status;
     };
+    for node in &nodes.nodes {
+        if let Some(label) = node_display_label(node, &nodes.nodes) {
+            status.node_labels.insert(node.id.clone(), label);
+        }
+    }
     let (node, protocol) = state.selection(cfg);
     if let Some(node) = nodes.get(node) {
         let protocol = protocol.unwrap_or(env.routing.default_protocol);
@@ -165,10 +247,9 @@ pub async fn cmd_node(
     protocol: Option<&str>,
     json_out: bool,
 ) -> Result<(), CliError> {
-    if let Some(id) = id {
-        validate_node_id(id)?;
+    if let Some(target) = id {
         let protocol = protocol.map(Protocol::from_str).transpose()?;
-        return change(storage, Some(id), protocol, json_out).await;
+        return change(storage, Some(target), protocol, json_out).await;
     }
     let cfg = storage.load_config()?;
     let state = storage.load_state()?;
@@ -184,7 +265,9 @@ pub async fn cmd_node(
             .iter()
             .map(|n| {
                 json!({
-                    "id": n.id, "protocols": n.protocols.enabled_protocols(),
+                    "id": n.id,
+                    "name": clean_node_name(&n.name),
+                    "protocols": n.protocols.enabled_protocols(),
                 })
             })
             .collect();
@@ -215,6 +298,7 @@ pub async fn cmd_node(
                 .map(|p| p.as_str())
                 .collect();
             vec![
+                node_table_label(node, &nodes.nodes),
                 if node.id.is_empty() {
                     "(default)".into()
                 } else {
@@ -224,14 +308,14 @@ pub async fn cmd_node(
             ]
         })
         .collect::<Vec<_>>();
-    println!("{}", ui.table(&["Node", "Protocols"], &rows));
+    println!("{}", ui.table(&["Node", "ID", "Protocols"], &rows));
     print_lines(&ui, &status, cfg.capture_mode == CaptureMode::Off);
     Ok(())
 }
 
 pub(super) fn print_lines(ui: &sbm_ui::Ui, lines: &LineStatus, off: bool) {
-    let live = lines.live_line.as_ref().map(Line::label);
-    let saved = lines.saved_line.as_ref().map(Line::label);
+    let live = lines.live_line.as_ref().map(|l| lines.display_label(l));
+    let saved = lines.saved_line.as_ref().map(|l| lines.display_label(l));
     println!(
         "{}",
         ui.kv(
@@ -297,15 +381,17 @@ pub async fn cmd_protocol(
 
 async fn change(
     storage: &ClientStorage,
-    id: Option<&str>,
+    target: Option<&str>,
     protocol: Option<Protocol>,
     json_out: bool,
 ) -> Result<(), CliError> {
-    let (line, hot_switched) = apply_line_change(storage, id, protocol).await?;
+    let (line, node_name, display_label, hot_switched) =
+        apply_line_change_labeled(storage, target.map(NodeLookup::CliTarget), protocol).await?;
     if json_out {
         print_json(&json!({
-            "schema_version": JSON_SCHEMA_VERSION, "node": line.node, "protocol": line.protocol,
-            "display_name": line.protocol.display_name(), "hot_switched": hot_switched,
+            "schema_version": JSON_SCHEMA_VERSION, "node": line.node, "name": node_name,
+            "protocol": line.protocol, "display_name": line.protocol.display_name(),
+            "hot_switched": hot_switched,
         }))?;
     } else {
         let note = if hot_switched {
@@ -313,10 +399,11 @@ async fn change(
         } else {
             "saved"
         };
-        println!(
-            "{}",
-            ui_for(storage).ok(&format!("{} ({note})", line.label()))
-        );
+        let label = match display_label {
+            Some(name) => format!("{name} / {}", line.protocol.as_str()),
+            None => line.label(),
+        };
+        println!("{}", ui_for(storage).ok(&format!("{label} ({note})")));
     }
     Ok(())
 }
@@ -359,17 +446,31 @@ pub async fn apply_line_change(
     id: Option<&str>,
     requested: Option<Protocol>,
 ) -> Result<(Line, bool), String> {
+    let (line, _, _, hot) =
+        apply_line_change_labeled(storage, id.map(NodeLookup::ExactId), requested).await?;
+    Ok((line, hot))
+}
+
+async fn apply_line_change_labeled(
+    storage: &ClientStorage,
+    lookup: Option<NodeLookup<'_>>,
+    requested: Option<Protocol>,
+) -> Result<(Line, String, Option<String>, bool), String> {
     let _lock = FileLock::acquire(&storage.layout().lock_file())?;
     let cfg = storage.load_config()?;
     let state = storage.load_state()?;
     let creds = storage.load_credentials()?.ok_or("sbc is not installed")?;
     let env = state.envelope.as_ref().ok_or("no cached subscription")?;
     let nodes = ClientNodes::desktop(env).map_err(|err| err.to_string())?;
-    if let Some(id) = id
-        && nodes.get(Some(id)).is_none()
-    {
-        return Err("node is not available under the current subscription policy".into());
-    }
+    let explicit_node = match lookup {
+        Some(NodeLookup::ExactId(id)) => Some(
+            nodes
+                .get(Some(id))
+                .ok_or("node is not available under the current subscription policy")?,
+        ),
+        Some(NodeLookup::CliTarget(raw)) => Some(resolve_node_target(&nodes, raw)?),
+        None => None,
+    };
     let mut live = None;
     if current_snapshot(storage, &cfg, &state)
         && let Some(clash) = clash_client_for_state(&cfg, &creds, &state)
@@ -389,9 +490,12 @@ pub async fn apply_line_change(
     }
     let lines = line_status(&cfg, &state, live.as_ref().map(|(_, tag, _)| tag.as_str()));
     let current = lines.current();
-    let node = nodes
-        .get(id.or_else(|| current.map(|l| l.node.as_str())))
-        .ok_or("selected node is unavailable")?;
+    let node = match explicit_node {
+        Some(found) => found,
+        None => nodes
+            .get(current.map(|l| l.node.as_str()))
+            .ok_or("selected node is unavailable")?,
+    };
     let protocol = choose_protocol(
         node,
         requested,
@@ -402,10 +506,12 @@ pub async fn apply_line_change(
         node: node.id.clone(),
         protocol,
     };
+    let clean_name = clean_node_name(&node.name);
+    let display_label = node_display_label(node, &nodes.nodes);
     let mut next = cfg.clone();
     next.active_node = (env.routing.node_selection_mode == NodeSelectionMode::Manual
         && !node.id.is_empty()
-        && (id.is_some()
+        && (explicit_node.is_some()
             || cfg.active_node.is_some()
             || env.primary_node().is_some_and(|n| n.id != node.id)))
     .then(|| node.id.clone());
@@ -444,7 +550,7 @@ pub async fn apply_line_change(
         }
         return Err(err);
     }
-    Ok((line, live.is_some()))
+    Ok((line, clean_name, display_label, live.is_some()))
 }
 
 async fn restore(clash: &ClashClient, prior: &str, err: String) -> String {
@@ -454,5 +560,108 @@ async fn restore(clash: &ClashClient, prior: &str, err: String) -> String {
         }
         Ok(()) => format!("{err}; could not confirm restoration of the live selector"),
         Err(undo) => format!("{err}; restoring live selector failed: {undo}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sbc_core::storage::{ClientConfig, CredentialsStore, StoredProxyAuth};
+    use sbm_config::{default_rule_sets, direct_exceptions_from_host};
+    use sbm_model::{
+        AccountSummary, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NodeProtocols, NodeTlsSpec,
+        ReleasePointer, RouteStrategy, RoutingSpec, Secret, TrojanEndpoint,
+    };
+
+    #[tokio::test]
+    async fn apply_line_change_accepts_legacy_empty_node_id_for_tui() {
+        let dir =
+            std::env::temp_dir().join(format!("sbc-selection-legacy-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = ClientStorage::new(Layout::in_dir(&dir));
+        storage
+            .save_config(&ClientConfig {
+                capture_mode: CaptureMode::Off,
+                ..ClientConfig::default()
+            })
+            .unwrap();
+        storage
+            .save_credentials(&CredentialsStore {
+                subscription_link: Secret::from("https://vpn.example.com/sub/tok"),
+                local_proxy_auth: Some(StoredProxyAuth {
+                    username: "sbc".into(),
+                    password: Secret::from("fixture-local-pw"),
+                }),
+                clash_api_port: 0,
+                clash_api_secret: Secret::from("clash-sec"),
+                tun_api_secret: Secret::from("tun-sec"),
+            })
+            .unwrap();
+        storage
+            .save_state(&ClientState {
+                envelope: Some(Envelope {
+                    version: ENVELOPE_VERSION,
+                    account: AccountSummary {
+                        username: "alice".into(),
+                    },
+                    release: ReleasePointer {
+                        build_id: "b1".into(),
+                        manifest_sha256: "a".repeat(64),
+                        sbc_version: env!("CARGO_PKG_VERSION").into(),
+                        minimum_sbc_version: env!("CARGO_PKG_VERSION").into(),
+                        sing_box_version: "1.14.10".into(),
+                        minimum_sing_box_version: "1.14.0".into(),
+                    },
+                    routing: RoutingSpec {
+                        default_route: RouteStrategy::ChinaDirect,
+                        default_protocol: Protocol::Trojan,
+                        default_node: None,
+                        node_selection_mode: NodeSelectionMode::Manual,
+                        direct_exceptions: direct_exceptions_from_host("vpn.example.com", &[]),
+                        rule_sets: default_rule_sets(),
+                    },
+                    nodes: vec![NodeSpec {
+                        id: String::new(),
+                        name: String::new(),
+                        host: "vpn.example.com".into(),
+                        ip: "198.51.100.1".into(),
+                        billing_multiplier: 1.0,
+                        tls: NodeTlsSpec {
+                            enabled: true,
+                            server_name: Some("vpn.example.com".into()),
+                        },
+                        protocols: NodeProtocols {
+                            trojan: Some(TrojanEndpoint {
+                                port: 8443,
+                                password: Secret::from("trojan-pw"),
+                            }),
+                            hysteria2: Some(Hysteria2Endpoint {
+                                port: 8444,
+                                port_range: None,
+                                hop_interval: None,
+                                password: Secret::from("hy2-pw"),
+                                obfs_type: "salamander".into(),
+                                obfs_password: Secret::from("obfs-pw"),
+                                up_mbps: Some(50),
+                                down_mbps: Some(200),
+                            }),
+                            ..NodeProtocols::default()
+                        },
+                    }],
+                }),
+                rule_role_digests: sbm_config::REQUIRED_CLIENT_RULE_TAGS
+                    .map(|t| (t.into(), "a".repeat(64)))
+                    .into(),
+                ..ClientState::default()
+            })
+            .unwrap();
+
+        let (line, _) = apply_line_change(&storage, Some(""), Some(Protocol::Hysteria2))
+            .await
+            .expect("legacy empty node_id must succeed");
+        assert_eq!(line.node, "");
+        assert_eq!(line.protocol, Protocol::Hysteria2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

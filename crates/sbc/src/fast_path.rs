@@ -194,8 +194,8 @@ complete -F _sbc_dynamic_complete -o bashdefault -o default sbc
         CompletionShellArg::Zsh => {
             // Wire generated positional arguments to dynamic helpers.
             script = script.replace(
-                "Target node ID:_default",
-                "Target node ID:_sbc_complete_nodes",
+                "Target node ID or display name:_default",
+                "Target node ID or display name:_sbc_complete_nodes",
             );
             script = script.replace(
                 "`direct`, `ai-only`, `gfw-proxy`, `china-direct`, `global`):_default",
@@ -425,10 +425,12 @@ mod tests {
             }
         }
         let zsh_comp = render_completion(CompletionShellArg::Zsh).unwrap();
+        assert!(zsh_comp.contains(":_sbc_complete_nodes"));
         assert!(zsh_comp.contains(":_sbc_complete_routes"));
         assert!(zsh_comp.contains(":_sbc_complete_protocols"));
         let ps_comp = render_completion(CompletionShellArg::Powershell).unwrap();
         assert_eq!(ps_comp.matches("Register-ArgumentCompleter").count(), 1);
+        assert!(ps_comp.contains("sbc __complete nodes"));
         assert!(ps_comp.contains("sbc __complete routes"));
 
         assert_eq!(dynamic_completions(&storage, "routes").len(), 5);

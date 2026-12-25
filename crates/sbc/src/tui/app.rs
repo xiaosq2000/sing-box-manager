@@ -344,18 +344,10 @@ impl AppState {
                 set.nodes
                     .iter()
                     .map(|node| {
-                        let name = clean(&node.name);
-                        let ambiguous =
-                            set.nodes.iter().filter(|n| n.name == node.name).count() > 1;
+                        let name = crate::commands::selection::node_table_label(node, &set.nodes);
                         Node {
                             id: node.id.clone(),
-                            name: if name.is_empty() {
-                                node.id.clone()
-                            } else if ambiguous {
-                                format!("{} · {name}", node.id)
-                            } else {
-                                name
-                            },
+                            name,
                             protocols: node
                                 .protocols
                                 .enabled_protocols()

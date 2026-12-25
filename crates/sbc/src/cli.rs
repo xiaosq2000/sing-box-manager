@@ -104,7 +104,7 @@ pub enum Command {
 
     /// List selectable nodes or switch to a node (keep the current protocol if offered)
     Node {
-        /// Target node ID
+        /// Target node ID or display name
         id: Option<String>,
         /// Require a specific protocol on the target node
         #[arg(long, requires = "id")]

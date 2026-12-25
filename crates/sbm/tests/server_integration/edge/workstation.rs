@@ -260,15 +260,27 @@ fn workstation_commit_states_and_sequential_fanout() {
             }
         );
     }
+    let edge_host = s.nodes["edge"].host.clone();
+    s.nodes.get_mut("main").unwrap().name = "LAX-A".into();
+    s.nodes.get_mut("edge").unwrap().name = format!("Edge ({edge_host})");
+    fs::write(
+        dir.join("fixture.yaml"),
+        serde_yaml_ng::to_string(&s).unwrap(),
+    )
+    .unwrap();
     let (_, _, raw) = run(&["sync", "--status", "--json"], "partial", true);
     let status: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let rows = status["nodes"].as_array().unwrap();
     assert_eq!(rows[0]["role"], "edge");
+    assert_eq!(rows[0]["name"], "[redacted]");
     assert_eq!(rows[0]["generation"], "dep-000001");
     assert_eq!(rows[1]["role"], "portal");
+    assert_eq!(rows[1]["name"], "LAX-A");
     assert_eq!(rows[2]["status"], "unknown");
+    assert!(!raw.contains(&edge_host));
     for row in rows {
         for key in [
+            "name",
             "revision",
             "database_identity",
             "node_spec_digest",
@@ -280,7 +292,15 @@ fn workstation_commit_states_and_sequential_fanout() {
         }
     }
     let (_, _, table) = run(&["sync", "--status"], "partial", true);
-    assert!(table.contains("Generation") && table.contains("Reasons") && table.contains("unknown"));
+    assert!(
+        table.contains("Name")
+            && table.contains("LAX-A")
+            && table.contains("[redacted]")
+            && !table.contains(&edge_host)
+            && table.contains("Generation")
+            && table.contains("Reasons")
+            && table.contains("unknown")
+    );
     s.nodes.retain(|id, _| id == "main");
     fs::write(
         dir.join("fixture.yaml"),

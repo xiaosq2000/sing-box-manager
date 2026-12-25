@@ -1,6 +1,6 @@
 use super::Cli;
 use clap::Subcommand;
-use sbm::config::{ServerSettings, load_local_env, resolve_project_root};
+use sbm::config::{ServerSettings, is_sops_path, load_local_env, resolve_project_root};
 use sbm::operator::{
     default_operator_config_path, default_operator_dir, default_signing_key_path,
     discover_operator_inventory_path, init_signing_key_file, load_operator_config,
@@ -14,9 +14,9 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub(super) enum ConfigAction {
-    /// Bind a zero-secret inventory file as the default workstation configuration.
+    /// Bind an inventory file (`inventory.sops.yaml` recommended) as the default workstation configuration.
     Use {
-        /// Path to `inventory.yaml` or `inventory.sops.yaml`.
+        /// Path to `inventory.sops.yaml` or `inventory.yaml`.
         path: PathBuf,
     },
     /// Show the currently bound inventory and resolved SSH target.
@@ -122,6 +122,10 @@ pub(super) fn config(cli: &Cli, action: Option<ConfigAction>, ui: &Ui) -> Result
                 loaded_settings.as_ref(),
                 |k| env::var(k).ok(),
             )?;
+            let effective_encrypted = effective_inv
+                .as_deref()
+                .filter(|p| p.is_file())
+                .map(is_sops_path);
             if json {
                 println!(
                             "{}",
@@ -129,6 +133,7 @@ pub(super) fn config(cli: &Cli, action: Option<ConfigAction>, ui: &Ui) -> Result
                                 "operator_config_path": cfg_path,
                                 "saved_inventory": saved,
                                 "effective_inventory": effective_inv,
+                                "effective_inventory_encrypted": effective_encrypted,
                                 "inventory_error": load_error,
                                 "effective_remote": effective_remote.as_ref().map(|(h, _)| h),
                                 "effective_remote_source": effective_remote.as_ref().map(|(_, s)| s.as_str()),
@@ -159,6 +164,12 @@ pub(super) fn config(cli: &Cli, action: Option<ConfigAction>, ui: &Ui) -> Result
                         14
                     )
                 );
+                if let Some(enc) = effective_encrypted {
+                    println!(
+                        "{}",
+                        ui.kv("Encryption", if enc { "SOPS" } else { "plaintext" }, 14)
+                    );
+                }
                 if let Some(ref err) = load_error {
                     println!("{}", ui.warn(&format!("inventory load error: {err}")));
                 }

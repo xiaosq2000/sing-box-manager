@@ -411,6 +411,7 @@ pub(crate) fn reports(
         } else {
             "edge"
         });
+        row["name"] = json!(s.redacted_node_name(id, false));
         for key in [
             "generation",
             "revision",
@@ -437,8 +438,15 @@ pub fn status(s: &ServerSettings, root: &str, json: bool) -> Result<(), String> 
             .iter()
             .map(|row| {
                 let field = |key: &str| row[key].as_str().unwrap_or("-").to_string();
+                let name = row["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-")
+                    .to_string();
                 vec![
                     field("node_id"),
+                    name,
                     field("role"),
                     field("status"),
                     field("generation"),
@@ -458,7 +466,15 @@ pub fn status(s: &ServerSettings, root: &str, json: bool) -> Result<(), String> 
         println!(
             "{}",
             sbm_ui::Ui::detect(sbm_ui::ThemeChoice::Auto).table(
-                &["Node", "Role", "Status", "Generation", "TLS", "Reasons"],
+                &[
+                    "Node",
+                    "Name",
+                    "Role",
+                    "Status",
+                    "Generation",
+                    "TLS",
+                    "Reasons"
+                ],
                 &rows
             )
         );

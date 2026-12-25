@@ -242,10 +242,40 @@ pub(super) fn run_account_command(
             username,
             state,
             json,
-        } => finish_policy(
-            store.set_account_privilege(&username, matches!(state, Privilege::On))?,
-            json,
-        ),
+        } => {
+            let enabling = matches!(state, Privilege::On);
+            let record = store.set_account_privilege(&username, enabling)?;
+            let pinned = record.node_policy.mode == sbm_model::NodeSelectionMode::Pinned;
+            let missing_explicit: Vec<String> = if enabling {
+                settings
+                    .nodes
+                    .iter()
+                    .filter(|(id, node)| {
+                        node.effective_access() == sbm::config::NodeAccessMode::Explicit
+                            && !settings.account_allows_node(&record.node_policy, id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let acct_name = record.username.clone();
+            finish_policy(record, json)?;
+            if !missing_explicit.is_empty() {
+                if pinned {
+                    eprintln!(
+                        "note: privilege exempts shared-pool quota only; switch from pinned mode (`sbm account policy {acct_name} --mode manual`) before adding explicit node(s) ({})",
+                        missing_explicit.join(", ")
+                    );
+                } else {
+                    eprintln!(
+                        "note: privilege exempts shared-pool quota only; explicit node(s) ({}) still require `sbm account policy {acct_name} --add-node <node>`",
+                        missing_explicit.join(", ")
+                    );
+                }
+            }
+            Ok(())
+        }
         AccountAction::Quota {
             username,
             limit,

@@ -131,6 +131,9 @@ enum Commands {
         /// Emit machine-readable JSON summary (strictly secret-free).
         #[arg(long)]
         json: bool,
+        /// Reveal unredacted hostnames, IP addresses, and TLS paths.
+        #[arg(long)]
+        reveal: bool,
     },
 
     #[command(name = "_portal-state", hide = true)]
@@ -452,7 +455,11 @@ pub(super) fn run() -> Result<(), String> {
             println!("sbm {}", safe_text(build_version()));
             Ok(())
         }
-        Commands::Check { signing_key, json } => {
+        Commands::Check {
+            signing_key,
+            json,
+            reveal,
+        } => {
             if let Some(ref remote_host) = cli.remote {
                 if cli.local {
                     return Err("cannot combine --local and --remote on `sbm check`".to_string());
@@ -467,7 +474,7 @@ pub(super) fn run() -> Result<(), String> {
                 &dotenv,
                 default_operator_dir().as_deref(),
             )?;
-            check::run_check_command(&settings, loaded_key.as_ref(), json, &ui)
+            check::run_check_command(&settings, loaded_key.as_ref(), json, reveal, &ui)
         }
         Commands::PortalState => {
             let path = ServerSettings::resolve_config_path(cli.config.as_deref())?;
