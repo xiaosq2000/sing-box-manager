@@ -566,7 +566,7 @@ async fn restore(clash: &ClashClient, prior: &str, err: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sbc_core::storage::{ClientConfig, CredentialsStore};
+    use sbc_core::storage::{ClientConfig, CredentialsStore, StoredProxyAuth};
     use sbm_config::{default_rule_sets, direct_exceptions_from_host};
     use sbm_model::{
         AccountSummary, ENVELOPE_VERSION, Envelope, Hysteria2Endpoint, NodeProtocols, NodeTlsSpec,
@@ -588,7 +588,10 @@ mod tests {
         storage
             .save_credentials(&CredentialsStore {
                 subscription_link: Secret::from("https://vpn.example.com/sub/tok"),
-                local_proxy_auth: None,
+                local_proxy_auth: Some(StoredProxyAuth {
+                    username: "sbc".into(),
+                    password: Secret::from("fixture-local-pw"),
+                }),
                 clash_api_port: 0,
                 clash_api_secret: Secret::from("clash-sec"),
                 tun_api_secret: Secret::from("tun-sec"),
