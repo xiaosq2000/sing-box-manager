@@ -6,7 +6,7 @@ use sbm::operator::{
     discover_operator_inventory_path, init_signing_key_file, load_operator_config,
     load_signing_key, resolve_command_remote_with, save_operator_inventory,
 };
-use sbm::provider::{NodeBillingStatus, format_multiplier, format_reset_display, query_billing};
+use sbm::provider::{NodeBillingOutcome, format_multiplier, format_reset_display, query_billing};
 use sbm::release::{
     DEFAULT_RELEASE_REPO, VERSION_CHECK_SCHEMA_VERSION, VersionCheckStatus,
     check_latest_sbm_version,
@@ -397,43 +397,36 @@ pub(super) fn billing(cli: &Cli, args: BillingArgs, ui: &Ui) -> Result<(), Strin
             .nodes
             .iter()
             .map(|row| {
-                let status = match row.status {
-                    NodeBillingStatus::Ok => "ok".to_string(),
-                    NodeBillingStatus::Suspended => "suspended".to_string(),
-                    NodeBillingStatus::Unconfigured => "unconfigured".to_string(),
-                    NodeBillingStatus::Error => match row.error.as_deref() {
-                        Some(msg) => format!("error: {}", safe_text(msg)),
-                        None => "error".to_string(),
-                    },
-                };
-                vec![
+                let mut cells = vec![
                     safe_text(&row.node_id),
                     if row.name.is_empty() {
-                        "-".to_string()
+                        "-".into()
                     } else {
                         safe_text(&row.name)
                     },
-                    row.provider
-                        .as_deref()
-                        .map(safe_text)
-                        .unwrap_or_else(|| "-".to_string()),
-                    row.used_bytes
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "-".to_string()),
-                    row.plan_total_bytes
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "-".to_string()),
-                    row.usage_percent
-                        .map(|p| format!("{p:.1}%"))
-                        .unwrap_or_else(|| "-".to_string()),
-                    row.provider_multiplier
-                        .map(format_multiplier)
-                        .unwrap_or_else(|| "-".to_string()),
-                    row.next_reset_unix
-                        .map(|ts| format_reset_display(ts, now, &report.timezone))
-                        .unwrap_or_else(|| "-".to_string()),
-                    status,
-                ]
+                    safe_text(row.provider.as_deref().unwrap_or("-")),
+                ];
+                let (metrics, status) = match &row.outcome {
+                    NodeBillingOutcome::Ok(m) => (Some(m), "ok".into()),
+                    NodeBillingOutcome::Suspended(m) => (Some(m), "suspended".into()),
+                    NodeBillingOutcome::Unconfigured => (None, "unconfigured".into()),
+                    NodeBillingOutcome::Error { error } => {
+                        (None, format!("error: {}", safe_text(error)))
+                    }
+                };
+                if let Some(m) = metrics {
+                    cells.extend([
+                        format_bytes(m.used_bytes),
+                        format_bytes(m.plan_total_bytes),
+                        format!("{:.1}%", m.usage_percent),
+                        format_multiplier(m.provider_multiplier),
+                        format_reset_display(m.next_reset_unix, now, &report.timezone),
+                    ]);
+                } else {
+                    cells.extend(["-"; 5].map(String::from));
+                }
+                cells.push(status);
+                cells
             })
             .collect();
         println!(

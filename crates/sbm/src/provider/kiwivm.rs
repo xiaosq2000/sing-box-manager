@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::http_client::ReleaseHttpClient;
 
-use super::{BillingObservation, BillingOutcome};
+use super::{BillingMetrics, NodeBillingOutcome};
 
 pub const KIWIVM_API_BASE: &str = "https://api.64clouds.com";
 pub(crate) const MAX_PROVIDER_API_BYTES: usize = 256 * 1024;
@@ -80,29 +80,6 @@ where
     deserializer.deserialize_any(BoolishVisitor)
 }
 
-fn lowercase_percent_hex(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut out = String::with_capacity(encoded.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            out.push('%');
-            out.push((bytes[i + 1] as char).to_ascii_lowercase());
-            out.push((bytes[i + 2] as char).to_ascii_lowercase());
-            i += 3;
-        } else {
-            let ch = encoded[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 pub(crate) fn scrub_optional_text(
     raw: &str,
     secret: Option<&Secret<String>>,
@@ -110,18 +87,17 @@ pub(crate) fn scrub_optional_text(
 ) -> Option<String> {
     // Strip terminal/ANSI control sequences FIRST so split escapes cannot reassemble a reflected secret.
     let mut msg = safe_text(raw.trim());
-    if let Some(sec) = secret {
-        let exposed = sec.expose_secret();
-        if !exposed.is_empty() {
-            msg = msg.replace(exposed, "[redacted]");
-            let encoded = percent_encode_component(exposed);
-            if encoded != *exposed {
-                msg = msg.replace(&encoded, "[redacted]");
-                let lower_hex = lowercase_percent_hex(&encoded);
-                if lower_hex != encoded {
-                    msg = msg.replace(&lower_hex, "[redacted]");
-                }
+    if let Some(key) = secret.map(Secret::expose_secret).filter(|k| !k.is_empty()) {
+        msg = msg.replace(key, "[redacted]");
+        let encoded = percent_encode_component(key);
+        if encoded != *key {
+            msg = msg.replace(&encoded, "[redacted]");
+            // Only lowercase escape digits, never the case-sensitive key text.
+            let mut lower = encoded.clone();
+            for (i, _) in encoded.match_indices('%') {
+                lower[i + 1..i + 3].make_ascii_lowercase();
             }
+            msg = msg.replace(&lower, "[redacted]");
         }
     }
     if !veid.is_empty() {
@@ -175,7 +151,7 @@ pub(crate) fn normalize_service_info(
     parsed: KiwivmServiceInfoRaw,
     api_key: Option<&Secret<String>>,
     veid: &str,
-) -> Result<BillingObservation, String> {
+) -> Result<BillingMetrics, String> {
     let Some(code) = parsed.error else {
         return Err("KiwiVM response missing required error field".to_string());
     };
@@ -221,7 +197,7 @@ pub(crate) fn normalize_service_info(
     let remaining_bytes = plan_total_bytes.saturating_sub(used_bytes);
     let usage_percent = (((raw_used as f64) / (raw_plan as f64)) * 10000.0).round() / 100.0;
 
-    Ok(BillingObservation {
+    Ok(BillingMetrics {
         suspended: parsed.suspended,
         used_bytes,
         plan_total_bytes,
@@ -237,7 +213,7 @@ pub(crate) fn parse_and_normalize_body(
     body: &[u8],
     api_key: Option<&Secret<String>>,
     veid: &str,
-) -> Result<BillingObservation, String> {
+) -> Result<BillingMetrics, String> {
     let parsed: KiwivmServiceInfoRaw = serde_json::from_slice(body)
         .map_err(|_| "invalid JSON response from KiwiVM API".to_string())?;
     normalize_service_info(parsed, api_key, veid)
@@ -247,7 +223,7 @@ pub(crate) async fn execute_query(
     http: &ReleaseHttpClient,
     api_base: &str,
     query: KiwivmQuery,
-) -> BillingOutcome {
+) -> NodeBillingOutcome {
     let encoded_key = percent_encode_component(query.api_key.expose_secret());
     let url = format!(
         "{}/v1/getServiceInfo?veid={}&api_key={encoded_key}",
@@ -260,18 +236,18 @@ pub(crate) async fn execute_query(
     {
         Ok(r) => r,
         Err(err) => {
-            return BillingOutcome::Failed(scrub_provider_error(
-                &err,
-                Some(&query.api_key),
-                &query.veid,
-            ));
+            return NodeBillingOutcome::Error {
+                error: scrub_provider_error(&err, Some(&query.api_key), &query.veid),
+            };
         }
     };
     if !(200..300).contains(&resp.status) {
-        return BillingOutcome::Failed(format!("KiwiVM API returned HTTP {}", resp.status));
+        return NodeBillingOutcome::Error {
+            error: format!("KiwiVM API returned HTTP {}", resp.status),
+        };
     }
     match parse_and_normalize_body(&resp.body, Some(&query.api_key), &query.veid) {
-        Ok(obs) => BillingOutcome::Observed(obs),
-        Err(err) => BillingOutcome::Failed(err),
+        Ok(metrics) => metrics.into_outcome(),
+        Err(error) => NodeBillingOutcome::Error { error },
     }
 }

@@ -4,7 +4,7 @@
 //! - Strictly read-only vendor API queries on the operator workstation; never forwards over SSH
 //!   and never touches VPS files.
 //! - Reuses `ReleaseHttpClient` with `max_redirects = 0`, bounded deadlines, and URL query redaction.
-//! - Concurrency scheduler works over vendor-opaque `PreparedQuery` + internal `BillingOutcome` ADT
+//! - Concurrency scheduler works over vendor-opaque `PreparedQuery` + `NodeBillingOutcome` ADT
 //!   using a bounded sliding window (`JoinSet`), preserving deterministic node order and converting
 //!   task-level failures into per-node error rows rather than dropping the report.
 
@@ -31,18 +31,9 @@ pub use kiwivm::KIWIVM_API_BASE;
 pub const BILLING_SCHEMA_VERSION: u32 = 1;
 const MAX_CONCURRENT_QUERIES: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeBillingStatus {
-    Ok,
-    Suspended,
-    Unconfigured,
-    Error,
-}
-
-/// Internal validated vendor observation (invariant-preserving before projecting to wire JSON).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BillingObservation {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BillingMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub suspended: Option<bool>,
     pub used_bytes: u64,
     pub plan_total_bytes: u64,
@@ -53,12 +44,23 @@ pub struct BillingObservation {
     pub next_reset_unix: i64,
 }
 
-/// Internal ADT preventing impossible field combinations across node billing outcomes.
-#[derive(Debug, Clone, PartialEq)]
-pub enum BillingOutcome {
+impl BillingMetrics {
+    pub fn into_outcome(self) -> NodeBillingOutcome {
+        if self.suspended == Some(true) {
+            NodeBillingOutcome::Suspended(self)
+        } else {
+            NodeBillingOutcome::Ok(self)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NodeBillingOutcome {
+    Ok(BillingMetrics),
+    Suspended(BillingMetrics),
     Unconfigured,
-    Observed(BillingObservation),
-    Failed(String),
+    Error { error: String },
 }
 
 /// Vendor-opaque prepared query executed by the bounded concurrency scheduler.
@@ -67,17 +69,11 @@ pub(crate) enum PreparedQuery {
 }
 
 impl PreparedQuery {
-    pub(crate) const fn provider_name(&self) -> &'static str {
-        match self {
-            Self::Kiwivm(_) => "kiwivm",
-        }
-    }
-
     pub(crate) async fn execute(
         self,
         http: &ReleaseHttpClient,
         kiwivm_api_base: &str,
-    ) -> BillingOutcome {
+    ) -> NodeBillingOutcome {
         match self {
             Self::Kiwivm(query) => kiwivm::execute_query(http, kiwivm_api_base, query).await,
         }
@@ -90,90 +86,8 @@ pub struct NodeBillingRow {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    pub status: NodeBillingStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub suspended: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub used_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan_total_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage_percent: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_multiplier: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_reset_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_reset_unix: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl NodeBillingRow {
-    pub fn from_outcome(
-        node_id: String,
-        name: String,
-        provider: Option<&str>,
-        outcome: BillingOutcome,
-    ) -> Self {
-        let provider = provider.map(str::to_string);
-        match outcome {
-            BillingOutcome::Unconfigured => Self {
-                node_id,
-                name,
-                provider: None,
-                status: NodeBillingStatus::Unconfigured,
-                suspended: None,
-                used_bytes: None,
-                plan_total_bytes: None,
-                remaining_bytes: None,
-                usage_percent: None,
-                provider_multiplier: None,
-                next_reset_at: None,
-                next_reset_unix: None,
-                error: None,
-            },
-            BillingOutcome::Observed(obs) => {
-                let status = if obs.suspended == Some(true) {
-                    NodeBillingStatus::Suspended
-                } else {
-                    NodeBillingStatus::Ok
-                };
-                Self {
-                    node_id,
-                    name,
-                    provider,
-                    status,
-                    suspended: obs.suspended,
-                    used_bytes: Some(obs.used_bytes),
-                    plan_total_bytes: Some(obs.plan_total_bytes),
-                    remaining_bytes: Some(obs.remaining_bytes),
-                    usage_percent: Some(obs.usage_percent),
-                    provider_multiplier: Some(obs.provider_multiplier),
-                    next_reset_at: Some(obs.next_reset_at),
-                    next_reset_unix: Some(obs.next_reset_unix),
-                    error: None,
-                }
-            }
-            BillingOutcome::Failed(err) => Self {
-                node_id,
-                name,
-                provider,
-                status: NodeBillingStatus::Error,
-                suspended: None,
-                used_bytes: None,
-                plan_total_bytes: None,
-                remaining_bytes: None,
-                usage_percent: None,
-                provider_multiplier: None,
-                next_reset_at: None,
-                next_reset_unix: None,
-                error: Some(err),
-            },
-        }
-    }
+    #[serde(flatten)]
+    pub outcome: NodeBillingOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,7 +104,7 @@ impl BillingReport {
     pub fn has_errors(&self) -> bool {
         self.nodes
             .iter()
-            .any(|row| row.status == NodeBillingStatus::Error)
+            .any(|row| matches!(row.outcome, NodeBillingOutcome::Error { .. }))
     }
 
     pub fn observed_at_utc(&self) -> DateTime<Utc> {
@@ -210,77 +124,46 @@ struct PendingTask {
     query: PreparedQuery,
 }
 
-async fn run_bounded_queries<F, Fut>(
-    total_nodes: usize,
-    ready_rows: Vec<(usize, NodeBillingRow)>,
+async fn run_bounded_queries<Fut>(
+    mut results: Vec<Option<NodeBillingRow>>,
     pending: Vec<PendingTask>,
-    max_concurrent: usize,
-    run_one: F,
+    run_one: impl Fn(PreparedQuery) -> Fut,
 ) -> Vec<NodeBillingRow>
 where
-    F: Fn(PreparedQuery) -> Fut,
-    Fut: Future<Output = BillingOutcome> + Send + 'static,
+    Fut: Future<Output = NodeBillingOutcome> + Send + 'static,
 {
-    let mut results: Vec<Option<NodeBillingRow>> = vec![None; total_nodes];
-    for (idx, row) in ready_rows {
-        results[idx] = Some(row);
-    }
-
-    let limit = max_concurrent.max(1);
-    let mut pending_iter = pending.into_iter();
-    let mut join_set: JoinSet<BillingOutcome> = JoinSet::new();
-    let mut inflight: HashMap<tokio::task::Id, (usize, String, String, &'static str)> =
-        HashMap::new();
-
-    let spawn_next =
-        |iter: &mut std::vec::IntoIter<PendingTask>,
-         set: &mut JoinSet<BillingOutcome>,
-         map: &mut HashMap<tokio::task::Id, (usize, String, String, &'static str)>| {
-            if let Some(task) = iter.next() {
-                let fut = run_one(task.query);
-                let abort = set.spawn(fut);
-                map.insert(
-                    abort.id(),
-                    (task.index, task.node_id, task.name, task.provider),
-                );
-                true
-            } else {
-                false
-            }
-        };
-
-    while inflight.len() < limit && spawn_next(&mut pending_iter, &mut join_set, &mut inflight) {}
-
-    while let Some(joined) = join_set.join_next_with_id().await {
-        match joined {
-            Ok((task_id, outcome)) => {
-                if let Some((idx, node_id, name, provider)) = inflight.remove(&task_id) {
-                    results[idx] = Some(NodeBillingRow::from_outcome(
-                        node_id,
-                        name,
-                        Some(provider),
-                        outcome,
-                    ));
-                }
-            }
-            Err(join_err) => {
-                let task_id = join_err.id();
-                if let Some((idx, node_id, name, provider)) = inflight.remove(&task_id) {
-                    let msg = if join_err.is_panic() {
-                        "billing query task panicked unexpectedly".to_string()
-                    } else {
-                        "billing query task cancelled".to_string()
-                    };
-                    results[idx] = Some(NodeBillingRow::from_outcome(
-                        node_id,
-                        name,
-                        Some(provider),
-                        BillingOutcome::Failed(msg),
-                    ));
-                }
-            }
+    let mut pending = pending.into_iter();
+    let mut tasks = JoinSet::new();
+    // Keep node identity outside the task so even a failed join produces its row.
+    let mut inflight = HashMap::new();
+    loop {
+        for task in pending.by_ref().take(MAX_CONCURRENT_QUERIES - tasks.len()) {
+            let id = tasks.spawn(run_one(task.query)).id();
+            inflight.insert(id, (task.index, task.node_id, task.name, task.provider));
         }
-        let _ = spawn_next(&mut pending_iter, &mut join_set, &mut inflight);
+        let Some(joined) = tasks.join_next_with_id().await else {
+            break;
+        };
+        let (id, outcome) = joined.unwrap_or_else(|err| {
+            let error = if err.is_panic() {
+                "billing query task panicked unexpectedly"
+            } else {
+                "billing query task cancelled"
+            };
+            (
+                err.id(),
+                NodeBillingOutcome::Error {
+                    error: error.into(),
+                },
+            )
+        });
+        let (index, node_id, name, provider) = inflight.remove(&id).expect("tracked billing task");
+        results[index] = Some(NodeBillingRow {
+            node_id,
+            name,
+            provider: Some(provider.into()),
+            outcome,
+        });
     }
 
     results
@@ -343,58 +226,45 @@ where
         None => settings.nodes.keys().cloned().collect(),
     };
 
-    let total_nodes = target_ids.len();
-    let mut ready_rows = Vec::new();
+    let mut rows = Vec::with_capacity(target_ids.len());
     let mut pending = Vec::new();
-
-    for (index, id) in target_ids.into_iter().enumerate() {
-        let node = &settings.nodes[&id];
-        let name = settings.redacted_node_name(&id, false);
-        let Some(ref provider) = node.provider else {
-            ready_rows.push((
-                index,
-                NodeBillingRow::from_outcome(id, name, None, BillingOutcome::Unconfigured),
-            ));
-            continue;
-        };
-        match provider.prepare_query_with(&mut getenv) {
-            Ok(query) => {
-                let provider_name = query.provider_name();
-                pending.push(PendingTask {
-                    index,
-                    node_id: id,
-                    name,
-                    provider: provider_name,
-                    query,
-                });
-            }
-            Err(err) => {
-                ready_rows.push((
-                    index,
-                    NodeBillingRow::from_outcome(
-                        id,
+    for node_id in target_ids {
+        let name = settings.redacted_node_name(&node_id, false);
+        let provider = settings.nodes[&node_id].provider.as_ref();
+        let outcome = match provider {
+            None => NodeBillingOutcome::Unconfigured,
+            Some(prov) => match prov.prepare_query_with(&mut getenv) {
+                Ok(query) => {
+                    pending.push(PendingTask {
+                        index: rows.len(),
+                        node_id,
                         name,
-                        Some(provider.kind_name()),
-                        BillingOutcome::Failed(err.to_string()),
-                    ),
-                ));
-            }
-        }
+                        provider: prov.kind_name(),
+                        query,
+                    });
+                    rows.push(None);
+                    continue;
+                }
+                Err(err) => NodeBillingOutcome::Error {
+                    error: err.to_string(),
+                },
+            },
+        };
+        rows.push(Some(NodeBillingRow {
+            node_id,
+            name,
+            provider: provider.map(|p| p.kind_name().into()),
+            outcome,
+        }));
     }
 
     let http = Arc::new(http.clone());
     let api_base = Arc::new(kiwivm_api_base.to_string());
-    let rows = run_bounded_queries(
-        total_nodes,
-        ready_rows,
-        pending,
-        MAX_CONCURRENT_QUERIES,
-        move |query| {
-            let h = Arc::clone(&http);
-            let base = Arc::clone(&api_base);
-            async move { query.execute(&h, &base).await }
-        },
-    )
+    let rows = run_bounded_queries(rows, pending, move |query| {
+        let h = Arc::clone(&http);
+        let base = Arc::clone(&api_base);
+        async move { query.execute(&h, &base).await }
+    })
     .await;
 
     let observed_at_utc = fixed_observed_at.unwrap_or_else(Utc::now);
@@ -569,6 +439,20 @@ mod tests {
     }
 
     #[test]
+    fn billing_report_v1_round_trips_exact_flat_json() {
+        let wire = concat!(
+            r#"{"schema_version":1,"observed_at":"2027-01-01T00:00:00Z","timezone":"UTC","nodes":["#,
+            r#"{"node_id":"a","name":"A","provider":"kiwivm","status":"ok","used_bytes":1,"plan_total_bytes":4,"remaining_bytes":3,"usage_percent":25.0,"provider_multiplier":1.0,"next_reset_at":"2027-01-01T00:00:00Z","next_reset_unix":1798761600},"#,
+            r#"{"node_id":"b","name":"B","provider":"kiwivm","status":"suspended","suspended":true,"used_bytes":2,"plan_total_bytes":4,"remaining_bytes":2,"usage_percent":50.0,"provider_multiplier":1.0,"next_reset_at":"2027-01-01T00:00:00Z","next_reset_unix":1798761600},"#,
+            r#"{"node_id":"c","name":"C","status":"unconfigured"},"#,
+            r#"{"node_id":"d","name":"D","provider":"kiwivm","status":"error","error":"failed"}]}"#,
+        );
+        let report = serde_json::from_str::<BillingReport>(wire).unwrap();
+        assert_eq!(report.schema_version, BILLING_SCHEMA_VERSION);
+        assert_eq!(serde_json::to_string(&report).unwrap(), wire);
+    }
+
+    #[test]
     fn kiwivm_parser_rejects_missing_error_field_and_preserves_unknown_suspended() {
         // Missing `error` field MUST NOT default to 0 / success.
         let missing_err =
@@ -587,14 +471,12 @@ mod tests {
         ] {
             let obs = kiwivm::parse_and_normalize_body(payload, None, "100001").unwrap();
             assert_eq!(obs.suspended, None);
-            let row = NodeBillingRow::from_outcome(
-                "n".into(),
-                "n".into(),
-                Some("kiwivm"),
-                BillingOutcome::Observed(obs),
-            );
-            assert_eq!(row.status, NodeBillingStatus::Ok);
-            assert_eq!(row.suspended, None);
+            let row = NodeBillingRow {
+                node_id: "n".into(), name: "n".into(), provider: Some("kiwivm".into()),
+                outcome: obs.into_outcome(),
+            };
+            let NodeBillingOutcome::Ok(metrics) = &row.outcome else { panic!("expected ok") };
+            assert_eq!(metrics.suspended, None);
             assert!(!serde_json::to_string(&row).unwrap().contains("suspended"));
         }
 
@@ -634,7 +516,7 @@ mod tests {
 
         let active_c = Arc::clone(&active);
         let peak_c = Arc::clone(&peak);
-        let rows = run_bounded_queries(8, Vec::new(), pending, MAX_CONCURRENT_QUERIES, move |q| {
+        let rows = run_bounded_queries(vec![None; 8], pending, move |q| {
             let active = Arc::clone(&active_c);
             let peak = Arc::clone(&peak_c);
             async move {
@@ -650,7 +532,7 @@ mod tests {
                 if idx == 2 {
                     panic!("simulated task panic with secret-2");
                 }
-                BillingOutcome::Observed(BillingObservation {
+                NodeBillingOutcome::Ok(BillingMetrics {
                     suspended: Some(false),
                     used_bytes: (idx as u64) * 100,
                     plan_total_bytes: 1000,
@@ -678,13 +560,16 @@ mod tests {
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row.node_id, format!("node-{i}"));
             if i == 2 {
-                assert_eq!(row.status, NodeBillingStatus::Error);
-                let msg = row.error.as_deref().unwrap();
+                let NodeBillingOutcome::Error { error: msg } = &row.outcome else {
+                    panic!("expected error")
+                };
                 assert!(msg.contains("panicked"));
                 assert!(!msg.contains("secret-2"));
             } else {
-                assert_eq!(row.status, NodeBillingStatus::Ok);
-                assert_eq!(row.used_bytes, Some((i as u64) * 100));
+                let NodeBillingOutcome::Ok(metrics) = &row.outcome else {
+                    panic!("expected ok")
+                };
+                assert_eq!(metrics.used_bytes, (i as u64) * 100);
             }
         }
     }
@@ -889,48 +774,49 @@ nodes:
         assert_eq!(report.nodes.len(), 7);
 
         // Node a_ok: both used & plan scaled by 0.33; usage_percent = 30.0.
-        let a = &report.nodes[0];
-        assert_eq!(a.status, NodeBillingStatus::Ok);
-        assert_eq!(a.used_bytes, Some(99_000_000_000));
-        assert_eq!(a.plan_total_bytes, Some(330_000_000_000));
-        assert_eq!(a.remaining_bytes, Some(231_000_000_000));
-        assert_eq!(a.usage_percent, Some(30.0));
-        assert_eq!(a.provider_multiplier, Some(0.33));
+        let NodeBillingOutcome::Ok(a) = &report.nodes[0].outcome else {
+            panic!("unexpected outcome for a")
+        };
+        assert_eq!(a.used_bytes, 99_000_000_000);
+        assert_eq!(a.plan_total_bytes, 330_000_000_000);
+        assert_eq!(a.remaining_bytes, 231_000_000_000);
+        assert_eq!(a.usage_percent, 30.0);
+        assert_eq!(a.provider_multiplier, 0.33);
         assert_eq!(a.suspended, Some(false));
 
         // Node b_susp: suspended = true.
-        let b = &report.nodes[1];
-        assert_eq!(b.status, NodeBillingStatus::Suspended);
+        let NodeBillingOutcome::Suspended(b) = &report.nodes[1].outcome else {
+            panic!("unexpected outcome for b")
+        };
         assert_eq!(b.suspended, Some(true));
-        assert_eq!(b.usage_percent, Some(100.0));
+        assert_eq!(b.usage_percent, 100.0);
 
         // Node c_apierr: error reported, secret & veid scrubbed.
-        let c = &report.nodes[2];
-        assert_eq!(c.status, NodeBillingStatus::Error);
-        let c_err = c.error.as_deref().unwrap();
+        let NodeBillingOutcome::Error { error: c_err } = &report.nodes[2].outcome else {
+            panic!("unexpected outcome for c")
+        };
         assert!(c_err.contains("700005"));
         assert!(!c_err.contains("key-bad-c"));
         assert!(!c_err.contains("100003"));
 
         // Node d_redir: redirect refused without leaking key.
-        let d = &report.nodes[3];
-        assert_eq!(d.status, NodeBillingStatus::Error);
-        let d_err = d.error.as_deref().unwrap();
+        let NodeBillingOutcome::Error { error: d_err } = &report.nodes[3].outcome else {
+            panic!("unexpected outcome for d")
+        };
         assert!(d_err.contains("redirects"));
         assert!(!d_err.contains("key-redir-d"));
 
         // Node e_badjson: invalid JSON handled cleanly.
-        assert_eq!(report.nodes[4].status, NodeBillingStatus::Error);
+        assert!(matches!(
+            report.nodes[4].outcome,
+            NodeBillingOutcome::Error { .. }
+        ));
         // Node f_missing_env: unset env var reported cleanly.
         assert!(
-            report.nodes[5]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("MISSING_ENV_VAR")
+            matches!(&report.nodes[5].outcome, NodeBillingOutcome::Error { error } if error.contains("MISSING_ENV_VAR"))
         );
         // Node g_unconf: unconfigured, no error.
-        assert_eq!(report.nodes[6].status, NodeBillingStatus::Unconfigured);
+        assert_eq!(report.nodes[6].outcome, NodeBillingOutcome::Unconfigured);
 
         // Serialized JSON report contains zero API keys or veids!
         let json_out = serde_json::to_string(&report).unwrap();
@@ -1006,7 +892,7 @@ nodes:
         )
         .await;
         match over_outcome {
-            BillingOutcome::Observed(obs) => {
+            NodeBillingOutcome::Ok(obs) => {
                 assert_eq!(obs.remaining_bytes, 0);
                 assert_eq!(obs.usage_percent, 120.0);
                 assert_eq!(obs.provider_multiplier, 1.0);
@@ -1034,7 +920,7 @@ nodes:
                 },
             )
             .await;
-            let BillingOutcome::Failed(msg) = outcome else {
+            let NodeBillingOutcome::Error { error: msg } = outcome else {
                 panic!("veid {veid}: expected failure, got {outcome:?}");
             };
             assert!(
@@ -1086,7 +972,7 @@ nodes:
             },
         )
         .await;
-        let BillingOutcome::Failed(msg) = outcome else {
+        let NodeBillingOutcome::Error { error: msg } = outcome else {
             panic!("expected timeout failure, got {outcome:?}");
         };
         assert!(msg.contains("timed out"), "unexpected message: {msg}");
