@@ -10,6 +10,7 @@
 
 pub mod clash;
 pub mod diagnostic;
+mod http_io;
 pub mod model;
 pub mod notify;
 pub mod paths;

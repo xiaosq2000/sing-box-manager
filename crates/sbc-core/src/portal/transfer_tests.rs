@@ -68,6 +68,52 @@ async fn serve(responses: Vec<(String, Option<&'static [u8]>)>) -> SubscriptionL
 }
 
 #[tokio::test]
+async fn untrusted_ca_rejects_artifact_without_retry() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer = Issuer::new(ca, KeyPair::generate().unwrap());
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let link = SubscriptionLink::parse(&format!("https://{addr}/sub/{TOKEN}")).unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        assert!(acceptor.accept(tcp).await.is_err());
+    });
+    let (mut client, events) = observed();
+    client.artifact_retries = 2;
+    let error = client
+        .download_verified_artifact(&link, &catalog(PATH), PATH)
+        .await
+        .unwrap_err();
+    assert!(error.contains("UnknownIssuer"), "{error}");
+    server.await.unwrap();
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [TransferEvent::Started { .. }]
+    ));
+}
+
+#[tokio::test]
 async fn slow_stream_outlives_header_and_idle_budgets() {
     let link = serve(vec![(HEAD.into(), Some(PAYLOAD))]).await;
     let (mut client, events) = observed();

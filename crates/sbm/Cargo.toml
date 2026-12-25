@@ -26,8 +26,8 @@ flate2.workspace = true
 getrandom.workspace = true
 http.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+hyper = { workspace = true, features = ["http2", "server"] }
+hyper-util = { workspace = true, features = ["service"] }
 prost.workspace = true
 qrcode.workspace = true
 rcgen.workspace = true

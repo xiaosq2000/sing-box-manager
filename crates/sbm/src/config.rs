@@ -758,12 +758,7 @@ pub fn resolve_project_root() -> PathBuf {
 pub fn generate_hex_secret(n_bytes: usize) -> Result<String, String> {
     let mut raw = vec![0u8; n_bytes];
     getrandom::getrandom(&mut raw).map_err(|err| format!("generate random secret: {err}"))?;
-    let mut out = String::with_capacity(n_bytes * 2);
-    for b in raw {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
+    Ok(sbm_crypto::hex_lower(&raw))
 }
 
 impl ServerSettings {
@@ -1736,11 +1731,7 @@ pub(crate) fn version_at_least(raw: &str, min: (u64, u64, u64)) -> bool {
 
 /// Return true if `host` is a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
 pub fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    sbm_model::is_loopback_host(host.trim())
 }
 
 /// Split `host:port` (including bracketed IPv6 `[::1]:19090`).

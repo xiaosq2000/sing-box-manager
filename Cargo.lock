@@ -1575,6 +1575,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "rcgen",
  "rustls",
  "sbm-config",
  "sbm-crypto",

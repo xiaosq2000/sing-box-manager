@@ -340,7 +340,7 @@ fn write_acme_provenance(
         domain: domain.to_string(),
     })
     .map_err(|err| format!("serialize ACME cert provenance: {err}"))?;
-    let tmp = unique_sibling_temp_path(&meta_path);
+    let tmp = unique_sibling_temp_path(&meta_path)?;
     write_new_file_synced(&tmp, format!("{payload}\n").as_bytes(), 0o644)?;
     fs::rename(&tmp, &meta_path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
@@ -468,25 +468,17 @@ pub fn acme_cert_is_usable(
     matches!(inspect_cert_validity(cert_path, key_path), Ok((nb, na)) if now >= nb && now < na)
 }
 
-fn random_hex_8() -> String {
-    let mut buf = [0u8; 8];
-    let _ = getrandom::getrandom(&mut buf);
-    let mut out = String::with_capacity(16);
-    for b in buf {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 /// Build a collision-free, unpredictable sibling temporary filename (never `with_extension`,
 /// which collides for `portal.crt` vs `portal.key`).
-fn unique_sibling_temp_path(target: &Path) -> PathBuf {
+fn unique_sibling_temp_path(target: &Path) -> Result<PathBuf, String> {
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("tls.pem");
-    target.with_file_name(format!(".{name}.tmp.{}", random_hex_8()))
+    Ok(target.with_file_name(format!(
+        ".{name}.tmp.{}",
+        crate::config::generate_hex_secret(8)?
+    )))
 }
 
 /// Validate and atomically install `privkey.pem` (`0640`) and `fullchain.pem` (`0644`) via
@@ -508,8 +500,8 @@ pub fn atomic_write_tls_files(
         }
     }
 
-    let key_tmp = unique_sibling_temp_path(key_path);
-    let cert_tmp = unique_sibling_temp_path(cert_path);
+    let key_tmp = unique_sibling_temp_path(key_path)?;
+    let cert_tmp = unique_sibling_temp_path(cert_path)?;
     let prev_key_backup = key_path
         .is_file()
         .then(|| fs::read(key_path).ok())
@@ -528,11 +520,11 @@ pub fn atomic_write_tls_files(
     })?;
     if let Err(err) = fs::rename(&cert_tmp, cert_path) {
         let _ = fs::remove_file(&cert_tmp);
-        if let Some(prev_key) = prev_key_backup {
-            let restore_tmp = unique_sibling_temp_path(key_path);
-            if write_new_file_synced(&restore_tmp, &prev_key, 0o640).is_ok() {
-                let _ = fs::rename(&restore_tmp, key_path);
-            }
+        if let Some(prev_key) = prev_key_backup
+            && let Ok(restore_tmp) = unique_sibling_temp_path(key_path)
+            && write_new_file_synced(&restore_tmp, &prev_key, 0o640).is_ok()
+        {
+            let _ = fs::rename(&restore_tmp, key_path);
         }
         return Err(format!(
             "atomically install TLS cert {}: {err}",

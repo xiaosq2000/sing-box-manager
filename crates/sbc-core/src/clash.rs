@@ -4,6 +4,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use crate::http_io::{ConnDriver, HeaderError, read_header_line_bounded};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -13,7 +14,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sbm_model::{RouteStrategy, Secret, percent_encode_component};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Selector tag holding the proxy protocol outbounds.
@@ -25,8 +26,7 @@ pub const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const MAX_REST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONNECTIONS_SNAPSHOT: usize = 4096;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
-const MAX_HTTP_HEADERS_TOTAL_BYTES: usize = 64 * 1024;
+
 const MAX_ERROR_BODY_PREVIEW_CHARS: usize = 200;
 
 fn sanitize_error_body(raw: &[u8]) -> String {
@@ -161,9 +161,9 @@ impl ClashClient {
             let (mut sender, conn) = http1::handshake(io)
                 .await
                 .map_err(|_| ClashError::NotRunning)?;
-            let conn_task = tokio::spawn(async move {
+            let _driver = ConnDriver(tokio::spawn(async move {
                 let _ = conn.await;
-            });
+            }));
 
             let mut builder = Request::builder()
                 .method(method)
@@ -197,7 +197,6 @@ impl ClashClient {
                 let frame = frame.map_err(|_| ClashError::NotRunning)?;
                 if let Ok(chunk) = frame.into_data() {
                     if buf.len().saturating_add(chunk.len()) > MAX_REST_BODY_BYTES {
-                        conn_task.abort();
                         return Err(ClashError::Protocol(
                             "Clash API response exceeded size limit".to_string(),
                         ));
@@ -205,7 +204,6 @@ impl ClashClient {
                     buf.extend_from_slice(&chunk);
                 }
             }
-            conn_task.abort();
 
             if status.as_u16() >= 300 {
                 let body_preview = if path_and_query.starts_with("/connections") {
@@ -422,38 +420,16 @@ pub struct ClashWebSocket {
     collecting: bool,
 }
 
-async fn read_header_line_bounded<R>(
-    reader: &mut BufReader<R>,
-    total_bytes: &mut usize,
-) -> Result<String, ClashError>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut buf = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .await
-            .map_err(|_| ClashError::NotRunning)?;
-        if available.is_empty() {
-            return Err(ClashError::Protocol(
-                "unexpected EOF during WebSocket handshake".to_string(),
-            ));
-        }
-        let nl_pos = available.iter().position(|&b| b == b'\n');
-        let take = nl_pos.map(|p| p + 1).unwrap_or(available.len());
-        if buf.len().saturating_add(take) > MAX_HTTP_HEADER_LINE_BYTES
-            || total_bytes.saturating_add(take) > MAX_HTTP_HEADERS_TOTAL_BYTES
-        {
-            return Err(ClashError::Protocol(
-                "WebSocket handshake headers exceeded size limit".to_string(),
-            ));
-        }
-        buf.extend_from_slice(&available[..take]);
-        *total_bytes += take;
-        reader.consume(take);
-        if nl_pos.is_some() {
-            return Ok(String::from_utf8_lossy(&buf).to_string());
+impl From<HeaderError> for ClashError {
+    fn from(error: HeaderError) -> Self {
+        match error {
+            HeaderError::Io => Self::NotRunning,
+            HeaderError::UnexpectedEof => {
+                Self::Protocol("unexpected EOF during WebSocket handshake".into())
+            }
+            HeaderError::LimitExceeded => {
+                Self::Protocol("WebSocket handshake headers exceeded size limit".into())
+            }
         }
     }
 }

@@ -11,19 +11,20 @@
 //! - Error messages never echo raw URL query strings, fragments, or embedded userinfo.
 //! - Streams large archives directly to disk (`O_NOFOLLOW`, `0o600`) while computing SHA-256.
 
+use sbm_crypto::hex_lower;
+use sbm_model::is_loopback_host;
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
-use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http::{Method, Request, Uri, header};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -84,13 +85,13 @@ impl Default for ReleaseHttpClient {
 }
 
 #[derive(Debug)]
-enum RequestError {
+pub(crate) enum RequestError {
     Retryable(String),
     Fatal(String),
 }
 
 impl RequestError {
-    fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         match self {
             Self::Retryable(s) | Self::Fatal(s) => s,
         }
@@ -146,7 +147,7 @@ fn remaining_budget(deadline: Instant, label: &str) -> Result<Duration, RequestE
         .ok_or_else(|| RequestError::Retryable(format!("{label} timed out")))
 }
 
-struct ConnDriver(tokio::task::JoinHandle<()>);
+pub(crate) struct ConnDriver(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for ConnDriver {
     fn drop(&mut self) {
@@ -498,23 +499,27 @@ async fn connect_via_http_proxy(
     Ok(stream)
 }
 
-fn tls_connector() -> Result<TlsConnector, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+pub(crate) fn default_roots() -> Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            Arc::new(RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            ))
+        })
+        .clone()
+}
+
+pub(crate) fn tls_connector(roots: Arc<RootCertStore>) -> Result<TlsConnector, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("configure TLS versions: {err}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(TlsConnector::from(Arc::new(cfg)))
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare.eq_ignore_ascii_case("localhost")
-        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn allow_bearer_for_host(host: &str, allow_loopback: bool) -> bool {
@@ -544,7 +549,7 @@ fn parse_url_parts(url: &str) -> Result<(String, String, u16, String, String), S
         .to_string();
     match scheme.as_str() {
         "https" => {}
-        "http" if is_loopback_host(&host) => {}
+        "http" if is_loopback_host(authority.host()) => {}
         _ => {
             return Err(format!("refusing non-HTTPS URL outside loopback: {safe:?}"));
         }
@@ -814,116 +819,104 @@ impl ReleaseHttpClient {
 
         let tcp = match proxy {
             Some(ref p) => connect_via_http_proxy(p, &host, port, deadline).await?,
-            None => {
-                let connect_budget = remaining_budget(deadline, &format!("connect {host}:{port}"))?;
-                tokio::time::timeout(connect_budget, TcpStream::connect((host.as_str(), port)))
-                    .await
-                    .map_err(|_| {
-                        RequestError::Retryable(format!("connect timeout to {host}:{port}"))
-                    })?
-                    .map_err(|err| {
-                        RequestError::Retryable(format!("connect {host}:{port}: {err}"))
-                    })?
-            }
+            None => connect_direct(&host, port, deadline).await?,
         };
 
-        if scheme == "https" {
-            let connector = tls_connector().map_err(RequestError::Fatal)?;
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| RequestError::Fatal(format!("invalid TLS server name: {host}")))?;
-            let tls_budget = remaining_budget(deadline, &format!("TLS handshake {host}:{port}"))?;
-            let tls = tokio::time::timeout(tls_budget, connector.connect(server_name, tcp))
-                .await
-                .map_err(|_| {
-                    RequestError::Retryable(format!("TLS handshake timeout with {host}:{port}"))
-                })?
-                .map_err(|err| {
-                    let msg = format!("TLS handshake with {host}:{port}: {err}");
-                    if is_retryable_tls_io_error(&err) {
-                        RequestError::Retryable(msg)
-                    } else {
-                        RequestError::Fatal(msg)
-                    }
-                })?;
-            let http_budget = remaining_budget(deadline, &format!("HTTP request {safe_url}"))?;
-            tokio::time::timeout(
-                http_budget,
-                send_http1(
-                    TokioIo::new(tls),
-                    &path_and_query,
-                    &host_hdr,
-                    token_to_send,
-                    accept,
-                    max_bytes,
-                    target,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                RequestError::Retryable(format!("HTTP request timed out for {safe_url}"))
-            })?
+        let connector = if scheme == "https" {
+            Some(tls_connector(default_roots()).map_err(RequestError::Fatal)?)
         } else {
-            let http_budget = remaining_budget(deadline, &format!("HTTP request {safe_url}"))?;
-            tokio::time::timeout(
-                http_budget,
-                send_http1(
-                    TokioIo::new(tcp),
-                    &path_and_query,
-                    &host_hdr,
-                    token_to_send,
-                    accept,
-                    max_bytes,
-                    target,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                RequestError::Retryable(format!("HTTP request timed out for {safe_url}"))
-            })?
+            None
+        };
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(path_and_query)
+            .header(header::HOST, host_hdr)
+            .header(header::USER_AGENT, USER_AGENT)
+            .header(header::CONNECTION, "close")
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(acc) = accept {
+            req = req.header(header::ACCEPT, acc);
         }
+        if let Some(token) = token_to_send {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = req
+            .body(Full::new(Bytes::new()))
+            .map_err(|err| RequestError::Fatal(format!("build HTTP request: {err}")))?;
+
+        tokio::time::timeout_at(deadline, async {
+            let (resp, _driver) = send_http1(tcp, connector.as_ref(), &host, port, req).await?;
+            read_release_response(resp, max_bytes, target).await
+        })
+        .await
+        .map_err(|_| RequestError::Retryable(format!("HTTP request timed out for {safe_url}")))?
     }
 }
 
-async fn send_http1<T>(
-    io: TokioIo<T>,
-    path_and_query: &str,
-    host_hdr: &str,
-    bearer_token: Option<&str>,
-    accept: Option<&str>,
-    max_bytes: u64,
-    target: &SinkTarget<'_>,
-) -> Result<HopOutcome, RequestError>
+pub(crate) async fn connect_direct(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<TcpStream, RequestError> {
+    tokio::time::timeout_at(deadline, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| RequestError::Retryable(format!("connect timeout to {host}:{port}")))?
+        .map_err(|err| RequestError::Retryable(format!("connect {host}:{port}: {err}")))
+}
+
+type IncomingResponse = http::Response<hyper::body::Incoming>;
+
+/// One exchange on an already dialed socket. The caller's deadline must cover
+/// this future and the body read; retain the driver through the last frame.
+pub(crate) async fn send_http1(
+    tcp: TcpStream,
+    connector: Option<&TlsConnector>,
+    host: &str,
+    port: u16,
+    req: Request<Full<Bytes>>,
+) -> Result<(IncomingResponse, ConnDriver), RequestError> {
+    if let Some(connector) = connector {
+        let server_name = ServerName::try_from(host.to_owned())
+            .map_err(|_| RequestError::Fatal(format!("invalid TLS server name: {host}")))?;
+        let tls = connector.connect(server_name, tcp).await.map_err(|err| {
+            let msg = format!("TLS handshake with {host}:{port}: {err}");
+            if is_retryable_tls_io_error(&err) {
+                RequestError::Retryable(msg)
+            } else {
+                RequestError::Fatal(msg)
+            }
+        })?;
+        exchange(tls, req).await
+    } else {
+        exchange(tcp, req).await
+    }
+}
+
+async fn exchange<T>(
+    io: T,
+    req: Request<Full<Bytes>>,
+) -> Result<(IncomingResponse, ConnDriver), RequestError>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, conn) = http1::handshake(io)
+    let (mut sender, conn) = http1::handshake(TokioIo::new(io))
         .await
         .map_err(|err| RequestError::Retryable(format!("HTTP handshake: {err}")))?;
-    let _driver = ConnDriver(tokio::spawn(async move {
+    let driver = ConnDriver(tokio::spawn(async move {
         let _ = conn.await;
     }));
-
-    let mut req = Request::builder()
-        .method(Method::GET)
-        .uri(path_and_query)
-        .header(header::HOST, host_hdr)
-        .header(header::USER_AGENT, USER_AGENT)
-        .header(header::CONNECTION, "close")
-        .header(header::ACCEPT_ENCODING, "identity");
-    if let Some(acc) = accept {
-        req = req.header(header::ACCEPT, acc);
-    }
-    if let Some(token) = bearer_token {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
-    }
-    let req = req
-        .body(Empty::<Bytes>::new())
-        .map_err(|err| RequestError::Fatal(format!("build HTTP request: {err}")))?;
-
     let resp = sender
         .send_request(req)
         .await
         .map_err(|err| RequestError::Retryable(format!("HTTP request failed: {err}")))?;
+    Ok((resp, driver))
+}
+
+async fn read_release_response(
+    resp: IncomingResponse,
+    max_bytes: u64,
+    target: &SinkTarget<'_>,
+) -> Result<HopOutcome, RequestError> {
     let status = resp.status().as_u16();
     let location = resp
         .headers()
@@ -1041,15 +1034,6 @@ where
         retry_after,
         output,
     })
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

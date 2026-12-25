@@ -1001,7 +1001,7 @@ fn strip_port(addr: &str) -> &str {
 pub struct ConnectionStream {
     body: Incoming,
     buf: BytesMut,
-    _driver: tokio::task::JoinHandle<()>,
+    _driver: crate::http_client::ConnDriver,
 }
 
 impl ConnectionStream {
@@ -1019,9 +1019,9 @@ impl ConnectionStream {
                 .await
                 .map_err(|err| format!("http2 handshake with {listen_addr}: {err}"))?;
 
-        let driver = tokio::spawn(async move {
+        let driver = crate::http_client::ConnDriver(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let payload = encode_grpc_frame(&SubscribeConnectionsRequest {
             interval: interval_ns,

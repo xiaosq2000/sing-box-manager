@@ -11,11 +11,11 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpStream, lookup_host};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::{PortalClient, TransferEvent};
-use crate::diagnostic::tls_connector_with_roots;
+use crate::http_io::{ConnDriver, tls_connector_with_roots};
 
 pub(super) enum Failure {
     Transport(String),
@@ -85,23 +85,17 @@ async fn phase<T, E: std::fmt::Display>(
         .map_err(|err| Failure::Transport(format!("{name}: {err}")))
 }
 
-// Do not leave a connection driver running on timeout, cancellation or retry.
-struct Driver(JoinHandle<Result<(), hyper::Error>>);
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 async fn headers<T>(
     io: T,
     request: Request<Empty<Bytes>>,
-) -> Result<(Response<Incoming>, Driver), hyper::Error>
+) -> Result<(Response<Incoming>, ConnDriver), hyper::Error>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
-    let driver = Driver(tokio::spawn(connection));
+    let driver = ConnDriver(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
     Ok((sender.send_request(request).await?, driver))
 }
 
@@ -144,7 +138,21 @@ impl PortalClient {
                 tls_connector_with_roots(self.roots.clone()).map_err(Failure::Rejected)?;
             let server = ServerName::try_from(host.to_owned())
                 .map_err(|_| Failure::Rejected("invalid portal TLS host".into()))?;
-            let stream = phase(deadline, "TLS handshake", connector.connect(server, tcp)).await?;
+            let stream = timeout_at(deadline, connector.connect(server, tcp))
+                .await
+                .map_err(|_| Failure::Transport("TLS handshake timed out".into()))?
+                .map_err(|err| {
+                    let message = format!("TLS handshake: {err}");
+                    if err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<rustls::Error>())
+                        .is_some()
+                    {
+                        Failure::Rejected(message)
+                    } else {
+                        Failure::Transport(message)
+                    }
+                })?;
             phase(deadline, "response headers", headers(stream, request)).await?
         } else {
             phase(deadline, "response headers", headers(tcp, request)).await?

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::IpAddr;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,23 +13,22 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri, header};
 use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::RootCertStore;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpStream;
+use tokio::time::timeout_at;
 use tokio_rustls::TlsConnector;
 
 use crate::config::AcmeChallengeMode;
-use crate::http_client::USER_AGENT;
+use crate::http_client::{self, USER_AGENT, redact_url_for_error};
 
 pub const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str =
     "https://acme-v02.api.letsencrypt.org/directory";
@@ -146,25 +145,19 @@ struct AcmeHttpClient {
 
 impl AcmeHttpClient {
     fn new(custom_roots: &[CertificateDer<'static>]) -> Result<Self, String> {
-        let mut roots = RootCertStore::empty();
-        if custom_roots.is_empty() {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = if custom_roots.is_empty() {
+            http_client::default_roots()
         } else {
+            let mut roots = RootCertStore::empty();
             for cert in custom_roots {
                 roots
                     .add(cert.clone())
                     .map_err(|err| format!("add custom ACME CA root: {err}"))?;
             }
-        }
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|err| format!("configure ACME TLS versions: {err}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            Arc::new(roots)
+        };
         Ok(Self {
-            connector: TlsConnector::from(Arc::new(cfg)),
+            connector: http_client::tls_connector(roots)?,
         })
     }
 
@@ -176,29 +169,30 @@ impl AcmeHttpClient {
         accept: Option<&str>,
         body: Vec<u8>,
     ) -> Result<AcmeHttpResponse, String> {
+        let deadline = tokio::time::Instant::now() + ACME_REQUEST_TIMEOUT;
+        let safe = redact_url_for_error(url);
         let uri: Uri = url
             .parse()
-            .map_err(|err| format!("invalid ACME URL {url:?}: {err}"))?;
+            .map_err(|err| format!("invalid ACME URL {safe:?}: {err}"))?;
         let scheme = uri
             .scheme_str()
-            .ok_or_else(|| format!("ACME URL missing scheme: {url:?}"))?
+            .ok_or_else(|| format!("ACME URL missing scheme: {safe:?}"))?
             .to_ascii_lowercase();
         let authority = uri
             .authority()
-            .ok_or_else(|| format!("ACME URL missing authority: {url:?}"))?;
+            .ok_or_else(|| format!("ACME URL missing authority: {safe:?}"))?;
         let host = authority
             .host()
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let is_loopback = host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let is_loopback = sbm_model::is_loopback_host(authority.host());
         match scheme.as_str() {
             "https" => {}
             "http" if is_loopback => {}
             _ => {
                 return Err(format!(
-                    "refusing non-HTTPS ACME URL outside loopback: {url}"
+                    "refusing non-HTTPS ACME URL outside loopback: {safe}"
                 ));
             }
         }
@@ -221,120 +215,56 @@ impl AcmeHttpClient {
             host.clone()
         };
 
-        let tcp = tokio::time::timeout(
-            ACME_REQUEST_TIMEOUT,
-            TcpStream::connect((host.as_str(), port)),
-        )
-        .await
-        .map_err(|_| format!("ACME connect timeout to {host}:{port}"))?
-        .map_err(|err| format!("ACME connect {host}:{port}: {err}"))?;
-
-        if scheme == "https" {
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| format!("invalid ACME TLS server name: {host}"))?;
-            let tls = tokio::time::timeout(
-                ACME_REQUEST_TIMEOUT,
-                self.connector.connect(server_name, tcp),
-            )
+        let tcp = http_client::connect_direct(&host, port, deadline)
             .await
-            .map_err(|_| format!("ACME TLS handshake timeout with {host}:{port}"))?
-            .map_err(|err| format!("ACME TLS handshake with {host}:{port}: {err}"))?;
-            tokio::time::timeout(
-                ACME_REQUEST_TIMEOUT,
-                send_http1(
-                    TokioIo::new(tls),
-                    method,
-                    &path_and_query,
-                    &host_hdr,
-                    content_type,
-                    accept,
-                    body,
-                ),
-            )
-            .await
-            .map_err(|_| format!("ACME HTTP request timed out for {url}"))?
-        } else {
-            tokio::time::timeout(
-                ACME_REQUEST_TIMEOUT,
-                send_http1(
-                    TokioIo::new(tcp),
-                    method,
-                    &path_and_query,
-                    &host_hdr,
-                    content_type,
-                    accept,
-                    body,
-                ),
-            )
-            .await
-            .map_err(|_| format!("ACME HTTP request timed out for {url}"))?
+            .map_err(|e| e.into_string())?;
+        let connector = (scheme == "https").then_some(&self.connector);
+        let mut req = Request::builder()
+            .method(method.clone())
+            .uri(path_and_query)
+            .header(header::HOST, host_hdr)
+            .header(header::USER_AGENT, USER_AGENT)
+            .header(header::CONNECTION, "close")
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(ct) = content_type {
+            req = req.header(header::CONTENT_TYPE, ct);
         }
-    }
-}
+        if let Some(acc) = accept {
+            req = req.header(header::ACCEPT, acc);
+        }
+        let req = req
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|err| format!("build ACME request: {err}"))?;
+        timeout_at(deadline, async {
+            let (resp, _driver) = http_client::send_http1(tcp, connector, &host, port, req)
+                .await
+                .map_err(|e| e.into_string())?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
 
-async fn send_http1<T>(
-    io: TokioIo<T>,
-    method: Method,
-    path_and_query: &str,
-    host_hdr: &str,
-    content_type: Option<&str>,
-    accept: Option<&str>,
-    body: Vec<u8>,
-) -> Result<AcmeHttpResponse, String>
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = http1::handshake(io)
-        .await
-        .map_err(|err| format!("ACME HTTP handshake: {err}"))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut req = Request::builder()
-        .method(method.clone())
-        .uri(path_and_query)
-        .header(header::HOST, host_hdr)
-        .header(header::USER_AGENT, USER_AGENT)
-        .header(header::CONNECTION, "close")
-        .header(header::ACCEPT_ENCODING, "identity");
-    if let Some(ct) = content_type {
-        req = req.header(header::CONTENT_TYPE, ct);
-    }
-    if let Some(acc) = accept {
-        req = req.header(header::ACCEPT, acc);
-    }
-    let req = req
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|err| format!("build ACME request: {err}"))?;
-
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|err| format!("send ACME request: {err}"))?;
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-
-    let mut out = Vec::new();
-    if method != Method::HEAD {
-        let mut resp_body = resp.into_body();
-        while let Some(frame) = resp_body.frame().await {
-            let frame = frame.map_err(|err| format!("read ACME body: {err}"))?;
-            if let Ok(chunk) = frame.into_data() {
-                if out.len().saturating_add(chunk.len()) > MAX_ACME_RESPONSE_BYTES {
-                    conn_task.abort();
-                    return Err("ACME response exceeded 2 MiB limit".to_string());
+            let mut out = Vec::new();
+            if method != Method::HEAD {
+                let mut resp_body = resp.into_body();
+                while let Some(frame) = resp_body.frame().await {
+                    let frame = frame.map_err(|err| format!("read ACME body: {err}"))?;
+                    if let Ok(chunk) = frame.into_data() {
+                        if out.len().saturating_add(chunk.len()) > MAX_ACME_RESPONSE_BYTES {
+                            return Err("ACME response exceeded 2 MiB limit".to_string());
+                        }
+                        out.extend_from_slice(&chunk);
+                    }
                 }
-                out.extend_from_slice(&chunk);
             }
-        }
+
+            Ok(AcmeHttpResponse {
+                status,
+                headers,
+                body: out,
+            })
+        })
+        .await
+        .map_err(|_| format!("ACME HTTP request timed out for {safe}"))?
     }
-    let _ = conn_task.await;
-    Ok(AcmeHttpResponse {
-        status,
-        headers,
-        body: out,
-    })
 }
 
 /// Build the RFC 7638 canonical JWK JSON object and SHA-256 thumbprint for a P-256 `EcdsaKeyPair`.
@@ -495,7 +425,10 @@ impl AcmeSession {
             }
             return Ok(resp);
         }
-        Err(format!("ACME request to {url} failed after badNonce retry"))
+        Err(format!(
+            "ACME request to {} failed after badNonce retry",
+            redact_url_for_error(url)
+        ))
     }
 }
 
@@ -519,12 +452,23 @@ fn parse_retry_after(headers: &HeaderMap) -> Duration {
 
 fn format_acme_error(step: &str, status: u16, body: &[u8]) -> String {
     let snippet = String::from_utf8_lossy(body);
-    let trimmed = snippet.trim();
-    if trimmed.len() > 300 {
-        format!("ACME {step} failed (HTTP {status}): {}...", &trimmed[..300])
-    } else {
-        format!("ACME {step} failed (HTTP {status}): {trimmed}")
+    let mut chars = snippet
+        .split_whitespace()
+        .map(|word| {
+            if word.contains("://") {
+                "<redacted-url>"
+            } else {
+                word
+            }
+        })
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()))
+        .filter(|ch| !ch.is_control());
+    let mut preview: String = chars.by_ref().take(300).collect();
+    if chars.next().is_some() {
+        preview.push_str("...");
     }
+    format!("ACME {step} failed (HTTP {status}): {preview}")
 }
 
 fn load_account_store(path: &Path) -> AccountStoreFile {
@@ -532,17 +476,6 @@ fn load_account_store(path: &Path) -> AccountStoreFile {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
-}
-
-fn random_hex_8() -> String {
-    let mut buf = [0u8; 8];
-    let _ = getrandom::getrandom(&mut buf);
-    let mut out = String::with_capacity(16);
-    for b in buf {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn save_account_store(path: &Path, store: &AccountStoreFile) -> Result<(), String> {
@@ -558,7 +491,10 @@ fn save_account_store(path: &Path, store: &AccountStoreFile) -> Result<(), Strin
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("acme-account.json");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", random_hex_8()));
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}",
+        crate::config::generate_hex_secret(8)?
+    ));
     write_new_private_file(&tmp, format!("{json}\n").as_bytes(), 0o600)?;
     fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
@@ -1022,4 +958,24 @@ async fn run_acme_order(
         fullchain_pem,
         privkey_pem: leaf_key.serialize_pem(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_preview_is_single_line_redacted_and_unicode_safe() {
+        let body = format!("a{}", "界".repeat(301));
+        assert!(
+            format_acme_error("test", 400, body.as_bytes())
+                .ends_with(&format!("a{}...", "界".repeat(299)))
+        );
+        let msg = format_acme_error(
+            "test",
+            400,
+            b"bad\r\nhttps://user:secret@example.org/?token=secret",
+        );
+        assert!(msg.ends_with("bad <redacted-url>"));
+    }
 }

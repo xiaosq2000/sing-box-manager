@@ -6,6 +6,19 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, Serializer};
 
+/// Match a host literal, not an authority, DNS suffix, or normalized user input.
+pub fn is_loopback_host(host: &str) -> bool {
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Wire protocol version for `Envelope` and `Usage`.
 pub const ENVELOPE_VERSION: u32 = 1;
 pub const DEFAULT_MINIMUM_SBC_VERSION: &str = "0.7.0";
@@ -988,6 +1001,48 @@ pub struct PortalViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_requires_a_bare_host_or_bracketed_ipv6() {
+        for host in [
+            "localhost",
+            "LoCaLhOsT",
+            "127.0.0.0",
+            "127.0.0.1",
+            "127.255.255.255",
+            "::1",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(is_loopback_host(host), "{host:?}");
+        }
+        for host in [
+            "",
+            " localhost",
+            "localhost\n",
+            " 127.0.0.1",
+            "::1 ",
+            "localhost:8080",
+            "127.0.0.1:80",
+            "[::1]:8080",
+            "localhost.",
+            "foo.localhost",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "[[::1]]",
+            "[::1",
+            "::1]",
+            "[localhost]",
+            "[127.0.0.1]",
+            "127.1",
+            "126.255.255.255",
+            "128.0.0.0",
+            "::",
+            "[::2]",
+        ] {
+            assert!(!is_loopback_host(host), "{host:?}");
+        }
+    }
 
     #[test]
     fn usage_and_envelope_remain_compatible_with_0_7_0() {
