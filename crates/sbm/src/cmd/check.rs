@@ -81,57 +81,24 @@ pub(super) fn run_check_command(
         ));
     }
 
-    let nodes_json: Vec<serde_json::Value> = settings
+    struct CheckedProvider<'a> {
+        kind: &'static str,
+        veid: &'a str,
+        api_key_env: Option<&'a str>,
+        has_inline_api_key: bool,
+        auth_status: &'static str,
+    }
+
+    let checked_providers: Vec<Option<CheckedProvider<'_>>> = settings
         .nodes
-        .iter()
-        .map(|(id, node)| {
-            let name = settings.redacted_node_name(id, reveal);
-            let host = if reveal {
-                node.host.as_str()
-            } else {
-                REDACTED
-            };
-            let ip = if reveal { node.ip.as_str() } else { REDACTED };
-            let tls_cert_path = node
-                .tls
-                .certificate_path
-                .as_deref()
-                .map(|p| if reveal { p } else { REDACTED });
-            let tls_key_path = node
-                .tls
-                .key_path
-                .as_deref()
-                .map(|p| if reveal { p } else { REDACTED });
-            let provider_json = node.provider.as_ref().map(|prov| {
-                let auth_status = prov.auth_status_with(|k| std::env::var(k).ok());
-                serde_json::json!({
-                    "type": prov.kind_name(),
-                    "veid": if reveal { prov.veid() } else { REDACTED },
-                    "api_key_env": prov.api_key_env(),
-                    "inline_api_key": prov.has_inline_api_key(),
-                    "auth_status": auth_status,
-                })
-            });
-            serde_json::json!({
-                "id": id,
-                "name": name,
-                "host": host,
-                "ip": ip,
-                "access": node.access_label(),
-                "billing_multiplier": node.billing_multiplier,
-                "tls_enabled": node.tls.enabled,
-                "tls_cert_path": tls_cert_path,
-                "tls_key_path": tls_key_path,
-                "snell_enabled": node.snell_port.is_some(),
-                "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                "provider": provider_json,
-                "ports": {
-                    "trojan": node.trojan_port,
-                    "hysteria2": node.hysteria2_port,
-                    "hysteria2_port_range": node.hysteria2_port_range,
-                    "naive": node.naive_port,
-                    "snell": node.snell_port,
-                },
+        .values()
+        .map(|node| {
+            node.provider.as_ref().map(|prov| CheckedProvider {
+                kind: prov.kind_name(),
+                veid: prov.veid(),
+                api_key_env: prov.api_key_env(),
+                has_inline_api_key: prov.has_inline_api_key(),
+                auth_status: prov.auth_status_with(|k| std::env::var(k)),
             })
         })
         .collect();
@@ -148,6 +115,60 @@ pub(super) fn run_check_command(
     };
     let config_path = display_config_path(settings, reveal);
     if json {
+        let nodes_json: Vec<serde_json::Value> = settings
+            .nodes
+            .iter()
+            .zip(&checked_providers)
+            .map(|((id, node), checked_prov)| {
+                let name = settings.redacted_node_name(id, reveal);
+                let host = if reveal {
+                    node.host.as_str()
+                } else {
+                    REDACTED
+                };
+                let ip = if reveal { node.ip.as_str() } else { REDACTED };
+                let tls_cert_path = node
+                    .tls
+                    .certificate_path
+                    .as_deref()
+                    .map(|p| if reveal { p } else { REDACTED });
+                let tls_key_path = node
+                    .tls
+                    .key_path
+                    .as_deref()
+                    .map(|p| if reveal { p } else { REDACTED });
+                let provider_json = checked_prov.as_ref().map(|prov| {
+                    serde_json::json!({
+                        "type": prov.kind,
+                        "veid": if reveal { prov.veid } else { REDACTED },
+                        "api_key_env": prov.api_key_env,
+                        "inline_api_key": prov.has_inline_api_key,
+                        "auth_status": prov.auth_status,
+                    })
+                });
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "host": host,
+                    "ip": ip,
+                    "access": node.access_label(),
+                    "billing_multiplier": node.billing_multiplier,
+                    "tls_enabled": node.tls.enabled,
+                    "tls_cert_path": tls_cert_path,
+                    "tls_key_path": tls_key_path,
+                    "snell_enabled": node.snell_port.is_some(),
+                    "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    "provider": provider_json,
+                    "ports": {
+                        "trojan": node.trojan_port,
+                        "hysteria2": node.hysteria2_port,
+                        "hysteria2_port_range": node.hysteria2_port_range,
+                        "naive": node.naive_port,
+                        "snell": node.snell_port,
+                    },
+                })
+            })
+            .collect();
         let mut payload = serde_json::json!({
             "ok": true,
             "redacted": !reveal,
@@ -279,11 +300,12 @@ pub(super) fn run_check_command(
         );
     }
 
-    let any_provider = settings.nodes.values().any(|n| n.provider.is_some());
+    let any_provider = checked_providers.iter().any(Option::is_some);
     let rows: Vec<Vec<String>> = settings
         .nodes
         .iter()
-        .map(|(id, node)| {
+        .zip(&checked_providers)
+        .map(|((id, node), checked_prov)| {
             let mut ports = vec![
                 format!("trojan:{}", node.trojan_port),
                 format!("hy2:{}/udp", node.hysteria2_port),
@@ -310,13 +332,12 @@ pub(super) fn run_check_command(
                 format!("{:.2}x", node.billing_multiplier),
             ];
             if any_provider {
-                let prov_cell = match node.provider.as_ref() {
+                let prov_cell = match checked_prov.as_ref() {
                     Some(prov) => {
-                        let status = prov.auth_status_with(|k| std::env::var(k).ok());
                         if reveal {
-                            format!("{} (veid={}, {status})", prov.kind_name(), prov.veid())
+                            format!("{} (veid={}, {})", prov.kind, prov.veid, prov.auth_status)
                         } else {
-                            format!("{} ({status})", prov.kind_name())
+                            format!("{} ({})", prov.kind, prov.auth_status)
                         }
                     }
                     None => "-".into(),

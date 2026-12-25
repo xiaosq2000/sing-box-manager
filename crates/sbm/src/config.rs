@@ -10,9 +10,18 @@ use std::process::Command;
 
 use crate::quota::{PrivilegeReserve, ResolvedPlanReserve};
 use sbm_config::ServerTlsConfig;
-use sbm_model::{Protocol, Secret, parse_version, validate_node_id};
+use sbm_model::{Protocol, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
+
+pub use crate::provider::ProviderConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventorySource {
+    Plaintext,
+    SopsDecrypted,
+    RemoteRuntime,
+}
 
 /// Default unprivileged Linux service user for `sbm.service` and SQLite WAL ownership.
 pub const SERVICE_USER: &str = "sbm";
@@ -515,187 +524,6 @@ impl NodeSettings {
         }
     }
 }
-/// Local workstation read-only VPS provider billing configuration.
-///
-/// Strictly stripped from remote VPS `runtime.yaml` and excluded from `EdgeRuntimeConfig`
-/// so high-privilege vendor API keys never touch any VPS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProviderConfig {
-    Kiwivm {
-        /// BandwagonHost KiwiVM numeric VPS identifier (accepts YAML string or integer).
-        #[serde(deserialize_with = "deserialize_veid")]
-        veid: String,
-        /// Preferred process environment variable holding the KiwiVM API key (never reads `.env`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        api_key_env: Option<String>,
-        /// Optional inline API key (strictly permitted only in `.sops.yaml`/`.sops.yml`).
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_secret"
-        )]
-        api_key: Option<Secret<String>>,
-    },
-}
-
-impl ProviderConfig {
-    pub const fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Kiwivm { .. } => "kiwivm",
-        }
-    }
-
-    pub fn veid(&self) -> &str {
-        match self {
-            Self::Kiwivm { veid, .. } => veid,
-        }
-    }
-
-    pub fn api_key_env(&self) -> Option<&str> {
-        match self {
-            Self::Kiwivm { api_key_env, .. } => api_key_env.as_deref(),
-        }
-    }
-
-    pub fn has_inline_api_key(&self) -> bool {
-        match self {
-            Self::Kiwivm { api_key, .. } => api_key.is_some(),
-        }
-    }
-
-    /// Classify credential availability strictly from process environment and inline SOPS config.
-    pub fn auth_status_with<F>(&self, getenv: F) -> &'static str
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        match self.resolve_api_key_with(getenv) {
-            Ok((_, src)) => src,
-            Err(err) if err.contains("control characters") => "env_invalid",
-            Err(_) => "env_unset",
-        }
-    }
-
-    /// Resolve API key strictly from process env (`api_key_env`) first, then SOPS inline `api_key`.
-    pub fn resolve_api_key_with<F>(
-        &self,
-        mut getenv: F,
-    ) -> Result<(Secret<String>, &'static str), String>
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        match self {
-            Self::Kiwivm {
-                api_key_env,
-                api_key,
-                ..
-            } => {
-                if let Some(env_name) = api_key_env
-                    && let Some(val) = getenv(env_name)
-                {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        if trimmed.chars().any(char::is_control) {
-                            return Err(format!(
-                                "environment variable {env_name} contains control characters"
-                            ));
-                        }
-                        return Ok((Secret::new(trimmed.to_string()), "env"));
-                    }
-                }
-                if let Some(secret) = api_key {
-                    return Ok((secret.clone(), "sops"));
-                }
-                match api_key_env {
-                    Some(env_name) => Err(format!("environment variable {env_name} is unset")),
-                    None => Err("missing provider API key".to_string()),
-                }
-            }
-        }
-    }
-
-    fn validate(&mut self, node_id: &str, allow_inline_secret: bool) -> Result<(), String> {
-        match self {
-            Self::Kiwivm {
-                veid,
-                api_key_env,
-                api_key,
-            } => {
-                if api_key.is_some() && !allow_inline_secret {
-                    return Err(format!(
-                        "nodes.{node_id}.provider.api_key is only permitted in SOPS-encrypted inventories (.sops.yaml/.sops.yml); use api_key_env or encrypt the inventory with SOPS"
-                    ));
-                }
-                *veid = veid.trim().to_string();
-                if veid.is_empty() || veid.len() > 32 || !veid.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(format!(
-                        "nodes.{node_id}.provider.veid must be a non-empty numeric ID"
-                    ));
-                }
-                if let Some(env_name) = api_key_env.as_mut() {
-                    *env_name = env_name.trim().to_string();
-                    if !is_valid_env_var_name(env_name) {
-                        return Err(format!(
-                            "nodes.{node_id}.provider.api_key_env must be a valid environment variable name"
-                        ));
-                    }
-                }
-                if let Some(secret) = api_key.as_mut() {
-                    let trimmed = secret.expose_secret().trim().to_string();
-                    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-                        return Err(format!(
-                            "nodes.{node_id}.provider.api_key must be a non-empty single-line secret"
-                        ));
-                    }
-                    *secret = Secret::new(trimmed);
-                }
-                if api_key_env.is_none() && api_key.is_none() {
-                    return Err(format!(
-                        "nodes.{node_id}.provider must set api_key_env or (in .sops.yaml) api_key"
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn is_valid_env_var_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    !name.is_empty()
-        && name.len() <= 128
-        && bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn deserialize_veid<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct VeidVisitor;
-    impl serde::de::Visitor<'_> for VeidVisitor {
-        type Value = String;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a numeric string or unsigned integer veid")
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-            Ok(v.to_string())
-        }
-        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
-            Ok(v.to_string())
-        }
-    }
-    deserializer.deserialize_any(VeidVisitor)
-}
-
-fn deserialize_optional_secret<'de, D>(deserializer: D) -> Result<Option<Secret<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(|opt| opt.map(Secret::new))
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1030,39 +858,72 @@ impl ServerSettings {
         resolved: &Path,
         dotenv: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        let raw = if is_sops_path(resolved) {
-            decrypt_sops_file(resolved, dotenv)?
+        let (raw, source) = if is_sops_path(resolved) {
+            (
+                decrypt_sops_file(resolved, dotenv)?,
+                InventorySource::SopsDecrypted,
+            )
         } else {
-            fs::read_to_string(resolved)
-                .map_err(|err| format!("read config {}: {err}", resolved.display()))?
+            (
+                fs::read_to_string(resolved)
+                    .map_err(|err| format!("read config {}: {err}", resolved.display()))?,
+                InventorySource::Plaintext,
+            )
         };
         let display_name = resolved
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.yaml");
-        Self::load_from_yaml_str(&raw, display_name, Some(resolved.to_path_buf()))
+        Self::load_from_yaml_str_with_source(
+            &raw,
+            display_name,
+            Some(resolved.to_path_buf()),
+            source,
+        )
     }
 
-    /// Parse and validate YAML inventory text without leaking raw decrypted content in error messages.
+    /// Parse and validate plaintext YAML inventory text without leaking raw content in error messages.
+    ///
+    /// Inline provider secrets are rejected here regardless of `source_path` naming; only the SOPS
+    /// decryption loader path (`InventorySource::SopsDecrypted`) permits them.
     pub fn load_from_yaml_str(
         raw: &str,
         source_name: &str,
         source_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::load_from_yaml_str_with_floor(raw, source_name, source_path, true)
+        Self::load_from_yaml_str_with_source(
+            raw,
+            source_name,
+            source_path,
+            InventorySource::Plaintext,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_decrypted_sops_yaml_str(
+        raw: &str,
+        source_name: &str,
+        source_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::load_from_yaml_str_with_source(
+            raw,
+            source_name,
+            source_path,
+            InventorySource::SopsDecrypted,
+        )
     }
 
     /// Parse an already-deployed remote `runtime.yaml` (e.g. written by `v0.7.0` before the
     /// `0.7.0` `minimum_sbc_version` floor existed) without weakening validation for new configs.
     pub fn load_existing_remote_yaml_str(raw: &str, source_name: &str) -> Result<Self, String> {
-        Self::load_from_yaml_str_with_floor(raw, source_name, None, false)
+        Self::load_from_yaml_str_with_source(raw, source_name, None, InventorySource::RemoteRuntime)
     }
 
-    fn load_from_yaml_str_with_floor(
+    fn load_from_yaml_str_with_source(
         raw: &str,
         source_name: &str,
         source_path: Option<PathBuf>,
-        enforce_sbc_floor: bool,
+        source: InventorySource,
     ) -> Result<Self, String> {
         let value: Value = serde_yaml_ng::from_str(raw).map_err(|err| {
             let loc = err
@@ -1111,7 +972,7 @@ impl ServerSettings {
             };
         }
 
-        settings.validate_with_floor(enforce_sbc_floor)?;
+        settings.validate_with_source(source)?;
         Ok(settings)
     }
 
@@ -1124,10 +985,12 @@ impl ServerSettings {
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
-        self.validate_with_floor(true)
+        self.validate_with_source(InventorySource::Plaintext)
     }
 
-    fn validate_with_floor(&mut self, enforce_sbc_floor: bool) -> Result<(), String> {
+    fn validate_with_source(&mut self, source: InventorySource) -> Result<(), String> {
+        let enforce_sbc_floor = source != InventorySource::RemoteRuntime;
+        let allow_inline_provider_secret = source == InventorySource::SopsDecrypted;
         self.sing_box_version = self.sing_box_version.trim().to_string();
         if self.sing_box_version.is_empty() {
             return Err("sing_box_version must not be empty".to_string());
@@ -1349,7 +1212,6 @@ impl ServerSettings {
         if self.nodes[&default_node_id].effective_access() != NodeAccessMode::Default {
             return Err("default_node must have access: default".into());
         }
-        let allow_inline_provider_secret = self.config_path.as_deref().is_some_and(is_sops_path);
         let portal_https = self.portal.https.clone();
         let portal_health_port = self.portal.health_port;
         let traffic_enabled = self.traffic_stats.enabled;
@@ -2380,7 +2242,10 @@ nodes:
     }
 
     #[test]
-    fn provider_config_enforces_sops_gate_validates_fields_and_strips_from_remote_outputs() {
+    fn provider_config_enforces_sops_provenance_validates_fields_and_strips_from_remote_outputs() {
+        use crate::provider::{ProviderAuthError, ProviderAuthSource};
+        use std::ffi::OsString;
+
         let base_sops = r#"
 sing_box_version: 1.14.10
 portal:
@@ -2408,23 +2273,40 @@ nodes:
     tls:
       enabled: false
 "#;
-        // 1. Plaintext inventory MUST reject inline api_key.
-        let plain_err = ServerSettings::load_from_yaml_str(
-            base_sops,
-            "inventory.yaml",
-            Some(PathBuf::from("/tmp/inventory.yaml")),
-        )
-        .unwrap_err();
-        assert!(plain_err.contains("SOPS-encrypted"));
-        assert!(!plain_err.contains("super-secret-panel-key"));
+        // 1. Plaintext loader MUST reject inline api_key — even if `source_path` ends in `.sops.yaml`!
+        for path_hint in ["/tmp/inventory.yaml", "/tmp/inventory.sops.yaml"] {
+            let plain_err = ServerSettings::load_from_yaml_str(
+                base_sops,
+                "inventory.yaml",
+                Some(PathBuf::from(path_hint)),
+            )
+            .unwrap_err();
+            assert!(
+                plain_err.contains("SOPS-encrypted"),
+                "path hint {path_hint}: {plain_err}"
+            );
+            assert!(!plain_err.contains("super-secret-panel-key"));
+        }
 
-        // 2. SOPS inventory allows inline api_key (and numeric YAML veid).
-        let loaded = ServerSettings::load_from_yaml_str(
+        // Real file loader on a plaintext `.yaml` file must also reject inline api_key.
+        let tmp_plain = env::temp_dir().join(format!(
+            "sbm-config-plain-inline-test-{}.yaml",
+            std::process::id()
+        ));
+        fs::write(&tmp_plain, base_sops).unwrap();
+        let file_err =
+            ServerSettings::load_file_with_dotenv(&tmp_plain, &BTreeMap::new()).unwrap_err();
+        let _ = fs::remove_file(&tmp_plain);
+        assert!(file_err.contains("SOPS-encrypted"));
+        assert!(!file_err.contains("super-secret-panel-key"));
+
+        // 2. Explicit SOPS-decrypted provenance allows inline api_key (and numeric YAML veid).
+        let loaded = ServerSettings::load_decrypted_sops_yaml_str(
             base_sops,
             "inventory.sops.yaml",
             Some(PathBuf::from("/tmp/inventory.sops.yaml")),
         )
-        .expect("SOPS inventory with inline provider.api_key should load");
+        .expect("SOPS-decrypted inventory with inline provider.api_key should load");
         let prov = loaded.nodes["main"].provider.as_ref().unwrap();
         assert_eq!(prov.kind_name(), "kiwivm");
         assert_eq!(prov.veid(), "123456");
@@ -2439,27 +2321,62 @@ nodes:
         );
 
         // Priority: process env wins over SOPS inline; whitespace-only env falls back to SOPS inline;
-        // control characters in env fail closed and report `env_invalid`.
+        // control characters or non-UTF-8 env fail closed with typed ProviderAuthError::Invalid.
         let (k_env, src_env) = prov
-            .resolve_api_key_with(|k| (k == "KIWIVM_KEY_A").then(|| " from-rbw ".to_string()))
+            .resolve_api_key_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok(" from-rbw ".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            })
             .unwrap();
-        assert_eq!(src_env, "env");
+        assert_eq!(src_env, ProviderAuthSource::Env);
         assert_eq!(k_env.expose_secret(), "from-rbw");
         let (k_ws, src_ws) = prov
-            .resolve_api_key_with(|k| (k == "KIWIVM_KEY_A").then(|| "   ".to_string()))
+            .resolve_api_key_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok("   ".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            })
             .unwrap();
-        assert_eq!(src_ws, "sops");
+        assert_eq!(src_ws, ProviderAuthSource::Sops);
         assert_eq!(k_ws.expose_secret(), "super-secret-panel-key");
-        let (k_sops, src_sops) = prov.resolve_api_key_with(|_| None).unwrap();
-        assert_eq!(src_sops, "sops");
+        let (k_sops, src_sops) = prov
+            .resolve_api_key_with(|_| Err(env::VarError::NotPresent))
+            .unwrap();
+        assert_eq!(src_sops, ProviderAuthSource::Sops);
         assert_eq!(k_sops.expose_secret(), "super-secret-panel-key");
-        assert!(
-            prov.resolve_api_key_with(|k| (k == "KIWIVM_KEY_A").then(|| "abc\ndef".to_string()))
-                .unwrap_err()
-                .contains("control characters")
+        assert!(matches!(
+            prov.resolve_api_key_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok("abc\ndef".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            }),
+            Err(ProviderAuthError::Invalid { .. })
+        ));
+        assert_eq!(
+            prov.auth_status_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok("abc\u{0085}def".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            }),
+            "env_invalid"
         );
         assert_eq!(
-            prov.auth_status_with(|k| (k == "KIWIVM_KEY_A").then(|| "abc\u{0085}def".to_string())),
+            prov.auth_status_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Err(env::VarError::NotUnicode(OsString::from("bad")))
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            }),
             "env_invalid"
         );
         assert_eq!(
@@ -2467,7 +2384,7 @@ nodes:
                 .provider
                 .as_ref()
                 .unwrap()
-                .auth_status_with(|_| None),
+                .auth_status_with(|_| Err(env::VarError::NotPresent)),
             "env_unset"
         );
         assert!(
@@ -2502,7 +2419,7 @@ nodes:
                 "sing_box_version: 1.14.10\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    provider:\n      {bad_block}\n    tls:\n      enabled: false\n"
             );
             assert!(
-                ServerSettings::load_from_yaml_str(
+                ServerSettings::load_decrypted_sops_yaml_str(
                     &bad_yaml,
                     "inventory.sops.yaml",
                     Some(PathBuf::from("/tmp/inventory.sops.yaml")),

@@ -1,5 +1,4 @@
 use super::Cli;
-use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use sbm::config::{ServerSettings, is_sops_path, load_local_env, resolve_project_root};
 use sbm::operator::{
@@ -378,7 +377,7 @@ pub(super) struct BillingArgs {
 pub(super) fn billing(cli: &Cli, args: BillingArgs, ui: &Ui) -> Result<(), String> {
     if cli.remote.is_some() {
         return Err(
-            "sbm billing always runs locally on the operator workstation (provider API keys never leave the workstation); omit --remote"
+            "sbm billing always runs locally on the operator workstation (provider API keys are never forwarded to managed VPSes and are sent only to the provider API); omit --remote"
                 .to_string(),
         );
     }
@@ -393,9 +392,7 @@ pub(super) fn billing(cli: &Cli, args: BillingArgs, ui: &Ui) -> Result<(), Strin
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
-        let now = DateTime::parse_from_rfc3339(&report.observed_at)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
+        let now = report.observed_at_utc();
         let rows: Vec<Vec<String>> = report
             .nodes
             .iter()

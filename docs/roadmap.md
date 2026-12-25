@@ -70,7 +70,7 @@
 - **极简只读 Provider 实现与首版 KiwiVM 适配器**：
   - 直接复用 [http_client.rs](../crates/sbm/src/http_client.rs)（`max_redirects = 0`、短超时与默认 URL 查询串脱敏）仅调用只读 `GET https://api.64clouds.com/v1/getServiceInfo`（严禁暴露任何重启/重装/执行类写接口），按官方口径对 `data_counter` 与 `plan_monthly_data` 同步乘以 `monthly_data_multiplier`，并二次擦除错误消息中的 `api_key` 与 `veid`。
 - **清晰分层的运维视图**：
-  - 提供纯本地顶层只读命令 `sbm billing [--node <id>] [--json]`（拒绝 `--remote`，永不 SSH 转发，并发查询全部已配置节点），按节点展示 `Node | Name | Provider | Used | Plan | Usage | Mult | Next Reset | Status`（含 `ok` / `suspended` / `unconfigured` / `error`，`Next Reset` 按 `traffic_stats.timezone` 渲染并附剩余天数，JSON 字段命名 `provider_multiplier` 以与 `nodes.<id>.billing_multiplier` 正交区分）；局部失败不阻断完整输出，并在存在已配置节点失败或 `--node` 指向未配置节点时返回非零退出码。
+  - 提供纯本地顶层只读命令 `sbm billing [--node <id>] [--json]`（拒绝 `--remote`，永不 SSH 转发，并发查询全部已配置节点），按节点展示 `Node | Name | Provider | Used | Plan | Usage | Mult | Next Reset | Status`（含 `ok` / `suspended` / `unconfigured` / `error`，`Next Reset` 按 `traffic_stats.timezone` 渲染并附剩余时间，JSON 字段命名 `provider_multiplier` 以与 `nodes.<id>.billing_multiplier` 正交区分）；局部失败不阻断完整输出，并在存在已配置节点失败或 `--node` 指向未配置节点时返回非零退出码。
   - 明确与门户 `sbm traffic summary` 的职责分工：厂商 API 是**整机权威账单来源**，门户 `sing-box` 遥测继续负责**门户每用户归因与无人值守自动熔断**。
 
 ### 离线验收

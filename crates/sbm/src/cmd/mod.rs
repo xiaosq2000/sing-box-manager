@@ -131,7 +131,7 @@ enum Commands {
         /// Emit machine-readable JSON summary (strictly secret-free).
         #[arg(long)]
         json: bool,
-        /// Reveal unredacted hostnames, IP addresses, and TLS paths.
+        /// Reveal unredacted hostnames, IP addresses, TLS paths, and provider VEIDs.
         #[arg(long)]
         reveal: bool,
     },

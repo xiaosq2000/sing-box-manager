@@ -111,6 +111,13 @@ sbm deploy --from-release latest --bootstrap
 sbm account add alice --qr
 sbm rollback --list
 sbm rollback
+
+# 5. Query authoritative VPS provider billing locally (when `nodes.<id>.provider` is configured):
+#    `api_key_env` reads process environment only (never `.env`); partial failures still emit
+#    the full report and exit non-zero.
+sbm check
+sbm billing
+sbm billing --node main --json
 ```
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and [LICENSE](LICENSE) (GPLv3).
