@@ -14,6 +14,15 @@ use sbm_model::{Protocol, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
+pub use crate::provider::ProviderConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventorySource {
+    Plaintext,
+    SopsDecrypted,
+    RemoteRuntime,
+}
+
 /// Default unprivileged Linux service user for `sbm.service` and SQLite WAL ownership.
 pub const SERVICE_USER: &str = "sbm";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/sing-box-manager";
@@ -515,6 +524,7 @@ impl NodeSettings {
         }
     }
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettings {
@@ -526,6 +536,9 @@ pub struct NodeSettings {
     /// Optional local SSH target alias (stripped from remote `runtime.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_target: Option<String>,
+    /// Optional local workstation read-only billing provider (stripped from remote `runtime.yaml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderConfig>,
     pub host: String,
     pub ip: String,
     #[serde(default = "default_billing_multiplier")]
@@ -845,39 +858,72 @@ impl ServerSettings {
         resolved: &Path,
         dotenv: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        let raw = if is_sops_path(resolved) {
-            decrypt_sops_file(resolved, dotenv)?
+        let (raw, source) = if is_sops_path(resolved) {
+            (
+                decrypt_sops_file(resolved, dotenv)?,
+                InventorySource::SopsDecrypted,
+            )
         } else {
-            fs::read_to_string(resolved)
-                .map_err(|err| format!("read config {}: {err}", resolved.display()))?
+            (
+                fs::read_to_string(resolved)
+                    .map_err(|err| format!("read config {}: {err}", resolved.display()))?,
+                InventorySource::Plaintext,
+            )
         };
         let display_name = resolved
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.yaml");
-        Self::load_from_yaml_str(&raw, display_name, Some(resolved.to_path_buf()))
+        Self::load_from_yaml_str_with_source(
+            &raw,
+            display_name,
+            Some(resolved.to_path_buf()),
+            source,
+        )
     }
 
-    /// Parse and validate YAML inventory text without leaking raw decrypted content in error messages.
+    /// Parse and validate plaintext YAML inventory text without leaking raw content in error messages.
+    ///
+    /// Inline provider secrets are rejected here regardless of `source_path` naming; only the SOPS
+    /// decryption loader path (`InventorySource::SopsDecrypted`) permits them.
     pub fn load_from_yaml_str(
         raw: &str,
         source_name: &str,
         source_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::load_from_yaml_str_with_floor(raw, source_name, source_path, true)
+        Self::load_from_yaml_str_with_source(
+            raw,
+            source_name,
+            source_path,
+            InventorySource::Plaintext,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_decrypted_sops_yaml_str(
+        raw: &str,
+        source_name: &str,
+        source_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::load_from_yaml_str_with_source(
+            raw,
+            source_name,
+            source_path,
+            InventorySource::SopsDecrypted,
+        )
     }
 
     /// Parse an already-deployed remote `runtime.yaml` (e.g. written by `v0.7.0` before the
     /// `0.7.0` `minimum_sbc_version` floor existed) without weakening validation for new configs.
     pub fn load_existing_remote_yaml_str(raw: &str, source_name: &str) -> Result<Self, String> {
-        Self::load_from_yaml_str_with_floor(raw, source_name, None, false)
+        Self::load_from_yaml_str_with_source(raw, source_name, None, InventorySource::RemoteRuntime)
     }
 
-    fn load_from_yaml_str_with_floor(
+    fn load_from_yaml_str_with_source(
         raw: &str,
         source_name: &str,
         source_path: Option<PathBuf>,
-        enforce_sbc_floor: bool,
+        source: InventorySource,
     ) -> Result<Self, String> {
         let value: Value = serde_yaml_ng::from_str(raw).map_err(|err| {
             let loc = err
@@ -926,7 +972,7 @@ impl ServerSettings {
             };
         }
 
-        settings.validate_with_floor(enforce_sbc_floor)?;
+        settings.validate_with_source(source)?;
         Ok(settings)
     }
 
@@ -939,10 +985,12 @@ impl ServerSettings {
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
-        self.validate_with_floor(true)
+        self.validate_with_source(InventorySource::Plaintext)
     }
 
-    fn validate_with_floor(&mut self, enforce_sbc_floor: bool) -> Result<(), String> {
+    fn validate_with_source(&mut self, source: InventorySource) -> Result<(), String> {
+        let enforce_sbc_floor = source != InventorySource::RemoteRuntime;
+        let allow_inline_provider_secret = source == InventorySource::SopsDecrypted;
         self.sing_box_version = self.sing_box_version.trim().to_string();
         if self.sing_box_version.is_empty() {
             return Err("sing_box_version must not be empty".to_string());
@@ -1284,6 +1332,10 @@ impl ServerSettings {
                 }
             }
 
+            if let Some(ref mut provider) = node.provider {
+                provider.validate(node_id, allow_inline_provider_secret)?;
+            }
+
             // Validate portal-node TCP port conflicts.
             if *node_id == portal_node_id {
                 if portal_health_port != 0 {
@@ -1530,8 +1582,8 @@ impl ServerSettings {
         self.node_tls(self.portal_node())
     }
 
-    /// Serialize a VPS-safe `runtime.yaml` directly from validated zero-secret [`ServerSettings`],
-    /// stripping workstation-only fields (`ssh_target`, `upstream_cache_root`),
+    /// Serialize a VPS-safe `runtime.yaml` directly from validated [`ServerSettings`],
+    /// stripping workstation-only fields (`ssh_target`, `provider`, `upstream_cache_root`),
     /// resetting privileged execution paths to canonical VPS defaults, and resolving relative
     /// `database_path` under `/opt/sing-box-manager`.
     pub fn to_remote_runtime_yaml(&self) -> Result<String, String> {
@@ -1585,6 +1637,7 @@ impl ServerSettings {
 
         for node in remote.nodes.values_mut() {
             node.ssh_target = None;
+            node.provider = None;
         }
 
         serde_yaml_ng::to_string(&remote)
@@ -2186,5 +2239,194 @@ nodes:
             ServerSettings::load_existing_remote_yaml_str(&invalid_semver, "remote:runtime.yaml")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn provider_config_enforces_sops_provenance_validates_fields_and_strips_from_remote_outputs() {
+        use crate::provider::{ProviderAuthError, ProviderAuthSource};
+        use std::ffi::OsString;
+
+        let base_sops = r#"
+sing_box_version: 1.14.10
+portal:
+  node: main
+nodes:
+  main:
+    name: lax-a
+    host: vpn.example.com
+    ip: 198.51.100.1
+    provider:
+      type: kiwivm
+      veid: 123456
+      api_key_env: KIWIVM_KEY_A
+      api_key: super-secret-panel-key
+    tls:
+      enabled: false
+  edge1:
+    name: lax-b
+    host: edge.example.com
+    ip: 198.51.100.2
+    provider:
+      type: kiwivm
+      veid: "654321"
+      api_key_env: KIWIVM_KEY_B
+    tls:
+      enabled: false
+"#;
+        // 1. Plaintext loader MUST reject inline api_key — even if `source_path` ends in `.sops.yaml`!
+        for path_hint in ["/tmp/inventory.yaml", "/tmp/inventory.sops.yaml"] {
+            let plain_err = ServerSettings::load_from_yaml_str(
+                base_sops,
+                "inventory.yaml",
+                Some(PathBuf::from(path_hint)),
+            )
+            .unwrap_err();
+            assert!(
+                plain_err.contains("SOPS-encrypted"),
+                "path hint {path_hint}: {plain_err}"
+            );
+            assert!(!plain_err.contains("super-secret-panel-key"));
+        }
+
+        // Real file loader on a plaintext `.yaml` file must also reject inline api_key.
+        let tmp_plain = env::temp_dir().join(format!(
+            "sbm-config-plain-inline-test-{}.yaml",
+            std::process::id()
+        ));
+        fs::write(&tmp_plain, base_sops).unwrap();
+        let file_err =
+            ServerSettings::load_file_with_dotenv(&tmp_plain, &BTreeMap::new()).unwrap_err();
+        let _ = fs::remove_file(&tmp_plain);
+        assert!(file_err.contains("SOPS-encrypted"));
+        assert!(!file_err.contains("super-secret-panel-key"));
+
+        // 2. Explicit SOPS-decrypted provenance allows inline api_key (and numeric YAML veid).
+        let loaded = ServerSettings::load_decrypted_sops_yaml_str(
+            base_sops,
+            "inventory.sops.yaml",
+            Some(PathBuf::from("/tmp/inventory.sops.yaml")),
+        )
+        .expect("SOPS-decrypted inventory with inline provider.api_key should load");
+        let prov = loaded.nodes["main"].provider.as_ref().unwrap();
+        assert_eq!(prov.kind_name(), "kiwivm");
+        assert_eq!(prov.veid(), "123456");
+        assert!(prov.has_inline_api_key());
+
+        // Debug/Serialize never expose Secret api_key.
+        assert!(!format!("{prov:?}").contains("super-secret-panel-key"));
+        assert!(
+            !serde_json::to_string(prov)
+                .unwrap()
+                .contains("super-secret-panel-key")
+        );
+
+        // Priority: process env wins over SOPS inline; whitespace-only env falls back to SOPS inline;
+        // control characters or non-UTF-8 env fail closed with typed ProviderAuthError::Invalid.
+        let (k_env, src_env) = prov
+            .resolve_api_key_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok(" from-rbw ".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            })
+            .unwrap();
+        assert_eq!(src_env, ProviderAuthSource::Env);
+        assert_eq!(k_env.expose_secret(), "from-rbw");
+        let (k_ws, src_ws) = prov
+            .resolve_api_key_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok("   ".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            })
+            .unwrap();
+        assert_eq!(src_ws, ProviderAuthSource::Sops);
+        assert_eq!(k_ws.expose_secret(), "super-secret-panel-key");
+        let (k_sops, src_sops) = prov
+            .resolve_api_key_with(|_| Err(env::VarError::NotPresent))
+            .unwrap();
+        assert_eq!(src_sops, ProviderAuthSource::Sops);
+        assert_eq!(k_sops.expose_secret(), "super-secret-panel-key");
+        assert!(matches!(
+            prov.resolve_api_key_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok("abc\ndef".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            }),
+            Err(ProviderAuthError::Invalid { .. })
+        ));
+        assert_eq!(
+            prov.auth_status_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Ok("abc\u{0085}def".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            }),
+            "env_invalid"
+        );
+        assert_eq!(
+            prov.auth_status_with(|k| {
+                if k == "KIWIVM_KEY_A" {
+                    Err(env::VarError::NotUnicode(OsString::from("bad")))
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            }),
+            "env_invalid"
+        );
+        assert_eq!(
+            loaded.nodes["edge1"]
+                .provider
+                .as_ref()
+                .unwrap()
+                .auth_status_with(|_| Err(env::VarError::NotPresent)),
+            "env_unset"
+        );
+        assert!(
+            ServerSettings::load_existing_remote_yaml_str(base_sops, "remote:runtime.yaml")
+                .unwrap_err()
+                .contains("SOPS-encrypted")
+        );
+
+        // 3. Remote runtime.yaml and EdgeRuntimeConfig strictly strip `provider`.
+        let remote_yaml = loaded.to_remote_runtime_yaml().unwrap();
+        assert!(!remote_yaml.contains("provider"));
+        assert!(!remote_yaml.contains("kiwivm"));
+        assert!(!remote_yaml.contains("123456"));
+        assert!(!remote_yaml.contains("654321"));
+        assert!(!remote_yaml.contains("KIWIVM_KEY"));
+        assert!(!remote_yaml.contains("super-secret-panel-key"));
+
+        let edge_cfg = loaded.to_edge_runtime_config("edge1").unwrap();
+        let edge_yaml = serde_yaml_ng::to_string(&edge_cfg).unwrap();
+        assert!(!edge_yaml.contains("provider"));
+        assert!(!edge_yaml.contains("654321"));
+        assert!(!edge_yaml.contains("KIWIVM_KEY_B"));
+
+        // 4. Rejects non-numeric veid, bad env name, missing both key sources, and unknown fields (e.g. api_key_cmd).
+        for bad_block in [
+            "type: kiwivm\n      veid: abc\n      api_key_env: K",
+            "type: kiwivm\n      veid: 123\n      api_key_env: 1BAD",
+            "type: kiwivm\n      veid: 123",
+            "type: kiwivm\n      veid: 123\n      api_key_cmd: rbw get x",
+        ] {
+            let bad_yaml = format!(
+                "sing_box_version: 1.14.10\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    provider:\n      {bad_block}\n    tls:\n      enabled: false\n"
+            );
+            assert!(
+                ServerSettings::load_decrypted_sops_yaml_str(
+                    &bad_yaml,
+                    "inventory.sops.yaml",
+                    Some(PathBuf::from("/tmp/inventory.sops.yaml")),
+                )
+                .is_err(),
+                "expected failure for {bad_block}"
+            );
+        }
     }
 }

@@ -131,7 +131,7 @@ enum Commands {
         /// Emit machine-readable JSON summary (strictly secret-free).
         #[arg(long)]
         json: bool,
-        /// Reveal unredacted hostnames, IP addresses, and TLS paths.
+        /// Reveal unredacted hostnames, IP addresses, TLS paths, and provider VEIDs.
         #[arg(long)]
         reveal: bool,
     },
@@ -250,6 +250,9 @@ enum Commands {
         #[command(subcommand)]
         action: TrafficAction,
     },
+
+    /// Query authoritative VPS provider billing usage and reset dates locally (read-only).
+    Billing(operator::BillingArgs),
 
     /// Stream live connections directly from sing-box's local gRPC API service.
     Live {
@@ -586,6 +589,7 @@ pub(super) fn run() -> Result<(), String> {
             };
             traffic::run_traffic_command(&settings, action, &ui)
         }
+        Commands::Billing(args) => operator::billing(&cli, args, &ui),
         Commands::Live {
             user,
             once,
@@ -841,5 +845,17 @@ mod tests {
             _ => panic!("expected version command"),
         }
         assert!(Cli::try_parse_from(["sbm", "version", "--repo", "org/repo"]).is_err());
+    }
+
+    #[test]
+    fn billing_cli_parses_node_and_json_flags() {
+        let parsed = Cli::try_parse_from(["sbm", "billing", "--node", "lax-b", "--json"]).unwrap();
+        match parsed.command.unwrap() {
+            Commands::Billing(args) => {
+                assert_eq!(args.node.as_deref(), Some("lax-b"));
+                assert!(args.json);
+            }
+            _ => panic!("expected billing command"),
+        }
     }
 }

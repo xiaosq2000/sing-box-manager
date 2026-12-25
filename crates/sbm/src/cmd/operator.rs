@@ -6,12 +6,13 @@ use sbm::operator::{
     discover_operator_inventory_path, init_signing_key_file, load_operator_config,
     load_signing_key, resolve_command_remote_with, save_operator_inventory,
 };
+use sbm::provider::{NodeBillingOutcome, format_multiplier, format_reset_display, query_billing};
 use sbm::release::{
     DEFAULT_RELEASE_REPO, VERSION_CHECK_SCHEMA_VERSION, VersionCheckStatus,
     check_latest_sbm_version,
 };
 use sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
-use sbm_ui::{Ui, safe_text};
+use sbm_ui::{Ui, format_bytes, safe_text};
 use std::env;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -360,5 +361,95 @@ pub(super) fn version(
         }
     }
     println!("{}", ui.kv("Repository", &repo, 12));
+    Ok(())
+}
+
+#[derive(clap::Args)]
+pub(super) struct BillingArgs {
+    /// Query a single node ID (must have `provider` configured in inventory).
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Emit versioned machine-readable JSON (`schema_version: 1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(super) fn billing(cli: &Cli, args: BillingArgs, ui: &Ui) -> Result<(), String> {
+    if cli.remote.is_some() {
+        return Err(
+            "sbm billing always runs locally on the operator workstation (provider API keys are never forwarded to managed VPSes and are sent only to the provider API); omit --remote"
+                .to_string(),
+        );
+    }
+    let project_root = resolve_project_root();
+    let dotenv = load_local_env(&project_root);
+    let settings = ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+    let report = query_billing(&settings, args.node.as_deref())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        let now = report.observed_at_utc();
+        let rows: Vec<Vec<String>> = report
+            .nodes
+            .iter()
+            .map(|row| {
+                let mut cells = vec![
+                    safe_text(&row.node_id),
+                    if row.name.is_empty() {
+                        "-".into()
+                    } else {
+                        safe_text(&row.name)
+                    },
+                    safe_text(row.provider.as_deref().unwrap_or("-")),
+                ];
+                let (metrics, status) = match &row.outcome {
+                    NodeBillingOutcome::Ok(m) => (Some(m), "ok".into()),
+                    NodeBillingOutcome::Suspended(m) => (Some(m), "suspended".into()),
+                    NodeBillingOutcome::Unconfigured => (None, "unconfigured".into()),
+                    NodeBillingOutcome::Error { error } => {
+                        (None, format!("error: {}", safe_text(error)))
+                    }
+                };
+                if let Some(m) = metrics {
+                    cells.extend([
+                        format_bytes(m.used_bytes),
+                        format_bytes(m.plan_total_bytes),
+                        format!("{:.1}%", m.usage_percent),
+                        format_multiplier(m.provider_multiplier),
+                        format_reset_display(m.next_reset_unix, now, &report.timezone),
+                    ]);
+                } else {
+                    cells.extend(["-"; 5].map(String::from));
+                }
+                cells.push(status);
+                cells
+            })
+            .collect();
+        println!(
+            "{}",
+            ui.table(
+                &[
+                    "Node",
+                    "Name",
+                    "Provider",
+                    "Used",
+                    "Plan",
+                    "Usage",
+                    "Mult",
+                    "Next Reset",
+                    "Status"
+                ],
+                &rows
+            )
+        );
+    }
+
+    if report.has_errors() {
+        return Err("one or more provider billing queries failed".to_string());
+    }
     Ok(())
 }

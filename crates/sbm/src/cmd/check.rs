@@ -81,50 +81,6 @@ pub(super) fn run_check_command(
         ));
     }
 
-    let nodes_json: Vec<serde_json::Value> = settings
-        .nodes
-        .iter()
-        .map(|(id, node)| {
-            let name = settings.redacted_node_name(id, reveal);
-            let host = if reveal {
-                node.host.as_str()
-            } else {
-                REDACTED
-            };
-            let ip = if reveal { node.ip.as_str() } else { REDACTED };
-            let tls_cert_path = node
-                .tls
-                .certificate_path
-                .as_deref()
-                .map(|p| if reveal { p } else { REDACTED });
-            let tls_key_path = node
-                .tls
-                .key_path
-                .as_deref()
-                .map(|p| if reveal { p } else { REDACTED });
-            serde_json::json!({
-                "id": id,
-                "name": name,
-                "host": host,
-                "ip": ip,
-                "access": node.access_label(),
-                "billing_multiplier": node.billing_multiplier,
-                "tls_enabled": node.tls.enabled,
-                "tls_cert_path": tls_cert_path,
-                "tls_key_path": tls_key_path,
-                "snell_enabled": node.snell_port.is_some(),
-                "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                "ports": {
-                    "trojan": node.trojan_port,
-                    "hysteria2": node.hysteria2_port,
-                    "hysteria2_port_range": node.hysteria2_port_range,
-                    "naive": node.naive_port,
-                    "snell": node.snell_port,
-                },
-            })
-        })
-        .collect();
-
     let reserve = settings.resolved_plan_reserve()?.map(|plan| {
         let bytes = plan.reserve_bytes();
         (bytes, plan.plan_total_bytes() - bytes)
@@ -137,6 +93,59 @@ pub(super) fn run_check_command(
     };
     let config_path = display_config_path(settings, reveal);
     if json {
+        let nodes_json: Vec<serde_json::Value> = settings
+            .nodes
+            .iter()
+            .map(|(id, node)| {
+                let name = settings.redacted_node_name(id, reveal);
+                let host = if reveal {
+                    node.host.as_str()
+                } else {
+                    REDACTED
+                };
+                let ip = if reveal { node.ip.as_str() } else { REDACTED };
+                let tls_cert_path = node
+                    .tls
+                    .certificate_path
+                    .as_deref()
+                    .map(|p| if reveal { p } else { REDACTED });
+                let tls_key_path = node
+                    .tls
+                    .key_path
+                    .as_deref()
+                    .map(|p| if reveal { p } else { REDACTED });
+                let provider_json = node.provider.as_ref().map(|prov| {
+                    serde_json::json!({
+                        "type": prov.kind_name(),
+                        "veid": if reveal { prov.veid() } else { REDACTED },
+                        "api_key_env": prov.api_key_env(),
+                        "inline_api_key": prov.has_inline_api_key(),
+                        "auth_status": prov.auth_status_with(|k| std::env::var(k)),
+                    })
+                });
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "host": host,
+                    "ip": ip,
+                    "access": node.access_label(),
+                    "billing_multiplier": node.billing_multiplier,
+                    "tls_enabled": node.tls.enabled,
+                    "tls_cert_path": tls_cert_path,
+                    "tls_key_path": tls_key_path,
+                    "snell_enabled": node.snell_port.is_some(),
+                    "ssh_target_configured": node.ssh_target.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    "provider": provider_json,
+                    "ports": {
+                        "trojan": node.trojan_port,
+                        "hysteria2": node.hysteria2_port,
+                        "hysteria2_port_range": node.hysteria2_port_range,
+                        "naive": node.naive_port,
+                        "snell": node.snell_port,
+                    },
+                })
+            })
+            .collect();
         let mut payload = serde_json::json!({
             "ok": true,
             "redacted": !reveal,
@@ -268,6 +277,7 @@ pub(super) fn run_check_command(
         );
     }
 
+    let any_provider = settings.nodes.values().any(|node| node.provider.is_some());
     let rows: Vec<Vec<String>> = settings
         .nodes
         .iter()
@@ -281,7 +291,7 @@ pub(super) fn run_check_command(
                 ports.push(format!("snell:{sp}"));
             }
             let name = settings.redacted_node_name(id, reveal);
-            vec![
+            let mut row = vec![
                 id.clone(),
                 if name.is_empty() { "-".into() } else { name },
                 node.access_label().into(),
@@ -296,26 +306,52 @@ pub(super) fn run_check_command(
                     REDACTED.into()
                 },
                 format!("{:.2}x", node.billing_multiplier),
-                ports.join(", "),
-            ]
+            ];
+            if any_provider {
+                let prov_cell = match &node.provider {
+                    Some(prov) => {
+                        let auth = prov.auth_status_with(|k| std::env::var(k));
+                        let kind = prov.kind_name();
+                        if reveal {
+                            format!("{kind} (veid={}, {auth})", prov.veid())
+                        } else {
+                            format!("{kind} ({auth})")
+                        }
+                    }
+                    None => "-".into(),
+                };
+                row.push(prov_cell);
+            }
+            row.push(ports.join(", "));
+            row
         })
         .collect();
-    println!(
-        "{}",
-        ui.table(
-            &["Node", "Name", "Access", "Host", "IP", "Rate", "Ports"],
-            &rows
-        )
-    );
-    if !reveal {
+    if any_provider {
         println!(
             "{}",
-            ui.kv(
-                "Note",
-                "hostnames, IPs, and TLS paths redacted (pass --reveal to inspect)",
-                16
+            ui.table(
+                &[
+                    "Node", "Name", "Access", "Host", "IP", "Rate", "Provider", "Ports"
+                ],
+                &rows
             )
         );
+    } else {
+        println!(
+            "{}",
+            ui.table(
+                &["Node", "Name", "Access", "Host", "IP", "Rate", "Ports"],
+                &rows
+            )
+        );
+    }
+    if !reveal {
+        let note = if any_provider {
+            "hostnames, IPs, TLS paths, and provider VEIDs redacted (pass --reveal to inspect)"
+        } else {
+            "hostnames, IPs, and TLS paths redacted (pass --reveal to inspect)"
+        };
+        println!("{}", ui.kv("Note", note, 16));
     }
     Ok(())
 }

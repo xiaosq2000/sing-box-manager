@@ -1143,3 +1143,300 @@ fn sbm_cli_units_and_reject_remote_flag_on_local_operator_commands() {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+fn isolated_sbm_cmd(sbm_bin: &str, work_dir: &Path, home_dir: &Path) -> Command {
+    let mut cmd = Command::new(sbm_bin);
+    cmd.current_dir(work_dir);
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("SBM_")
+            || upper.starts_with("SOPS_")
+            || matches!(
+                upper.as_str(),
+                "GITHUB_TOKEN"
+                    | "GH_TOKEN"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "NO_PROXY"
+            )
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("HOME", home_dir)
+        .env("XDG_CONFIG_HOME", home_dir.join(".config"));
+    cmd
+}
+
+#[test]
+fn sbm_provider_check_and_billing_cli_are_isolated_offline_and_enforce_sops() {
+    let sbm_bin = env!("CARGO_BIN_EXE_sbm");
+    let root = std::env::temp_dir().join(format!(
+        "sbm-provider-cli-isolated-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let work_dir = root.join("work");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(home_dir.join(".config")).unwrap();
+
+    // 1. Passing --remote to `sbm billing` must fail locally without network or SSH calls.
+    let bad_billing = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args(["--remote", "vps", "billing"])
+        .output()
+        .expect("run sbm --remote vps billing");
+    assert!(!bad_billing.status.success());
+    let bad_billing_err = String::from_utf8_lossy(&bad_billing.stderr);
+    assert!(
+        bad_billing_err.contains("omit --remote"),
+        "unexpected stderr: {bad_billing_err}"
+    );
+    assert!(
+        bad_billing_err.contains("managed VPSes"),
+        "unexpected stderr: {bad_billing_err}"
+    );
+
+    // 2. `sbm check` validates provider offline (passes with env_unset, ignores `.env`,
+    //    redacts veid by default, reveals veid with --reveal, never prints secrets).
+    let inv_ok = work_dir.join("provider-env.yaml");
+    fs::write(
+        &inv_ok,
+        r#"sing_box_version: 1.14.10
+nodes:
+  main:
+    name: lax-a
+    host: vpn.example.com
+    ip: 198.51.100.1
+    provider:
+      type: kiwivm
+      veid: "778899"
+      api_key_env: SBM_TEST_UNSET_KIWIVM_KEY
+    tls:
+      enabled: false
+"#,
+    )
+    .unwrap();
+    // `.env` MUST NEVER supply `api_key_env` for `sbm check` or `sbm billing`.
+    fs::write(
+        work_dir.join(".env"),
+        "SBM_TEST_UNSET_KIWIVM_KEY=dotenv-must-be-ignored\n",
+    )
+    .unwrap();
+
+    let chk_redacted = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args(["--config", inv_ok.to_str().unwrap(), "check", "--json"])
+        .output()
+        .expect("run sbm check --json");
+    assert!(
+        chk_redacted.status.success(),
+        "sbm check failed: {}",
+        String::from_utf8_lossy(&chk_redacted.stderr)
+    );
+    let chk_stdout = String::from_utf8_lossy(&chk_redacted.stdout);
+    assert!(
+        !chk_stdout.contains("778899"),
+        "veid leaked without --reveal"
+    );
+    let chk_val: serde_json::Value = serde_json::from_str(&chk_stdout).unwrap();
+    assert_eq!(
+        chk_val["client_signing_public_key"],
+        serde_json::Value::Null
+    );
+    assert_eq!(chk_val["nodes"][0]["provider"]["type"], "kiwivm");
+    assert_eq!(chk_val["nodes"][0]["provider"]["veid"], "[redacted]");
+    assert_eq!(chk_val["nodes"][0]["provider"]["auth_status"], "env_unset");
+
+    // Process env supplies `api_key_env` -> auth_status=env, secret never printed even with --reveal.
+    let chk_env = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args([
+            "--config",
+            inv_ok.to_str().unwrap(),
+            "check",
+            "--json",
+            "--reveal",
+        ])
+        .env("SBM_TEST_UNSET_KIWIVM_KEY", "live-panel-secret-xyz")
+        .output()
+        .expect("run sbm check --json --reveal with env");
+    assert!(chk_env.status.success());
+    let env_stdout = String::from_utf8_lossy(&chk_env.stdout);
+    assert!(!env_stdout.contains("live-panel-secret-xyz"));
+    let rev_val: serde_json::Value = serde_json::from_str(&env_stdout).unwrap();
+    assert_eq!(rev_val["nodes"][0]["provider"]["veid"], "778899");
+    assert_eq!(rev_val["nodes"][0]["provider"]["auth_status"], "env");
+
+    let chk_tbl = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args(["--config", inv_ok.to_str().unwrap(), "check"])
+        .env("SBM_TEST_UNSET_KIWIVM_KEY", "live-panel-secret-xyz")
+        .output()
+        .expect("run sbm check table");
+    assert!(chk_tbl.status.success());
+    let tbl_out = String::from_utf8_lossy(&chk_tbl.stdout);
+    assert!(tbl_out.contains("kiwivm (env)"));
+    assert!(!tbl_out.contains("778899"));
+    assert!(!tbl_out.contains("live-panel-secret-xyz"));
+
+    // Invalid control char in exported env var reports `env_invalid`, never `env_unset`.
+    let chk_invalid_env = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args(["--config", inv_ok.to_str().unwrap(), "check", "--json"])
+        .env("SBM_TEST_UNSET_KIWIVM_KEY", "bad\nkey")
+        .output()
+        .expect("run sbm check with control char env");
+    assert!(chk_invalid_env.status.success());
+    let inv_env_val: serde_json::Value = serde_json::from_slice(&chk_invalid_env.stdout).unwrap();
+    assert_eq!(
+        inv_env_val["nodes"][0]["provider"]["auth_status"],
+        "env_invalid"
+    );
+
+    // 3. Offline `sbm billing` CLI contract: env_unset prints full valid JSON + exits non-zero (ignores .env);
+    //    all-unconfigured exits 0; `--node` unknown/unconfigured exits non-zero.
+    let bill_unset = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args(["--config", inv_ok.to_str().unwrap(), "billing", "--json"])
+        .output()
+        .expect("run sbm billing --json with unset env");
+    assert!(!bill_unset.status.success());
+    let bill_val: serde_json::Value =
+        serde_json::from_slice(&bill_unset.stdout).expect("parse billing error JSON");
+    assert_eq!(bill_val["schema_version"], 1);
+    assert_eq!(bill_val["nodes"][0]["status"], "error");
+    assert!(
+        bill_val["nodes"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("SBM_TEST_UNSET_KIWIVM_KEY")
+    );
+
+    let inv_unconf = work_dir.join("provider-none.yaml");
+    fs::write(
+        &inv_unconf,
+        r#"sing_box_version: 1.14.10
+nodes:
+  main:
+    name: lax-a
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+"#,
+    )
+    .unwrap();
+    let bill_unconf = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args([
+            "--config",
+            inv_unconf.to_str().unwrap(),
+            "billing",
+            "--json",
+        ])
+        .output()
+        .expect("run sbm billing on unconfigured inventory");
+    assert!(bill_unconf.status.success());
+    let unconf_val: serde_json::Value = serde_json::from_slice(&bill_unconf.stdout).unwrap();
+    assert_eq!(unconf_val["nodes"][0]["status"], "unconfigured");
+    for bad_node in ["missing", "main"] {
+        let out = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+            .args([
+                "--config",
+                inv_unconf.to_str().unwrap(),
+                "billing",
+                "--node",
+                bad_node,
+            ])
+            .output()
+            .expect("run sbm billing --node error");
+        assert!(!out.status.success(), "--node {bad_node} should fail");
+    }
+
+    // 4. Plaintext inventory MUST reject inline `api_key` without echoing the secret.
+    let inv_plain_secret = work_dir.join("provider-plain-secret.yaml");
+    let inline_yaml = r#"sing_box_version: 1.14.10
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    provider:
+      type: kiwivm
+      veid: "778899"
+      api_key: plaintext-not-allowed
+    tls:
+      enabled: false
+"#;
+    fs::write(&inv_plain_secret, inline_yaml).unwrap();
+    let chk_bad = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+        .args(["--config", inv_plain_secret.to_str().unwrap(), "check"])
+        .output()
+        .expect("run sbm check on plaintext inline api_key");
+    assert!(!chk_bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&chk_bad.stderr);
+    assert!(bad_stderr.contains("SOPS-encrypted"));
+    assert!(!bad_stderr.contains("plaintext-not-allowed"));
+
+    // 5. Unix-only end-to-end loader provenance & non-UTF-8 env checks:
+    //    a synthetic stub `sops` binary proves `load_file_with_dotenv` permits inline `api_key`
+    //    for decrypted `.sops.yaml` and `.sops.yml` files while never leaking the secret.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let bad_utf8 = OsStr::from_bytes(b"bad-\xff-key");
+        let chk_non_utf8 = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+            .args(["--config", inv_ok.to_str().unwrap(), "check", "--json"])
+            .env("SBM_TEST_UNSET_KIWIVM_KEY", bad_utf8)
+            .output()
+            .expect("run sbm check with non-UTF-8 env");
+        assert!(chk_non_utf8.status.success());
+        let non_utf8_val: serde_json::Value = serde_json::from_slice(&chk_non_utf8.stdout).unwrap();
+        assert_eq!(
+            non_utf8_val["nodes"][0]["provider"]["auth_status"],
+            "env_invalid"
+        );
+
+        let fake_bin = root.join("fake-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let fake_sops = fake_bin.join("sops");
+        fs::write(
+            &fake_sops,
+            "#!/bin/sh\n[ \"$1\" = \"--decrypt\" ] || exit 2\ncat \"$2\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_sops, fs::Permissions::from_mode(0o755)).unwrap();
+        let test_path = match std::env::var_os("PATH") {
+            Some(existing) => {
+                let mut joined = fake_bin.as_os_str().to_os_string();
+                joined.push(":");
+                joined.push(existing);
+                joined
+            }
+            None => fake_bin.as_os_str().to_os_string(),
+        };
+
+        for suffix in ["inventory.sops.yaml", "inventory.sops.yml"] {
+            let sops_inv = work_dir.join(suffix);
+            fs::write(&sops_inv, inline_yaml).unwrap();
+            let chk_sops = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+                .env("PATH", &test_path)
+                .args(["--config", sops_inv.to_str().unwrap(), "check", "--json"])
+                .output()
+                .expect("run sbm check on SOPS fixture");
+            assert!(
+                chk_sops.status.success(),
+                "{suffix} failed: {}",
+                String::from_utf8_lossy(&chk_sops.stderr)
+            );
+            let sops_stdout = String::from_utf8_lossy(&chk_sops.stdout);
+            assert!(!sops_stdout.contains("plaintext-not-allowed"));
+            let sops_val: serde_json::Value = serde_json::from_str(&sops_stdout).unwrap();
+            assert_eq!(sops_val["nodes"][0]["provider"]["inline_api_key"], true);
+            assert_eq!(sops_val["nodes"][0]["provider"]["auth_status"], "sops");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

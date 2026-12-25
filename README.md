@@ -2,7 +2,7 @@
 
 `sing-box-manager` is a pure-Rust toolchain shipping two static binaries:
 
-- **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, SOPS-encrypted `inventory.sops.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `version`, `check`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `sync`).
+- **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, SOPS-encrypted `inventory.sops.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `version`, `check`, `billing`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `sync`).
 - **`sbc`**: cross-platform client CLI and interactive Ratatui line selector (Linux including systemd TUN, macOS, Windows) with Ed25519-verified upgrade checks and zero-restart route/protocol/node switching.
 
 ## Quick start
@@ -111,6 +111,13 @@ sbm deploy --from-release latest --bootstrap
 sbm account add alice --qr
 sbm rollback --list
 sbm rollback
+
+# 5. Query authoritative VPS provider billing locally (when `nodes.<id>.provider` is configured):
+#    `api_key_env` reads process environment only (never `.env`); partial failures still emit
+#    the full report and exit non-zero.
+sbm check
+sbm billing
+sbm billing --node main --json
 ```
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and [LICENSE](LICENSE) (GPLv3).
