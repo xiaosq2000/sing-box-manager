@@ -251,6 +251,9 @@ enum Commands {
         action: TrafficAction,
     },
 
+    /// Query authoritative VPS provider billing usage and reset dates locally (read-only).
+    Billing(operator::BillingArgs),
+
     /// Stream live connections directly from sing-box's local gRPC API service.
     Live {
         /// Filter by bare username.
@@ -586,6 +589,7 @@ pub(super) fn run() -> Result<(), String> {
             };
             traffic::run_traffic_command(&settings, action, &ui)
         }
+        Commands::Billing(args) => operator::billing(&cli, args, &ui),
         Commands::Live {
             user,
             once,
@@ -841,5 +845,17 @@ mod tests {
             _ => panic!("expected version command"),
         }
         assert!(Cli::try_parse_from(["sbm", "version", "--repo", "org/repo"]).is_err());
+    }
+
+    #[test]
+    fn billing_cli_parses_node_and_json_flags() {
+        let parsed = Cli::try_parse_from(["sbm", "billing", "--node", "lax-b", "--json"]).unwrap();
+        match parsed.command.unwrap() {
+            Commands::Billing(args) => {
+                assert_eq!(args.node.as_deref(), Some("lax-b"));
+                assert!(args.json);
+            }
+            _ => panic!("expected billing command"),
+        }
     }
 }

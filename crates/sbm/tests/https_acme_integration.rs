@@ -529,6 +529,7 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
             host: "vpn.example.com".to_string(),
             ip: "127.0.0.1".to_string(),
             ssh_target: None,
+            provider: None,
             billing_multiplier: 1.0,
             trojan_port: 18443,
             hysteria2_port: 443,

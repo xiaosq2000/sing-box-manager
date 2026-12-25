@@ -46,6 +46,12 @@ nodes:
     name: Main
     # Local workstation SSH target alias (never shipped to VPS runtime.yaml).
     # ssh_target: vps-main
+    # Optional local workstation read-only VPS provider billing query (`sbm billing`).
+    # Strictly stripped from VPS runtime.yaml; inline `api_key` is permitted only in `.sops.yaml`.
+    # provider:
+    #   type: kiwivm
+    #   veid: "123456"
+    #   api_key_env: KIWIVM_API_KEY_MAIN
     host: vpn.example.com
     ip: 8.8.8.8
     billing_multiplier: 2.0

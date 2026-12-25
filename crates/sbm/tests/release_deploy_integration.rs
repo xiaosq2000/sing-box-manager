@@ -1141,5 +1141,194 @@ fn sbm_cli_units_and_reject_remote_flag_on_local_operator_commands() {
         String::from_utf8_lossy(&bad_ver.stderr)
     );
 
+    // Passing --remote to `sbm billing` must fail locally without network or SSH calls.
+    let bad_billing = Command::new(sbm_bin)
+        .args(["--remote", "vps", "billing"])
+        .output()
+        .expect("run sbm --remote vps billing");
+    assert!(!bad_billing.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_billing.stderr).contains("omit --remote"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_billing.stderr)
+    );
+
+    // `sbm check` validates provider offline (passes with env_unset, redacts veid by default,
+    // reveals veid with --reveal, and rejects inline api_key in plaintext inventory.yaml).
+    let inv_ok = out_dir.join("provider-env.yaml");
+    fs::write(
+        &inv_ok,
+        r#"sing_box_version: 1.14.10
+nodes:
+  main:
+    name: lax-a
+    host: vpn.example.com
+    ip: 198.51.100.1
+    provider:
+      type: kiwivm
+      veid: "778899"
+      api_key_env: SBM_TEST_UNSET_KIWIVM_KEY
+    tls:
+      enabled: false
+"#,
+    )
+    .unwrap();
+    // `.env` MUST NEVER supply `api_key_env` for `sbm check` or `sbm billing`.
+    fs::write(
+        out_dir.join(".env"),
+        "SBM_TEST_UNSET_KIWIVM_KEY=dotenv-must-be-ignored\n",
+    )
+    .unwrap();
+    let chk_redacted = Command::new(sbm_bin)
+        .current_dir(&out_dir)
+        .args(["--config", inv_ok.to_str().unwrap(), "check", "--json"])
+        .env_remove("SBM_TEST_UNSET_KIWIVM_KEY")
+        .output()
+        .expect("run sbm check --json");
+    assert!(
+        chk_redacted.status.success(),
+        "sbm check failed: {}",
+        String::from_utf8_lossy(&chk_redacted.stderr)
+    );
+    let chk_stdout = String::from_utf8_lossy(&chk_redacted.stdout);
+    assert!(
+        !chk_stdout.contains("778899"),
+        "veid leaked without --reveal"
+    );
+    let chk_val: serde_json::Value = serde_json::from_str(&chk_stdout).unwrap();
+    assert_eq!(chk_val["nodes"][0]["provider"]["type"], "kiwivm");
+    assert_eq!(chk_val["nodes"][0]["provider"]["veid"], "[redacted]");
+    assert_eq!(chk_val["nodes"][0]["provider"]["auth_status"], "env_unset");
+
+    // Process env supplies `api_key_env` -> auth_status=env, secret never printed even with --reveal,
+    // and table output shows redacted vs revealed provider VEID.
+    let chk_env = Command::new(sbm_bin)
+        .args([
+            "--config",
+            inv_ok.to_str().unwrap(),
+            "check",
+            "--json",
+            "--reveal",
+        ])
+        .env("SBM_TEST_UNSET_KIWIVM_KEY", "live-panel-secret-xyz")
+        .output()
+        .expect("run sbm check --json --reveal with env");
+    assert!(chk_env.status.success());
+    let env_stdout = String::from_utf8_lossy(&chk_env.stdout);
+    assert!(!env_stdout.contains("live-panel-secret-xyz"));
+    let rev_val: serde_json::Value = serde_json::from_str(&env_stdout).unwrap();
+    assert_eq!(rev_val["nodes"][0]["provider"]["veid"], "778899");
+    assert_eq!(rev_val["nodes"][0]["provider"]["auth_status"], "env");
+
+    let chk_tbl = Command::new(sbm_bin)
+        .args(["--config", inv_ok.to_str().unwrap(), "check"])
+        .env("SBM_TEST_UNSET_KIWIVM_KEY", "live-panel-secret-xyz")
+        .output()
+        .expect("run sbm check table");
+    assert!(chk_tbl.status.success());
+    let tbl_out = String::from_utf8_lossy(&chk_tbl.stdout);
+    assert!(tbl_out.contains("kiwivm (env)"));
+    assert!(!tbl_out.contains("778899"));
+    assert!(!tbl_out.contains("live-panel-secret-xyz"));
+
+    // Invalid control char in exported env var reports `env_invalid`, never `env_unset`.
+    let chk_invalid_env = Command::new(sbm_bin)
+        .args(["--config", inv_ok.to_str().unwrap(), "check", "--json"])
+        .env("SBM_TEST_UNSET_KIWIVM_KEY", "bad\nkey")
+        .output()
+        .expect("run sbm check with control char env");
+    assert!(chk_invalid_env.status.success());
+    let inv_env_val: serde_json::Value = serde_json::from_slice(&chk_invalid_env.stdout).unwrap();
+    assert_eq!(
+        inv_env_val["nodes"][0]["provider"]["auth_status"],
+        "env_invalid"
+    );
+
+    // Offline `sbm billing` CLI contract: env_unset prints full valid JSON + exits non-zero (ignores .env);
+    // all-unconfigured exits 0; `--node` unknown/unconfigured exits non-zero.
+    let bill_unset = Command::new(sbm_bin)
+        .current_dir(&out_dir)
+        .args(["--config", inv_ok.to_str().unwrap(), "billing", "--json"])
+        .env_remove("SBM_TEST_UNSET_KIWIVM_KEY")
+        .output()
+        .expect("run sbm billing --json with unset env");
+    assert!(!bill_unset.status.success());
+    let bill_val: serde_json::Value =
+        serde_json::from_slice(&bill_unset.stdout).expect("parse billing error JSON");
+    assert_eq!(bill_val["schema_version"], 1);
+    assert_eq!(bill_val["nodes"][0]["status"], "error");
+    assert!(
+        bill_val["nodes"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("SBM_TEST_UNSET_KIWIVM_KEY")
+    );
+
+    let inv_unconf = out_dir.join("provider-none.yaml");
+    fs::write(
+        &inv_unconf,
+        r#"sing_box_version: 1.14.10
+nodes:
+  main:
+    name: lax-a
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+"#,
+    )
+    .unwrap();
+    let bill_unconf = Command::new(sbm_bin)
+        .args([
+            "--config",
+            inv_unconf.to_str().unwrap(),
+            "billing",
+            "--json",
+        ])
+        .output()
+        .expect("run sbm billing on unconfigured inventory");
+    assert!(bill_unconf.status.success());
+    let unconf_val: serde_json::Value = serde_json::from_slice(&bill_unconf.stdout).unwrap();
+    assert_eq!(unconf_val["nodes"][0]["status"], "unconfigured");
+    for bad_node in ["missing", "main"] {
+        let out = Command::new(sbm_bin)
+            .args([
+                "--config",
+                inv_unconf.to_str().unwrap(),
+                "billing",
+                "--node",
+                bad_node,
+            ])
+            .output()
+            .expect("run sbm billing --node error");
+        assert!(!out.status.success(), "--node {bad_node} should fail");
+    }
+
+    let inv_plain_secret = out_dir.join("provider-plain-secret.yaml");
+    fs::write(
+        &inv_plain_secret,
+        r#"sing_box_version: 1.14.10
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    provider:
+      type: kiwivm
+      veid: "778899"
+      api_key: plaintext-not-allowed
+    tls:
+      enabled: false
+"#,
+    )
+    .unwrap();
+    let chk_bad = Command::new(sbm_bin)
+        .args(["--config", inv_plain_secret.to_str().unwrap(), "check"])
+        .output()
+        .expect("run sbm check on plaintext inline api_key");
+    assert!(!chk_bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&chk_bad.stderr);
+    assert!(bad_stderr.contains("SOPS-encrypted"));
+    assert!(!bad_stderr.contains("plaintext-not-allowed"));
+
     let _ = fs::remove_dir_all(&out_dir);
 }

@@ -1,4 +1,5 @@
 use super::Cli;
+use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use sbm::config::{ServerSettings, is_sops_path, load_local_env, resolve_project_root};
 use sbm::operator::{
@@ -6,12 +7,13 @@ use sbm::operator::{
     discover_operator_inventory_path, init_signing_key_file, load_operator_config,
     load_signing_key, resolve_command_remote_with, save_operator_inventory,
 };
+use sbm::provider::{NodeBillingStatus, format_multiplier, format_reset_display, query_billing};
 use sbm::release::{
     DEFAULT_RELEASE_REPO, VERSION_CHECK_SCHEMA_VERSION, VersionCheckStatus,
     check_latest_sbm_version,
 };
 use sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
-use sbm_ui::{Ui, safe_text};
+use sbm_ui::{Ui, format_bytes, safe_text};
 use std::env;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -360,5 +362,104 @@ pub(super) fn version(
         }
     }
     println!("{}", ui.kv("Repository", &repo, 12));
+    Ok(())
+}
+
+#[derive(clap::Args)]
+pub(super) struct BillingArgs {
+    /// Query a single node ID (must have `provider` configured in inventory).
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Emit versioned machine-readable JSON (`schema_version: 1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(super) fn billing(cli: &Cli, args: BillingArgs, ui: &Ui) -> Result<(), String> {
+    if cli.remote.is_some() {
+        return Err(
+            "sbm billing always runs locally on the operator workstation (provider API keys never leave the workstation); omit --remote"
+                .to_string(),
+        );
+    }
+    let project_root = resolve_project_root();
+    let dotenv = load_local_env(&project_root);
+    let settings = ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+    let report = query_billing(&settings, args.node.as_deref())?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        let now = DateTime::parse_from_rfc3339(&report.observed_at)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let rows: Vec<Vec<String>> = report
+            .nodes
+            .iter()
+            .map(|row| {
+                let status = match row.status {
+                    NodeBillingStatus::Ok => "ok".to_string(),
+                    NodeBillingStatus::Suspended => "suspended".to_string(),
+                    NodeBillingStatus::Unconfigured => "unconfigured".to_string(),
+                    NodeBillingStatus::Error => match row.error.as_deref() {
+                        Some(msg) => format!("error: {}", safe_text(msg)),
+                        None => "error".to_string(),
+                    },
+                };
+                vec![
+                    safe_text(&row.node_id),
+                    if row.name.is_empty() {
+                        "-".to_string()
+                    } else {
+                        safe_text(&row.name)
+                    },
+                    row.provider
+                        .as_deref()
+                        .map(safe_text)
+                        .unwrap_or_else(|| "-".to_string()),
+                    row.used_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "-".to_string()),
+                    row.plan_total_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "-".to_string()),
+                    row.usage_percent
+                        .map(|p| format!("{p:.1}%"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    row.provider_multiplier
+                        .map(format_multiplier)
+                        .unwrap_or_else(|| "-".to_string()),
+                    row.next_reset_unix
+                        .map(|ts| format_reset_display(ts, now, &report.timezone))
+                        .unwrap_or_else(|| "-".to_string()),
+                    status,
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            ui.table(
+                &[
+                    "Node",
+                    "Name",
+                    "Provider",
+                    "Used",
+                    "Plan",
+                    "Usage",
+                    "Mult",
+                    "Next Reset",
+                    "Status"
+                ],
+                &rows
+            )
+        );
+    }
+
+    if report.has_errors() {
+        return Err("one or more provider billing queries failed".to_string());
+    }
     Ok(())
 }

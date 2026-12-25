@@ -12,6 +12,7 @@ pub mod http_client;
 pub mod identity;
 pub mod operator;
 pub mod proto;
+pub mod provider;
 pub mod provision;
 pub mod quota;
 pub mod reconcile;

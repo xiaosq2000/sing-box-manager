@@ -10,7 +10,7 @@ use std::process::Command;
 
 use crate::quota::{PrivilegeReserve, ResolvedPlanReserve};
 use sbm_config::ServerTlsConfig;
-use sbm_model::{Protocol, parse_version, validate_node_id};
+use sbm_model::{Protocol, Secret, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -515,6 +515,188 @@ impl NodeSettings {
         }
     }
 }
+/// Local workstation read-only VPS provider billing configuration.
+///
+/// Strictly stripped from remote VPS `runtime.yaml` and excluded from `EdgeRuntimeConfig`
+/// so high-privilege vendor API keys never touch any VPS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProviderConfig {
+    Kiwivm {
+        /// BandwagonHost KiwiVM numeric VPS identifier (accepts YAML string or integer).
+        #[serde(deserialize_with = "deserialize_veid")]
+        veid: String,
+        /// Preferred process environment variable holding the KiwiVM API key (never reads `.env`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key_env: Option<String>,
+        /// Optional inline API key (strictly permitted only in `.sops.yaml`/`.sops.yml`).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_optional_secret"
+        )]
+        api_key: Option<Secret<String>>,
+    },
+}
+
+impl ProviderConfig {
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Kiwivm { .. } => "kiwivm",
+        }
+    }
+
+    pub fn veid(&self) -> &str {
+        match self {
+            Self::Kiwivm { veid, .. } => veid,
+        }
+    }
+
+    pub fn api_key_env(&self) -> Option<&str> {
+        match self {
+            Self::Kiwivm { api_key_env, .. } => api_key_env.as_deref(),
+        }
+    }
+
+    pub fn has_inline_api_key(&self) -> bool {
+        match self {
+            Self::Kiwivm { api_key, .. } => api_key.is_some(),
+        }
+    }
+
+    /// Classify credential availability strictly from process environment and inline SOPS config.
+    pub fn auth_status_with<F>(&self, getenv: F) -> &'static str
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        match self.resolve_api_key_with(getenv) {
+            Ok((_, src)) => src,
+            Err(err) if err.contains("control characters") => "env_invalid",
+            Err(_) => "env_unset",
+        }
+    }
+
+    /// Resolve API key strictly from process env (`api_key_env`) first, then SOPS inline `api_key`.
+    pub fn resolve_api_key_with<F>(
+        &self,
+        mut getenv: F,
+    ) -> Result<(Secret<String>, &'static str), String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        match self {
+            Self::Kiwivm {
+                api_key_env,
+                api_key,
+                ..
+            } => {
+                if let Some(env_name) = api_key_env
+                    && let Some(val) = getenv(env_name)
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.chars().any(char::is_control) {
+                            return Err(format!(
+                                "environment variable {env_name} contains control characters"
+                            ));
+                        }
+                        return Ok((Secret::new(trimmed.to_string()), "env"));
+                    }
+                }
+                if let Some(secret) = api_key {
+                    return Ok((secret.clone(), "sops"));
+                }
+                match api_key_env {
+                    Some(env_name) => Err(format!("environment variable {env_name} is unset")),
+                    None => Err("missing provider API key".to_string()),
+                }
+            }
+        }
+    }
+
+    fn validate(&mut self, node_id: &str, allow_inline_secret: bool) -> Result<(), String> {
+        match self {
+            Self::Kiwivm {
+                veid,
+                api_key_env,
+                api_key,
+            } => {
+                if api_key.is_some() && !allow_inline_secret {
+                    return Err(format!(
+                        "nodes.{node_id}.provider.api_key is only permitted in SOPS-encrypted inventories (.sops.yaml/.sops.yml); use api_key_env or encrypt the inventory with SOPS"
+                    ));
+                }
+                *veid = veid.trim().to_string();
+                if veid.is_empty() || veid.len() > 32 || !veid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!(
+                        "nodes.{node_id}.provider.veid must be a non-empty numeric ID"
+                    ));
+                }
+                if let Some(env_name) = api_key_env.as_mut() {
+                    *env_name = env_name.trim().to_string();
+                    if !is_valid_env_var_name(env_name) {
+                        return Err(format!(
+                            "nodes.{node_id}.provider.api_key_env must be a valid environment variable name"
+                        ));
+                    }
+                }
+                if let Some(secret) = api_key.as_mut() {
+                    let trimmed = secret.expose_secret().trim().to_string();
+                    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                        return Err(format!(
+                            "nodes.{node_id}.provider.api_key must be a non-empty single-line secret"
+                        ));
+                    }
+                    *secret = Secret::new(trimmed);
+                }
+                if api_key_env.is_none() && api_key.is_none() {
+                    return Err(format!(
+                        "nodes.{node_id}.provider must set api_key_env or (in .sops.yaml) api_key"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    !name.is_empty()
+        && name.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn deserialize_veid<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct VeidVisitor;
+    impl serde::de::Visitor<'_> for VeidVisitor {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a numeric string or unsigned integer veid")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+    }
+    deserializer.deserialize_any(VeidVisitor)
+}
+
+fn deserialize_optional_secret<'de, D>(deserializer: D) -> Result<Option<Secret<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|opt| opt.map(Secret::new))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettings {
@@ -526,6 +708,9 @@ pub struct NodeSettings {
     /// Optional local SSH target alias (stripped from remote `runtime.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_target: Option<String>,
+    /// Optional local workstation read-only billing provider (stripped from remote `runtime.yaml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderConfig>,
     pub host: String,
     pub ip: String,
     #[serde(default = "default_billing_multiplier")]
@@ -1164,6 +1349,7 @@ impl ServerSettings {
         if self.nodes[&default_node_id].effective_access() != NodeAccessMode::Default {
             return Err("default_node must have access: default".into());
         }
+        let allow_inline_provider_secret = self.config_path.as_deref().is_some_and(is_sops_path);
         let portal_https = self.portal.https.clone();
         let portal_health_port = self.portal.health_port;
         let traffic_enabled = self.traffic_stats.enabled;
@@ -1282,6 +1468,10 @@ impl ServerSettings {
                         node.tls.server_name = Some(norm_sn);
                     }
                 }
+            }
+
+            if let Some(ref mut provider) = node.provider {
+                provider.validate(node_id, allow_inline_provider_secret)?;
             }
 
             // Validate portal-node TCP port conflicts.
@@ -1530,8 +1720,8 @@ impl ServerSettings {
         self.node_tls(self.portal_node())
     }
 
-    /// Serialize a VPS-safe `runtime.yaml` directly from validated zero-secret [`ServerSettings`],
-    /// stripping workstation-only fields (`ssh_target`, `upstream_cache_root`),
+    /// Serialize a VPS-safe `runtime.yaml` directly from validated [`ServerSettings`],
+    /// stripping workstation-only fields (`ssh_target`, `provider`, `upstream_cache_root`),
     /// resetting privileged execution paths to canonical VPS defaults, and resolving relative
     /// `database_path` under `/opt/sing-box-manager`.
     pub fn to_remote_runtime_yaml(&self) -> Result<String, String> {
@@ -1585,6 +1775,7 @@ impl ServerSettings {
 
         for node in remote.nodes.values_mut() {
             node.ssh_target = None;
+            node.provider = None;
         }
 
         serde_yaml_ng::to_string(&remote)
@@ -2186,5 +2377,139 @@ nodes:
             ServerSettings::load_existing_remote_yaml_str(&invalid_semver, "remote:runtime.yaml")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn provider_config_enforces_sops_gate_validates_fields_and_strips_from_remote_outputs() {
+        let base_sops = r#"
+sing_box_version: 1.14.10
+portal:
+  node: main
+nodes:
+  main:
+    name: lax-a
+    host: vpn.example.com
+    ip: 198.51.100.1
+    provider:
+      type: kiwivm
+      veid: 123456
+      api_key_env: KIWIVM_KEY_A
+      api_key: super-secret-panel-key
+    tls:
+      enabled: false
+  edge1:
+    name: lax-b
+    host: edge.example.com
+    ip: 198.51.100.2
+    provider:
+      type: kiwivm
+      veid: "654321"
+      api_key_env: KIWIVM_KEY_B
+    tls:
+      enabled: false
+"#;
+        // 1. Plaintext inventory MUST reject inline api_key.
+        let plain_err = ServerSettings::load_from_yaml_str(
+            base_sops,
+            "inventory.yaml",
+            Some(PathBuf::from("/tmp/inventory.yaml")),
+        )
+        .unwrap_err();
+        assert!(plain_err.contains("SOPS-encrypted"));
+        assert!(!plain_err.contains("super-secret-panel-key"));
+
+        // 2. SOPS inventory allows inline api_key (and numeric YAML veid).
+        let loaded = ServerSettings::load_from_yaml_str(
+            base_sops,
+            "inventory.sops.yaml",
+            Some(PathBuf::from("/tmp/inventory.sops.yaml")),
+        )
+        .expect("SOPS inventory with inline provider.api_key should load");
+        let prov = loaded.nodes["main"].provider.as_ref().unwrap();
+        assert_eq!(prov.kind_name(), "kiwivm");
+        assert_eq!(prov.veid(), "123456");
+        assert!(prov.has_inline_api_key());
+
+        // Debug/Serialize never expose Secret api_key.
+        assert!(!format!("{prov:?}").contains("super-secret-panel-key"));
+        assert!(
+            !serde_json::to_string(prov)
+                .unwrap()
+                .contains("super-secret-panel-key")
+        );
+
+        // Priority: process env wins over SOPS inline; whitespace-only env falls back to SOPS inline;
+        // control characters in env fail closed and report `env_invalid`.
+        let (k_env, src_env) = prov
+            .resolve_api_key_with(|k| (k == "KIWIVM_KEY_A").then(|| " from-rbw ".to_string()))
+            .unwrap();
+        assert_eq!(src_env, "env");
+        assert_eq!(k_env.expose_secret(), "from-rbw");
+        let (k_ws, src_ws) = prov
+            .resolve_api_key_with(|k| (k == "KIWIVM_KEY_A").then(|| "   ".to_string()))
+            .unwrap();
+        assert_eq!(src_ws, "sops");
+        assert_eq!(k_ws.expose_secret(), "super-secret-panel-key");
+        let (k_sops, src_sops) = prov.resolve_api_key_with(|_| None).unwrap();
+        assert_eq!(src_sops, "sops");
+        assert_eq!(k_sops.expose_secret(), "super-secret-panel-key");
+        assert!(
+            prov.resolve_api_key_with(|k| (k == "KIWIVM_KEY_A").then(|| "abc\ndef".to_string()))
+                .unwrap_err()
+                .contains("control characters")
+        );
+        assert_eq!(
+            prov.auth_status_with(|k| (k == "KIWIVM_KEY_A").then(|| "abc\u{0085}def".to_string())),
+            "env_invalid"
+        );
+        assert_eq!(
+            loaded.nodes["edge1"]
+                .provider
+                .as_ref()
+                .unwrap()
+                .auth_status_with(|_| None),
+            "env_unset"
+        );
+        assert!(
+            ServerSettings::load_existing_remote_yaml_str(base_sops, "remote:runtime.yaml")
+                .unwrap_err()
+                .contains("SOPS-encrypted")
+        );
+
+        // 3. Remote runtime.yaml and EdgeRuntimeConfig strictly strip `provider`.
+        let remote_yaml = loaded.to_remote_runtime_yaml().unwrap();
+        assert!(!remote_yaml.contains("provider"));
+        assert!(!remote_yaml.contains("kiwivm"));
+        assert!(!remote_yaml.contains("123456"));
+        assert!(!remote_yaml.contains("654321"));
+        assert!(!remote_yaml.contains("KIWIVM_KEY"));
+        assert!(!remote_yaml.contains("super-secret-panel-key"));
+
+        let edge_cfg = loaded.to_edge_runtime_config("edge1").unwrap();
+        let edge_yaml = serde_yaml_ng::to_string(&edge_cfg).unwrap();
+        assert!(!edge_yaml.contains("provider"));
+        assert!(!edge_yaml.contains("654321"));
+        assert!(!edge_yaml.contains("KIWIVM_KEY_B"));
+
+        // 4. Rejects non-numeric veid, bad env name, missing both key sources, and unknown fields (e.g. api_key_cmd).
+        for bad_block in [
+            "type: kiwivm\n      veid: abc\n      api_key_env: K",
+            "type: kiwivm\n      veid: 123\n      api_key_env: 1BAD",
+            "type: kiwivm\n      veid: 123",
+            "type: kiwivm\n      veid: 123\n      api_key_cmd: rbw get x",
+        ] {
+            let bad_yaml = format!(
+                "sing_box_version: 1.14.10\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    provider:\n      {bad_block}\n    tls:\n      enabled: false\n"
+            );
+            assert!(
+                ServerSettings::load_from_yaml_str(
+                    &bad_yaml,
+                    "inventory.sops.yaml",
+                    Some(PathBuf::from("/tmp/inventory.sops.yaml")),
+                )
+                .is_err(),
+                "expected failure for {bad_block}"
+            );
+        }
     }
 }
