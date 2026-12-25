@@ -120,8 +120,8 @@ impl ReleaseInputs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Print binary version.
-    Version,
+    /// Print binary version (or pass `--check` to query GitHub Releases read-only).
+    Version(operator::VersionArgs),
 
     /// Validate inventory/runtime YAML schema, port conflicts, signing key, and server config synthesis.
     Check {
@@ -226,22 +226,6 @@ enum Commands {
     Key {
         #[command(subcommand)]
         action: KeyAction,
-    },
-
-    /// Check for or safely self-upgrade the local `linux-amd64` workstation `sbm` binary.
-    Upgrade {
-        /// Check for a newer GitHub Release without downloading or replacing the binary.
-        #[arg(long)]
-        check: bool,
-        /// Target release tag or SemVer (e.g. `v0.12.0` or `0.12.0`; defaults to `latest`).
-        #[arg(long)]
-        version: Option<String>,
-        /// GitHub `owner/repo` hosting releases.
-        #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
-        repo: String,
-        /// Emit versioned machine-readable JSON (`schema_version: 1`).
-        #[arg(long)]
-        json: bool,
     },
 
     /// List or rotate server-owned node secrets persisted in `sbm.db` (`connection_api`, `hysteria2_obfs`, `snell_psk`).
@@ -467,10 +451,7 @@ pub(super) fn run() -> Result<(), String> {
     }
 
     match cli.command.take().unwrap() {
-        Commands::Version => {
-            println!("sbm {}", safe_text(build_version()));
-            Ok(())
-        }
+        Commands::Version(args) => operator::version(&cli, build_version(), args, &ui),
         Commands::Check {
             signing_key,
             json,
@@ -575,20 +556,6 @@ pub(super) fn run() -> Result<(), String> {
         }
         Commands::Config { action } => operator::config(&cli, action, &ui),
         Commands::Key { action } => operator::key(action, &ui),
-        Commands::Upgrade {
-            check,
-            version,
-            repo,
-            json,
-        } => {
-            if cli.remote.is_some() {
-                return Err(
-                    "sbm upgrade only updates the local workstation binary and cannot be combined with --remote; upgrade managed VPS nodes from your workstation via `sbm deploy --from-release <tag>`"
-                        .to_string(),
-                );
-            }
-            operator::upgrade(build_version(), check, version, repo, json, &ui)
-        }
         Commands::Secret { action } => {
             let targets = match &action {
                 SecretAction::Rotate { node: Some(id), .. } if !id.trim().is_empty() => {
@@ -861,38 +828,18 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_cli_parses_flags_and_rejects_remote_combination_at_runtime() {
-        let parsed = Cli::try_parse_from([
-            "sbm",
-            "upgrade",
-            "--check",
-            "--version",
-            "v0.12.0",
-            "--repo",
-            "org/repo",
-            "--json",
-        ])
-        .unwrap();
+    fn version_cli_parses_check_and_requires_check_for_repo() {
+        let parsed =
+            Cli::try_parse_from(["sbm", "version", "--check", "--repo", "org/repo", "--json"])
+                .unwrap();
         match parsed.command.unwrap() {
-            Commands::Upgrade {
-                check,
-                version,
-                repo,
-                json,
-            } => {
-                assert!(check);
-                assert_eq!(version.as_deref(), Some("v0.12.0"));
-                assert_eq!(repo, "org/repo");
-                assert!(json);
+            Commands::Version(args) => {
+                assert!(args.check);
+                assert_eq!(args.repo, "org/repo");
+                assert!(args.json);
             }
-            _ => panic!("expected upgrade command"),
+            _ => panic!("expected version command"),
         }
-
-        let with_remote = Cli::try_parse_from(["sbm", "--remote", "vps", "upgrade"]).unwrap();
-        assert_eq!(with_remote.remote.as_deref(), Some("vps"));
-        assert!(matches!(
-            with_remote.command,
-            Some(Commands::Upgrade { .. })
-        ));
+        assert!(Cli::try_parse_from(["sbm", "version", "--repo", "org/repo"]).is_err());
     }
 }

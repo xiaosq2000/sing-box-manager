@@ -1109,62 +1109,37 @@ fn sbm_cli_units_and_reject_remote_flag_on_local_operator_commands() {
         String::from_utf8_lossy(&bad_rel.stderr)
     );
 
-    // Passing --remote to `sbm upgrade` (with or without --check) must refuse locally.
-    for args in [
-        &["--remote", "vps", "upgrade"][..],
-        &["--remote", "vps", "upgrade", "--check"][..],
-    ] {
-        let bad_upg = Command::new(sbm_bin)
-            .args(args)
-            .output()
-            .expect("run sbm --remote vps upgrade");
-        assert!(!bad_upg.status.success());
-        let stderr = String::from_utf8_lossy(&bad_upg.stderr);
-        assert!(
-            stderr.contains("sbm deploy --from-release"),
-            "expected VPS deploy hint for {args:?}, got: {stderr}"
-        );
-    }
+    // Plain `sbm version` preserves exact release.yml stdout contract; `--json` emits schema_version 1.
+    let ver_plain = Command::new(sbm_bin)
+        .arg("version")
+        .output()
+        .expect("run sbm version");
+    assert!(ver_plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_plain.stdout).trim(),
+        format!("sbm {}", env!("CARGO_PKG_VERSION"))
+    );
+    let ver_json = Command::new(sbm_bin)
+        .args(["version", "--json"])
+        .output()
+        .expect("run sbm version --json");
+    assert!(ver_json.status.success());
+    let parsed_ver: serde_json::Value =
+        serde_json::from_slice(&ver_json.stdout).expect("parse sbm version --json");
+    assert_eq!(parsed_ver["schema_version"], 1);
+    assert_eq!(parsed_ver["current_version"], env!("CARGO_PKG_VERSION"));
 
-    // Managed VPS env guards must refuse even under `--check` before any network call.
-    for (env_key, env_val, expected) in [
-        ("SBM_FORWARDED", "1", "SBM_FORWARDED"),
-        ("SBM_LOCAL", "1", "SBM_LOCAL"),
-    ] {
-        let out = Command::new(sbm_bin)
-            .args(["upgrade", "--check"])
-            .env_remove("SBM_FORWARDED")
-            .env_remove("SBM_LOCAL")
-            .env(env_key, env_val)
-            .output()
-            .expect("run guarded sbm upgrade --check");
-        assert!(!out.status.success(), "{env_key}={env_val} should fail");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(expected),
-            "expected {expected} in stderr, got: {stderr}"
-        );
-    }
-
-    // Invoking `sbm upgrade` via a symlink must refuse before any network call
-    // (intentionally keeping any desktop workstation INVOCATION_ID intact).
-    #[cfg(unix)]
-    {
-        let sym_path = out_dir.join("sbm-symlink");
-        std::os::unix::fs::symlink(sbm_bin, &sym_path).expect("create sbm symlink");
-        let out = Command::new(&sym_path)
-            .args(["upgrade"])
-            .env_remove("SBM_FORWARDED")
-            .env_remove("SBM_LOCAL")
-            .output()
-            .expect("run symlinked sbm upgrade");
-        assert!(!out.status.success(), "symlinked sbm upgrade should fail");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("symlink"),
-            "expected symlink refusal, got: {stderr}"
-        );
-    }
+    // Passing --remote to `sbm version --check` must fail locally without network calls.
+    let bad_ver = Command::new(sbm_bin)
+        .args(["--remote", "vps", "version", "--check"])
+        .output()
+        .expect("run sbm --remote vps version --check");
+    assert!(!bad_ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_ver.stderr).contains("omit --remote"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_ver.stderr)
+    );
 
     let _ = fs::remove_dir_all(&out_dir);
 }

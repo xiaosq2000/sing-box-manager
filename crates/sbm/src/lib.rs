@@ -25,4 +25,3 @@ pub mod systemd;
 pub mod telemetry;
 pub mod time;
 pub mod tls;
-pub mod upgrade;
