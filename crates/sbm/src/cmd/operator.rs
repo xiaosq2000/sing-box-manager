@@ -6,8 +6,12 @@ use sbm::operator::{
     discover_operator_inventory_path, init_signing_key_file, load_operator_config,
     load_signing_key, resolve_command_remote_with, save_operator_inventory,
 };
+use sbm::release::{
+    DEFAULT_RELEASE_REPO, VERSION_CHECK_SCHEMA_VERSION, VersionCheckStatus,
+    check_latest_sbm_version,
+};
 use sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
-use sbm_ui::Ui;
+use sbm_ui::{Ui, safe_text};
 use std::env;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -274,4 +278,87 @@ pub(super) fn key(action: KeyAction, ui: &Ui) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+#[derive(clap::Args)]
+pub(super) struct VersionArgs {
+    /// Query GitHub Releases (read-only) to check whether a newer `sbm` release is available.
+    #[arg(long)]
+    pub check: bool,
+    /// GitHub `owner/repo` hosting releases (requires `--check`).
+    #[arg(long, default_value = DEFAULT_RELEASE_REPO, requires = "check")]
+    pub repo: String,
+    /// Emit versioned machine-readable JSON (`schema_version: 1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(super) fn version(
+    cli: &Cli,
+    current_version: &str,
+    args: VersionArgs,
+    ui: &Ui,
+) -> Result<(), String> {
+    if !args.check {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema_version": VERSION_CHECK_SCHEMA_VERSION,
+                    "current_version": current_version,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("sbm {}", safe_text(current_version));
+        }
+        return Ok(());
+    }
+    if cli.remote.is_some() {
+        return Err(
+            "sbm version --check always inspects the local binary; omit --remote".to_string(),
+        );
+    }
+
+    let report = check_latest_sbm_version(current_version, &args.repo)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let cur = safe_text(&report.current_version);
+    let latest = safe_text(&report.latest_version);
+    let repo = safe_text(&report.repo);
+    match report.status {
+        VersionCheckStatus::UpToDate => {
+            println!("{}", ui.ok(&format!("sbm {cur} is up to date")));
+        }
+        VersionCheckStatus::AheadOfLatest => {
+            println!(
+                "{}",
+                ui.ok(&format!("sbm {cur} is ahead of latest release v{latest}"))
+            );
+        }
+        VersionCheckStatus::UpdateAvailable => {
+            println!(
+                "{}",
+                ui.warn(&format!("update available: sbm {cur} -> {latest}"))
+            );
+            println!(
+                "{}",
+                ui.kv(
+                    "Download",
+                    &format!(
+                        "gh release download v{latest} -R {repo} -p sbm-linux-amd64 -p SHA256SUMS"
+                    ),
+                    12
+                )
+            );
+        }
+    }
+    println!("{}", ui.kv("Repository", &repo, 12));
+    Ok(())
 }

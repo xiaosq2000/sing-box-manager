@@ -120,8 +120,8 @@ impl ReleaseInputs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Print binary version.
-    Version,
+    /// Print binary version (or pass `--check` to query GitHub Releases read-only).
+    Version(operator::VersionArgs),
 
     /// Validate inventory/runtime YAML schema, port conflicts, signing key, and server config synthesis.
     Check {
@@ -451,10 +451,7 @@ pub(super) fn run() -> Result<(), String> {
     }
 
     match cli.command.take().unwrap() {
-        Commands::Version => {
-            println!("sbm {}", safe_text(build_version()));
-            Ok(())
-        }
+        Commands::Version(args) => operator::version(&cli, build_version(), args, &ui),
         Commands::Check {
             signing_key,
             json,
@@ -828,5 +825,21 @@ mod tests {
                 _ => panic!("expected traffic domains command"),
             }
         }
+    }
+
+    #[test]
+    fn version_cli_parses_check_and_requires_check_for_repo() {
+        let parsed =
+            Cli::try_parse_from(["sbm", "version", "--check", "--repo", "org/repo", "--json"])
+                .unwrap();
+        match parsed.command.unwrap() {
+            Commands::Version(args) => {
+                assert!(args.check);
+                assert_eq!(args.repo, "org/repo");
+                assert!(args.json);
+            }
+            _ => panic!("expected version command"),
+        }
+        assert!(Cli::try_parse_from(["sbm", "version", "--repo", "org/repo"]).is_err());
     }
 }

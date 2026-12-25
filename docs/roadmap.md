@@ -4,12 +4,12 @@
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                                                                                                    | 排期依据                                                                                                    |
-| ------ | --------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| P0     | `v0.12.0` | 运维端一键安装、原位自升级与稳健发布构建         | 管理员可通过独立脚本 `install-sbm.sh` 与 `sbm upgrade` 在运维机安全安装与自升级 `sbm`，`sbm release` 自动退避重试瞬态 `502`/`503`/`504` 并给出清晰的 GitHub API 鉴权引导。                               | 每次发版与日常构建的最高频手动摩擦，改动边界纯粹（纯运维端与发布管线），零 VPS 协议或数据库变更。           |
-| P1     | `v0.13.0` | 多节点厂商权威账单只读观测（首版 KiwiVM）        | 管理员可在本地运维机通过可选 `nodes.<id>.provider` 直接查询各 VPS 厂商官方精确流量、套餐总额、倍率与重置日期（首版内置 BandwagonHost KiwiVM），密钥永不上传任何 VPS。                                    | 直击多节点真实账单防超流刚需；纯本地只读特性，零 VPS `runtime.yaml` 变动、零边缘 Agent、零回滚兼容风险。    |
-| P2     | `v0.14.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断仪表盘，支持一键隐私遮罩、可选纯文本管理员联系方式 `portal.contact` 与其余配置类 CLI 默认脱敏。                                                     | 每日高频打开的客户端核心体验；沉淀共享 `sbm-ui` 设计系统与隐私遮罩，不污染服务端核心架构。                  |
-| P3     | `v0.15.0` | 轻量全端客户端版本与端型观测                     | 管理员可通过 `sbm clients`（总览/`--all`/`<user>`）只读查看各账户近期 `sbc` 版本、内核版本、移动端客户端类型并关联门户近 7 天来源 IP/网段，零客户端持久化追踪种子、零 `sbm.db` 迁移、维持 `0.7.0` 下限。 | 复用 `telemetry.db` 单一 `TelemetryWriter`，砍掉每机种子与 LRU 复杂度，以极小维护面提供客户端版本收敛观测。 |
+| 优先级 | 版本      | 单一主题                                         | TL;DR                                                                                                                                                                                                                          | 排期依据                                                                                                             |
+| ------ | --------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| P0     | `v0.12.0` | 稳健发布构建、安全 HTTP 底座与只读版本检查       | `sbm release` 对瞬态 `502`/`503`/`504` 与传输抖动自动有界退避重试、全链路支持 `GITHUB_TOKEN`/`GH_TOKEN` 与统一 `403`/`401` 鉴权提示，`ReleaseHttpClient` 默认脱敏 URL 查询串与统一超时预算，并新增只读 `sbm version --check`。 | 消除每次发版最高频的网络/鉴权摩擦，同时为 `v0.13.0` KiwiVM 夯实默认脱敏 HTTP 底座；零原位自替换复杂度、零 VPS 变更。 |
+| P1     | `v0.13.0` | 多节点厂商权威账单只读观测（首版 KiwiVM）        | 管理员可在本地运维机通过可选 `nodes.<id>.provider` 直接查询各 VPS 厂商官方精确流量、套餐总额、倍率与重置日期（首版内置 BandwagonHost KiwiVM），密钥永不上传任何 VPS。                                                          | 直击多节点真实账单防超流刚需；纯本地只读特性，零 VPS `runtime.yaml` 变动、零边缘 Agent、零回滚兼容风险。             |
+| P2     | `v0.14.0` | `sbm-ui` 视觉系统、`sbc` 现代 TUI/诊断与隐私脱敏 | `sbc` TUI 升级为细线语义风格与 `ipcheck.ing` 风格诊断仪表盘，支持一键隐私遮罩、可选纯文本管理员联系方式 `portal.contact` 与其余配置类 CLI 默认脱敏。                                                                           | 每日高频打开的客户端核心体验；沉淀共享 `sbm-ui` 设计系统与隐私遮罩，不污染服务端核心架构。                           |
+| P3     | `v0.15.0` | 轻量全端客户端版本与端型观测                     | 管理员可通过 `sbm clients`（总览/`--all`/`<user>`）只读查看各账户近期 `sbc` 版本、内核版本、移动端客户端类型并关联门户近 7 天来源 IP/网段，零客户端持久化追踪种子、零 `sbm.db` 迁移、维持 `0.7.0` 下限。                       | 复用 `telemetry.db` 单一 `TelemetryWriter`，砍掉每机种子与 LRU 复杂度，以极小维护面提供客户端版本收敛观测。          |
 
 ## 2. 架构护栏与敏感资产分层
 
@@ -34,30 +34,26 @@
 
 ---
 
-## 3. v0.12.0 · 运维端一键安装、原位自升级与稳健发布构建
+## 3. v0.12.0 · 稳健发布构建、安全 HTTP 底座与只读版本检查
 
-**TL;DR：** 管理员可通过独立的 `install-sbm.sh` 一键安装运维机 `sbm`，通过 `sbm upgrade` 原位校验并原子自升级（内建 VPS 托管路径安全红线），同时 `sbm release` 对上游瞬态 `502`/`503`/`504` 自动有界退避重试并在遇到 GitHub API 403 限流时给出清晰鉴权提示。
+**TL;DR：** `ReleaseHttpClient` 收口为单一幂等 `GET` 状态机（有界退避重试、状态头前置分类、默认剥离 URL 查询串与统一超时预算），全链路统一支持 `GITHUB_TOKEN`/`GH_TOKEN` 与 GitHub API `403`/`401` 鉴权引导，并新增零写入的只读 `sbm version --check`；工作站安装与升级交由标准外部工具（`curl + sha256sum` / `gh`），不为单二进制角色耦合引入环境猜测型自替换子系统。
 
 ### 架构边界
 
-- **独立 POSIX 安装脚本 `install-sbm.sh`**：
-  - 独立于 Web 门户（Web 门户继续严格坚持零 `/admin/`、零管理员接口），位于仓库 `scripts/install-sbm.sh` 并随 GitHub Release 附件与 `SHA256SUMS` 一并发布。
-  - 仅面向 `linux-amd64` 运维机，默认安装到 `~/.local/bin/sbm`（支持显式 `--bin-dir` 与 `--version`），校验 `SHA256SUMS` 并验证二进制可执行后原子替换，绝不触碰 `~/.config/sbm/` 下的配置或私钥，也不主动写入 `/usr/local/bin/sbm`。
-- **原位安全自升级 `sbm upgrade`**：
-  - 子命令契约：`sbm upgrade [--check] [--version <vX.Y.Z>] [--repo <owner/repo>] [--json]`。
-  - **强校验与防降级**：复用 [http_client.rs](../crates/sbm/src/http_client.rs)（天然支持 `HTTPS_PROXY`/`NO_PROXY` 与纯 Rust TLS）拉取 GitHub Release 元数据、`SHA256SUMS` 与 `sbm-linux-amd64`；校验目标版本严格大于当前运行版本（严禁降级，相同版本返回清晰 `up_to_date`），同目录落盘临时文件、核对 `SHA256SUMS` 并执行 `<tmp> --version` 自检通过后再原子 `rename` 替换当前可执行文件。
-  - **VPS 托管路径红线**：检测到以下任一条件时立刻拒绝执行（`--check` 仅作只读提示或同样明确标出受管环境），彻底避免绕过 `sbm deploy`/`rollback` 代次管理：
-    1. 当前可执行文件路径位于 `/usr/local/bin/` 或 `/opt/sing-box-manager/`；
-    2. 存在 `/var/lib/sbm-reconcile/identity.json`（VPS 已初始化角色锁）；
-    3. 运行于 `systemd` 服务态（`INVOCATION_ID`）、`SBM_FORWARDED=1` 或 `euid == 0`。
-- **`sbm release` 网络健壮性**：
-  - 在 [http_client.rs](../crates/sbm/src/http_client.rs) / [release.rs](../crates/sbm/src/release.rs) 对幂等 `GET` 下载遇到的瞬态网络抖动与 HTTP `502`/`503`/`504`（含 `raw.githubusercontent.com` Fastly 瞬时 503）执行有界指数退避重试（如最多 3 次，总超时受控；对 `4xx` 确定性错误不盲目重试）。
-  - 遇到 `api.github.com` 返回 HTTP `403`（未鉴权限流）时，返回包含 `GITHUB_TOKEN="$(gh auth token)"` 指引的清晰错误消息；严格保持仅向 `api.github.com` 发送 `Authorization`，绝不向 `raw.githubusercontent.com` 或其他重定向域泄露 token。
+- **单一状态机、安全默认值的 `ReleaseHttpClient`**（[http_client.rs](../crates/sbm/src/http_client.rs)）：
+  - `get_bytes` 与 `download_to_file` 共享同一套 `execute_get` 重试与重定向引擎：对 HTTP `502..=504` 与瞬态传输故障执行最多 3 次指数退避（`1s → 2s → 4s`，尊重数字型 `Retry-After` 且封顶 `10s`），并受单次尝试与总请求统一 deadline 约束；连接任务采用 RAII `ConnDriver` 防止超时泄漏。
+  - **状态头前置分类**：确定性拒绝（`4xx`/`500`）即使错误页中途断流也绝不被重分类为可重试错误；对代理 `407`/配置错误、响应超限、TLS 协议/证书错误与本地写错误零重试。
+  - **默认 URL 脱敏与下载防护**：所有错误消息默认剥离 `?query`、`#fragment` 与嵌入式 userinfo（直接保护后续 `v0.13.0` KiwiVM 查询串密钥）；支持按请求配置 `max_redirects`（如 `0` 禁用跳转）；Unix 下载文件以 `O_NOFOLLOW` + `0o600` 打开并截断。
+- **共享 GitHub Release 查询与统一鉴权引导**（[release.rs](../crates/sbm/src/release.rs)）：
+  - 统一 `GITHUB_TOKEN` 优先、未设回退 `GH_TOKEN` 解析（`sbm release` 进程环境严格优先于 `.env`；只读版本检查仅读进程环境）；在全部 `api.github.com` 调用点遇到 `403`/`401` 时给出 `export GITHUB_TOKEN="$(gh auth token)"` 提示；严格保持 `Authorization` 仅发往 `api.github.com`/`github.com` 且绝不跨重定向泄露。
+- **只读版本检查 `sbm version --check`**（[cmd/mod.rs](../crates/sbm/src/cmd/mod.rs)、[cmd/operator.rs](../crates/sbm/src/cmd/operator.rs)）：
+  - `sbm version` 保持 `sbm <ver>` 零变化兼容；新增只读 `sbm version --check [--repo <owner/repo>] [--json]`（`schema_version: 1`，按 SemVer 2.0.0 §10 `cmp_precedence` 区分 `up_to_date` / `update_available` / `ahead_of_latest`，拒绝 `--remote`），发现新版本时给出标准下载命令。
+  - **不做原位二进制自替换**：在 `sbm` 运维端与 VPS 受管端完成独立架构拆分前（见第 7 节），不在二进制内部通过 cgroup/PATH/文件黑名单猜测运行角色；[README.md](../README.md) 提供简洁的 `curl + sha256sum` 校验安装指引。
 
 ### 纵向 PR 切分与验收
 
-- **PR 1 · `sbm release` 退避重试与 `sbm upgrade` + `install-sbm.sh` 闭环**：在 [http_client.rs](../crates/sbm/src/http_client.rs) 与 [release.rs](../crates/sbm/src/release.rs) 落地幂等 `GET` 瞬态 `502`/`503`/`504` 有界重试与 `403` 鉴权提示；新增 `sbm upgrade`（含 `--check`、`--version`、`--json`、SHA-256 校验、防降级、临时文件自检原子替换与 VPS 托管路径红线）；新增 `scripts/install-sbm.sh` 并接入 GitHub Actions Release 组装与校验门禁。
-- **离线验收**：覆盖 `503 -> 200` 退避恢复、`404`/`403` 不盲目重试且给清晰指引、篡改 `SHA256SUMS` 拒绝替换、降级/同版拒绝、VPS 路径/root/`SBM_FORWARDED=1` 拒绝、`install-sbm.sh` 离线 mock 与 `shellcheck` 校验。
+- **PR 1 · 安全 HTTP 重试底座、统一 GitHub 鉴权提示与 `sbm version --check`**：收敛 [http_client.rs](../crates/sbm/src/http_client.rs) 为单一 GET 执行器并补齐默认 URL 脱敏与总 deadline；在 [release.rs](../crates/sbm/src/release.rs) 统一 GitHub Release / `SHA256SUMS` / `403`/`401` 提示与只读版本检查；接入 `sbm version --check` 并更新 [README.md](../README.md) 与路线图。
+- **离线验收**：覆盖 `503`/`502` 退避恢复、持续 `503` 精确耗尽重试预算、`Retry-After` 封顶、确定性 `403` 错误页断流零重试、代理 `407` 与 `max_bytes` 零重试、`download_to_file` 中途 EOF 截断恢复、`max_redirects = 0` 与超时/非 HTTPS 错误零 `?api_key=` 泄露、跨重定向零 Bearer 泄露、shell `GH_TOKEN` 覆盖 `.env` `GITHUB_TOKEN`、SemVer precedence 与 `--remote` 拒绝。
 
 ---
 
@@ -116,7 +112,9 @@
 
 ## 7. 延后与后续议题
 
-- **`sbm` 共享运维层与交互式运维 TUI**：原型归档于 [tui-preview.md](tui-preview.md) 与 [operator.rs](../crates/sbm-ui/examples/tui-preview/operator.rs)。随着 `install-sbm.sh` 与 `sbm upgrade` 独立提前至 `v0.12.0`，现有 CLI 已充分覆盖日常运维；待多节点与账户规模确实超出 CLI 舒适区时再评估重启（届时可直接复用 `v0.14.0` 共享 `sbm-ui`）。
+- **`sbm` 运维端与 `sbmd` 受管服务端双入口拆分（独立架构专题）**：当前 `sbm` 单一制品同时承载工作站运维 CLI（`config`/`key`/`release`/`deploy`/`rollback`）与 VPS 受管运行时（`serve`/`reconcile`/`_apply-*`），导致安装生命周期与部署代次生命周期耦合（也是 `v0.12.0` 主动放弃二进制原位自替换的根因）。后续如确需原位自升级或更彻底的职责隔离，优先按同 crate 双 `[[bin]]` 入口共享领域库的方向单独立项，并一并设计旧版 VPS、SSH 转发、systemd 单元与历史 `dep-*` 回滚的平滑迁移方案。
+- **全仓 HTTP 传输层收敛评估（`v0.13.0` 前后基于实测裁决）**：目前全仓存在 5 处手写 `hyper::http1` + `TlsConnector`（[http_client.rs](../crates/sbm/src/http_client.rs)、[acme.rs](../crates/sbm/src/acme.rs)、[portal/transport.rs](../crates/sbc-core/src/portal/transport.rs)、[diagnostic.rs](../crates/sbc-core/src/diagnostic.rs)、[clash.rs](../crates/sbc-core/src/clash.rs)），且 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 并未对 `sbm` / `sbc-core` 禁止受控 `reqwest`。待 `v0.13.0` KiwiVM 落地前后，基于真实实测数据（Linux musl 静态体积、传递依赖图禁用项检查、代理与重定向鉴权隔离、默认 URL 脱敏）对比“精简共享 Hyper transport”与“受控 feature 的 `reqwest`（`rustls` + `ring` + `webpki-roots`）”，避免继续手写维护通用 HTTP 库。
+- **`sbm` 共享运维层与交互式运维 TUI**：原型归档于 [tui-preview.md](tui-preview.md) 与 [operator.rs](../crates/sbm-ui/examples/tui-preview/operator.rs)。现有 CLI 已充分覆盖日常运维；待多节点与账户规模确实超出 CLI 舒适区时再评估重启（届时可直接复用 `v0.14.0` 共享 `sbm-ui`）。
 - **`nodes.<id>.plan` Schema 收口与单机边缘自治保护**：在通过 `v0.13.0` 厂商权威账单跑满完整账期并证实存在“单台 Edge 必须对全员开放且人工介入来不及”的真实需求之前，不给边缘增加常驻计量数据库或自治保护状态机；明确**不做跨机 HTTPS 反向控制面与全网 60s 个人配额自动停权**，未来若将 `billing_day`/`plan_total`/`privileged_reserve` 迁入 `nodes.<id>.plan` 时必须保留历史 `runtime.yaml` 只读解析兼容。
 - **macOS `.app` bundle、原生通知中心、轻量系统托盘与商业签名扩展**：在需要 macOS 原生桌面通知（`UNUserNotificationCenter`）、菜单栏/系统托盘或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时再另立专题，并按需扩展 `windows-arm64` 原生构建。
 - **客户端不可变对象安全 GC**：为 `store/<sha256>/sing-box` 与 `rules/<sha256>.srs` 设计不误删已提交状态、运行实例或 Linux TUN 特权快照引用对象的安全回收策略。

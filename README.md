@@ -2,7 +2,7 @@
 
 `sing-box-manager` is a pure-Rust toolchain shipping two static binaries:
 
-- **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, zero-secret `inventory.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `check`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `sync`).
+- **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, SOPS-encrypted `inventory.sops.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `version`, `check`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `sync`).
 - **`sbc`**: cross-platform client CLI and interactive Ratatui line selector (Linux including systemd TUN, macOS, Windows) with Ed25519-verified upgrade checks and zero-restart route/protocol/node switching.
 
 ## Quick start
@@ -83,13 +83,24 @@ changes. Mobile profiles keep their existing rule downloads and cache.
 
 ## Operator setup, one-step deploy, and rollback
 
+Download and verify the static `linux-amd64` operator binary on your workstation (or build locally with `pixi run sbm`):
+
 ```sh
-# 1. Copy the zero-secret inventory template outside the repository and bind it once:
+curl -fsSLO https://github.com/xiaosq2000/sing-box-manager/releases/latest/download/sbm-linux-amd64 \
+  -O https://github.com/xiaosq2000/sing-box-manager/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && install -Dm755 sbm-linux-amd64 ~/.local/bin/sbm
+sbm version --check   # read-only check against the latest GitHub Release
+```
+
+```sh
+# 1. Copy the inventory template outside the repository, encrypt with SOPS + Age, and bind it once:
 cp config/inventory/example.yaml ~/.config/sbm/inventory.yaml
-sbm config use ~/.config/sbm/inventory.yaml
+sops --encrypt --age "$(age-keygen -y ~/.config/sops/age/keys.txt)" \
+  --output ~/.config/sbm/inventory.sops.yaml ~/.config/sbm/inventory.yaml && rm ~/.config/sbm/inventory.yaml
+sbm config use ~/.config/sbm/inventory.sops.yaml
 
 # 2. Import the offline Ed25519 signing seed matching TRUSTED_MANIFEST_PUBLIC_KEYS
-#    (or generate a new key with `sbm key init`, update crates/sbm-crypto/src/lib.rs, and tag a release):
+#    (or inject via SBM_CLIENT_SIGNING_KEY from a password manager):
 sbm key init --from-stdin < /path/to/signing.seed
 sbm check
 

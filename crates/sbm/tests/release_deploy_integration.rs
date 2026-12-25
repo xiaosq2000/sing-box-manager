@@ -1109,5 +1109,37 @@ fn sbm_cli_units_and_reject_remote_flag_on_local_operator_commands() {
         String::from_utf8_lossy(&bad_rel.stderr)
     );
 
+    // Plain `sbm version` preserves exact release.yml stdout contract; `--json` emits schema_version 1.
+    let ver_plain = Command::new(sbm_bin)
+        .arg("version")
+        .output()
+        .expect("run sbm version");
+    assert!(ver_plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_plain.stdout).trim(),
+        format!("sbm {}", env!("CARGO_PKG_VERSION"))
+    );
+    let ver_json = Command::new(sbm_bin)
+        .args(["version", "--json"])
+        .output()
+        .expect("run sbm version --json");
+    assert!(ver_json.status.success());
+    let parsed_ver: serde_json::Value =
+        serde_json::from_slice(&ver_json.stdout).expect("parse sbm version --json");
+    assert_eq!(parsed_ver["schema_version"], 1);
+    assert_eq!(parsed_ver["current_version"], env!("CARGO_PKG_VERSION"));
+
+    // Passing --remote to `sbm version --check` must fail locally without network calls.
+    let bad_ver = Command::new(sbm_bin)
+        .args(["--remote", "vps", "version", "--check"])
+        .output()
+        .expect("run sbm --remote vps version --check");
+    assert!(!bad_ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_ver.stderr).contains("omit --remote"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_ver.stderr)
+    );
+
     let _ = fs::remove_dir_all(&out_dir);
 }

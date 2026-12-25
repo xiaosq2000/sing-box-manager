@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{ServerSettings, resolve_env_var};
+use crate::config::ServerSettings;
 use crate::http_client::ReleaseHttpClient;
 use crate::operator::LoadedSigningKey;
 use crate::store::NodeSecretSet;
@@ -51,6 +51,7 @@ pub const EXECUTABLE_ARCHIVE_MODE: u32 = 0o755;
 pub const RENDERED_CONFIG_MODE: u32 = 0o600;
 
 const MAX_GITHUB_API_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SHA256SUMS_BYTES: usize = 1024 * 1024;
 const MAX_RULE_SET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
@@ -593,12 +594,144 @@ struct GithubReleaseResponse {
     assets: Vec<GithubReleaseAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubReleaseAsset {
     name: String,
     browser_download_url: String,
     #[serde(default)]
     digest: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GithubReleaseInfo {
+    tag_name: String,
+    version: String,
+    assets: BTreeMap<String, GithubReleaseAsset>,
+}
+
+/// Resolve GitHub API token (`GITHUB_TOKEN`, falling back to `GH_TOKEN`) from a lookup function.
+pub fn resolve_github_token_from_env<F>(mut lookup: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|s| !s.trim().is_empty()))
+        .map(|s| s.trim().to_string())
+}
+
+/// Resolve GitHub API token from process environment (`GITHUB_TOKEN` -> `GH_TOKEN`)
+/// before falling back to local `.env` (`GITHUB_TOKEN` -> `GH_TOKEN`).
+fn resolve_github_token_with_dotenv(dotenv: &BTreeMap<String, String>) -> Option<String> {
+    resolve_github_token_with_env_and_dotenv(|k| std::env::var(k).ok(), dotenv)
+}
+
+fn resolve_github_token_with_env_and_dotenv<F>(
+    getenv: F,
+    dotenv: &BTreeMap<String, String>,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    resolve_github_token_from_env(getenv)
+        .or_else(|| resolve_github_token_from_env(|k| dotenv.get(k).cloned()))
+}
+
+/// Format a consistent, actionable error message for non-2xx GitHub API responses.
+fn format_github_api_status_error(context: &str, status: u16, has_token: bool) -> String {
+    match status {
+        401 => format!(
+            "{context}: GitHub API authentication failed (HTTP 401); check GITHUB_TOKEN/GH_TOKEN or run `export GITHUB_TOKEN=\"$(gh auth token)\"`"
+        ),
+        403 => {
+            if has_token {
+                format!(
+                    "{context}: GitHub API rate limit or permission error (HTTP 403); verify token permissions or refresh with `export GITHUB_TOKEN=\"$(gh auth token)\"`"
+                )
+            } else {
+                format!(
+                    "{context}: GitHub API rate limit or permission error (HTTP 403); run `export GITHUB_TOKEN=\"$(gh auth token)\"` and retry"
+                )
+            }
+        }
+        404 => format!("{context}: GitHub resource not found (HTTP 404)"),
+        other => format!("{context} failed with HTTP {other}"),
+    }
+}
+
+pub const VERSION_CHECK_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionCheckStatus {
+    UpToDate,
+    UpdateAvailable,
+    AheadOfLatest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionCheckReport {
+    pub schema_version: u32,
+    pub status: VersionCheckStatus,
+    pub current_version: String,
+    pub latest_version: String,
+    pub repo: String,
+}
+
+/// Compare the running `sbm` version against the latest GitHub Release (strictly read-only).
+pub fn check_latest_sbm_version(
+    current_version: &str,
+    release_repo: &str,
+) -> Result<VersionCheckReport, String> {
+    let http = ReleaseHttpClient {
+        timeout: Duration::from_secs(15),
+        overall_timeout: Some(Duration::from_secs(30)),
+        max_retries: 2,
+        ..ReleaseHttpClient::default()
+    };
+    let token = resolve_github_token_from_env(|k| std::env::var(k).ok());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("build version-check async runtime: {err}"))?;
+    rt.block_on(check_latest_sbm_version_with(
+        &http,
+        "https://api.github.com",
+        release_repo,
+        token.as_deref(),
+        current_version,
+    ))
+}
+
+async fn check_latest_sbm_version_with(
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    release_repo: &str,
+    github_token: Option<&str>,
+    current_version: &str,
+) -> Result<VersionCheckReport, String> {
+    let cur_clean = current_version
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(current_version.trim());
+    let current = sbm_model::Version::parse(cur_clean)
+        .map_err(|_| format!("invalid current sbm version {current_version:?}"))?;
+    let release =
+        fetch_github_release(http, github_api_base, release_repo, github_token, "latest").await?;
+    let latest = sbm_model::Version::parse(&release.version)
+        .map_err(|_| format!("invalid release version {:?}", release.version))?;
+    let status = match latest.cmp_precedence(&current) {
+        std::cmp::Ordering::Greater => VersionCheckStatus::UpdateAvailable,
+        std::cmp::Ordering::Equal => VersionCheckStatus::UpToDate,
+        std::cmp::Ordering::Less => VersionCheckStatus::AheadOfLatest,
+    };
+    Ok(VersionCheckReport {
+        schema_version: VERSION_CHECK_SCHEMA_VERSION,
+        status,
+        current_version: current.to_string(),
+        latest_version: latest.to_string(),
+        repo: release_repo.trim().to_string(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,12 +815,10 @@ pub fn build_release(
     }
     let _staging_guard = StagingGuard(staging_dir.clone());
 
-    let github_token = resolve_env_var("GITHUB_TOKEN", &opts.dotenv)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let github_token = resolve_github_token_with_dotenv(&opts.dotenv);
     if github_token.is_none() {
         eprintln!(
-            "warning: GITHUB_TOKEN is unset; using unauthenticated GitHub API requests (subject to tight rate limits)."
+            "warning: neither GITHUB_TOKEN nor GH_TOKEN is set; using unauthenticated GitHub API requests (subject to tight rate limits)."
         );
     }
 
@@ -1118,25 +1249,12 @@ fn fetch_github_release_assets<'a>(
             Some("application/vnd.github+json"),
             MAX_GITHUB_API_BYTES,
         ))?;
-        match resp.status {
-            200..=299 => {}
-            404 => return Err(format!("GitHub release tag {tag} was not found")),
-            401 => {
-                return Err(
-                    "GitHub API authentication failed (HTTP 401); check GITHUB_TOKEN".to_string(),
-                );
-            }
-            403 => {
-                return Err(
-                    "GitHub API rate limit or permission error (HTTP 403); export GITHUB_TOKEN and retry"
-                        .to_string(),
-                );
-            }
-            other => {
-                return Err(format!(
-                    "GitHub release metadata lookup for {tag} failed with HTTP {other}"
-                ));
-            }
+        if !(200..=299).contains(&resp.status) {
+            return Err(format_github_api_status_error(
+                &format!("GitHub release metadata lookup for {tag}"),
+                resp.status,
+                github_token.is_some(),
+            ));
         }
         let parsed: GithubReleaseResponse = serde_json::from_slice(&resp.body)
             .map_err(|err| format!("parse GitHub release JSON for {tag}: {err}"))?;
@@ -1507,9 +1625,10 @@ async fn prepare_rule_sets(
             )
             .await?;
         if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "resolve rule-set commit {repo}@{revision} failed with HTTP {}",
-                resp.status
+            return Err(format_github_api_status_error(
+                &format!("resolve rule-set commit {repo}@{revision}"),
+                resp.status,
+                github_token.is_some(),
             ));
         }
         let parsed: GithubCommitResponse = serde_json::from_slice(&resp.body)
@@ -2028,9 +2147,7 @@ pub fn parse_sha256sums(text: &str) -> Result<BTreeMap<String, String>, String> 
 
 fn validate_release_repo(repo: &str) -> Result<(&str, &str), String> {
     let Some((owner, name)) = repo.trim().split_once('/') else {
-        return Err(format!(
-            "invalid --release-repo {repo:?}: expected OWNER/REPO"
-        ));
+        return Err(format!("invalid repository {repo:?}: expected OWNER/REPO"));
     };
     let valid_part = |s: &str| {
         !s.is_empty()
@@ -2040,9 +2157,7 @@ fn validate_release_repo(repo: &str) -> Result<(&str, &str), String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
     if !valid_part(owner) || !valid_part(name) || name.contains('/') {
-        return Err(format!(
-            "invalid --release-repo {repo:?}: expected OWNER/REPO"
-        ));
+        return Err(format!("invalid repository {repo:?}: expected OWNER/REPO"));
     }
     Ok((owner, name))
 }
@@ -2067,22 +2182,105 @@ fn strict_release_version_policy() {
     }
 }
 
+#[test]
+fn shell_gh_token_overrides_dotenv_github_token() {
+    let mut dotenv = BTreeMap::new();
+    dotenv.insert("GITHUB_TOKEN".to_string(), "stale-dotenv-token".to_string());
+    dotenv.insert("GH_TOKEN".to_string(), "dotenv-gh-token".to_string());
+
+    // Process env GH_TOKEN beats stale .env GITHUB_TOKEN.
+    assert_eq!(
+        resolve_github_token_with_env_and_dotenv(
+            |k| (k == "GH_TOKEN").then(|| "shell-gh-token".to_string()),
+            &dotenv,
+        )
+        .as_deref(),
+        Some("shell-gh-token")
+    );
+    // Process env GITHUB_TOKEN beats process env GH_TOKEN.
+    assert_eq!(
+        resolve_github_token_with_env_and_dotenv(
+            |k| match k {
+                "GITHUB_TOKEN" => Some("shell-github-token".to_string()),
+                "GH_TOKEN" => Some("shell-gh-token".to_string()),
+                _ => None,
+            },
+            &dotenv,
+        )
+        .as_deref(),
+        Some("shell-github-token")
+    );
+    // When process env is empty, .env GITHUB_TOKEN beats .env GH_TOKEN.
+    assert_eq!(
+        resolve_github_token_with_env_and_dotenv(|_| None, &dotenv).as_deref(),
+        Some("stale-dotenv-token")
+    );
+}
+
+#[tokio::test]
+async fn version_check_uses_semver_precedence_and_surfaces_403_hint() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new()
+        .route(
+            "/repos/owner/repo/releases/latest",
+            get(|| async { r#"{"tag_name":"v0.12.0","assets":[]}"# }),
+        )
+        .route(
+            "/repos/owner/limited/releases/latest",
+            get(|| async { (StatusCode::FORBIDDEN, "rate limited") }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = ReleaseHttpClient {
+        retry_base_delay: Duration::from_millis(1),
+        ..ReleaseHttpClient::default()
+    };
+    let base = format!("http://127.0.0.1:{port}");
+    for (cur, expected) in [
+        ("0.11.1", VersionCheckStatus::UpdateAvailable),
+        ("0.12.0-rc.1", VersionCheckStatus::UpdateAvailable),
+        ("0.12.0", VersionCheckStatus::UpToDate),
+        ("0.12.0+abc12345", VersionCheckStatus::UpToDate),
+        ("0.13.0", VersionCheckStatus::AheadOfLatest),
+    ] {
+        let rep = check_latest_sbm_version_with(&http, &base, "owner/repo", None, cur)
+            .await
+            .unwrap();
+        assert_eq!(rep.schema_version, VERSION_CHECK_SCHEMA_VERSION);
+        assert_eq!(rep.status, expected, "for {cur}");
+        assert_eq!(rep.latest_version, "0.12.0");
+    }
+
+    let err403 = check_latest_sbm_version_with(&http, &base, "owner/limited", None, "0.11.1")
+        .await
+        .unwrap_err();
+    assert!(err403.contains("HTTP 403"));
+    assert!(err403.contains("gh auth token"));
+    srv.abort();
+}
+
 struct GithubPrebuilt {
     version: String,
     assets: BTreeMap<String, GithubReleaseAsset>,
     cache: PathBuf,
 }
 
-fn github_prebuilt(
-    rt: &tokio::runtime::Runtime,
-    opts: &ReleaseBuilderOptions,
+/// Query a GitHub Release (`latest` or strict SemVer tag) and verify its tag/assets.
+async fn fetch_github_release(
+    http: &ReleaseHttpClient,
+    github_api_base: &str,
+    release_repo: &str,
     github_token: Option<&str>,
-    cache_root: &Path,
     tag_spec: &str,
-) -> Result<GithubPrebuilt, String> {
-    let release_repo = &opts.release_repo;
-    let github_api_base = &opts.github_api_base;
-    let http = &opts.http;
+) -> Result<GithubReleaseInfo, String> {
     let (owner, repo_name) = validate_release_repo(release_repo)?;
     let trimmed = tag_spec.trim();
     let (api_url, requested_tag) = if trimmed.eq_ignore_ascii_case("latest") {
@@ -2110,16 +2308,20 @@ fn github_prebuilt(
         )
     };
 
-    let resp = rt.block_on(http.get_bytes(
-        &api_url,
-        github_token,
-        Some("application/vnd.github+json"),
-        MAX_GITHUB_API_BYTES,
-    ))?;
+    let resp = http
+        .get_bytes(
+            &api_url,
+            github_token,
+            Some("application/vnd.github+json"),
+            MAX_GITHUB_API_BYTES,
+        )
+        .await?;
     if resp.status != 200 {
-        return Err(format!(
-            "GitHub release API {api_url} returned HTTP {}",
-            resp.status
+        let target_desc = requested_tag.as_deref().unwrap_or("latest");
+        return Err(format_github_api_status_error(
+            &format!("GitHub release lookup for {owner}/{repo_name} ({target_desc})"),
+            resp.status,
+            github_token.is_some(),
         ));
     }
     let parsed: GithubReleaseResponse = serde_json::from_slice(&resp.body)
@@ -2145,14 +2347,64 @@ fn github_prebuilt(
             return Err(format!("duplicate GitHub release asset {}", duplicate.name));
         }
     }
+    let version = clean_ver.to_owned();
+    Ok(GithubReleaseInfo {
+        tag_name,
+        version,
+        assets,
+    })
+}
+
+/// Download, cross-verify against GitHub's asset digest (if published), and parse `SHA256SUMS`.
+async fn fetch_github_sha256sums(
+    http: &ReleaseHttpClient,
+    assets: &BTreeMap<String, GithubReleaseAsset>,
+    github_token: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
+    let asset = assets
+        .get(SHA256SUMS_FILENAME)
+        .ok_or("missing GitHub SHA256SUMS")?;
+    let resp = http
+        .get_bytes(
+            &asset.browser_download_url,
+            github_token,
+            None,
+            MAX_SHA256SUMS_BYTES,
+        )
+        .await?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!(
+            "downloading SHA256SUMS failed with HTTP {}",
+            resp.status
+        ));
+    }
+    check_github_digest(asset, &sha256_hex(&resp.body))?;
+    parse_sha256sums(std::str::from_utf8(&resp.body).map_err(|_| "invalid UTF-8 in SHA256SUMS")?)
+}
+
+fn github_prebuilt(
+    rt: &tokio::runtime::Runtime,
+    opts: &ReleaseBuilderOptions,
+    github_token: Option<&str>,
+    cache_root: &Path,
+    tag_spec: &str,
+) -> Result<GithubPrebuilt, String> {
+    let (owner, repo_name) = validate_release_repo(&opts.release_repo)?;
+    let info = rt.block_on(fetch_github_release(
+        &opts.http,
+        &opts.github_api_base,
+        &opts.release_repo,
+        github_token,
+        tag_spec,
+    ))?;
     let cache = cache_root
         .join("sbm-releases")
         .join(owner)
         .join(repo_name)
-        .join(&tag_name);
+        .join(&info.tag_name);
     Ok(GithubPrebuilt {
-        version: clean_ver.to_owned(),
-        assets,
+        version: info.version,
+        assets: info.assets,
         cache,
     })
 }
@@ -2207,43 +2459,30 @@ fn resolve_sbm_release_assets(
     inputs: &Path,
     cache_root: &Path,
 ) -> Result<PrebuiltSbmRelease, String> {
-    const SUMS_LIMIT: usize = 1024 * 1024;
     let github = opts
         .from_release
         .as_deref()
         .map(|tag| github_prebuilt(rt, opts, token, cache_root, tag))
         .transpose()?;
     let (version, sums) = if let Some(release) = &github {
-        let asset = release
-            .assets
-            .get(SHA256SUMS_FILENAME)
-            .ok_or("missing GitHub SHA256SUMS")?;
-        let resp =
-            rt.block_on(
-                opts.http
-                    .get_bytes(&asset.browser_download_url, token, None, SUMS_LIMIT),
-            )?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "downloading SHA256SUMS failed with HTTP {}",
-                resp.status
-            ));
-        }
-        check_github_digest(asset, &sha256_hex(&resp.body))?;
-        (release.version.clone(), resp.body)
+        let parsed = rt.block_on(fetch_github_sha256sums(&opts.http, &release.assets, token))?;
+        (release.version.clone(), parsed)
     } else {
         let dir = opts
             .prebuilt_dir
             .as_ref()
             .ok_or("missing prebuilt directory")?;
-        let mut file = open_prebuilt(&dir.join(SHA256SUMS_FILENAME), SUMS_LIMIT as u64)?;
-        let mut sums = Vec::new();
-        copy_bounded(&mut file, &mut sums, 0, SUMS_LIMIT as u64)?;
+        let mut file = open_prebuilt(&dir.join(SHA256SUMS_FILENAME), MAX_SHA256SUMS_BYTES as u64)?;
+        let mut raw = Vec::new();
+        copy_bounded(&mut file, &mut raw, 0, MAX_SHA256SUMS_BYTES as u64)?;
+        let parsed = parse_sha256sums(
+            std::str::from_utf8(&raw).map_err(|_| "invalid UTF-8 in SHA256SUMS")?,
+        )?;
         (
             opts.prebuilt_version
                 .clone()
                 .ok_or("missing prebuilt version")?,
-            sums,
+            parsed,
         )
     };
     let core = validate_release_semver_strict(&version)?;
@@ -2253,8 +2492,6 @@ fn resolve_sbm_release_assets(
             "signed archive releases require >= 0.6.0-0, got {version}; roll back using an existing deployed generation"
         ));
     }
-    let sums =
-        parse_sha256sums(std::str::from_utf8(&sums).map_err(|_| "invalid UTF-8 in SHA256SUMS")?)?;
 
     // Decide the entire family before fetching anything. Never retry failed
     // archives as bare executables.
