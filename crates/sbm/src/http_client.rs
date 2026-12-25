@@ -35,6 +35,9 @@ use tokio_rustls::TlsConnector;
 pub const USER_AGENT: &str = "sing-box-manager";
 const MAX_REDIRECTS: usize = 10;
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// HTTP response held in memory (used for JSON API calls and bounded `.srs` rule sets).
 #[derive(Debug, Clone)]
@@ -43,13 +46,19 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Direct or HTTP-CONNECT-proxied HTTP(S) client for release builds.
+/// Direct or HTTP-CONNECT-proxied HTTP(S) client for release builds and `sbm upgrade`.
 #[derive(Clone)]
 pub struct ReleaseHttpClient {
     pub timeout: Duration,
     pub allow_bearer_on_loopback: bool,
     /// Optional explicit HTTP CONNECT proxy URL (overrides `HTTPS_PROXY`/`ALL_PROXY` env vars).
     pub https_proxy: Option<String>,
+    /// Maximum retry attempts after an initial transient failure (default: 3 -> up to 4 tries).
+    pub max_retries: usize,
+    /// Base delay for exponential backoff (`base * 2^attempt`; default: 1s -> 1s, 2s, 4s).
+    pub retry_base_delay: Duration,
+    /// Upper bound applied to both `Retry-After` and exponential backoff delays (default: 10s).
+    pub max_retry_after: Duration,
 }
 
 impl Default for ReleaseHttpClient {
@@ -58,8 +67,92 @@ impl Default for ReleaseHttpClient {
             timeout: Duration::from_secs(60),
             allow_bearer_on_loopback: false,
             https_proxy: None,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         }
     }
+}
+
+#[derive(Debug)]
+enum RequestError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl RequestError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Retryable(s) | Self::Fatal(s) => s,
+        }
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
+fn is_fatal_tls_error(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls_err| {
+            matches!(
+                tls_err,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::InvalidCertRevocationList(_)
+                    | rustls::Error::InvalidMessage(_)
+                    | rustls::Error::InappropriateMessage { .. }
+                    | rustls::Error::InappropriateHandshakeMessage { .. }
+                    | rustls::Error::PeerIncompatible(_)
+                    | rustls::Error::PeerMisbehaved(_)
+                    | rustls::Error::UnsupportedNameType
+                    | rustls::Error::NoApplicationProtocol
+            )
+        })
+}
+
+fn open_download_file(dest_file: &Path) -> Result<File, RequestError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(dest_file)
+            .map_err(|err| {
+                RequestError::Fatal(format!(
+                    "create download temp {}: {err}",
+                    dest_file.display()
+                ))
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        File::create(dest_file).map_err(|err| {
+            RequestError::Fatal(format!(
+                "create download temp {}: {err}",
+                dest_file.display()
+            ))
+        })
+    }
+}
+
+fn compute_retry_delay(
+    attempt: usize,
+    base_delay: Duration,
+    retry_after: Option<&str>,
+    max_retry_after: Duration,
+) -> Duration {
+    if let Some(raw) = retry_after
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(max_retry_after);
+    }
+    let mult = 1u32.checked_shl(attempt.min(6) as u32).unwrap_or(64);
+    base_delay.saturating_mul(mult).min(max_retry_after)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -254,12 +347,14 @@ async fn connect_via_http_proxy(
     target_host: &str,
     target_port: u16,
     timeout: Duration,
-) -> Result<TcpStream, String> {
+) -> Result<TcpStream, RequestError> {
     if target_host
         .bytes()
         .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err(format!("invalid CONNECT target host: {target_host:?}"));
+        return Err(RequestError::Fatal(format!(
+            "invalid CONNECT target host: {target_host:?}"
+        )));
     }
     let target_authority = if target_host.contains(':') {
         format!("[{target_host}]:{target_port}")
@@ -272,12 +367,17 @@ async fn connect_via_http_proxy(
     )
     .await
     .map_err(|_| {
-        format!(
+        RequestError::Retryable(format!(
             "connect timeout to HTTP proxy {}:{}",
             proxy.host, proxy.port
-        )
+        ))
     })?
-    .map_err(|err| format!("connect HTTP proxy {}:{}: {err}", proxy.host, proxy.port))?;
+    .map_err(|err| {
+        RequestError::Retryable(format!(
+            "connect HTTP proxy {}:{}: {err}",
+            proxy.host, proxy.port
+        ))
+    })?;
 
     let mut req = format!(
         "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nUser-Agent: {USER_AGENT}\r\n"
@@ -291,33 +391,37 @@ async fn connect_via_http_proxy(
         stream
             .write_all(req.as_bytes())
             .await
-            .map_err(|err| format!("write HTTP CONNECT request: {err}"))?;
+            .map_err(|err| RequestError::Retryable(format!("write HTTP CONNECT request: {err}")))?;
         stream
             .flush()
             .await
-            .map_err(|err| format!("flush HTTP CONNECT request: {err}"))?;
+            .map_err(|err| RequestError::Retryable(format!("flush HTTP CONNECT request: {err}")))?;
 
         // Read strictly up to `\r\n\r\n` one byte at a time so TLS record bytes are never over-read.
         let mut header_buf = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
         loop {
-            let n = stream
-                .read(&mut byte)
-                .await
-                .map_err(|err| format!("read HTTP CONNECT response: {err}"))?;
+            let n = stream.read(&mut byte).await.map_err(|err| {
+                RequestError::Retryable(format!("read HTTP CONNECT response: {err}"))
+            })?;
             if n == 0 {
-                return Err("HTTP proxy closed connection during CONNECT handshake".to_string());
+                return Err(RequestError::Retryable(
+                    "HTTP proxy closed connection during CONNECT handshake".to_string(),
+                ));
             }
             header_buf.push(byte[0]);
             if header_buf.ends_with(b"\r\n\r\n") {
                 break;
             }
             if header_buf.len() >= MAX_CONNECT_HEADER_BYTES {
-                return Err("HTTP proxy CONNECT response headers exceeded 16 KiB limit".to_string());
+                return Err(RequestError::Fatal(
+                    "HTTP proxy CONNECT response headers exceeded 16 KiB limit".to_string(),
+                ));
             }
         }
-        let header_str = std::str::from_utf8(&header_buf)
-            .map_err(|_| "HTTP proxy returned non-UTF-8 CONNECT response".to_string())?;
+        let header_str = std::str::from_utf8(&header_buf).map_err(|_| {
+            RequestError::Fatal("HTTP proxy returned non-UTF-8 CONNECT response".to_string())
+        })?;
         let status_line = header_str.lines().next().unwrap_or_default().trim();
         let mut parts = status_line.split_whitespace();
         let version = parts.next().unwrap_or_default();
@@ -325,15 +429,20 @@ async fn connect_via_http_proxy(
             .next()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
-        if !(version == "HTTP/1.1" || version == "HTTP/1.0") || !(200..300).contains(&status_code) {
-            return Err(format!(
-                "HTTP proxy CONNECT to {target_authority} failed ({status_line})"
-            ));
+        let valid_version = version == "HTTP/1.1" || version == "HTTP/1.0";
+        if !valid_version || !(200..300).contains(&status_code) {
+            let msg = format!("HTTP proxy CONNECT to {target_authority} failed ({status_line})");
+            if valid_version && is_retryable_status(status_code) {
+                return Err(RequestError::Retryable(msg));
+            }
+            return Err(RequestError::Fatal(msg));
         }
         Ok(())
     })
     .await
-    .map_err(|_| format!("HTTP proxy CONNECT timeout for {target_authority}"))??;
+    .map_err(|_| {
+        RequestError::Retryable(format!("HTTP proxy CONNECT timeout for {target_authority}"))
+    })??;
 
     Ok(stream)
 }
@@ -452,8 +561,15 @@ enum BodySink<'a> {
     },
 }
 
+struct SingleResponseMeta {
+    status: u16,
+    location: Option<String>,
+    retry_after: Option<String>,
+}
+
 impl ReleaseHttpClient {
-    /// Fetch a URL into memory (following bounded redirects; bearer token strictly host-gated).
+    /// Fetch a URL into memory (following bounded redirects; bearer token strictly host-gated;
+    /// retries transient HTTP `502`/`503`/`504` and transport errors with bounded backoff).
     pub async fn get_bytes(
         &self,
         url: &str,
@@ -461,10 +577,51 @@ impl ReleaseHttpClient {
         accept: Option<&str>,
         max_bytes: usize,
     ) -> Result<HttpResponse, String> {
+        for attempt in 0..=self.max_retries {
+            match self
+                .get_bytes_once(url, bearer_token, accept, max_bytes)
+                .await
+            {
+                Ok((resp, retry_after)) => {
+                    if is_retryable_status(resp.status) && attempt < self.max_retries {
+                        let delay = compute_retry_delay(
+                            attempt,
+                            self.retry_base_delay,
+                            retry_after.as_deref(),
+                            self.max_retry_after,
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(RequestError::Retryable(_)) if attempt < self.max_retries => {
+                    let delay = compute_retry_delay(
+                        attempt,
+                        self.retry_base_delay,
+                        None,
+                        self.max_retry_after,
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into_string()),
+            }
+        }
+        unreachable!("retry loop always returns on final attempt")
+    }
+
+    async fn get_bytes_once(
+        &self,
+        url: &str,
+        bearer_token: Option<&str>,
+        accept: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(HttpResponse, Option<String>), RequestError> {
         let mut current_url = url.to_string();
         for hop in 0..=MAX_REDIRECTS {
             let mut body = Vec::new();
-            let (status, location) = self
+            let meta = self
                 .single_request(
                     &current_url,
                     if hop == 0 { bearer_token } else { None },
@@ -473,22 +630,37 @@ impl ReleaseHttpClient {
                     BodySink::Memory { buf: &mut body },
                 )
                 .await?;
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                let loc = location.ok_or_else(|| {
-                    format!("HTTP {status} redirect without Location header from {current_url}")
+            if matches!(meta.status, 301 | 302 | 303 | 307 | 308) {
+                let loc = meta.location.ok_or_else(|| {
+                    RequestError::Fatal(format!(
+                        "HTTP {} redirect without Location header from {current_url}",
+                        meta.status
+                    ))
                 })?;
                 if hop == MAX_REDIRECTS {
-                    return Err(format!("too many redirects fetching {url}"));
+                    return Err(RequestError::Fatal(format!(
+                        "too many redirects fetching {url}"
+                    )));
                 }
-                current_url = resolve_redirect(&current_url, &loc)?;
+                current_url = resolve_redirect(&current_url, &loc).map_err(RequestError::Fatal)?;
                 continue;
             }
-            return Ok(HttpResponse { status, body });
+            return Ok((
+                HttpResponse {
+                    status: meta.status,
+                    body,
+                },
+                meta.retry_after,
+            ));
         }
-        Err(format!("too many redirects fetching {url}"))
+        Err(RequestError::Fatal(format!(
+            "too many redirects fetching {url}"
+        )))
     }
 
     /// Stream a URL straight to `dest_file`, returning `(status, bytes_written, sha256_hex)`.
+    /// Retries transient HTTP `502`/`503`/`504` and transport errors with bounded backoff,
+    /// truncating `dest_file` cleanly on each attempt.
     pub async fn download_to_file(
         &self,
         url: &str,
@@ -496,13 +668,53 @@ impl ReleaseHttpClient {
         dest_file: &Path,
         max_bytes: u64,
     ) -> Result<(u16, u64, String), String> {
+        for attempt in 0..=self.max_retries {
+            match self
+                .download_to_file_once(url, bearer_token, dest_file, max_bytes)
+                .await
+            {
+                Ok((result, retry_after)) => {
+                    if is_retryable_status(result.0) && attempt < self.max_retries {
+                        let delay = compute_retry_delay(
+                            attempt,
+                            self.retry_base_delay,
+                            retry_after.as_deref(),
+                            self.max_retry_after,
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Ok(result);
+                }
+                Err(RequestError::Retryable(_)) if attempt < self.max_retries => {
+                    let delay = compute_retry_delay(
+                        attempt,
+                        self.retry_base_delay,
+                        None,
+                        self.max_retry_after,
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into_string()),
+            }
+        }
+        unreachable!("retry loop always returns on final attempt")
+    }
+
+    async fn download_to_file_once(
+        &self,
+        url: &str,
+        bearer_token: Option<&str>,
+        dest_file: &Path,
+        max_bytes: u64,
+    ) -> Result<((u16, u64, String), Option<String>), RequestError> {
         let mut current_url = url.to_string();
         for hop in 0..=MAX_REDIRECTS {
-            let mut file = File::create(dest_file)
-                .map_err(|err| format!("create download temp {}: {err}", dest_file.display()))?;
+            let mut file = open_download_file(dest_file)?;
             let mut hasher = Sha256::new();
             let mut written: u64 = 0;
-            let (status, location) = self
+            let meta = self
                 .single_request(
                     &current_url,
                     if hop == 0 { bearer_token } else { None },
@@ -515,22 +727,33 @@ impl ReleaseHttpClient {
                     },
                 )
                 .await?;
-            file.flush()
-                .map_err(|err| format!("flush download temp {}: {err}", dest_file.display()))?;
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                let loc = location.ok_or_else(|| {
-                    format!("HTTP {status} redirect without Location header from {current_url}")
+            file.flush().map_err(|err| {
+                RequestError::Fatal(format!(
+                    "flush download temp {}: {err}",
+                    dest_file.display()
+                ))
+            })?;
+            if matches!(meta.status, 301 | 302 | 303 | 307 | 308) {
+                let loc = meta.location.ok_or_else(|| {
+                    RequestError::Fatal(format!(
+                        "HTTP {} redirect without Location header from {current_url}",
+                        meta.status
+                    ))
                 })?;
                 if hop == MAX_REDIRECTS {
-                    return Err(format!("too many redirects downloading {url}"));
+                    return Err(RequestError::Fatal(format!(
+                        "too many redirects downloading {url}"
+                    )));
                 }
-                current_url = resolve_redirect(&current_url, &loc)?;
+                current_url = resolve_redirect(&current_url, &loc).map_err(RequestError::Fatal)?;
                 continue;
             }
             let digest = hex_lower(&hasher.finalize());
-            return Ok((status, written, digest));
+            return Ok(((meta.status, written, digest), meta.retry_after));
         }
-        Err(format!("too many redirects downloading {url}"))
+        Err(RequestError::Fatal(format!(
+            "too many redirects downloading {url}"
+        )))
     }
 
     async fn single_request(
@@ -540,16 +763,17 @@ impl ReleaseHttpClient {
         accept: Option<&str>,
         max_bytes: u64,
         sink: BodySink<'_>,
-    ) -> Result<(u16, Option<String>), String> {
-        let (scheme, host, port, host_hdr, path_and_query) = parse_url_parts(url)?;
+    ) -> Result<SingleResponseMeta, RequestError> {
+        let (scheme, host, port, host_hdr, path_and_query) =
+            parse_url_parts(url).map_err(RequestError::Fatal)?;
         let token_to_send = bearer_token.map(str::trim).filter(|t| {
             !t.is_empty() && allow_bearer_for_host(&host, self.allow_bearer_on_loopback)
         });
 
         let proxy = if scheme == "https" {
             match self.https_proxy.as_deref() {
-                Some(raw) => Some(parse_http_proxy(raw)?),
-                None => resolve_env_proxy(&host, port)?,
+                Some(raw) => Some(parse_http_proxy(raw).map_err(RequestError::Fatal)?),
+                None => resolve_env_proxy(&host, port).map_err(RequestError::Fatal)?,
             }
         } else {
             None
@@ -559,18 +783,27 @@ impl ReleaseHttpClient {
             Some(ref p) => connect_via_http_proxy(p, &host, port, self.timeout).await?,
             None => tokio::time::timeout(self.timeout, TcpStream::connect((host.as_str(), port)))
                 .await
-                .map_err(|_| format!("connect timeout to {host}:{port}"))?
-                .map_err(|err| format!("connect {host}:{port}: {err}"))?,
+                .map_err(|_| RequestError::Retryable(format!("connect timeout to {host}:{port}")))?
+                .map_err(|err| RequestError::Retryable(format!("connect {host}:{port}: {err}")))?,
         };
 
         if scheme == "https" {
-            let connector = tls_connector()?;
+            let connector = tls_connector().map_err(RequestError::Fatal)?;
             let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| format!("invalid TLS server name: {host}"))?;
+                .map_err(|_| RequestError::Fatal(format!("invalid TLS server name: {host}")))?;
             let tls = tokio::time::timeout(self.timeout, connector.connect(server_name, tcp))
                 .await
-                .map_err(|_| format!("TLS handshake timeout with {host}:{port}"))?
-                .map_err(|err| format!("TLS handshake with {host}:{port}: {err}"))?;
+                .map_err(|_| {
+                    RequestError::Retryable(format!("TLS handshake timeout with {host}:{port}"))
+                })?
+                .map_err(|err| {
+                    let msg = format!("TLS handshake with {host}:{port}: {err}");
+                    if is_fatal_tls_error(&err) {
+                        RequestError::Fatal(msg)
+                    } else {
+                        RequestError::Retryable(msg)
+                    }
+                })?;
             tokio::time::timeout(
                 self.timeout,
                 send_http1(
@@ -584,7 +817,7 @@ impl ReleaseHttpClient {
                 ),
             )
             .await
-            .map_err(|_| format!("HTTP request timed out for {url}"))?
+            .map_err(|_| RequestError::Retryable(format!("HTTP request timed out for {url}")))?
         } else {
             tokio::time::timeout(
                 self.timeout,
@@ -599,7 +832,7 @@ impl ReleaseHttpClient {
                 ),
             )
             .await
-            .map_err(|_| format!("HTTP request timed out for {url}"))?
+            .map_err(|_| RequestError::Retryable(format!("HTTP request timed out for {url}")))?
         }
     }
 }
@@ -612,13 +845,13 @@ async fn send_http1<T>(
     accept: Option<&str>,
     max_bytes: u64,
     mut sink: BodySink<'_>,
-) -> Result<(u16, Option<String>), String>
+) -> Result<SingleResponseMeta, RequestError>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = http1::handshake(io)
         .await
-        .map_err(|err| format!("HTTP handshake: {err}"))?;
+        .map_err(|err| RequestError::Retryable(format!("HTTP handshake: {err}")))?;
     let conn_task = tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -638,28 +871,36 @@ where
     }
     let req = req
         .body(Empty::<Bytes>::new())
-        .map_err(|err| format!("build HTTP request: {err}"))?;
+        .map_err(|err| RequestError::Fatal(format!("build HTTP request: {err}")))?;
 
     let resp = sender
         .send_request(req)
         .await
-        .map_err(|err| format!("HTTP request failed: {err}"))?;
+        .map_err(|err| RequestError::Retryable(format!("HTTP request failed: {err}")))?;
     let status = resp.status().as_u16();
     let location = resp
         .headers()
         .get(header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     let mut body = resp.into_body();
     let mut total: u64 = 0;
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|err| format!("read HTTP body: {err}"))?;
+        let frame =
+            frame.map_err(|err| RequestError::Retryable(format!("read HTTP body: {err}")))?;
         if let Ok(chunk) = frame.into_data() {
             total = total.saturating_add(chunk.len() as u64);
             if total > max_bytes {
                 conn_task.abort();
-                return Err(format!("response exceeded limit of {max_bytes} bytes"));
+                return Err(RequestError::Fatal(format!(
+                    "response exceeded limit of {max_bytes} bytes"
+                )));
             }
             match &mut sink {
                 BodySink::Memory { buf } => buf.extend_from_slice(&chunk),
@@ -668,8 +909,9 @@ where
                     hasher,
                     written,
                 } => {
-                    file.write_all(&chunk)
-                        .map_err(|err| format!("write download chunk: {err}"))?;
+                    file.write_all(&chunk).map_err(|err| {
+                        RequestError::Fatal(format!("write download chunk: {err}"))
+                    })?;
                     hasher.update(&chunk);
                     **written = total;
                 }
@@ -677,7 +919,11 @@ where
         }
     }
     let _ = conn_task.await;
-    Ok((status, location))
+    Ok(SingleResponseMeta {
+        status,
+        location,
+        retry_after,
+    })
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -860,8 +1106,360 @@ mod tests {
         let bad_proxy = parse_http_proxy(&format!("http://127.0.0.1:{reject_port}")).unwrap();
         let err = connect_via_http_proxy(&bad_proxy, "127.0.0.1", 443, Duration::from_secs(5))
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .into_string();
         assert!(err.contains("407"));
         reject_task.await.unwrap();
+    }
+
+    #[test]
+    fn compute_retry_delay_uses_exponential_backoff_and_bounded_retry_after() {
+        let base = Duration::from_secs(1);
+        let cap = Duration::from_secs(10);
+        assert_eq!(
+            compute_retry_delay(0, base, None, cap),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_retry_delay(1, base, None, cap),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_retry_delay(2, base, None, cap),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            compute_retry_delay(3, base, None, cap),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            compute_retry_delay(4, base, None, cap),
+            Duration::from_secs(10)
+        );
+
+        // Valid numeric Retry-After <= 10s honored verbatim; > 10s capped at 10s.
+        assert_eq!(
+            compute_retry_delay(0, base, Some("0"), cap),
+            Duration::from_secs(0)
+        );
+        assert_eq!(
+            compute_retry_delay(0, base, Some(" 3 "), cap),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            compute_retry_delay(0, base, Some("120"), cap),
+            Duration::from_secs(10)
+        );
+        // Malformed / HTTP-date Retry-After falls back to exponential backoff.
+        assert_eq!(
+            compute_retry_delay(1, base, Some("Wed, 21 Oct 2015 07:28:00 GMT"), cap),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_retry_delay(2, base, Some("-5"), cap),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_transient_503_and_eof_but_never_retries_4xx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        // Scenario 1: 503 -> 502 -> drop EOF -> 200 (recovers on 4th attempt = 3rd retry).
+        let srv = tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                match idx {
+                    0 => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                            )
+                            .await;
+                    }
+                    1 => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                            )
+                            .await;
+                    }
+                    2 => {
+                        // Drop mid-stream before headers complete (transient EOF).
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\npart")
+                            .await;
+                    }
+                    _ => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered",
+                            )
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let client = ReleaseHttpClient {
+            retry_base_delay: Duration::from_millis(1),
+            max_retry_after: Duration::from_millis(20),
+            ..ReleaseHttpClient::default()
+        };
+        let resp = client
+            .get_bytes(&format!("http://127.0.0.1:{port}/srs"), None, None, 1024)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        srv.await.unwrap();
+
+        // Scenario 2: 403 and 404 MUST NOT retry (exactly 1 request each).
+        for status_line in [
+            "HTTP/1.1 403 Forbidden",
+            "HTTP/1.1 404 Not Found",
+            "HTTP/1.1 429 Too Many Requests",
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = l.local_addr().unwrap().port();
+            let count = Arc::new(AtomicUsize::new(0));
+            let count_srv = Arc::clone(&count);
+            let s = tokio::spawn(async move {
+                let (mut sock, _) = l.accept().await.unwrap();
+                count_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp =
+                    format!("{status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            let resp = client
+                .get_bytes(&format!("http://127.0.0.1:{p}/api"), None, None, 1024)
+                .await
+                .unwrap();
+            assert!(matches!(resp.status, 403 | 404 | 429));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            s.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn download_to_file_truncates_partial_retry_and_preserves_redirect_token_boundary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reqs_srv = Arc::clone(&requests);
+
+        // Hop 0 (/asset) expects Authorization and 302s to /blob;
+        // Attempt 1 /blob returns 504 with junk body; Attempt 2 /blob returns 200 with real payload.
+        let srv = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                reqs_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                match step {
+                    0 | 2 => {
+                        assert!(req_text.starts_with("GET /asset "));
+                        assert!(req_text.contains("authorization: Bearer secret-tok\r\n"));
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/blob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    1 => {
+                        assert!(req_text.starts_with("GET /blob "));
+                        assert!(!req_text.to_ascii_lowercase().contains("authorization:"));
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 10\r\nConnection: close\r\n\r\njunk-error",
+                            )
+                            .await;
+                    }
+                    _ => {
+                        assert!(req_text.starts_with("GET /blob "));
+                        assert!(!req_text.to_ascii_lowercase().contains("authorization:"));
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
+                            )
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-http-retry-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("bin.tmp");
+        let client = ReleaseHttpClient {
+            allow_bearer_on_loopback: true,
+            retry_base_delay: Duration::from_millis(1),
+            max_retry_after: Duration::from_millis(20),
+            ..ReleaseHttpClient::default()
+        };
+        let (status, written, sha) = client
+            .download_to_file(
+                &format!("http://127.0.0.1:{port}/asset"),
+                Some("secret-tok"),
+                &dest,
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(written, 7);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
+        assert_eq!(sha, hex_lower(&Sha256::digest(b"payload")));
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_to_file_recovers_from_mid_body_eof_and_never_retries_max_bytes_or_proxy_407()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let client = ReleaseHttpClient {
+            retry_base_delay: Duration::from_millis(1),
+            max_retry_after: Duration::from_millis(20),
+            ..ReleaseHttpClient::default()
+        };
+
+        // 1. Mid-body EOF on download_to_file truncates partial bytes and succeeds cleanly on retry.
+        let eof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_port = eof_listener.local_addr().unwrap().port();
+        let eof_hits = Arc::new(AtomicUsize::new(0));
+        let eof_hits_srv = Arc::clone(&eof_hits);
+        let eof_srv = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut sock, _) = eof_listener.accept().await.unwrap();
+                eof_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                if attempt == 0 {
+                    // Advertise 20 bytes, write only 5, then drop connection.
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nPART_")
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nFULL_BYTES",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-http-eof-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        let (status, written, sha) = client
+            .download_to_file(&format!("http://127.0.0.1:{eof_port}/f"), None, &dest, 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(written, 10);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"FULL_BYTES");
+        assert_eq!(sha, hex_lower(&Sha256::digest(b"FULL_BYTES")));
+        assert_eq!(eof_hits.load(Ordering::SeqCst), 2);
+        eof_srv.await.unwrap();
+
+        // 2. Response exceeding max_bytes MUST NOT retry (get_bytes & download_to_file).
+        for use_file in [false, true] {
+            let ov_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ov_port = ov_listener.local_addr().unwrap().port();
+            let ov_hits = Arc::new(AtomicUsize::new(0));
+            let ov_hits_srv = Arc::clone(&ov_hits);
+            let ov_srv = tokio::spawn(async move {
+                let (mut sock, _) = ov_listener.accept().await.unwrap();
+                ov_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n0123456789abcdef0123456789abcdef",
+                    )
+                    .await;
+            });
+            let url = format!("http://127.0.0.1:{ov_port}/big");
+            let err = if use_file {
+                client
+                    .download_to_file(&url, None, &dir.join("big.bin"), 8)
+                    .await
+                    .unwrap_err()
+            } else {
+                client.get_bytes(&url, None, None, 8).await.unwrap_err()
+            };
+            assert!(err.contains("exceeded limit"), "got: {err}");
+            assert_eq!(ov_hits.load(Ordering::SeqCst), 1);
+            ov_srv.await.unwrap();
+        }
+
+        // 3. Proxy 407 MUST NOT retry through get_bytes.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_srv = tokio::spawn(async move {
+            let (mut sock, _) = proxy_listener.accept().await.unwrap();
+            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if sock.read_exact(&mut b).await.is_err() {
+                    break;
+                }
+                req.push(b[0]);
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await;
+        });
+        let proxied_client = ReleaseHttpClient {
+            https_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+            retry_base_delay: Duration::from_millis(1),
+            ..ReleaseHttpClient::default()
+        };
+        let proxy_err = proxied_client
+            .get_bytes("https://api.github.com/repos/a/b", None, None, 1024)
+            .await
+            .unwrap_err();
+        assert!(proxy_err.contains("407"), "got: {proxy_err}");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        proxy_srv.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

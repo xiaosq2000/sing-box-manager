@@ -6,8 +6,9 @@ use sbm::operator::{
     discover_operator_inventory_path, init_signing_key_file, load_operator_config,
     load_signing_key, resolve_command_remote_with, save_operator_inventory,
 };
+use sbm::upgrade::{UpgradeOptions, UpgradeStatus, run_upgrade};
 use sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS;
-use sbm_ui::Ui;
+use sbm_ui::{Ui, safe_text};
 use std::env;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -274,4 +275,66 @@ pub(super) fn key(action: KeyAction, ui: &Ui) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+pub(super) fn upgrade(
+    current_version: &str,
+    check_only: bool,
+    target_version: Option<String>,
+    release_repo: String,
+    json: bool,
+    ui: &Ui,
+) -> Result<(), String> {
+    let explicit_target = target_version.is_some();
+    let opts = UpgradeOptions::production(
+        current_version.to_string(),
+        check_only,
+        target_version,
+        release_repo,
+    )?;
+    let report = run_upgrade(&opts)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let cur = safe_text(&report.current_version);
+    let target = safe_text(&report.target_version);
+    let exe = safe_text(&report.exe_path);
+    let repo = safe_text(&report.repo);
+    match report.status {
+        UpgradeStatus::UpToDate => {
+            println!("{}", ui.ok(&format!("sbm {cur} is up to date")));
+            println!("{}", ui.kv("Binary", &exe, 14));
+            println!("{}", ui.kv("Repository", &repo, 14));
+        }
+        UpgradeStatus::UpdateAvailable => {
+            println!(
+                "{}",
+                ui.warn(&format!("update available: sbm {cur} -> {target}"))
+            );
+            println!("{}", ui.kv("Binary", &exe, 14));
+            println!("{}", ui.kv("Repository", &repo, 14));
+            let mut next_cmd = "sbm upgrade".to_string();
+            if explicit_target {
+                next_cmd.push_str(&format!(" --version v{target}"));
+            }
+            if report.repo != sbm::release::DEFAULT_RELEASE_REPO {
+                next_cmd.push_str(&format!(" --repo {repo}"));
+            }
+            println!("{}", ui.kv("Next", &next_cmd, 14));
+        }
+        UpgradeStatus::Upgraded => {
+            println!("{}", ui.ok(&format!("upgraded sbm {cur} -> {target}")));
+            println!("{}", ui.kv("Binary", &exe, 14));
+            if let Some(ref sha) = report.sha256 {
+                println!("{}", ui.kv("SHA-256", &safe_text(sha), 14));
+            }
+            println!("{}", ui.kv("Repository", &repo, 14));
+        }
+    }
+    Ok(())
 }
