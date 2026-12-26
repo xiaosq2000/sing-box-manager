@@ -375,11 +375,36 @@ pub(crate) async fn status_for(
     })
 }
 
+pub(crate) fn protection_label(n: &sbm_model::QuotaProtectedNode, zh: bool) -> String {
+    use sbm_model::{QuotaDecision as D, QuotaEnforcement as E, QuotaObservation as O};
+    let t = |z: &'static str, e: &'static str| if zh { z } else { e };
+    let status = match (n.decision, n.enforcement) {
+        (D::Unknown, _) => t("限制未知", "Decision unknown"),
+        (_, E::Unknown) if n.privileged_exempt && !n.recovering => {
+            t("节点保护豁免 · 回执未知", "Exempt · unconfirmed")
+        }
+        (_, E::Unknown) => t("执行回执未知", "Receipt unknown"),
+        (_, E::Pending) if n.recovering => t("恢复处理中", "Recovering"),
+        (_, E::Pending) if n.privileged_exempt && !n.recovering => t("节点保护豁免", "Exempt"),
+        (D::Suspended, E::Pending) => t("等待生效", "Pending"),
+        (D::Allowed, E::Pending) => t("已允许 · 待确认", "Allowed · pending"),
+        (D::Suspended, E::Verified) => t("已暂停", "Suspended"),
+        (D::Allowed, _) if n.privileged_exempt => t("节点保护豁免", "Exempt"),
+        (D::Allowed, _) => t("已允许", "Allowed"),
+    };
+    let health = match n.observation {
+        O::Healthy => "",
+        O::Degraded => t(" · 统计降级", " · degraded"),
+        O::Disabled => t(" · 统计关闭", " · stats off"),
+    };
+    format!("{status}{health}")
+}
+
 impl StatusSnapshot {
     /// Shared wording for status and the subscription popup. Receipt and telemetry
     /// describe different things: a verified restriction can use degraded data.
     pub(crate) fn usage_lines(&self, zh: bool, compact: bool) -> Vec<String> {
-        use sbm_model::{QuotaDecision as D, QuotaEnforcement as E, QuotaObservation as O};
+        use sbm_model::{QuotaDecision as D, QuotaEnforcement as E};
         let Some(u) = &self.usage else { return vec![] };
         let t = |z: &'static str, e: &'static str| if zh { z } else { e };
         let freshness = if self.usage_fresh {
@@ -412,28 +437,8 @@ impl StatusSnapshot {
             }
         }
         for n in &u.quota_protected_nodes {
-            let status = match (n.decision, n.enforcement) {
-                (D::Unknown, _) => t("限制未知", "Decision unknown"),
-                (_, E::Unknown) if n.privileged_exempt && !n.recovering => {
-                    t("节点保护豁免 · 回执未知", "Exempt · unconfirmed")
-                }
-                (_, E::Unknown) => t("执行回执未知", "Receipt unknown"),
-                (_, E::Pending) if n.recovering => t("恢复处理中", "Recovering"),
-                (_, E::Pending) if n.privileged_exempt && !n.recovering => {
-                    t("节点保护豁免", "Exempt")
-                }
-                (D::Suspended, E::Pending) => t("等待生效", "Pending"),
-                (D::Allowed, E::Pending) => t("已允许 · 待确认", "Allowed · pending"),
-                (D::Suspended, E::Verified) => t("已暂停", "Suspended"),
-                (D::Allowed, _) if n.privileged_exempt => t("节点保护豁免", "Exempt"),
-                (D::Allowed, _) => t("已允许", "Allowed"),
-            };
-            let health = match n.observation {
-                O::Healthy => "",
-                O::Degraded => t(" · 统计降级", " · degraded"),
-                O::Disabled => t(" · 统计关闭", " · stats off"),
-            };
-            lines.push(format!("{status}{health} · {}", n.node_id));
+            let protection = protection_label(n, zh);
+            lines.push(format!("{protection} · {}", n.node_id));
             if !compact && n.decision == D::Suspended {
                 if n.node_blocked {
                     lines.push(t("节点流量保护", "Node protection").into());
@@ -558,7 +563,15 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
         };
         println!(
             "{}",
-            ui.kv(if zh { "全节点参考" } else { "All nodes" }, &quota, 12)
+            ui.kv(
+                if zh {
+                    "已记录用量"
+                } else {
+                    "Recorded usage"
+                },
+                &quota,
+                14
+            )
         );
     }
 

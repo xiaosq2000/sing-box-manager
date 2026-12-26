@@ -160,11 +160,30 @@ fn sync_progress(app: &mut AppState, rx: &mut watch::Receiver<ProgressSlot>) -> 
     false
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LivePath {
+    line: Option<crate::commands::selection::Line>,
+    route: Option<sbm_model::RouteStrategy>,
+}
+
+impl LivePath {
+    fn capture(app: &AppState) -> Self {
+        Self {
+            line: app.live().cloned(),
+            route: app.status.as_ref().and_then(|s| s.live_route),
+        }
+    }
+}
+
 enum Update {
     Snapshot(Box<(StatusSnapshot, ClientConfig, ClientState)>),
     Unavailable(String),
     Done(Outcome),
     Delay(String, Option<u64>),
+    Diagnostic(LivePath, Observation),
+}
+
+enum Observation {
     Latency(Option<u64>),
     Ip(Box<IpObservation>),
     Sites(Vec<CheckTargetResult>),
@@ -204,10 +223,17 @@ fn receive(app: &mut AppState, generation: u64, msg: Update) {
         Update::Delay(tag, ms) => {
             app.delays.insert(tag, ms);
         }
-        Update::Latency(ms) => app.diag.latency = ms,
-        Update::Ip(ip) => app.diag.ip = Some(*ip),
-        Update::Sites(items) => app.diag.sites.extend(items),
-        Update::Speed(sample) => app.diag.speed = Some(*sample),
+        Update::Diagnostic(path, result) => {
+            if path.line.is_none() || path != LivePath::capture(app) {
+                return;
+            }
+            match result {
+                Observation::Latency(ms) => app.diag.latency = ms,
+                Observation::Ip(ip) => app.diag.ip = Some(*ip),
+                Observation::Sites(items) => app.diag.sites.extend(items),
+                Observation::Speed(sample) => app.diag.speed = Some(*sample),
+            }
+        }
     }
 }
 
@@ -389,7 +415,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
                         | E::Desktop(_)
                 )
             ) {
-                app.notify(app.t(
+                app.show_feedback(Feedback::Message(
                     "正在保存，请稍后再退出",
                     "Wait for the change before quitting",
                 ));
@@ -401,6 +427,8 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
             task.abort();
         }
         let generation = app.generation;
+        let path = LivePath::capture(&app);
+        let dual_stack = app.dual_stack;
         let st = storage.clone();
         let out = tx.clone();
         let tags = if action == E::Probe {
@@ -408,7 +436,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
         } else {
             vec![]
         };
-        // A terminal-owning command must run with the user's normal stdin and cursor.
+        // The TUI mask cannot protect external TUN/macOS prompts or terminal history.
         let suspended = if needs_terminal(&action, &app.config) {
             guard.suspend()?;
             let outcome = system_action(&st, &action);
@@ -423,7 +451,21 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
         job = Some(tokio::spawn(async move {
             let result = match suspended {
                 Some(result) => result,
-                None => run_action(&st, &action, tags, generation, &out, progress).await,
+                None => {
+                    run_action(
+                        &st,
+                        &action,
+                        Dispatch {
+                            seq: generation,
+                            tags,
+                            path,
+                            dual_stack,
+                        },
+                        &out,
+                        progress,
+                    )
+                    .await
+                }
             };
             let fetched = match &result {
                 Ok(Some(Feedback::Refresh(_, _, fetched))) => fetched.clone(),
@@ -524,16 +566,31 @@ async fn probe(client: ClashClient, tags: Vec<String>, seq: u64, tx: &Sender) {
     }
 }
 
+struct Dispatch {
+    seq: u64,
+    tags: Vec<String>,
+    path: LivePath,
+    dual_stack: bool,
+}
+
 async fn run_action(
     st: &ClientStorage,
     effect: &E,
-    tags: Vec<String>,
-    seq: u64,
+    dispatch: Dispatch,
     tx: &Sender,
     progress: watch::Sender<ProgressSlot>,
 ) -> Outcome {
-    let send = |msg| async move {
-        let _ = tx.send((seq, msg)).await;
+    let Dispatch {
+        seq,
+        tags,
+        path,
+        dual_stack,
+    } = dispatch;
+    let send = |result| {
+        let msg = Update::Diagnostic(path.clone(), result);
+        async move {
+            let _ = tx.send((seq, msg)).await;
+        }
     };
     let switched = |live| {
         if live {
@@ -591,18 +648,21 @@ async fn run_action(
         E::Probe => probe(resolve_clash(st, true)?, tags, seq, tx).await,
         E::Ip(dual) => {
             let _ = resolve_clash(st, true)?;
-            send(Update::Ip(Box::new(run_ip_observation(st, *dual).await?))).await
+            send(Observation::Ip(Box::new(
+                run_ip_observation(st, *dual).await?,
+            )))
+            .await
         }
         E::Sites(preset) => {
             let _ = resolve_clash(st, true)?;
-            send(Update::Sites(
+            send(Observation::Sites(
                 run_check_matrix(st, preset.targets(), 1).await?,
             ))
             .await
         }
         E::Speed => {
             let _ = resolve_clash(st, true)?;
-            send(Update::Speed(Box::new(
+            send(Observation::Speed(Box::new(
                 run_speed_test(st, DEFAULT_SPEED_MB).await?,
             )))
             .await
@@ -615,11 +675,11 @@ async fn run_action(
                     .await
                     .ok()
                     .map(|d| d.as_millis() as u64);
-                send(Update::Latency(ms)).await;
+                send(Observation::Latency(ms)).await;
             };
             let ip = async {
-                let result = run_ip_observation(st, false).await?;
-                send(Update::Ip(Box::new(result))).await;
+                let result = run_ip_observation(st, dual_stack).await?;
+                send(Observation::Ip(Box::new(result))).await;
                 Ok::<_, String>(())
             };
             let sites = async {
@@ -628,7 +688,7 @@ async fn run_action(
                     .into_iter()
                     .filter(|t| matches!(t.id.as_str(), "github" | "google" | "youtube"))
                     .collect();
-                send(Update::Sites(run_check_matrix(st, targets, 1).await?)).await;
+                send(Observation::Sites(run_check_matrix(st, targets, 1).await?)).await;
                 Ok::<_, String>(())
             };
             let ((), ip, sites) = tokio::join!(delay, ip, sites);

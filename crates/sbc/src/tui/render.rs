@@ -1,6 +1,6 @@
-//! Terminal-default colors. Only the focus pointer uses an accent.
+//! Presentation boundary: masked views admit only typed metrics and known labels.
 use super::app::{
-    AppEffect as E, AppState, Feedback, Page, Popup, UpgradeProgress, clean, preset_label,
+    AppEffect as E, AppState, Feedback, Node, Page, Popup, UpgradeProgress, clean, preset_label,
 };
 use ratatui::{
     Frame,
@@ -15,7 +15,7 @@ use sbc_core::{
 };
 use sbm_model::{Protocol, ROUTE_STRATEGIES, RouteStrategy};
 use sbm_ui::{
-    format_bytes, pad_right_display, truncate_display,
+    SemanticRole as Role, format_bytes, pad_right_display, truncate_display,
     tui::{self, Dialog, Header, Row, Screen, Ui, spinner},
 };
 
@@ -196,11 +196,7 @@ fn status(a: &AppState, width: usize) -> Row {
     };
     let label = a.current().map_or_else(
         || a.t("线路未知", "Line unknown").to_owned(),
-        |l| {
-            a.status
-                .as_ref()
-                .map_or_else(|| l.label(), |s| s.lines.display_label(l))
-        },
+        |l| line_label(a, l),
     );
     let route = if a.enabled()
         && a.status
@@ -264,11 +260,154 @@ fn warning(a: &AppState) -> Option<String> {
             .lines
             .saved_line
             .as_ref()
-            .map(|line| format!("{} {}", t("已保存", "Saved"), s.lines.display_label(line)));
+            .map(|line| format!("{} {}", t("已保存", "Saved"), line_label(a, line)));
     } else {
         return None;
     };
     Some(msg.into())
+}
+
+fn node_name(a: &AppState, index: usize) -> String {
+    if a.privacy_mask {
+        format!("Node {}", index + 1)
+    } else {
+        a.nodes[index].name.clone()
+    }
+}
+
+fn line_label(a: &AppState, line: &crate::commands::selection::Line) -> String {
+    if !a.privacy_mask {
+        return a
+            .status
+            .as_ref()
+            .map_or_else(|| line.label(), |s| s.lines.display_label(line));
+    }
+    let name = a
+        .nodes
+        .iter()
+        .position(|n| n.id == line.node)
+        .map_or_else(|| "Node ?".into(), |i| node_name(a, i));
+    format!("{name} · {}", line.protocol.as_str())
+}
+
+fn tier(ms: f64, fast: f64, slow: f64) -> Role {
+    if ms < fast {
+        Role::Ok
+    } else if ms < slow {
+        Role::Warn
+    } else {
+        Role::Error
+    }
+}
+
+fn probe_delay(a: &AppState, n: &Node, protocol: Option<usize>) -> Span<'static> {
+    let mut probes = n
+        .protocols
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| protocol.is_none_or(|p| p == *i))
+        .filter_map(|(_, (_, tag))| a.delays.get(tag))
+        .peekable();
+    if probes.peek().is_none() {
+        return a.ui.span("—", Role::Muted);
+    }
+    match probes.flatten().min() {
+        Some(ms) => a.ui.span(format!("{ms} ms"), tier(*ms as f64, 100., 250.)),
+        None => a.ui.span(a.t("失败", "Fail"), Role::Error),
+    }
+}
+
+fn field(a: &AppState, label: &str, value: Span<'static>) -> Row {
+    Line::from(vec![
+        a.ui.span(pad_right_display(label, 11), Role::Muted),
+        value,
+    ])
+}
+
+// Return both layouts from the same ID join; compact quota must retain its age.
+fn node_usage(
+    a: &AppState,
+    n: &Node,
+    width: usize,
+) -> (Vec<Row>, Option<Span<'static>>, Option<String>) {
+    let t = |z, e| a.t(z, e);
+    let label = t("用量", "Usage");
+    let value_width = width.saturating_sub(11).max(8);
+    if a.privacy_mask {
+        return (vec![], None, None);
+    }
+    let Some((s, u)) = a.status.as_ref().and_then(|s| Some((s, s.usage.as_ref()?))) else {
+        let value = a.ui.span(t("不可用", "Unavailable"), Role::Muted);
+        return (vec![field(a, label, value.clone())], Some(value), None);
+    };
+    let quota = u
+        .account_quota
+        .as_ref()
+        .filter(|q| q.node_id == n.id && q.limit_bytes > 0);
+    let recorded = u.nodes.iter().find(|nu| nu.node_id == n.id);
+    let protection = u.quota_protected_nodes.iter().find(|p| p.node_id == n.id);
+    let freshness = if quota.is_some() && s.quota_stale {
+        t("旧周期缓存", "Past cycle")
+    } else if s.usage_fresh {
+        t("最新", "fresh")
+    } else {
+        t("缓存", "cached")
+    };
+    let (mut rows, summary) = if let Some(q) = quota {
+        let amount = truncate_display(
+            &format!(
+                "{} / {} ({:.1}%)",
+                format_bytes(q.billed_bytes),
+                format_bytes(q.limit_bytes),
+                q.quota_percent().unwrap_or_default()
+            ),
+            value_width,
+        );
+        let concise = format!(
+            "{:.1}% · {freshness}",
+            q.quota_percent().unwrap_or_default()
+        );
+        (
+            vec![
+                field(a, label, amount.into()),
+                field(a, "", a.ui.span(freshness, Role::Muted)),
+            ],
+            concise.into(),
+        )
+    } else {
+        let value = if let Some(nu) = recorded {
+            Span::raw(truncate_display(
+                &format!("{} · {freshness}", format_bytes(nu.billed_bytes)),
+                value_width,
+            ))
+        } else {
+            a.ui.span(t("未采集用量", "Usage not collected"), Role::Muted)
+        };
+        (vec![field(a, label, value.clone())], value)
+    };
+    let protection_text = protection.map(|p| crate::commands::protection_label(p, a.ui.zh));
+    if let Some(ref text) = protection_text {
+        rows.push(field(
+            a,
+            t("保护", "Protection"),
+            truncate_display(text, value_width).into(),
+        ));
+    }
+    (rows, Some(summary), protection_text)
+}
+
+fn note_lines(note: &str, width: usize) -> Vec<Row> {
+    let mut used = 0;
+    for (i, ch) in note.char_indices() {
+        used += sbm_ui::display_width(ch.encode_utf8(&mut [0; 4]));
+        if used > width {
+            return vec![
+                Line::from(note[..i].to_owned()).dim(),
+                Line::from(truncate_display(note[i..].trim_start(), width)).dim(),
+            ];
+        }
+    }
+    vec![Line::from(note.to_owned()).dim()]
 }
 
 fn line_rows(a: &AppState) -> (Vec<Row>, Option<usize>) {
@@ -282,21 +421,12 @@ fn line_rows(a: &AppState) -> (Vec<Row>, Option<usize>) {
             let name = match protocol {
                 Some((p, _)) if a.nodes.len() > 1 => format!("   {}", p.as_str()),
                 Some((p, _)) => p.as_str().to_owned(),
-                None => truncate_display(&n.name, 15),
+                None => truncate_display(&node_name(a, f.node), 15),
             };
             let mut spans = vec![Span::raw(pad_right_display(&name, 16))];
-            let mut values = n
-                .protocols
-                .iter()
-                .filter(|p| protocol.is_none_or(|target| target == *p))
-                .filter_map(|(_, tag)| a.delays.get(tag));
-            if let Some(first) = values.next() {
-                let ms = std::iter::once(first).chain(values).flatten().min();
-                let text = ms.map_or_else(
-                    || a.t("  失败", "  Fail").into(),
-                    |ms| format!("{ms:>3} ms"),
-                );
-                spans.push(Span::raw(text).dim());
+            let delay = probe_delay(a, n, f.protocol);
+            if delay.content != "—" {
+                spans.push(delay);
             }
             if a.current()
                 .is_some_and(|l| l.node == n.id && protocol.is_none_or(|(p, _)| *p == l.protocol))
@@ -309,154 +439,318 @@ fn line_rows(a: &AppState) -> (Vec<Row>, Option<usize>) {
     (list, selected)
 }
 
-fn preview(a: &AppState) -> (Vec<Row>, [Row; 2]) {
+fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
     let t = |z, e| a.t(z, e);
     let Some(n) = a.nodes.get(a.focus.node) else {
-        return (vec![], Default::default());
+        return Default::default();
     };
     let p = a.focus.protocol.map(|i| n.protocols[i].0);
     let active = a
         .current()
         .is_some_and(|l| l.node == n.id && p.is_none_or(|p| l.protocol == p));
-    let label = if !active {
-        t("预览", "Preview")
+    let (label, role) = if !active {
+        (t("预览", "Preview"), Role::Muted)
     } else if a.enabled() {
-        t("正在使用", "In use")
+        (t("正在使用", "In use"), Role::Ok)
     } else {
-        t("已保存", "Saved")
+        (t("已保存", "Saved"), Role::Muted)
     };
-    let name = p.map_or_else(|| n.name.clone(), |p| p.as_str().to_owned());
-    let mut full = vec![Line::from(vec![
-        Span::raw(name).bold(),
-        Span::raw(format!("   {label}")).dim(),
-    ])];
-    let heading = |p: Protocol, transport: &str| {
+    let name = node_name(a, a.focus.node);
+    let note = n.note.as_deref().filter(|_| !a.privacy_mask);
+    let heading = |name: &str| {
         Line::from(vec![
-            pad_right_display(p.as_str(), 11).into(),
-            Span::raw(pad_right_display(transport, 10)).dim(),
+            Span::raw(truncate_display(
+                name,
+                width.saturating_sub(sbm_ui::display_width(label) + 3),
+            ))
+            .bold(),
+            a.ui.span(format!("   {label}"), role),
         ])
     };
-    let hint = t("d 诊断当前连接", "d Check live connection");
-    let compact = if let Some(p) = p {
+    let mut full = vec![];
+    if let Some(p) = p {
         let [transport, summary, first, second] = guide(&a.ui, p, n.tls);
+        if a.nodes.len() == 1 {
+            let (_, summary, protection) = node_usage(a, n, width);
+            let budget = summary
+                .as_ref()
+                .map_or(width, |s| width.saturating_sub(s.width() + 3));
+            let mut header = Line::from(Span::raw(truncate_display(&name, budget)).bold());
+            if let Some(value) = summary {
+                header.spans.extend([" · ".into(), value]);
+            }
+            full.push(header);
+            if let Some(text) = protection {
+                full.push(Line::from(
+                    a.ui.span(truncate_display(&text, width), Role::Warn),
+                ));
+            }
+            if let Some(note) = note {
+                full.push(Line::from(truncate_display(note, width)).dim());
+            }
+        }
         full.extend([
+            heading(p.as_str()),
             Line::from(transport).dim(),
             summary.into(),
             first.into(),
             second.into(),
-            Line::from(hint).dim(),
         ]);
-        let mut h = heading(p, transport);
-        h.spans.push(Span::raw(format!("  {hint}")).dim());
-        [h, summary.into()]
-    } else {
-        let mut short = [Row::default(), Row::default()];
-        for (i, (p, _)) in n.protocols.iter().enumerate() {
-            let [transport, summary, ..] = guide(&a.ui, *p, n.tls);
-            let mut h = heading(*p, transport);
-            full.extend([h.clone(), Line::from(summary).dim()]);
-            if i < 2 {
-                h.spans.push(format!("  {summary}").into());
-                short[i] = h;
-            }
+        let hint = t("d 诊断当前连接", "d Check live connection");
+        if a.nodes.len() > 1 {
+            full.push(Line::from(hint).dim());
         }
-        short
-    };
-    (full, compact)
+        let short = Line::from(vec![
+            pad_right_display(p.as_str(), 11).into(),
+            Span::raw(pad_right_display(transport, 10)).dim(),
+            Span::raw(format!("  {hint}")).dim(),
+        ]);
+        return (full, [short, summary.into()]);
+    }
+    let title = heading(&name);
+    full.push(title.clone());
+    if let Some(note) = note {
+        full.extend(note_lines(note, width));
+    }
+    let latency = field(a, t("延迟", "Latency"), probe_delay(a, n, None));
+    full.push(latency.clone());
+    let protocols = n
+        .protocols
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if sbm_ui::display_width(&protocols) + 11 > width {
+        full.push(Line::from(t("协议", "Protocols")).dim());
+        full.push(protocols.into());
+    } else {
+        full.push(field(a, t("协议", "Protocols"), protocols.into()));
+    }
+    let (usage, summary, _) = node_usage(a, n, width);
+    let second = summary.map_or(latency, Line::from);
+    full.extend(usage);
+    (full, [title, second])
+}
+
+fn ttfb(a: &AppState, ms: Option<f64>) -> Span<'static> {
+    match ms {
+        Some(ms) => a.ui.span(format!("{ms:.0} ms"), tier(ms, 150., 400.)),
+        None => a.ui.span("—", Role::Muted),
+    }
 }
 
 fn site(a: &AppState, item: &crate::commands::CheckTargetResult) -> Row {
-    let time = item
-        .median_ttfb_ms
-        .map_or_else(|| "—".to_string(), |ms| format!("{ms:.0} ms"));
-    let value = if item.ok {
-        time
-    } else if let Some(code) = item.http_status {
-        format!("HTTP {code}")
-    } else {
-        a.t("失败", "Failed").to_owned()
-    };
-    a.ui.field(&item.id, &value)
-}
-
-fn diagnostic(a: &AppState) -> (Vec<Row>, [Row; 2]) {
-    let t = |z, e| a.t(z, e);
-    let d = &a.diag;
-    let ip = d.ip.as_ref().map_or("—", |ip| {
-        ip.ipv4.as_deref().unwrap_or(t("失败", "Failed"))
+    use sbc_core::diagnostic::CheckPreset;
+    static IDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        CheckPreset::All
+            .targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
     });
-    let delay = d
-        .latency
-        .map_or_else(|| "—".into(), |ms| format!("{ms} ms"));
-    let sites = if d.sites.is_empty() {
-        "—".into()
+    let id = if a.privacy_mask && !IDS.contains(&item.id) {
+        "•••".into()
     } else {
-        format!(
-            "{}/{}",
-            d.sites.iter().filter(|s| s.ok).count(),
-            d.sites.len()
-        )
+        clean(&item.id)
     };
-    let speed = d.speed.as_ref().map(|s| {
-        s.mbit_per_second.filter(|_| s.passed(true)).map_or_else(
-            || t("失败", "Failed").to_owned(),
-            |r| format!("{r:.1} Mbps"),
-        )
-    });
-    let label = t("当前连接", "Live path");
-    let title = format!(
-        "{} · {}",
-        label,
-        a.live().map_or("—", |l| l.protocol.as_str())
-    );
-    let mut full = vec![
-        Line::from(title).bold(),
-        a.ui.field(t("出口 IP", "Exit IP"), ip),
+    let (mark, role) = if item.total == 0 {
+        ("·", Role::Muted)
+    } else if item.ok {
+        (a.ui.glyphs.ok, Role::Ok)
+    } else {
+        (a.ui.glyphs.err, Role::Error)
+    };
+    let mut spans = vec![
+        a.ui.span(mark, role),
+        format!(" {}", pad_right_display(&id, 11)).into(),
+        ttfb(a, item.median_ttfb_ms),
     ];
-    if let Some(res) = &d.ip
-        && (res.ipv6.is_some() || res.ipv6_error.is_some())
-    {
-        full.push(a.ui.field(
-            "IPv6",
-            res.ipv6.as_deref().unwrap_or(t("不可用", "Unavailable")),
+    if let Some(code) = item.http_status {
+        spans.push(a.ui.span(format!("  {code}"), role));
+    } else if !item.issue.is_empty() {
+        spans.push(a.ui.span(
+            if a.privacy_mask {
+                "  •••".into()
+            } else {
+                format!("  {}", clean(&item.issue))
+            },
+            role,
         ));
     }
-    full.push(a.ui.field(t("线路延迟", "Line latency"), &delay));
-    if let Some(speed) = &speed {
-        full.push(a.ui.field(t("下载", "Download"), speed));
+    Line::from(spans)
+}
+
+fn ip_row(a: &AppState, family: &str, ip: Option<&str>, error: bool, ms: Option<f64>) -> Row {
+    let value = if error {
+        a.ui.span(a.t("失败", "Failed"), Role::Error)
+    } else if let Some(ip) = ip {
+        if a.privacy_mask {
+            a.ui.span("•••", Role::Muted)
+        } else {
+            clean(ip).into()
+        }
+    } else {
+        a.ui.span("—", Role::Muted)
+    };
+    let mut row = field(a, family, value);
+    if !error && ms.is_some() {
+        row.spans.extend([" (".into(), ttfb(a, ms), ")".into()]);
     }
+    row
+}
+
+fn diagnostic(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
+    let t = |z, e| a.t(z, e);
+    let d = &a.diag;
+    let ip = d.ip.as_ref();
+    let strategy = a
+        .status
+        .as_ref()
+        .and_then(|s| s.live_route)
+        .map_or("—", |r| route(&a.ui, r));
+    let title = format!("{} · {strategy}", t("当前路径出口", "Observed exit"));
+    let mut full = vec![Line::from(title.clone()).bold()];
+    if let Some(l) = a.live() {
+        let protocol = l.protocol.as_str();
+        if full[0].width() + 3 + protocol.len() <= width {
+            full[0]
+                .spans
+                .push(a.ui.span(format!(" · {protocol}"), Role::Accent));
+        } else if full[0].width() + 1 + protocol.len() <= width {
+            full[0]
+                .spans
+                .push(a.ui.span(format!(" {protocol}"), Role::Accent));
+        } else {
+            full.push(field(
+                a,
+                t("协议", "Protocol"),
+                a.ui.span(protocol, Role::Accent),
+            ));
+        }
+    }
+    let compact_heading = full[0].clone();
+    let v4 = ip_row(
+        a,
+        "IPv4",
+        ip.and_then(|i| i.ipv4.as_deref()),
+        ip.is_some_and(|i| i.ipv4_error.is_some()),
+        ip.and_then(|i| i.ipv4_ttfb_ms),
+    );
+    full.push(v4.clone());
+    if !a.privacy_mask
+        && let Some(details) = ip
+            .filter(|i| i.ipv4.is_some() && i.ipv4_error.is_none())
+            .and_then(|i| i.details.as_ref())
+    {
+        let asn = if details.asn > 0 {
+            format!("AS{}", details.asn)
+        } else {
+            String::new()
+        };
+        for (label, parts) in [
+            (t("位置", "Location"), [&details.country, &details.city]),
+            (t("网络", "Network"), [&asn, &details.organization]),
+        ] {
+            let mut deduped: Vec<String> = Vec::with_capacity(2);
+            for raw in parts {
+                let text = clean(raw);
+                if !text.is_empty()
+                    && !deduped
+                        .last()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(&text))
+                {
+                    deduped.push(text);
+                }
+            }
+            if !deduped.is_empty() {
+                full.push(field(a, label, deduped.join(" · ").into()));
+            }
+        }
+    }
+    if a.dual_stack || ip.is_some_and(|i| i.ipv6.is_some() || i.ipv6_error.is_some()) {
+        full.push(ip_row(
+            a,
+            "IPv6",
+            ip.and_then(|i| i.ipv6.as_deref()),
+            ip.is_some_and(|i| i.ipv6_error.is_some()),
+            ip.and_then(|i| i.ipv6_ttfb_ms),
+        ));
+    }
+    let latency = ttfb(a, d.latency.map(|ms| ms as f64));
+    full.push(field(a, t("线路 TTFB", "Line TTFB"), latency.clone()));
+    let speed = if a.busy == Some(E::Speed) {
+        a.ui.span(spinner(a.frame), Role::Accent)
+    } else if let Some(s) = &d.speed {
+        match s.mbit_per_second.filter(|_| s.passed(true)) {
+            Some(rate) => a.ui.span(
+                format!("{rate:.1} Mbps"),
+                if rate >= 50. {
+                    Role::Ok
+                } else if rate >= 10. {
+                    Role::Accent
+                } else {
+                    Role::Warn
+                },
+            ),
+            None => a.ui.span(t("失败", "Failed"), Role::Error),
+        }
+    } else {
+        a.ui.span("—", Role::Muted)
+    };
+    full.push(field(a, t("下载", "Download"), speed.clone()));
     if a.page == Page::Diagnostics {
-        full.push(a.ui.field(t("站点", "Sites"), &sites));
-        if let Some(sample) = &d.speed
-            && !sample.issue.is_empty()
-        {
-            full.push(clean(&sample.issue).into());
-        }
-        if let Some(err) = d.ip.as_ref().and_then(|ip| ip.ipv4_error.as_ref()) {
-            full.push(clean(err).into());
-        }
-        if let Some(s) = d.sites.get(a.details_index) {
-            full.push(Line::from(clean(&s.url)).dim());
-            if !s.issue.is_empty() {
-                full.push(clean(&s.issue).into());
+        let sites = if d.sites.is_empty() {
+            a.ui.span("—", Role::Muted)
+        } else {
+            format!(
+                "{}/{}",
+                d.sites.iter().filter(|s| s.ok).count(),
+                d.sites.len()
+            )
+            .into()
+        };
+        full.push(field(a, t("站点", "Sites"), sites));
+        if !a.privacy_mask {
+            let selected = d.sites.get(a.details_index);
+            for text in [
+                d.speed.as_ref().map(|s| &s.issue),
+                ip.and_then(|i| i.ipv4_error.as_ref()),
+                ip.and_then(|i| i.ipv6_error.as_ref()),
+                selected.map(|s| &s.url),
+                selected.map(|s| &s.issue),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            {
+                full.push(Line::from(clean(text)).dim());
             }
         }
     } else {
         full.extend(d.sites.iter().take(3).map(|s| site(a, s)));
         full.push(Line::from(t("v 详情", "v Details")).dim());
     }
-    let summary = format!("{label}  {delay}   {} {sites}", t("站点", "Sites"));
-    let short = Line::from(vec![
-        format!("IP  {ip}").into(),
-        speed.map(|s| format!("  {s}")).unwrap_or_default().into(),
-        Span::raw(if a.page == Page::Home {
-            t("  v 详情", "  v Details")
-        } else {
-            ""
-        })
-        .dim(),
-    ]);
-    (full, [summary.into(), short])
+    let mut short_spans = vec![v4.spans[1].clone()];
+    short_spans.push(Span::styled(
+        format!("  {}", latency.content),
+        latency.style,
+    ));
+    if d.speed.is_some() || a.busy == Some(E::Speed) {
+        short_spans.push(Span::styled(format!("  {}", speed.content), speed.style));
+    }
+    let short = Line::from(short_spans);
+    (full, [compact_heading, short])
+}
+
+fn version(a: &AppState, raw: &str) -> String {
+    // Do not echo arbitrary strings in prerelease/build identifiers, even if valid SemVer.
+    if a.privacy_mask
+        && (!raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || sbc_core::model::compare_semver(raw, raw).is_err())
+    {
+        return "—".into();
+    }
+    sanitize_version_text(raw).unwrap_or_else(|| "—".into())
 }
 
 fn upgrade_banner(a: &AppState, width: usize) -> Option<Row> {
@@ -468,7 +762,7 @@ fn upgrade_banner(a: &AppState, width: usize) -> Option<Row> {
     }
     let notice = UpgradeNotice::from(a.visible_pending_upgrade()?);
     let labels: Vec<_> = upgrade_components(&notice)
-        .map(|(name, v)| format!("{name} {v}"))
+        .map(|(name, v)| format!("{name} {}", version(a, &v)))
         .collect();
     let components = labels.join(a.t("、", ", "));
     let hint = a.t(" · u 更新", " · u Upgrade");
@@ -490,6 +784,7 @@ fn upgrade_progress(a: &AppState) -> String {
     match &a.upgrade_progress {
         None => a.t("正在更新", "Upgrading").into(),
         Some(P::FetchingManifest) => a.t("检查更新", "Fetching manifest").into(),
+        Some(P::Downloading { .. }) if a.privacy_mask => a.t("下载中", "Downloading").into(),
         Some(P::Downloading {
             received, total, ..
         }) => {
@@ -603,7 +898,11 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                 ));
             }
             if let Some(tun) = &a.state.active_tun {
-                info.push(ui.field(t("生效时间", "Applied"), &clean(&tun.since)));
+                if a.privacy_mask {
+                    info.push(t("TUN 已生效", "TUN active").into());
+                } else {
+                    info.push(ui.field(t("生效时间", "Applied"), &clean(&tun.since)));
+                }
                 if tun.tun_update_available {
                     let action = if width < 33 {
                         "Choose TUN to update"
@@ -616,12 +915,20 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
             if let Some(s) = &a.status
                 && let Some(l) = &s.lines.saved_line
             {
-                info.push(ui.field(t("已保存", "Saved"), &s.lines.display_label(l)));
+                info.push(ui.field(t("已保存", "Saved"), &line_label(a, l)));
             }
             (t("工作模式", "Capture mode"), modes)
         }
         Popup::Subscription => {
-            if let Some(s) = &a.status {
+            if a.privacy_mask {
+                if !ui.zh && width < 35 {
+                    info.extend(["[Subscription details".into(), "hidden]".into()]);
+                } else {
+                    info.push(
+                        t("[隐私模式已隐藏订阅详情]", "[Subscription details hidden]").into(),
+                    );
+                }
+            } else if let Some(s) = &a.status {
                 info.extend(
                     s.usage_lines(ui.zh, true)
                         .into_iter()
@@ -637,7 +944,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                         .map(|v| format!(" / {}", format_bytes(v)))
                         .unwrap_or_default();
                     info.push(ui.field(
-                        t("全节点参考", "All nodes"),
+                        t("已记录用量", "Recorded usage"),
                         &format!("{}{total}", format_bytes(u.billed_bytes())),
                     ));
                 }
@@ -672,7 +979,15 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
             ];
             info.push(t("常规代理下自动生效的范围", "Saved proxy preferences").into());
             if let Some(s) = &a.status {
-                info.push(ui.field(t("桌面代理", "Desktop now"), &clean(&s.desktop_scope_state)));
+                info.push(ui.field(
+                    t("桌面代理", "Desktop now"),
+                    match s.desktop_scope_state.as_str() {
+                        "on" => "on",
+                        "off" => "off",
+                        "other" => "other",
+                        _ => "unavailable",
+                    },
+                ));
             }
             (t("生效范围", "Proxy scopes"), items)
         }
@@ -695,7 +1010,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                     } else {
                         status.sing_box_version.as_deref()
                     }
-                    .and_then(sanitize_version_text)
+                    .map(|raw| version(a, raw))
                     .unwrap_or_else(|| "—".into());
                     let label = if compact {
                         title = t("更新？上次检查：", "Upgrade? Last check:");
@@ -707,14 +1022,11 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                     };
                     let budget =
                         columns.saturating_sub(sbm_ui::display_width(label) + name.len() + 4) / 2;
-                    info.push(
-                        format!(
-                            "{label}{name} {} → {}",
-                            truncate_display(&current, budget),
-                            truncate_display(&target, budget)
-                        )
-                        .into(),
-                    );
+                    let current = truncate_display(&current, budget);
+                    let target = truncate_display(&version(a, &target), budget);
+                    let mut spans = vec![format!("{label}{name} {current} → ").into()];
+                    spans.extend(ui.version_diff(&current, &target));
+                    info.push(Line::from(spans));
                 }
             }
             let copy = if compact {
@@ -752,6 +1064,7 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                         "o   开关       r   分流       m   菜单",
                         "o   Power     r   Route     m   Menu",
                     ),
+                    t("M   隐私遮罩", "M   Privacy mask"),
                     t("u   更新客户端与内核", "u   Upgrade client & core"),
                     t(
                         "p   比较可选线路延迟，不切换",
@@ -779,15 +1092,11 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
     Dialog { title, info, items }
 }
 
-fn page(a: &AppState, width: u16) -> Screen {
+fn page(a: &AppState, area: ratatui::layout::Rect) -> Screen {
     let ui = &a.ui;
     let t = |z, e| ui.t(z, e);
     let back = ("Esc", t("返回", "Back"));
-    let content_width = usize::from(
-        width
-            .saturating_sub(if width >= 60 { 6 } else { 2 })
-            .min(100),
-    );
+    let (content_width, inspector_width) = tui::pane_widths(area, true);
     let mut s = Screen {
         status: status(a, content_width),
         banner: None,
@@ -800,7 +1109,8 @@ fn page(a: &AppState, width: u16) -> Screen {
     };
     match a.page {
         Page::Home => {
-            s.banner = upgrade_banner(a, content_width);
+            s.banner =
+                upgrade_banner(a, content_width).map(|row| row.style(ui.style(Role::Accent)));
             s.heading = if a.nodes.len() == 1 {
                 t("协议", "Protocols")
             } else {
@@ -809,13 +1119,14 @@ fn page(a: &AppState, width: u16) -> Screen {
             .into();
             (s.rows, s.cursor) = line_rows(a);
             (s.detail, s.compact) = if a.diag.visible {
-                diagnostic(a)
+                diagnostic(a, inspector_width)
             } else {
-                preview(a)
+                preview(a, inspector_width)
             };
             if let Some(warning) = warning(a) {
-                s.detail.insert(0, Line::from(warning.clone()));
-                s.compact[0] = warning.into();
+                let warning = Line::from(ui.span(warning, Role::Warn));
+                s.detail.insert(0, warning.clone());
+                s.compact[0] = warning;
             }
             let action = if a.focus.protocol.is_none() {
                 t("展开", "Expand")
@@ -846,7 +1157,7 @@ fn page(a: &AppState, width: u16) -> Screen {
             )
             .into();
             s.rows = a.diag.sites.iter().map(|item| site(a, item)).collect();
-            (s.detail, s.compact) = diagnostic(a);
+            (s.detail, s.compact) = diagnostic(a, inspector_width);
             s.keys = vec![
                 ("d", t("当前连接", "Live")),
                 ("s", t("测速", "Speed")),
@@ -860,7 +1171,10 @@ fn page(a: &AppState, width: u16) -> Screen {
         Page::Connections => {
             let conns = a.filtered_connections();
             let title = t("连接", "Connections");
-            s.heading = if a.conn_filtering || !a.conn_filter.is_empty() {
+            let filtered = a.conn_filtering || !a.conn_filter.is_empty();
+            s.heading = if filtered && a.privacy_mask {
+                format!("{title} · {} · {}", conns.len(), t("筛选中", "filtered"))
+            } else if filtered {
                 format!(
                     "{title} / {}{}",
                     clean(&a.conn_filter),
@@ -872,6 +1186,27 @@ fn page(a: &AppState, width: u16) -> Screen {
             .into();
             for (i, c) in conns.iter().enumerate() {
                 let m = &c.metadata;
+                let flow = || {
+                    format!(
+                        "↓ {}   ↑ {}",
+                        format_bytes(c.download),
+                        format_bytes(c.upload)
+                    )
+                };
+                if a.privacy_mask {
+                    let network = match m.network.as_str() {
+                        "tcp" => "tcp",
+                        "udp" => "udp",
+                        _ => "conn",
+                    };
+                    let label = format!("{} #{} · {network}", t("连接", "Conn"), i + 1);
+                    s.rows.push(label.clone().into());
+                    if i == a.details_index {
+                        s.compact = [label.into(), flow().into()];
+                        s.detail = s.compact.to_vec();
+                    }
+                    continue;
+                }
                 let host = clean(if m.host.is_empty() {
                     &m.destination_ip
                 } else {
@@ -879,11 +1214,7 @@ fn page(a: &AppState, width: u16) -> Screen {
                 });
                 s.rows.push(host.clone().into());
                 if i == a.details_index {
-                    let flow = format!(
-                        "↓ {}   ↑ {}",
-                        format_bytes(c.download),
-                        format_bytes(c.upload)
-                    );
+                    let flow = flow();
                     let path = clean(&c.chains.join(" → "));
                     s.detail = vec![
                         Line::from(host).bold(),
@@ -901,6 +1232,19 @@ fn page(a: &AppState, width: u16) -> Screen {
                 ("t", t("日志", "Logs")),
                 back,
             ];
+        }
+        Page::Logs if a.privacy_mask => {
+            let message = t(
+                "隐私模式已开启 · 日志已隐藏（按 M 显示）",
+                "Privacy mode on · Logs hidden (M to reveal)",
+            );
+            if content_width >= sbm_ui::display_width(message) {
+                s.banner = Some(message.into());
+            } else {
+                s.heading = t("隐私模式已开启", "Privacy mode on").into();
+                s.compact[0] = t("日志已隐藏（按 M 显示）", "Logs hidden (M to reveal)").into();
+            }
+            s.keys = vec![("t", t("连接", "Connections")), back];
         }
         Page::Logs => {
             s.heading = if a.logs_follow {
@@ -932,8 +1276,21 @@ fn page(a: &AppState, width: u16) -> Screen {
             ];
         }
     }
+    let mask = ("M", t("隐私遮罩", "Privacy mask"));
+    let needed: usize = s
+        .keys
+        .iter()
+        .chain([&mask])
+        .map(|(key, label)| sbm_ui::display_width(key) + sbm_ui::display_width(label) + 2)
+        .sum();
+    if needed <= content_width + 1 {
+        s.keys.insert(s.keys.len() - 1, mask);
+    }
     if let Some((feedback, _)) = &a.notice {
         let message = match feedback {
+            Feedback::Text(_) if a.privacy_mask => {
+                Some(t("提示已隐藏（隐私模式）", "Notice hidden in privacy mode").into())
+            }
             Feedback::Text(text) => Some(text.clone()),
             Feedback::Message(zh, en) | Feedback::Refresh(zh, en, _) => Some(t(zh, en).to_owned()),
             Feedback::Upgrade(report) => {
@@ -944,6 +1301,9 @@ fn page(a: &AppState, width: u16) -> Screen {
         if let Some(message) = message {
             s.detail.insert(0, message.clone().into());
             s.compact[1] = message.into();
+        }
+        if a.page == Page::Logs && a.privacy_mask && s.banner.is_none() {
+            s.compact[0] = t("日志已隐藏（按 M 显示）", "Logs hidden (M to reveal)").into();
         }
     }
     if let Some(effect) = &a.busy {
@@ -970,8 +1330,12 @@ pub fn draw(f: &mut Frame, a: &mut AppState) {
     a.list = tui::draw(
         f,
         &a.ui,
-        Header::Sbc(power(a)),
-        page(a, f.area().width),
+        if a.privacy_mask {
+            Header::SbcMasked(power(a))
+        } else {
+            Header::Sbc(power(a))
+        },
+        page(a, f.area()),
         a.popup
             .map(|p| (dialog(a, p, f.area().width, f.area().height), a.choice)),
         "sbc",
