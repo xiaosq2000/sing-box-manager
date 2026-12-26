@@ -59,14 +59,8 @@ getrandom = "0.2"
 hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
-hyper-util = { version = "0.1", features = [
-  "http1",
-  "http2",
-  "server-auto",
-  "service",
-  "tokio",
-] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false }

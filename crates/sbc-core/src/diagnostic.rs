@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::http_io::{ConnDriver, HeaderError, read_header_line_bounded};
+pub use crate::http_io::{add_pem_certs_to_store, tls_connector_with_roots};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -20,17 +22,13 @@ use http::{Method, Request, Uri, header};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use sbm_config::LocalProxyAuth;
 use sbm_crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-
-const MAX_CONNECT_HEADER_LINE_BYTES: usize = 8 * 1024;
-const MAX_CONNECT_HEADERS_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Thin post-TLS / post-TCP stream wrapper recording the exact `Instant` the very first
 /// HTTP response byte arrives (true TTFB, independent of trailing header delays).
@@ -347,58 +345,6 @@ impl DiagnosticSample {
     }
 }
 
-/// Build a `tokio-rustls` [`TlsConnector`] backed by `ring` + either custom `roots` or `webpki-roots`.
-pub fn tls_connector_with_roots(roots: Option<Arc<RootCertStore>>) -> Result<TlsConnector, String> {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let root_store = match roots {
-        Some(custom) => custom,
-        None => default_root_cert_store(),
-    };
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| format!("configure TLS versions: {err}"))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
-}
-
-/// Default `RootCertStore` backed by `webpki-roots`, optionally augmented with PEM certs
-/// from compile-time `SBC_E2E_CA_CERT_PATH` strictly when built with `--features e2e-test-hooks`.
-fn default_root_cert_store() -> Arc<RootCertStore> {
-    let mut store = RootCertStore::empty();
-    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(feature = "e2e-test-hooks")]
-    if let Some(ca_path) = option_env!("SBC_E2E_CA_CERT_PATH")
-        && !ca_path.is_empty()
-        && let Ok(pem) = std::fs::read_to_string(ca_path)
-    {
-        add_pem_certs_to_store(&mut store, &pem);
-    }
-    Arc::new(store)
-}
-
-/// Parse PEM-encoded X.509 certificates into `store` using standard Base64 decoding.
-pub fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
-    let mut in_block = false;
-    let mut b64 = String::new();
-    for line in pem.lines() {
-        let trimmed = line.trim();
-        if trimmed == "-----BEGIN CERTIFICATE-----" {
-            in_block = true;
-            b64.clear();
-        } else if trimmed == "-----END CERTIFICATE-----" && in_block {
-            in_block = false;
-            if let Ok(der) = STANDARD.decode(&b64) {
-                let _ = store.add(rustls::pki_types::CertificateDer::from(der));
-            }
-            b64.clear();
-        } else if in_block {
-            b64.push_str(trimmed);
-        }
-    }
-}
-
 impl DiagnosticRequester {
     /// Execute one isolated HTTP(S) check or bounded download measurement.
     pub async fn fetch(&self, url_str: &str, max_bytes: u64, download: bool) -> DiagnosticSample {
@@ -452,6 +398,7 @@ impl DiagnosticRequester {
         };
         let start = Instant::now();
 
+        let deadline = tokio::time::Instant::from_std(start) + overall_limit;
         let fut = self.execute_once(
             scheme,
             &target_host,
@@ -462,10 +409,11 @@ impl DiagnosticRequester {
             max_bytes,
             download,
             start,
+            deadline,
             &mut sample,
         );
 
-        if tokio::time::timeout(overall_limit, fut).await.is_err() {
+        if tokio::time::timeout_at(deadline, fut).await.is_err() {
             if sample.issue.is_empty() {
                 sample.issue = "timeout".to_string();
             }
@@ -488,6 +436,7 @@ impl DiagnosticRequester {
         max_bytes: u64,
         download: bool,
         start: Instant,
+        deadline: tokio::time::Instant,
         sample: &mut DiagnosticSample,
     ) {
         if let Some(hook) = &self.before_dial
@@ -528,7 +477,14 @@ impl DiagnosticRequester {
 
         if scheme == "https" {
             let tcp = if let Some(proxy) = &self.proxy {
-                match http_connect_tunnel(tcp, target_host, target_port, proxy.auth.as_ref()).await
+                match http_connect_tunnel(
+                    tcp,
+                    target_host,
+                    target_port,
+                    proxy.auth.as_ref(),
+                    deadline,
+                )
+                .await
                 {
                     Ok(tunneled) => tunneled,
                     Err(issue) => {
@@ -537,7 +493,7 @@ impl DiagnosticRequester {
                     }
                 }
             } else {
-                tcp
+                BufReader::new(tcp)
             };
 
             let connector = match tls_connector_with_roots(self.roots.clone()) {
@@ -620,9 +576,9 @@ impl DiagnosticRequester {
                 return;
             }
         };
-        let conn_task = tokio::spawn(async move {
+        let _driver = ConnDriver(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let mut builder = Request::builder()
             .method(Method::GET)
@@ -635,7 +591,6 @@ impl DiagnosticRequester {
             builder = builder.header(header::PROXY_AUTHORIZATION, basic_auth_header(auth));
         }
         let Ok(req) = builder.body(Empty::<Bytes>::new()) else {
-            conn_task.abort();
             sample.issue = "invalid-target".to_string();
             return;
         };
@@ -643,7 +598,6 @@ impl DiagnosticRequester {
         let resp = match sender.send_request(req).await {
             Ok(r) => r,
             Err(_) => {
-                conn_task.abort();
                 sample.issue = "connection".to_string();
                 return;
             }
@@ -707,19 +661,16 @@ impl DiagnosticRequester {
                 }
             }
             sample.payload_bytes = sample.body.len() as u64;
-            conn_task.abort();
             return;
         }
 
         // Bounded download measurement path.
         if !(200..300).contains(&status) {
-            conn_task.abort();
             return;
         }
         if !content_encoding.is_empty() && content_encoding != "identity" {
             sample.issue = "invalid-download".to_string();
             sample.stop_reason = "invalid-response".to_string();
-            conn_task.abort();
             return;
         }
         if let Some(cl) = content_length
@@ -727,7 +678,6 @@ impl DiagnosticRequester {
         {
             sample.issue = "invalid-download".to_string();
             sample.stop_reason = "invalid-response".to_string();
-            conn_task.abort();
             return;
         }
 
@@ -783,7 +733,6 @@ impl DiagnosticRequester {
                 }
             }
         }
-        conn_task.abort();
 
         if sample.payload_bytes >= max_bytes {
             sample.stop_reason = "payload-complete".to_string();
@@ -819,7 +768,9 @@ async fn http_connect_tunnel(
     host: &str,
     port: u16,
     auth: Option<&LocalProxyAuth>,
-) -> Result<TcpStream, String> {
+    overall_deadline: tokio::time::Instant,
+) -> Result<BufReader<TcpStream>, String> {
+    let deadline = overall_deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -836,61 +787,45 @@ async fn http_connect_tunnel(
     }
     req.push_str("\r\n");
 
-    tcp.write_all(req.as_bytes())
-        .await
-        .map_err(|_| "connection".to_string())?;
-    tcp.flush().await.map_err(|_| "connection".to_string())?;
-
-    let mut reader = BufReader::new(tcp);
-    let mut total_hdr_bytes = 0usize;
-    let status_line = read_connect_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    loop {
-        let line = read_connect_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    if !(200..300).contains(&status) {
-        return Err("proxy-connect".to_string());
-    }
-    Ok(reader.into_inner())
-}
-
-async fn read_connect_line_bounded<R>(
-    reader: &mut BufReader<R>,
-    total_bytes: &mut usize,
-) -> Result<String, String>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut buf = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
+    tokio::time::timeout_at(deadline, async {
+        tcp.write_all(req.as_bytes())
             .await
             .map_err(|_| "connection".to_string())?;
-        if available.is_empty() {
-            return Err("connection".to_string());
+        tcp.flush().await.map_err(|_| "connection".to_string())?;
+
+        let mut reader = BufReader::new(tcp);
+        let mut total_hdr_bytes = 0usize;
+        let status_line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes)
+            .await
+            .map_err(connect_header_error)?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        loop {
+            let line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes)
+                .await
+                .map_err(connect_header_error)?;
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
         }
-        let nl_pos = available.iter().position(|&b| b == b'\n');
-        let take = nl_pos.map(|p| p + 1).unwrap_or(available.len());
-        if buf.len().saturating_add(take) > MAX_CONNECT_HEADER_LINE_BYTES
-            || total_bytes.saturating_add(take) > MAX_CONNECT_HEADERS_TOTAL_BYTES
-        {
+        if !(200..300).contains(&status) {
             return Err("proxy-connect".to_string());
         }
-        buf.extend_from_slice(&available[..take]);
-        *total_bytes += take;
-        reader.consume(take);
-        if nl_pos.is_some() {
-            return Ok(String::from_utf8_lossy(&buf).to_string());
-        }
+        Ok(reader)
+    })
+    .await
+    .map_err(|_| "timeout".to_string())?
+}
+
+fn connect_header_error(error: HeaderError) -> String {
+    match error {
+        HeaderError::Io | HeaderError::UnexpectedEof => "connection",
+        HeaderError::LimitExceeded => "proxy-connect",
     }
+    .to_string()
 }
 
 fn classify_io_error(err: &std::io::Error) -> &'static str {
@@ -1095,6 +1030,31 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn connect_preserves_bytes_after_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\n\r\ntail")
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        let mut tunnel = http_connect_tunnel(
+            tcp,
+            "example.org",
+            443,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let mut tail = [0; 4];
+        tunnel.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"tail");
+    }
 
     #[test]
     fn validates_presets_targets_and_exit_ips() {

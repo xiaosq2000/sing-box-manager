@@ -2,7 +2,7 @@
 //! credential-safe [`SubscriptionLink`] parsing, and shared-host detection.
 
 use std::fmt;
-use std::net::IpAddr;
+
 #[cfg(unix)]
 use std::path::Path;
 
@@ -225,11 +225,7 @@ impl fmt::Display for SubscriptionLink {
 }
 
 fn is_loopback_authority_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if bare.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    sbm_model::is_loopback_host(host)
 }
 
 /// Decide whether local proxy password authentication should be enabled.

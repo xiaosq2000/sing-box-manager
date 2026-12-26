@@ -22,9 +22,13 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 /// Compute the lowercase hex-encoded SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256_bytes(data);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    hex_lower(&sha256_bytes(data))
+}
+
+/// Encode bytes as lowercase hexadecimal without hashing them.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{byte:02x}");
     }
