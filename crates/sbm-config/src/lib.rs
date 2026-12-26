@@ -7,6 +7,7 @@
 //! - [`synthesize_mobile_tun`]
 //! - [`synthesize_server`]
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -532,7 +533,7 @@ pub struct DomainResolver {
 pub enum Outbound {
     #[serde(rename = "selector")]
     Selector {
-        tag: &'static str,
+        tag: String,
         outbounds: Vec<String>,
         default: String,
         interrupt_exist_connections: bool,
@@ -810,7 +811,7 @@ pub fn synthesize_mobile_tun(envelope: &Envelope) -> Result<SingBoxConfig, Confi
     )
 }
 
-/// The exact set from which a desktop selector may be built. Consumers must
+/// The exact set from which client selectors may be built. Consumers must
 /// resolve controller tags against this set, never interpret tags as credentials.
 pub struct ClientNodes<'a> {
     pub nodes: Vec<&'a NodeSpec>,
@@ -819,14 +820,15 @@ pub struct ClientNodes<'a> {
 
 impl<'a> ClientNodes<'a> {
     pub fn desktop(policy: impl Into<ClientPolicy<'a>>) -> Result<Self, ConfigError> {
-        let policy = policy.into();
-        Self::new(
-            policy,
-            policy.node_selection_mode == NodeSelectionMode::Manual,
-        )
+        Self::for_policy(policy.into())
     }
 
-    fn new(policy: ClientPolicy<'a>, manual: bool) -> Result<Self, ConfigError> {
+    pub fn mobile(policy: impl Into<ClientPolicy<'a>>) -> Result<Self, ConfigError> {
+        Self::for_policy(policy.into())
+    }
+
+    fn for_policy(policy: ClientPolicy<'a>) -> Result<Self, ConfigError> {
+        let manual = policy.node_selection_mode == NodeSelectionMode::Manual;
         let default = policy
             .default_node
             .and_then(|id| policy.nodes.iter().find(|node| node.id == id))
@@ -871,7 +873,7 @@ impl<'a> ClientNodes<'a> {
         }
     }
 
-    /// Old single-node configurations and mobile subscriptions use bare protocol names.
+    /// Single-node configurations use bare protocol names.
     pub fn tag(&self, node: &NodeSpec, protocol: Protocol) -> String {
         if self.nodes.len() == 1 {
             protocol.as_str().to_owned()
@@ -964,17 +966,191 @@ fn build_snell_outbound(tag: String, node: &NodeSpec, ep: &SnellEndpoint) -> Out
     }
 }
 
+fn mobile_protocol_tag(group: &str, protocol: Protocol) -> String {
+    format!("{group} · {protocol}")
+}
+
+fn mobile_node_group_tags(nodes: &[&NodeSpec]) -> Vec<String> {
+    let mut groups: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            let mut name = node.name.clone();
+            name.retain(|c| {
+                let bidi = matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                );
+                let zero_width = matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}');
+                (!c.is_control() || c.is_whitespace()) && !bidi && !zero_width
+            });
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.is_empty() { node.id.clone() } else { name }
+        })
+        .collect();
+    let mut stages = vec![0; nodes.len()];
+    loop {
+        // Resolve all owners together, never giving priority to iteration order.
+        let mut owners = HashMap::new();
+        let mut collisions = vec![false; nodes.len()];
+        for (i, (node, group)) in nodes.iter().zip(&groups).enumerate() {
+            let leaves = node
+                .protocols
+                .enabled_protocols()
+                .into_iter()
+                .map(|p| mobile_protocol_tag(group, p));
+            for tag in std::iter::once(group.clone()).chain(leaves) {
+                if matches!(tag.as_str(), PROXY_TAG | DIRECT_TAG | DIRECT_SYSTEM_TAG)
+                    || sbm_model::SUPPORTED_PROTOCOLS
+                        .iter()
+                        .any(|p| tag == p.as_str())
+                {
+                    collisions[i] = true;
+                }
+                if let Some(other) = owners.insert(tag, i) {
+                    collisions[i] = true;
+                    collisions[other] = true;
+                }
+            }
+        }
+        if !collisions.contains(&true) {
+            return groups;
+        }
+        // Validated IDs make final-stage tags disjoint, so at least one
+        // participant in every collision can still advance.
+        let mut advanced = false;
+        for (i, collision) in collisions.into_iter().enumerate() {
+            if collision && stages[i] < 2 {
+                groups[i] = if stages[i] == 0 {
+                    format!("{} ({})", groups[i], nodes[i].id)
+                } else {
+                    format!("node:{}", nodes[i].id)
+                };
+                stages[i] += 1;
+                advanced = true;
+            }
+        }
+        assert!(advanced, "mobile node group tags failed to make progress");
+    }
+}
+
+fn selector(tag: String, outbounds: Vec<String>, default: String) -> Outbound {
+    Outbound::Selector {
+        tag,
+        outbounds,
+        default,
+        interrupt_exist_connections: true,
+    }
+}
+
+fn append_node_outbounds(
+    protocol_outbounds: &mut Vec<Outbound>,
+    node: &NodeSpec,
+    brutal_override: Option<BrutalBandwidth>,
+    make_tag: impl Fn(Protocol) -> String,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut tag_for = |protocol| {
+        let tag = make_tag(protocol);
+        tags.push(tag.clone());
+        tag
+    };
+    if let Some(ep) = &node.protocols.trojan {
+        let tag = tag_for(Protocol::Trojan);
+        protocol_outbounds.push(Outbound::Trojan {
+            tag,
+            server: node.ip.clone(),
+            server_port: ep.port,
+            password: ep.password.clone(),
+            // Omit `tls` when disabled to avoid an upstream sing-box 1.14 nil-pointer panic in Trojan dialer.
+            tls: node.tls.enabled.then(|| client_tls(node)),
+            domain_resolver: DomainResolver { server: "google" },
+        });
+    }
+    if let Some(ep) = &node.protocols.hysteria2 {
+        let tag = tag_for(Protocol::Hysteria2);
+        protocol_outbounds.push(build_hysteria2_outbound(tag, node, ep, brutal_override));
+    }
+    if let Some(ep) = &node.protocols.naive {
+        let tag = tag_for(Protocol::Naive);
+        protocol_outbounds.push(Outbound::Naive {
+            tag,
+            server: node.ip.clone(),
+            server_port: ep.port,
+            username: ep.username.clone(),
+            password: ep.password.clone(),
+            tls: client_tls(node),
+            domain_resolver: DomainResolver { server: "google" },
+        });
+    }
+    if let Some(ep) = &node.protocols.snell {
+        let tag = tag_for(Protocol::Snell);
+        protocol_outbounds.push(build_snell_outbound(tag, node, ep));
+    }
+    tags
+}
+
+fn canonical_ip_cidr(raw: &str) -> Option<String> {
+    let (addr, prefix) = raw.trim().split_once('/')?;
+    let ip: IpAddr = addr.parse().ok()?;
+    let bits: u8 = prefix.parse().ok()?;
+    Some(format!("{ip}/{bits}"))
+}
+
+// Envelopes also carry node hosts in DNS and route bypass rules.
+fn restricted_mobile_exceptions(
+    policy: ClientPolicy<'_>,
+    kept_nodes: &[&NodeSpec],
+) -> DirectExceptions {
+    let kept_ids: std::collections::HashSet<&str> =
+        kept_nodes.iter().map(|node| node.id.as_str()).collect();
+    let kept_hosts: Vec<&str> = kept_nodes
+        .iter()
+        .flat_map(|node| [node.host.as_str(), node.ip.as_str()])
+        .collect();
+    let hidden_hosts: Vec<&str> = policy
+        .nodes
+        .iter()
+        .filter(|node| !kept_ids.contains(node.id.as_str()))
+        .flat_map(|node| [node.host.as_str(), node.ip.as_str()])
+        .collect();
+    let kept = direct_exceptions_from_hosts(&kept_hosts, &[]);
+    let hidden = direct_exceptions_from_hosts(&hidden_hosts, &[]);
+    let excluded_domains: Vec<&str> = hidden
+        .domains
+        .iter()
+        .map(String::as_str)
+        .filter(|h| !kept.domains.iter().any(|k| k.eq_ignore_ascii_case(h)))
+        .collect();
+    let excluded_cidrs: Vec<&str> = hidden
+        .ip_cidrs
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !kept.ip_cidrs.iter().any(|k| k.eq_ignore_ascii_case(c)))
+        .collect();
+    let mut filtered = policy.direct_exceptions.clone();
+    filtered.domains.retain(|host| {
+        let normalized = host.trim().trim_end_matches('.');
+        !excluded_domains
+            .iter()
+            .any(|ex| normalized.eq_ignore_ascii_case(ex))
+    });
+    filtered.ip_cidrs.retain(|ip| {
+        let canonical = canonical_ip_cidr(ip);
+        let candidate = canonical.as_deref().unwrap_or(ip.trim());
+        !excluded_cidrs
+            .iter()
+            .any(|ex| candidate.eq_ignore_ascii_case(ex))
+    });
+    filtered
+}
+
 fn synthesize_client(
     policy: ClientPolicy<'_>,
     profile: ClientProfile,
     opts: Option<&LocalClientOptions>,
     rule_sets_src: &[RuleSetRef],
 ) -> Result<SingBoxConfig, ConfigError> {
-    let nodes = if profile == ClientProfile::MobileTun {
-        ClientNodes::new(policy, false)?
-    } else {
-        ClientNodes::desktop(policy)?
-    };
+    let nodes = ClientNodes::for_policy(policy)?;
     let selected = nodes
         .get(opts.and_then(|o| o.active_node.as_deref()))
         .ok_or_else(|| {
@@ -983,62 +1159,58 @@ fn synthesize_client(
     let chosen_protocol = opts
         .and_then(|o| o.active_protocol)
         .unwrap_or(policy.default_protocol);
-    let chosen_tag = nodes.tag(selected, chosen_protocol);
-    let brutal_override = opts.and_then(|o| o.brutal_override);
-    let mut protocol_outbounds = Vec::new();
-    let mut protocol_tags = Vec::new();
-    for node in &nodes.nodes {
-        if let Some(ep) = &node.protocols.trojan {
-            let tag = nodes.tag(node, Protocol::Trojan);
-            protocol_tags.push(tag.clone());
-            protocol_outbounds.push(Outbound::Trojan {
-                tag,
-                server: node.ip.clone(),
-                server_port: ep.port,
-                password: ep.password.clone(),
-                // Omit `tls` when disabled to avoid an upstream sing-box 1.14 nil-pointer panic in Trojan dialer.
-                tls: node.tls.enabled.then(|| client_tls(node)),
-                domain_resolver: DomainResolver { server: "google" },
-            });
+    let is_mobile_tun = profile == ClientProfile::MobileTun;
+    let mut leaves = Vec::new();
+    let mut outbounds = Vec::new();
+    if is_mobile_tun && nodes.nodes.len() > 1 {
+        let groups = mobile_node_group_tags(&nodes.nodes);
+        let default = nodes
+            .nodes
+            .iter()
+            .position(|node| node.id == selected.id)
+            .expect("selected node");
+        outbounds.push(selector(
+            PROXY_TAG.to_owned(),
+            groups.clone(),
+            groups[default].clone(),
+        ));
+        for (node, group) in nodes.nodes.iter().zip(groups) {
+            let tags =
+                append_node_outbounds(&mut leaves, node, None, |p| mobile_protocol_tag(&group, p));
+            let preferred = mobile_protocol_tag(&group, chosen_protocol);
+            let default = if tags.contains(&preferred) {
+                preferred
+            } else {
+                tags[0].clone()
+            };
+            outbounds.push(selector(group, tags, default));
         }
-        if let Some(ep) = &node.protocols.hysteria2 {
-            let tag = nodes.tag(node, Protocol::Hysteria2);
-            protocol_tags.push(tag.clone());
-            protocol_outbounds.push(build_hysteria2_outbound(tag, node, ep, brutal_override));
+    } else {
+        let mut tags = Vec::new();
+        for node in &nodes.nodes {
+            tags.extend(append_node_outbounds(
+                &mut leaves,
+                node,
+                opts.and_then(|o| o.brutal_override),
+                |p| nodes.tag(node, p),
+            ));
         }
-        if let Some(ep) = &node.protocols.naive {
-            let tag = nodes.tag(node, Protocol::Naive);
-            protocol_tags.push(tag.clone());
-            protocol_outbounds.push(Outbound::Naive {
-                tag,
-                server: node.ip.clone(),
-                server_port: ep.port,
-                username: ep.username.clone(),
-                password: ep.password.clone(),
-                tls: client_tls(node),
-                domain_resolver: DomainResolver { server: "google" },
-            });
+        let chosen_tag = nodes.tag(selected, chosen_protocol);
+        if !tags.contains(&chosen_tag) {
+            return Err(ConfigError(format!(
+                "the user does not hold protocol {} on the selected node",
+                chosen_protocol.as_str()
+            )));
         }
-        if let Some(ep) = &node.protocols.snell {
-            let tag = nodes.tag(node, Protocol::Snell);
-            protocol_tags.push(tag.clone());
-            protocol_outbounds.push(build_snell_outbound(tag, node, ep));
-        }
+        outbounds.push(selector(PROXY_TAG.to_owned(), tags, chosen_tag));
     }
-
-    if !protocol_tags.contains(&chosen_tag) {
-        return Err(ConfigError(format!(
-            "the user does not hold protocol {} on the selected node",
-            chosen_protocol.as_str()
-        )));
-    }
+    outbounds.extend(leaves);
     let chosen_route = opts
         .and_then(|o| o.active_route)
         .unwrap_or(policy.default_route);
 
     let include_aliases = profile != ClientProfile::MobileTun;
     let is_desktop_tun = profile == ClientProfile::DesktopTun;
-    let is_mobile_tun = profile == ClientProfile::MobileTun;
     let direct_sys_dns = if is_desktop_tun { "aliyun" } else { "system" };
     let direct_sys_outbound = if is_desktop_tun {
         DIRECT_TAG
@@ -1046,12 +1218,10 @@ fn synthesize_client(
         DIRECT_SYSTEM_TAG
     };
 
-    let dns = build_client_dns(
-        policy.direct_exceptions,
-        profile,
-        include_aliases,
-        direct_sys_dns,
-    );
+    let filtered = (is_mobile_tun && nodes.nodes.len() < policy.nodes.len())
+        .then(|| restricted_mobile_exceptions(policy, &nodes.nodes));
+    let exceptions = filtered.as_ref().unwrap_or(policy.direct_exceptions);
+    let dns = build_client_dns(exceptions, profile, include_aliases, direct_sys_dns);
 
     let inbounds = match profile {
         ClientProfile::DesktopMixed(_) => {
@@ -1093,14 +1263,6 @@ fn synthesize_client(
         }],
     };
 
-    let mut outbounds = Vec::with_capacity(protocol_outbounds.len() + 3);
-    outbounds.push(Outbound::Selector {
-        tag: PROXY_TAG,
-        outbounds: protocol_tags,
-        default: chosen_tag,
-        interrupt_exist_connections: true,
-    });
-    outbounds.extend(protocol_outbounds);
     outbounds.push(Outbound::Direct {
         tag: DIRECT_TAG,
         domain_resolver: Some(DomainResolver { server: "aliyun" }),
@@ -1116,7 +1278,7 @@ fn synthesize_client(
         .then(|| opts.and_then(|o| o.tun_rules_dir.as_deref()))
         .flatten();
     let route = build_client_route(
-        policy.direct_exceptions,
+        exceptions,
         rule_sets_src,
         profile,
         include_aliases,
