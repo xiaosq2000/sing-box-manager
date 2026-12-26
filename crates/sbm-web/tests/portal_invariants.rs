@@ -37,11 +37,17 @@ fn independent_quota_banner_is_escaped() {
     assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
 }
 #[test]
-fn personal_and_shared_progress_use_matching_bar_and_text() {
+fn only_positive_personal_quota_renders_progress() {
     let mut m = base_model();
     let shared = render_portal_html(&m).unwrap();
-    assert!(shared.contains("共享套餐参考") && shared.contains("12.0%"));
-    assert!(shared.contains("width=\"12.00\"") && shared.contains("width=\"60.00\""));
+    for forbidden in [
+        "共享套餐参考",
+        "12.0%",
+        "class=\"quota-svg\"",
+        "个人配额使用率",
+    ] {
+        assert!(!shared.contains(forbidden));
+    }
     m.usage.as_mut().unwrap().account_quota = Some(sbm_model::AccountQuotaUsage {
         node_id: "main".into(),
         limit_bytes: 8 << 30,

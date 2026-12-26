@@ -66,6 +66,15 @@ impl ClientState {
 pub struct ProjectedUsage {
     pub usage: Usage,
     pub quota_stale: bool,
+    pub cycle_stale: bool,
+}
+
+/// Calendar date in the server's billing timezone.
+pub fn usage_today(usage: &Usage, now: DateTime<Utc>) -> Option<NaiveDate> {
+    Some(
+        now.with_timezone(&usage.timezone.parse::<Tz>().ok()?)
+            .date_naive(),
+    )
 }
 
 /// Never mutate the cache or use the client's local calendar to age a server decision.
@@ -75,13 +84,10 @@ pub fn project_usage_for_display(usage: &Usage, fresh: bool, now: DateTime<Utc>)
         return ProjectedUsage {
             usage,
             quota_stale: false,
+            cycle_stale: false,
         };
     }
-    let today = usage
-        .timezone
-        .parse::<Tz>()
-        .ok()
-        .map(|tz| now.with_timezone(&tz).date_naive());
+    let today = usage_today(&usage, now);
     let current =
         |date: &str| today.is_some_and(|d| date.parse::<NaiveDate>().is_ok_and(|reset| reset > d));
     usage
@@ -91,7 +97,17 @@ pub fn project_usage_for_display(usage: &Usage, fresh: bool, now: DateTime<Utc>)
         .account_quota
         .as_ref()
         .is_some_and(|q| !current(&q.resume_date));
-    ProjectedUsage { usage, quota_stale }
+    let cycle_stale = !today.is_some_and(|d| {
+        usage
+            .cycle_end
+            .parse::<NaiveDate>()
+            .is_ok_and(|end| end >= d)
+    });
+    ProjectedUsage {
+        usage,
+        quota_stale,
+        cycle_stale,
+    }
 }
 
 #[cfg(test)]
@@ -175,10 +191,24 @@ mod tests {
             u.timezone = zone.into();
             let projected = project_usage_for_display(&u, false, now);
             assert_eq!(projected.quota_stale, stale);
+            assert_eq!(projected.cycle_stale, stale);
             assert_eq!(projected.usage.quota_protected_nodes.is_empty(), stale);
-            assert_eq!(project_usage_for_display(&u, true, now).usage, u);
+            let fresh_projected = project_usage_for_display(&u, true, now);
+            assert_eq!(fresh_projected.usage, u);
+            assert!(!fresh_projected.quota_stale);
+            assert!(!fresh_projected.cycle_stale);
         }
         u.timezone = "UTC".into();
+        u.cycle_end = "not-a-date".into();
+        assert!(
+            project_usage_for_display(&u, false, timestamp("2026-01-01T00:00:00Z").unwrap())
+                .cycle_stale
+        );
+        assert!(
+            !project_usage_for_display(&u, true, timestamp("2026-01-01T00:00:00Z").unwrap())
+                .cycle_stale
+        );
+        u.cycle_end = "2026-01-31".into();
         for reset in [None, Some("bad".into())] {
             u.quota_protected_nodes[0].resume_date = reset;
             assert!(

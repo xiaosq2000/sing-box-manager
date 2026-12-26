@@ -102,6 +102,11 @@ fn replace_account(settings: &ServerSettings, upload: u64) -> String {
     let mut writer = Store::open(&settings.database_path).unwrap();
     writer.delete_account("alice").unwrap();
     let account = writer.create_account("alice", &[Protocol::Trojan]).unwrap();
+    record_traffic(settings, account.id, "main", upload);
+    account.subscription_token.expose_secret().clone()
+}
+
+fn record_traffic(settings: &ServerSettings, account_id: i64, node: &str, upload: u64) {
     let now = Utc::now();
     let day = local_date(now, &settings.traffic_stats.timezone).unwrap();
     let ts = now.to_rfc3339();
@@ -109,8 +114,8 @@ fn replace_account(settings: &ServerSettings, upload: u64) -> String {
     telemetry
         .apply_usage_deltas(
             &[UsageRowDelta {
-                node_id: "main".into(),
-                account_id: account.id,
+                node_id: node.into(),
+                account_id,
                 protocol: "trojan".into(),
                 usage_date: day,
                 upload_bytes: upload,
@@ -122,8 +127,8 @@ fn replace_account(settings: &ServerSettings, upload: u64) -> String {
     telemetry
         .apply_domain_deltas(
             &[DomainRowDelta {
-                node_id: "main".into(),
-                account_id: account.id,
+                node_id: node.into(),
+                account_id,
                 usage_date: day,
                 domain: format!("generation-{upload}.example.org"),
                 upload_bytes: upload,
@@ -133,7 +138,60 @@ fn replace_account(settings: &ServerSettings, upload: u64) -> String {
             &ts,
         )
         .unwrap();
-    account.subscription_token.expose_secret().clone()
+}
+
+async fn portal_html(state: &AppState, token: &str) -> String {
+    let page = get(state, token.into(), "page").await;
+    assert_eq!(page.status(), StatusCode::OK);
+    String::from_utf8(
+        axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+async fn assert_edge_only(state: &AppState, account_id: i64, token: &str) {
+    record_traffic(&state.settings, account_id, "main", 123);
+    assert_eq!(
+        get(state, token.into(), "usage").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let html = portal_html(state, token).await;
+    for forbidden in [
+        "class=\"metrics-row\"",
+        "近 30 天流量趋势",
+        "热门访问域名",
+        "generation-123.example.org",
+        "执行回执未知",
+    ] {
+        assert!(!html.contains(forbidden), "{forbidden}");
+    }
+}
+
+#[tokio::test]
+async fn disabled_stats_hide_usage_but_not_manual_protection() {
+    let (mut state, mut writer, dir) = fixture();
+    let settings = Arc::make_mut(&mut state.settings);
+    settings.traffic_stats.enabled = false;
+    let account = writer.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let token = account.subscription_token.expose_secret();
+    writer
+        .set_node_quota_override(
+            &crate::reconcile::current_cycle(settings, Utc::now()).unwrap(),
+            crate::quota::OverrideMode::Protect,
+        )
+        .unwrap();
+    assert_eq!(
+        get(&state, token.clone(), "usage").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let html = portal_html(&state, token).await;
+    assert!(html.contains("执行回执未知"));
+    assert!(!html.contains("class=\"metrics-row\""));
+    drop((state, writer));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 async fn get(state: &AppState, token: String, kind: &str) -> Response {
@@ -164,7 +222,7 @@ async fn get(state: &AppState, token: String, kind: &str) -> Response {
 }
 
 #[tokio::test]
-async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
+async fn subscriber_usage_follows_selectable_nodes_consistently() {
     let (mut state, mut writer, dir) = fixture();
     let settings = Arc::make_mut(&mut state.settings);
     let main = settings.nodes.get_mut("main").unwrap();
@@ -175,6 +233,13 @@ async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
     edge.ip = "198.51.100.2".into();
     settings.nodes.insert("lax-b".into(), edge);
     writer.ensure_all_nodes_secrets(settings).unwrap();
+    // Active manual protection override ensures non-portal banner suppression checks are non-vacuous.
+    writer
+        .set_node_quota_override(
+            &crate::reconcile::current_cycle(settings, Utc::now()).unwrap(),
+            crate::quota::OverrideMode::Protect,
+        )
+        .unwrap();
 
     for (username, includes_portal) in [("alice", true), ("bob", false)] {
         let account = writer
@@ -196,6 +261,47 @@ async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
             )
             .unwrap();
 
+        if includes_portal {
+            record_traffic(&state.settings, account.id, "main", 123);
+            record_traffic(&state.settings, account.id, "lax-b", 456);
+            record_traffic(&state.settings, account.id, "revoked-edge", 789);
+            let html = portal_html(&state, &token).await;
+            // All three page panels agree on selectable nodes {main, lax-b} = 579 B and exclude revoked-edge.
+            assert!(html.contains("· 上传 579 B · 下载 0 B · 合计 579 B</title>"));
+            assert!(html.contains("generation-123.example.org"));
+            assert!(html.contains("generation-456.example.org"));
+            assert!(!html.contains("generation-789.example.org"));
+            assert!(html.contains("执行回执未知"));
+            check_generation(get(&state, token.clone(), "usage").await, "usage", 579).await;
+        } else {
+            assert_edge_only(&state, account.id, &token).await;
+            // Pure-Edge must bypass telemetry completely: 404 on /usage & 200 on page even when
+            // telemetry.db is corrupt or the sole telemetry reader permit is exhausted.
+            let tpath = telemetry_db_path(&state.settings.database_path);
+            let backup = fs::read(&tpath).unwrap();
+            {
+                let _exhausted = state.telemetry.permits.acquire().await.unwrap();
+                assert_eq!(
+                    get(&state, token.clone(), "usage").await.status(),
+                    StatusCode::NOT_FOUND
+                );
+                assert_eq!(
+                    get(&state, token.clone(), "page").await.status(),
+                    StatusCode::OK
+                );
+            }
+            state.telemetry.idle.lock().unwrap().clear();
+            fs::write(&tpath, b"corrupt-sqlite").unwrap();
+            assert_eq!(
+                get(&state, token.clone(), "usage").await.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                get(&state, token.clone(), "page").await.status(),
+                StatusCode::OK
+            );
+            fs::write(&tpath, &backup).unwrap();
+        }
         let response = get(&state, token.clone(), "mobile").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -257,14 +363,86 @@ async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
                 .get_mut("main")
                 .unwrap()
                 .name = "renamed".into();
-            let renamed = get(&state, token, "mobile").await;
+            let renamed = get(&state, token.clone(), "mobile").await;
             assert_eq!(renamed.status(), StatusCode::OK);
             assert_ne!(renamed.headers()[header::ETAG], etag);
+            writer
+                .set_account_node_policy(
+                    username,
+                    &crate::store::AccountNodePolicy {
+                        mode: sbm_model::NodeSelectionMode::Manual,
+                        allowed_nodes: vec!["main".into()],
+                        preferred_node: None,
+                    },
+                )
+                .unwrap();
+            for kind in ["mobile", "usage"] {
+                check_generation(get(&state, token.clone(), kind).await, kind, 123).await;
+            }
+            let narrowed = portal_html(&state, &token).await;
+            assert!(narrowed.contains("· 上传 123 B · 下载 0 B · 合计 123 B</title>"));
+            assert!(narrowed.contains("generation-123.example.org"));
+            assert!(!narrowed.contains("generation-456.example.org"));
             Arc::make_mut(&mut state.settings)
                 .nodes
                 .get_mut("main")
                 .unwrap()
                 .name = "lax-a".into();
+        }
+    }
+
+    // Auto preferring portal excludes non-effective lax-b rows from /usage, mobile, and Web page.
+    {
+        let account = writer
+            .create_account("auto-portal", &[Protocol::Trojan])
+            .unwrap();
+        let token = account.subscription_token.expose_secret().clone();
+        writer
+            .set_account_node_policy(
+                "auto-portal",
+                &crate::store::AccountNodePolicy {
+                    mode: sbm_model::NodeSelectionMode::Auto,
+                    allowed_nodes: vec!["main".into(), "lax-b".into()],
+                    preferred_node: Some("main".into()),
+                },
+            )
+            .unwrap();
+        record_traffic(&state.settings, account.id, "main", 123);
+        record_traffic(&state.settings, account.id, "lax-b", 456);
+        for kind in ["mobile", "usage"] {
+            check_generation(get(&state, token.clone(), kind).await, kind, 123).await;
+        }
+        let html = portal_html(&state, &token).await;
+        assert!(html.contains("· 上传 123 B · 下载 0 B · 合计 123 B</title>"));
+        assert!(html.contains("generation-123.example.org"));
+        assert!(!html.contains("generation-456.example.org"));
+    }
+
+    // Pinned with missing or invalid preferred_node fails closed with 404 across all endpoints.
+    for (username, preferred) in [
+        ("pinned-none", None),
+        ("pinned-missing", Some("missing".into())),
+    ] {
+        let account = writer
+            .create_account(username, &[Protocol::Trojan])
+            .unwrap();
+        let token = account.subscription_token.expose_secret().clone();
+        writer
+            .set_account_node_policy(
+                username,
+                &crate::store::AccountNodePolicy {
+                    mode: sbm_model::NodeSelectionMode::Pinned,
+                    allowed_nodes: vec!["main".into(), "lax-b".into()],
+                    preferred_node: preferred,
+                },
+            )
+            .unwrap();
+        for kind in ["usage", "page", "mobile"] {
+            assert_eq!(
+                get(&state, token.clone(), kind).await.status(),
+                StatusCode::NOT_FOUND,
+                "{username} {kind}"
+            );
         }
     }
 
@@ -289,6 +467,7 @@ async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
                 },
             )
             .unwrap();
+        assert_edge_only(&state, account.id, &token).await;
         let resp = get(&state, token, "mobile").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!resp.headers().contains_key("subscription-userinfo"));
@@ -314,6 +493,7 @@ async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
             .create_account("snell-edge", &[Protocol::Snell])
             .unwrap();
         let token = account.subscription_token.expose_secret().clone();
+        assert_edge_only(&state, account.id, &token).await;
         let resp = get(&state, token, "mobile").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!resp.headers().contains_key("subscription-userinfo"));
@@ -336,6 +516,7 @@ async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
             .create_account("default-edge-only", &[Protocol::Trojan])
             .unwrap();
         let token = account.subscription_token.expose_secret().clone();
+        assert_edge_only(&state, account.id, &token).await;
         let resp = get(&state, token, "mobile").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!resp.headers().contains_key("subscription-userinfo"));

@@ -304,6 +304,15 @@ async fn usage_scopes_personal_bytes_and_reports_evidence_independently() {
             Some(MonthlyQuota::new(5).unwrap()),
         )
         .unwrap();
+    db.set_account_node_policy(
+        "alice",
+        &AccountNodePolicy {
+            mode: NodeSelectionMode::Manual,
+            allowed_nodes: vec!["main".into(), "other".into()],
+            preferred_node: None,
+        },
+    )
+    .unwrap();
     let url = format!("/sub/{}/usage", a.subscription_token.expose_secret());
     let now = Utc::now();
     let cycle = current_cycle(&s, now).unwrap();
@@ -358,11 +367,7 @@ async fn usage_scopes_personal_bytes_and_reports_evidence_independently() {
         },
     )
     .unwrap();
-    let excluded = usage().await;
-    assert!(
-        excluded.get("account_quota").is_none() && excluded.get("quota_protected_nodes").is_none()
-    );
-    assert_eq!(excluded["billed_bytes"], 12);
+    assert_eq!(http_request(port, "GET", &url, &[]).await.0, 404);
     server.abort();
     drop(t);
     drop(db);

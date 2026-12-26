@@ -2321,12 +2321,12 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         .create_account("bob", &[Protocol::Trojan, Protocol::Snell])
         .unwrap();
 
-    // Alice: auto mode across both nodes, prefers us-1.
+    // Alice: manual mode across both nodes, prefers us-1.
     store
         .set_account_node_policy(
             "alice",
             &AccountNodePolicy {
-                mode: NodeSelectionMode::Auto,
+                mode: NodeSelectionMode::Manual,
                 allowed_nodes: vec!["jp-1".to_string(), "us-1".to_string()],
                 preferred_node: Some("us-1".to_string()),
             },
@@ -2429,7 +2429,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         (status, String::from_utf8_lossy(&body).into_owned())
     };
 
-    // Alice's Envelope: sees jp-1 + us-1, default_node=us-1, mode=Auto, default_protocol=Trojan
+    // Alice's Envelope: sees jp-1 + us-1, default_node=us-1, mode=Manual, default_protocol=Trojan
     // (because us-1 has no Snell!), derived passwords match exact per-node rosters,
     // and direct_exceptions includes portal.example.com + jp.example.com + us.example.com!
     let alice_tok = alice.subscription_token.expose_secret().clone();
@@ -2440,7 +2440,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     assert_eq!(alice_env.routing.default_node.as_deref(), Some("us-1"));
     assert_eq!(
         alice_env.routing.node_selection_mode,
-        NodeSelectionMode::Auto
+        NodeSelectionMode::Manual
     );
     assert_eq!(alice_env.routing.default_protocol, Protocol::Trojan);
     let env_jp = alice_env.nodes.iter().find(|n| n.id == "jp-1").unwrap();

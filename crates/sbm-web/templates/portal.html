@@ -53,7 +53,7 @@
           </div>
           {% if has_plan_cap %}
           <div class="metric-box">
-            <div class="metric-label">{% if quota_reset.is_some() %}个人配额使用率{% else %}共享套餐参考{% endif %}</div>
+            <div class="metric-label">个人配额使用率</div>
             <div class="metric-value mono">
               <span class="{{ quota_badge_class }}">{{ quota_percent_text }}</span>
               <span class="meta"> / {{ plan_cap_text }}</span>
