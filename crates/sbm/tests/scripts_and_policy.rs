@@ -879,19 +879,47 @@ fn public_repository_and_clean_slate_invariants_hold() {
     let _ = fs::remove_dir_all(&synth);
 
     // 5. Release builder never executes mutating git commands.
-    let release_rs = fs::read_to_string(root.join("crates/sbm/src/release.rs")).unwrap();
-    for bad in [
-        "\"checkout\"",
-        "\"reset\"",
-        "\"restore\"",
-        "\"clean\"",
-        "\"stash\"",
-    ] {
-        assert!(
-            !release_rs.contains(bad),
-            "release.rs must not invoke mutating git command {bad}"
-        );
+    let release_dir = root.join("crates/sbm/src/release");
+    let mut dirs = vec![release_dir.clone()];
+    let mut checked = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in
+            fs::read_dir(&dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+        {
+            let entry =
+                entry.unwrap_or_else(|err| panic!("read entry in {}: {err}", dir.display()));
+            let path = entry.path();
+            if entry
+                .file_type()
+                .unwrap_or_else(|err| panic!("inspect {}: {err}", path.display()))
+                .is_dir()
+            {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+                checked += 1;
+                for bad in [
+                    "\"checkout\"",
+                    "\"reset\"",
+                    "\"restore\"",
+                    "\"clean\"",
+                    "\"stash\"",
+                ] {
+                    assert!(
+                        !source.contains(bad),
+                        "{} must not invoke mutating git command {bad}",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
+    assert!(
+        checked > 0,
+        "no Rust sources under {}",
+        release_dir.display()
+    );
 
     // 6. Public examples are not gitignored, while operational paths are ignored.
     for example in [
