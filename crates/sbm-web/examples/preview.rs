@@ -93,7 +93,12 @@ fn main() {
                     upload_bytes: 60 * 1024 * 1024 * 1024,
                     download_bytes: 432 * 1024 * 1024 * 1024,
                     total_bytes: 492 * 1024 * 1024 * 1024,
-                    account_quota: None,
+                    account_quota: Some(sbm_model::AccountQuotaUsage {
+                        node_id: "main".to_string(),
+                        limit_bytes: 1024 * 1024 * 1024 * 1024,
+                        billed_bytes: 984 * 1024 * 1024 * 1024,
+                        resume_date: "2027-01-01".to_string(),
+                    }),
                     quota_protected_nodes: vec![],
                     billed_bytes: 984 * 1024 * 1024 * 1024,
                     relay_multiplier: 2.0,

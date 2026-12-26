@@ -359,21 +359,31 @@ fn node_usage(
         }
         (rows, format!("{pct}{age}").into())
     } else if let Some(nu) = recorded {
-        let value = Span::raw(format!(
-            "{} · {}",
-            format_bytes(nu.billed_bytes),
-            t("无限额", "unlimited")
-        ));
-        let mut rows = vec![field(a, label, value.clone())];
+        let age = if s.cycle_stale {
+            t(" · 旧周期", " · past cycle")
+        } else {
+            ""
+        };
+        let billed = format_bytes(nu.billed_bytes);
+        let mut rows = vec![field(a, label, billed.clone().into())];
         let end = clean(&u.cycle_end);
         if !end.is_empty() {
-            let date = chrono::NaiveDate::parse_from_str(&end, "%Y-%m-%d")
+            let date = end
+                .parse::<chrono::NaiveDate>()
                 .ok()
                 .and_then(|d| d.succ_opt())
                 .map_or(end, |d| d.to_string());
-            rows.push(resets(&date, ""));
+            rows.push(resets(&date, age));
+        } else if s.cycle_stale {
+            let text = t("旧周期", "past cycle");
+            let indent = width
+                .saturating_sub(sbm_ui::display_width(text))
+                .clamp(2, 11);
+            rows.push(Line::from(
+                a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
+            ));
         }
-        (rows, value)
+        (rows, format!("{} {billed}{age}", t("已用", "Used")).into())
     } else {
         let value =
             a.ui.span(t("未采集用量", "Usage not collected"), Role::Muted);
@@ -945,13 +955,9 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
                     &clean(s.account.as_deref().unwrap_or("—")),
                 ));
                 if let Some(u) = &s.usage {
-                    let total = u
-                        .plan_total_bytes
-                        .map(|v| format!(" / {}", format_bytes(v)))
-                        .unwrap_or_default();
                     info.push(ui.field(
                         t("已记录用量", "Recorded usage"),
-                        &format!("{}{total}", format_bytes(u.billed_bytes())),
+                        &format_bytes(u.billed_bytes()),
                     ));
                 }
                 info.push(ui.field(

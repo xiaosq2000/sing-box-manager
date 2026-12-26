@@ -105,78 +105,40 @@ pub(crate) struct Progress<'a> {
     pub billed: u64,
     pub cap: u64,
     pub percent: f64,
-    pub reset: Option<&'a str>,
+    pub reset: &'a str,
 }
 
 pub(crate) fn progress(usage: &Usage) -> Option<Progress<'_>> {
-    if let Some(q) = &usage.account_quota
-        && let Some(percent) = q.quota_percent()
-    {
-        return Some(Progress {
-            billed: q.billed_bytes,
-            cap: q.limit_bytes,
-            percent,
-            reset: Some(&q.resume_date),
-        });
-    }
+    let q = usage.account_quota.as_ref()?;
     Some(Progress {
-        billed: usage.billed_bytes(),
-        cap: usage.plan_total_bytes?,
-        percent: usage.quota_percent()?,
-        reset: None,
+        billed: q.billed_bytes,
+        cap: q.limit_bytes,
+        percent: q.quota_percent()?,
+        reset: &q.resume_date,
     })
 }
 
-/// Render the segmented horizontal billing quota progress bar `<svg>`.
+/// Render a bar only for a personal quota, never the shared server plan.
 pub fn render_quota_bar_svg(usage: &Usage) -> String {
+    let Some(q) = progress(usage) else {
+        return String::new();
+    };
     let width = 600.0f64;
     let height = 14.0f64;
-
-    let quota = progress(usage);
-    let (up_w, down_w, fill_accent) = if let Some(q) = &quota {
-        let pct = q.percent;
-        let total_ratio = (pct / 100.0).clamp(0.0, 1.0);
-        // Personal billed bytes have no all-node upload/download split.
-        let up_share = if q.reset.is_none() && usage.total_bytes > 0 {
-            ((usage.upload_bytes as f64) / (usage.total_bytes as f64)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let up_ratio = (total_ratio * up_share).clamp(0.0, total_ratio);
-        let down_ratio = (total_ratio - up_ratio).max(0.0);
-        let accent = if pct >= 95.0 {
-            Some("var(--love)")
-        } else if pct >= 80.0 {
-            Some("var(--gold)")
-        } else {
-            None
-        };
-        (up_ratio * width, down_ratio * width, accent)
-    } else if usage.total_bytes > 0 {
-        let up_share = (usage.upload_bytes as f64) / (usage.total_bytes as f64);
-        let down_share = (1.0 - up_share).max(0.0);
-        (up_share * width, down_share * width, None)
+    let fill = width * (q.percent / 100.0).clamp(0.0, 1.0);
+    let color = if q.percent >= 95.0 {
+        "var(--love)"
+    } else if q.percent >= 80.0 {
+        "var(--gold)"
     } else {
-        (0.0, 0.0, None)
+        "var(--iris)"
     };
-
-    let up_color = fill_accent.unwrap_or("var(--foam)");
-    let down_color = fill_accent.unwrap_or("var(--iris)");
-    let title = if let Some(q) = quota {
-        format!(
-            "{} / {} ({:.1}%)",
-            format_bytes(q.billed),
-            format_bytes(q.cap),
-            q.percent
-        )
-    } else {
-        format!(
-            "上传 {} · 下载 {} · 合计 {}",
-            format_bytes(usage.upload_bytes),
-            format_bytes(usage.download_bytes),
-            format_bytes(usage.total_bytes),
-        )
-    };
+    let title = format!(
+        "{} / {} ({:.1}%)",
+        format_bytes(q.billed),
+        format_bytes(q.cap),
+        q.percent
+    );
 
     let mut svg = String::with_capacity(512);
     let _ = write!(
@@ -185,16 +147,10 @@ pub fn render_quota_bar_svg(usage: &Usage) -> String {
         xml_escape(&title),
         xml_escape(&title),
     );
-    if up_w > 0.0 {
+    if fill > 0.0 {
         let _ = write!(
             svg,
-            r#"<rect x="0" y="0" width="{up_w:.2}" height="{height}" fill="{up_color}"/>"#
-        );
-    }
-    if down_w > 0.0 {
-        let _ = write!(
-            svg,
-            r#"<rect x="{up_w:.2}" y="0" width="{down_w:.2}" height="{height}" fill="{down_color}"/>"#
+            r#"<rect x="0" y="0" width="{fill:.2}" height="{height}" fill="{color}"/>"#
         );
     }
     svg.push_str("</g></svg>");

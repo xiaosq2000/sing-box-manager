@@ -223,6 +223,8 @@ pub struct StatusSnapshot {
     pub usage_fresh: bool,
     pub usage_fetched_at: Option<String>,
     pub quota_stale: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cycle_stale: bool,
     pub last_refresh_at: Option<String>,
 }
 
@@ -368,6 +370,7 @@ pub(crate) async fn status_for(
         pending_activation_retry: state.pending_activation_retry,
         active_tun: state.active_tun.clone(),
         quota_stale: projected.as_ref().is_some_and(|p| p.quota_stale),
+        cycle_stale: projected.as_ref().is_some_and(|p| p.cycle_stale),
         usage: projected.map(|p| p.usage),
         usage_fresh,
         usage_fetched_at: state.usage_fetched_at.clone(),
@@ -543,24 +546,12 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
             println!("{}", safe_text(&line));
         }
         let billed = usage.billed_bytes();
-        let quota = match usage.plan_total_bytes {
-            Some(cap) if cap > 0 => {
-                let pct = usage.quota_percent().unwrap_or(0.0);
-                format!(
-                    "{} / {} ({pct:.1}%) [{}..{}]",
-                    format_bytes(billed),
-                    format_bytes(cap),
-                    usage.cycle_start,
-                    usage.cycle_end
-                )
-            }
-            _ => format!(
-                "{} [{}..{}]",
-                format_bytes(billed),
-                usage.cycle_start,
-                usage.cycle_end
-            ),
-        };
+        let recorded = format!(
+            "{} [{}..{}]",
+            format_bytes(billed),
+            usage.cycle_start,
+            usage.cycle_end
+        );
         println!(
             "{}",
             ui.kv(
@@ -569,7 +560,7 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
                 } else {
                     "Recorded usage"
                 },
-                &quota,
+                &recorded,
                 14
             )
         );

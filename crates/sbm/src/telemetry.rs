@@ -1220,6 +1220,16 @@ impl TelemetryStore {
         settings: &ServerSettings,
         now_utc: DateTime<Utc>,
     ) -> Result<Usage, String> {
+        self.user_usage_for_nodes(account_id, settings, now_utc, None)
+    }
+
+    pub fn user_usage_for_nodes(
+        &self,
+        account_id: impl Into<Option<i64>>,
+        settings: &ServerSettings,
+        now_utc: DateTime<Utc>,
+        allowed_nodes: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Usage, String> {
         let account_id = account_id.into();
         let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
         let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
@@ -1256,6 +1266,9 @@ impl TelemetryStore {
         for row in rows {
             let (node_id, up, down, updated) =
                 row.map_err(|err| format!("read user_usage row {account_id:?}: {err}"))?;
+            if allowed_nodes.is_some_and(|ids| !ids.contains(&node_id)) {
+                continue;
+            }
             by_node.entry(node_id).or_default().add(up, down);
             latest_updated = latest_updated.max(updated);
         }
@@ -1313,6 +1326,16 @@ impl TelemetryStore {
         today: NaiveDate,
         days: usize,
     ) -> Result<Vec<DailyTrafficPoint>, String> {
+        self.user_daily_series_for_nodes(account_id, today, days, None)
+    }
+
+    pub fn user_daily_series_for_nodes(
+        &self,
+        account_id: impl Into<Option<i64>>,
+        today: NaiveDate,
+        days: usize,
+        allowed_nodes: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<DailyTrafficPoint>, String> {
         let account_id = account_id.into();
         let dates = trailing_dates(today, days);
         let Some(first) = dates.first() else {
@@ -1321,7 +1344,7 @@ impl TelemetryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT usage_date, upload_bytes, download_bytes
+                "SELECT node_id, usage_date, upload_bytes, download_bytes
                  FROM daily_usage
                  WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
             )
@@ -1332,8 +1355,9 @@ impl TelemetryStore {
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, i64>(3)?.max(0) as u64,
                     ))
                 },
             )
@@ -1341,7 +1365,11 @@ impl TelemetryStore {
 
         let mut by_date = HashMap::<String, CycleUsage>::new();
         for item in rows {
-            let (date, up, down) = item.map_err(|err| format!("read daily series row: {err}"))?;
+            let (node_id, date, up, down) =
+                item.map_err(|err| format!("read daily series row: {err}"))?;
+            if allowed_nodes.is_some_and(|allowed| !allowed.contains(&node_id)) {
+                continue;
+            }
             by_date.entry(date).or_default().add(up, down);
         }
 
@@ -1370,6 +1398,17 @@ impl TelemetryStore {
         end: NaiveDate,
         limit: usize,
     ) -> Result<Vec<DomainTrafficRow>, String> {
+        self.user_top_domains_for_nodes(account_id, start, end, limit, None)
+    }
+
+    pub fn user_top_domains_for_nodes(
+        &self,
+        account_id: impl Into<Option<i64>>,
+        start: NaiveDate,
+        end: NaiveDate,
+        limit: usize,
+        allowed_nodes: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<DomainTrafficRow>, String> {
         let account_id = account_id.into();
         let capped = clamp_query_limit(limit);
         if account_id.is_none() || start > end || capped == 0 {
@@ -1378,7 +1417,7 @@ impl TelemetryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT account_id, domain, upload_bytes, download_bytes, connections
+                "SELECT account_id, domain, upload_bytes, download_bytes, connections, node_id
                  FROM daily_domains
                  WHERE account_id = ?1 AND usage_date >= ?2 AND usage_date <= ?3",
             )
@@ -1386,7 +1425,7 @@ impl TelemetryStore {
         let rows = stmt
             .query(params![account_id, start.to_string(), end.to_string()])
             .map_err(|err| format!("query user_top_domains: {err}"))?;
-        Self::rank_domains(rows, capped, |_| true)
+        Self::rank_domains_filtered(rows, capped, |_| true, allowed_nodes)
     }
 
     pub fn record_collector_health(
@@ -1697,15 +1736,32 @@ impl TelemetryStore {
     }
 
     fn rank_domains(
+        rows: rusqlite::Rows<'_>,
+        capped: usize,
+        include: impl Fn(i64) -> bool,
+    ) -> Result<Vec<DomainTrafficRow>, String> {
+        Self::rank_domains_filtered(rows, capped, include, None)
+    }
+
+    fn rank_domains_filtered(
         mut rows: rusqlite::Rows<'_>,
         capped: usize,
         include: impl Fn(i64) -> bool,
+        allowed_nodes: Option<&std::collections::HashSet<String>>,
     ) -> Result<Vec<DomainTrafficRow>, String> {
         let mut by_domain: HashMap<String, DomainTrafficRow> = HashMap::new();
         while let Some(row) = rows
             .next()
             .map_err(|err| format!("read domain row: {err}"))?
         {
+            if let Some(allowed) = allowed_nodes {
+                let node_id: String = row
+                    .get(5)
+                    .map_err(|err| format!("read domain node_id: {err}"))?;
+                if !allowed.contains(&node_id) {
+                    continue;
+                }
+            }
             let account_id: i64 = row
                 .get(0)
                 .map_err(|err| format!("read domain account_id: {err}"))?;

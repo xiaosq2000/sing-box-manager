@@ -637,6 +637,49 @@ fn port_change_does_not_start_a_stopped_service() {
 }
 
 #[test]
+fn status_separates_recorded_usage_from_personal_quota() {
+    let env = IsolatedEnv::new("status-usage");
+    env.seed_installed();
+    let mut state = env.storage.load_state().unwrap();
+    let mut usage = sbm_model::Usage {
+        version: ENVELOPE_VERSION,
+        cycle_start: "2026-01-01".into(),
+        cycle_end: "2026-01-31".into(),
+        timezone: "UTC".into(),
+        upload_bytes: 321,
+        download_bytes: 0,
+        total_bytes: 321,
+        billed_bytes: 321,
+        relay_multiplier: 1.0,
+        nodes: vec![],
+        plan_total_bytes: Some(900),
+        account_quota: None,
+        quota_protected_nodes: vec![],
+        updated_at: "2026-01-08T00:00:00Z".into(),
+    };
+    for personal in [false, true] {
+        if personal {
+            usage.account_quota = Some(sbm_model::AccountQuotaUsage {
+                node_id: "main".into(),
+                limit_bytes: 500,
+                billed_bytes: 125,
+                resume_date: "2026-02-01".into(),
+            });
+        }
+        state.usage = Some(usage.clone());
+        env.storage.save_state(&state).unwrap();
+        let out = env.run(&["status"]);
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("321 B [2026-01-01..2026-01-31]"), "{text}");
+        for forbidden in ["unlimited", "无限额", "900 B", "321 B /"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+        assert_eq!(text.contains("125 B / 500 B (25.0%)"), personal, "{text}");
+    }
+}
+
+#[test]
 fn node_cli_persists_pairs_while_off_and_never_exports_endpoint_secrets() {
     let env = IsolatedEnv::new("nodes");
     env.seed_nodes();

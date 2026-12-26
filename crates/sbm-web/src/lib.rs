@@ -175,7 +175,7 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
         .collect();
 
     let progress = model.usage.as_ref().and_then(svg::progress);
-    let quota_reset = progress.as_ref().and_then(|p| p.reset);
+    let quota_reset = progress.as_ref().map(|p| p.reset);
     let (
         has_usage,
         cycle_start,
@@ -233,7 +233,11 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
             cap_txt,
             pct_txt,
             badge_cls,
-            render_quota_bar_svg(usage),
+            if has_cap {
+                render_quota_bar_svg(usage)
+            } else {
+                String::new()
+            },
         )
     } else {
         (

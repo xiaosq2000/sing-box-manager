@@ -126,6 +126,7 @@ fn populated_state() -> AppState {
         active_tun: state.active_tun.clone(),
         usage_fresh: true,
         quota_stale: false,
+        cycle_stale: false,
         usage_fetched_at: None,
         usage: Some(Usage {
             account_quota: None,
@@ -1451,6 +1452,87 @@ fn note_refresh_keeps_selected_protocol_and_measurements() {
 }
 
 #[test]
+fn recorded_usage_never_implies_a_limit() {
+    for zh in [false, true] {
+        for (mut a, width, height, detail, stale) in [
+            (populated_state(), 80, 24, false, false),
+            (populated_state(), 80, 24, false, true),
+            (multi(), 80, 24, true, false),
+            (multi(), 80, 24, true, true),
+            (multi(), 40, 12, false, true),
+            (multi(), 32, 10, false, true),
+        ] {
+            a.ui.zh = zh;
+            a.page = Page::Home;
+            let status = a.status.as_mut().unwrap();
+            status.cycle_stale = stale;
+            let u = status.usage.as_mut().unwrap();
+            u.cycle_end = "2026-12-31".into();
+            u.billed_bytes = 321;
+            u.nodes.push(sbm_model::NodeUsageSummary {
+                node_id: "main".into(),
+                billed_bytes: 321,
+                total_bytes: 321,
+                download_bytes: 321,
+                upload_bytes: 0,
+                billing_multiplier: 1.0,
+            });
+            let view = screen(&mut a, width, height);
+            assert!(
+                !view.contains("unlimited") && !view.contains("无限额"),
+                "{view}"
+            );
+            let age = if stale {
+                if zh {
+                    " · 旧周期"
+                } else {
+                    " · past cycle"
+                }
+            } else {
+                ""
+            };
+            if detail {
+                assert!(
+                    view.contains("321 B")
+                        && view.contains(&format!(
+                            "{} 2027-01-01{age}",
+                            if zh { "重置" } else { "Resets" }
+                        )),
+                    "{view}"
+                );
+                if !stale {
+                    assert!(!view.contains("past cycle") && !view.contains("旧周期"));
+                }
+            } else if width >= 40 {
+                assert!(
+                    view.contains(&format!("{} 321 B{age}", if zh { "已用" } else { "Used" })),
+                    "{view}"
+                );
+            } else {
+                // Narrow 32x10 compact view still renders cleanly without panics or "unlimited".
+                assert!(view.contains("321 B"), "{view}");
+            }
+
+            // Privacy mask hides recorded usage across all layouts.
+            a.privacy_mask = true;
+            let masked = screen(&mut a, width, height);
+            assert!(
+                !masked.contains("321 B") && !masked.contains("2027-01-01"),
+                "{masked}"
+            );
+            a.privacy_mask = false;
+
+            a.popup = Some(Popup::Subscription);
+            let popup = screen(&mut a, 100, 32);
+            assert!(
+                popup.contains("321 B") && !popup.contains("321 B /"),
+                "{popup}"
+            );
+        }
+    }
+}
+
+#[test]
 fn usage_is_joined_by_id_not_position_default_or_aggregate() {
     let mut a = multi();
     a.ui.zh = false;
@@ -1490,6 +1572,7 @@ fn usage_is_joined_by_id_not_position_default_or_aggregate() {
     assert!(!view.contains("fresh"));
     assert_eq!(screen(&mut a, 80, 24), view);
     a.status.as_mut().unwrap().quota_stale = true;
+    a.status.as_mut().unwrap().cycle_stale = true;
     assert!(screen(&mut a, 80, 24).contains("Resets 2027-01-01 · past cycle"));
     a.status
         .as_mut()
@@ -1500,8 +1583,8 @@ fn usage_is_joined_by_id_not_position_default_or_aggregate() {
         .account_quota = None;
     let view = screen(&mut a, 80, 24);
     assert!(
-        view.contains("321 B · unlimited")
-            && view.contains("Resets 2027-01-01")
+        view.contains("321 B")
+            && view.contains("Resets 2027-01-01 · past cycle")
             && view.contains("Suspended")
             && !view.contains("cached"),
         "{view}"
@@ -1998,9 +2081,9 @@ fn narrow_home_footer_keeps_select_and_sanitizes_usage_dates() {
         node: 0,
         protocol: None,
     };
-    let unlimited = screen(&mut a, 80, 24);
-    assert!(unlimited.contains("Resets 2027-01-03"), "{unlimited}");
-    assert!(!unlimited.contains('\x1b'));
+    let recorded = screen(&mut a, 80, 24);
+    assert!(recorded.contains("Resets 2027-01-03"), "{recorded}");
+    assert!(!recorded.contains('\x1b'));
 
     let u = a.status.as_mut().unwrap().usage.as_mut().unwrap();
     u.account_quota = Some(sbm_model::AccountQuotaUsage {
