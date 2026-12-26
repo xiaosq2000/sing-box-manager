@@ -122,9 +122,11 @@ const fn default_https_port() -> u16 {
     443
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortalSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<String>,
     /// Node ID hosting `sbm.db` and the subscriber portal (defaults to the sole node when `nodes.len() == 1`).
     #[serde(default)]
     pub node: String,
@@ -143,9 +145,25 @@ pub struct PortalSettings {
     pub health_port: u16,
 }
 
+impl std::fmt::Debug for PortalSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortalSettings")
+            .field("node", &self.node)
+            .field("host", &self.host)
+            .field("contact", &self.contact.as_ref().map(|_| "[REDACTED]"))
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("https", &self.https)
+            .field("static_dir", &self.static_dir)
+            .field("health_host", &self.health_host)
+            .field("health_port", &self.health_port)
+            .finish()
+    }
+}
+
 impl Default for PortalSettings {
     fn default() -> Self {
         Self {
+            contact: None,
             node: String::new(),
             host: String::new(),
             allowed_hosts: default_allowed_hosts(),
@@ -1002,6 +1020,10 @@ impl ServerSettings {
     }
 
     fn validate_with_source(&mut self, source: InventorySource) -> Result<(), String> {
+        if let Some(contact) = &self.portal.contact {
+            self.portal.contact = sbm_model::validate_portal_contact(contact)
+                .map_err(|e| format!("portal.contact: {e}"))?;
+        }
         let enforce_sbc_floor = source != InventorySource::RemoteRuntime;
         let allow_inline_provider_secret = source == InventorySource::SopsDecrypted;
         self.sing_box_version = self.sing_box_version.trim().to_string();
@@ -1516,6 +1538,14 @@ impl ServerSettings {
         &self.portal.node
     }
 
+    pub fn has_portal_contact(&self) -> bool {
+        self.portal.contact.is_some()
+    }
+
+    pub fn requires_runtime_capability(&self) -> bool {
+        self.has_node_notes() || self.has_portal_contact()
+    }
+
     pub fn has_node_notes(&self) -> bool {
         self.nodes.values().any(|node| node.note.is_some())
     }
@@ -2002,6 +2032,29 @@ nodes:
     #[test]
     fn portal_notes_are_normalized_redacted_and_preserved() {
         let base = "sing_box_version: 1.14.3\nportal: {host: vpn.example.org}\nnodes:\n  main:\n    host: vpn.example.org\n    ip: 192.0.2.1\n    tls: {enabled: false}\n";
+        let with_contact = |value: &str| {
+            ServerSettings::load_from_yaml_str(
+                &base.replace("{host:", &format!("{{contact: '{value}', host:")),
+                "fixture",
+                None,
+            )
+        };
+        let contact = with_contact("  private  ").unwrap();
+        assert!(contact.requires_runtime_capability());
+        let debug = format!("{:?}", contact.portal);
+        assert!(debug.contains("[REDACTED]") && !debug.contains("private"));
+        let yaml = contact.to_remote_runtime_yaml().unwrap();
+        let remote = ServerSettings::load_existing_remote_yaml_str(&yaml, "fixture").unwrap();
+        assert_eq!(remote.portal.contact.as_deref(), Some("private"));
+        assert!(
+            !with_contact("  ")
+                .unwrap()
+                .to_remote_runtime_yaml()
+                .unwrap()
+                .contains("contact:")
+        );
+        let error = with_contact("private/sub/token").unwrap_err();
+        assert!(error.contains("portal.contact") && !error.contains("private"));
         for suffix in ["", "    note: null", "    note: '   '"] {
             let raw = format!("{base}{suffix}");
             let parsed = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap();
@@ -2452,8 +2505,11 @@ nodes:
         assert!(!remote_yaml.contains("KIWIVM_KEY"));
         assert!(!remote_yaml.contains("super-secret-panel-key"));
 
-        let edge_cfg = loaded.to_edge_runtime_config("edge1").unwrap();
+        let mut with_contact = loaded.clone();
+        with_contact.portal.contact = Some("private-contact".into());
+        let edge_cfg = with_contact.to_edge_runtime_config("edge1").unwrap();
         let edge_yaml = serde_yaml_ng::to_string(&edge_cfg).unwrap();
+        assert!(!edge_yaml.contains("contact"));
         assert!(!edge_yaml.contains("provider"));
         assert!(!edge_yaml.contains("654321"));
         assert!(!edge_yaml.contains("KIWIVM_KEY_B"));

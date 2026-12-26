@@ -161,6 +161,7 @@ pub(super) fn run_check_command(
             "portal": {
                 "node": settings.portal_node_id(),
                 "host": portal_host,
+                "contact": settings.portal.contact.as_deref().map(|c| if reveal { c } else { REDACTED }),
                 "origin": portal_origin,
                 "https_mode": settings.portal.https.mode.as_str(),
                 "acme_challenge": settings.portal.https.challenge.as_str(),
@@ -244,6 +245,12 @@ pub(super) fn run_check_command(
             16
         )
     );
+    if let Some(c) = &settings.portal.contact {
+        println!(
+            "{}",
+            ui.kv("Contact", if reveal { c } else { REDACTED }, 16)
+        );
+    }
     println!(
         "{}",
         ui.kv(
@@ -369,7 +376,13 @@ pub(super) fn run_check_command(
         } else {
             "and TLS paths"
         };
-        let note = format!("hostnames, IPs,{notes} {paths} redacted (pass --reveal to inspect)");
+        let contact = if settings.has_portal_contact() {
+            " portal contact,"
+        } else {
+            ""
+        };
+        let note =
+            format!("hostnames, IPs,{notes}{contact} {paths} redacted (pass --reveal to inspect)");
         println!("{}", ui.kv("Note", &note, 16));
     }
     Ok(())

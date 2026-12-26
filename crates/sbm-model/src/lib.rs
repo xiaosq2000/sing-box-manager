@@ -797,6 +797,14 @@ pub const MAX_NODE_NOTE_CHARS: usize = 120;
 pub const MAX_NODE_NOTE_BYTES: usize = 360;
 
 pub fn validate_node_note(raw: &str) -> Result<Option<String>, String> {
+    validate_presentation_text(raw, "node note")
+}
+
+pub fn validate_portal_contact(raw: &str) -> Result<Option<String>, String> {
+    validate_presentation_text(raw, "portal contact")
+}
+
+fn validate_presentation_text(raw: &str, field_label: &str) -> Result<Option<String>, String> {
     // Check before trimming so a trailing newline or tab cannot disappear.
     if raw.chars().any(|c| {
         c.is_control()
@@ -805,7 +813,9 @@ pub fn validate_node_note(raw: &str) -> Result<Option<String>, String> {
                 0x061C | 0x200E | 0x200F | 0x2028..=0x202E | 0x2066..=0x2069
             )
     }) {
-        return Err("node note contains a control, line separator or bidirectional marker".into());
+        return Err(format!(
+            "{field_label} contains a control, line separator or bidirectional marker"
+        ));
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -813,13 +823,13 @@ pub fn validate_node_note(raw: &str) -> Result<Option<String>, String> {
     }
     if trimmed.len() > MAX_NODE_NOTE_BYTES || trimmed.chars().count() > MAX_NODE_NOTE_CHARS {
         return Err(format!(
-            "node note exceeds {MAX_NODE_NOTE_CHARS} characters or {MAX_NODE_NOTE_BYTES} UTF-8 bytes"
+            "{field_label} exceeds {MAX_NODE_NOTE_CHARS} characters or {MAX_NODE_NOTE_BYTES} UTF-8 bytes"
         ));
     }
     if trimmed.to_ascii_lowercase().contains("/sub/")
         || redact_subscription_tokens(trimmed) != trimmed
     {
-        return Err("node note must not contain subscription links".into());
+        return Err(format!("{field_label} must not contain subscription links"));
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -1040,9 +1050,28 @@ pub struct PortalQuotaBanner {
     pub measured: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct PortalNodeSummary {
+    pub name: String,
+    pub is_default: bool,
+    pub note: Option<String>,
+}
+
+impl fmt::Debug for PortalNodeSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortalNodeSummary")
+            .field("name", &self.name)
+            .field("is_default", &self.is_default)
+            .field("note", &self.note.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Complete domain view model rendered by `crates/sbm-web` for `GET /sub/<token>/`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalViewModel {
+    pub nodes: Vec<PortalNodeSummary>,
+    pub contact: Option<Secret<String>>,
     pub quota_banner: Option<PortalQuotaBanner>,
     pub username: String,
     pub origin: String,
@@ -1219,7 +1248,16 @@ mod tests {
     }
 
     #[test]
-    fn node_notes_are_bounded_single_lines_with_value_free_errors() {
+    fn presentation_text_is_bounded_with_value_free_errors() {
+        let node = PortalNodeSummary {
+            name: "main".into(),
+            is_default: true,
+            note: Some("private".into()),
+        };
+        let debug = format!("{node:?}");
+        assert!(debug.contains("[REDACTED]") && !debug.contains("private"));
+        assert_eq!(validate_portal_contact(" 　"), Ok(None));
+        assert_eq!(validate_portal_contact(" 香港　"), Ok(Some("香港".into())));
         assert_eq!(validate_node_note(" 　"), Ok(None));
         assert_eq!(validate_node_note(" 香港　"), Ok(Some("香港".into())));
         let limit = "界".repeat(120);
@@ -1241,8 +1279,10 @@ mod tests {
             invalid.push(format!("secret{}", char::from_u32(cp).unwrap()));
         }
         for raw in invalid {
-            let err = validate_node_note(&raw).unwrap_err();
-            assert!(!err.contains(&raw) && !err.contains("secret"));
+            for validate in [validate_node_note, validate_portal_contact] {
+                let err = validate(&raw).unwrap_err();
+                assert!(!err.contains(&raw) && !err.contains("secret"));
+            }
         }
     }
 

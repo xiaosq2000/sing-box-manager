@@ -435,6 +435,7 @@ async fn authorization_policy_and_export_are_consistent() {
     assert_eq!(bob.node_policy.allowed_nodes, ["edge"]);
     let mut noted = s.clone();
     noted.nodes.get_mut("edge").unwrap().note = Some("private-edge".into());
+    noted.portal.contact = Some("web-only-contact".into());
     let (port, server) = wal_server(&noted).await;
     for (account, allowed) in [(&alice, false), (&bob, true)] {
         for suffix in ["?format=sbc", "?format=mobile", "/"] {
@@ -451,8 +452,9 @@ async fn authorization_policy_and_export_are_consistent() {
             assert_eq!(code, 200, "{suffix}");
             assert_eq!(
                 body.contains("private-edge"),
-                allowed && suffix == "?format=sbc"
+                allowed && matches!(suffix, "?format=sbc" | "/")
             );
+            assert_eq!(body.contains("web-only-contact"), suffix == "/");
             if suffix != "/" {
                 assert_eq!(body.contains("edge.example.org"), allowed, "{suffix}")
             } else if !allowed {

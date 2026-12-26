@@ -1,10 +1,9 @@
-//! Pure-Rust inline `<svg>` generators: rounded vector QR codes, segmented
-//! billing quota bars, and 30-day stacked daily traffic charts.
+//! Inline, theme-aware usage graphics and a scanner-safe, fixed-contrast QR code.
 
-use std::fmt::Write as _;
-
+use askama::Template;
 use qrcode::{Color, EcLevel, QrCode};
 use sbm_model::{DailyTrafficPoint, Usage};
+use std::fmt::Write as _;
 
 /// Format bytes cleanly with binary IEC units (`tabular-nums` friendly).
 pub fn format_bytes(bytes: u64) -> String {
@@ -27,233 +26,114 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn in_finder_zone(x: usize, y: usize, width: usize) -> bool {
-    let tl = x < 7 && y < 7;
-    let tr = x >= width.saturating_sub(7) && y < 7;
-    let bl = x < 7 && y >= width.saturating_sub(7);
-    tl || tr || bl
-}
-
-/// Render a high-contrast rounded vector `<svg>` QR code (EC level M, 4-module quiet zone).
-///
-/// Uses fixed high-contrast light surface (`#fffaf3`) and deep ink (`#26233a`) inside
-/// the SVG frame so camera scanners work reliably under both light and dark portal themes.
 pub fn render_qr_svg(content: &str) -> Result<String, String> {
     let code = QrCode::with_error_correction_level(content.as_bytes(), EcLevel::M)
         .map_err(|err| format!("encode QR code: {err}"))?;
     let width = code.width();
-    let quiet = 4usize;
-    let total = width + quiet * 2;
-
-    let mut svg = String::with_capacity(width * width * 24);
-    let _ = write!(
-        svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" role="img" aria-label="sing-box 订阅二维码" shape-rendering="geometricPrecision"><rect width="{total}" height="{total}" rx="2" fill="#fffaf3"/>"##
+    const QUIET: usize = 4;
+    let size = width + QUIET * 2;
+    let mut svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" aria-hidden="true" shape-rendering="crispEdges"><rect width="{size}" height="{size}" fill="#ffffff"/><path fill="#111111" d=""##
     );
-
-    // Draw smooth finder patterns (7x7 outer ring + 3x3 inner eye) at three corners.
-    let corners = [(0usize, 0usize), (width - 7, 0), (0, width - 7)];
-    for (cx, cy) in corners {
-        let ox = cx + quiet;
-        let oy = cy + quiet;
-        let _ = write!(
-            svg,
-            r##"<rect x="{ox}" y="{oy}" width="7" height="7" rx="1.6" fill="#26233a"/><rect x="{ix}" y="{iy}" width="5" height="5" rx="1.0" fill="#fffaf3"/><rect x="{ex}" y="{ey}" width="3" height="3" rx="0.7" fill="#26233a"/>"##,
-            ix = ox + 1,
-            iy = oy + 1,
-            ex = ox + 2,
-            ey = oy + 2,
-        );
-    }
-
-    // Draw remaining dark data modules as one compact path with rounded joins.
-    svg.push_str(
-        r##"<path fill="#26233a" stroke="#26233a" stroke-width=".18" stroke-linejoin="round" d=""##,
-    );
+    // One path segment per contiguous run of dark modules.
     for y in 0..width {
-        for x in 0..width {
-            if in_finder_zone(x, y, width) {
+        let mut x = 0;
+        while x < width {
+            if code[(x, y)] == Color::Light {
+                x += 1;
                 continue;
             }
-            if code[(x, y)] == Color::Dark {
-                let px = x + quiet;
-                let py = y + quiet;
-                let _ = write!(svg, "M{px}.1 {py}.1h.78v.78h-.78z");
+            let start = x;
+            while x < width && code[(x, y)] == Color::Dark {
+                x += 1;
             }
+            let len = x - start;
+            let _ = write!(svg, "M{} {}h{len}v1h-{len}z", start + QUIET, y + QUIET);
         }
     }
     svg.push_str(r#""/></svg>"#);
     Ok(svg)
 }
 
-pub(crate) struct Progress<'a> {
-    pub billed: u64,
-    pub cap: u64,
-    pub percent: f64,
-    pub reset: &'a str,
-}
-
-pub(crate) fn progress(usage: &Usage) -> Option<Progress<'_>> {
-    let q = usage.account_quota.as_ref()?;
-    Some(Progress {
-        billed: q.billed_bytes,
-        cap: q.limit_bytes,
-        percent: q.quota_percent()?,
-        reset: &q.resume_date,
-    })
-}
-
-/// Render a bar only for a personal quota, never the shared server plan.
 pub fn render_quota_bar_svg(usage: &Usage) -> String {
-    let Some(q) = progress(usage) else {
+    let Some(pct) = usage.account_quota.as_ref().and_then(|q| q.quota_percent()) else {
         return String::new();
     };
-    let width = 600.0f64;
-    let height = 14.0f64;
-    let fill = width * (q.percent / 100.0).clamp(0.0, 1.0);
-    let color = if q.percent >= 95.0 {
-        "var(--love)"
-    } else if q.percent >= 80.0 {
-        "var(--gold)"
+    let ink = if pct >= 95.0 {
+        "var(--danger)"
+    } else if pct >= 80.0 {
+        "var(--warn)"
     } else {
-        "var(--iris)"
+        "currentColor"
     };
-    let title = format!(
-        "{} / {} ({:.1}%)",
-        format_bytes(q.billed),
-        format_bytes(q.cap),
-        q.percent
-    );
-
-    let mut svg = String::with_capacity(512);
-    let _ = write!(
-        svg,
-        r#"<svg class="quota-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 14" preserveAspectRatio="none" role="img" aria-label="{}"><title>{}</title><defs><clipPath id="quota-clip"><rect x="0" y="0" width="600" height="14" rx="7"/></clipPath></defs><g clip-path="url(#quota-clip)"><rect x="0" y="0" width="{width}" height="{height}" fill="var(--surface-2)"/>"#,
-        xml_escape(&title),
-        xml_escape(&title),
-    );
-    if fill > 0.0 {
-        let _ = write!(
-            svg,
-            r#"<rect x="0" y="0" width="{fill:.2}" height="{height}" fill="{color}"/>"#
-        );
-    }
-    svg.push_str("</g></svg>");
-    svg
+    let fill = pct.clamp(0.0, 100.0) * 6.0;
+    format!(
+        r#"<svg class="quota-svg" viewBox="0 0 600 4" preserveAspectRatio="none" role="img" aria-label="个人配额使用率 {pct:.1}%"><rect width="600" height="4" rx="2" fill="var(--border)"/><rect width="{fill:.2}" height="4" rx="2" fill="{ink}"/></svg>"#
+    )
 }
 
-/// Render a 30-day daily usage stacked bar chart `<svg>` (or a clean empty state).
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"<g><title>{{ date }} · 上传 {{ up }} · 下载 {{ down }} · 合计 {{ total }}</title>
+<rect x="{{ x }}" y="{{ top }}" width="12" height="{{ up_height }}" fill="var(--bar-up)"/>
+<rect x="{{ x }}" y="{{ middle }}" width="12" height="{{ down_height }}" fill="var(--bar-down)"/>
+{% if let Some(label) = tick %}<text x="{{ x + 6 }}" y="166" text-anchor="middle">{{ label }}</text>{% endif %}</g>"#
+)]
+struct Day<'a> {
+    date: &'a str,
+    tick: Option<&'a str>,
+    x: usize,
+    top: u32,
+    middle: u32,
+    up_height: u32,
+    down_height: u32,
+    up: String,
+    down: String,
+    total: String,
+}
+
 pub fn render_daily_chart_svg(series: &[DailyTrafficPoint]) -> String {
-    let max_bytes = series
+    let series = &series[series.len().saturating_sub(30)..];
+    let max = series
         .iter()
         .map(DailyTrafficPoint::total_bytes)
         .max()
         .unwrap_or(0);
-    if series.is_empty() || max_bytes == 0 {
-        return r#"<svg class="chart-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 120" role="img" aria-label="暂无近期流量记录"><rect x="1" y="1" width="718" height="118" rx="10" fill="var(--surface-2)" stroke="var(--border)"/><text x="360" y="65" text-anchor="middle" fill="var(--muted)" font-size="13">暂无每日流量记录</text></svg>"#.to_string();
+    if max == 0 {
+        return r#"<svg class="chart-svg" viewBox="0 0 640 80" role="img" aria-label="暂无每日流量记录"><text x="320" y="44" text-anchor="middle">暂无每日流量记录</text></svg>"#.into();
     }
-
-    let left = 64.0f64;
-    let right = 706.0f64;
-    let top = 16.0f64;
-    let bottom = 186.0f64;
-    let plot_w = right - left;
-    let plot_h = bottom - top;
-
-    let mut svg = String::with_capacity(series.len() * 240 + 512);
-    svg.push_str(
-        r#"<svg class="chart-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 218" role="img" aria-label="近 30 天每日上传和下载流量">"#,
+    let mut svg = String::from(
+        r#"<svg class="chart-svg" viewBox="0 0 640 176" role="img" aria-label="近 30 天每日上传和下载流量">"#,
     );
-
-    // 4 horizontal gridlines (0%, 33%, 66%, 100%) with human-readable Y labels.
-    for step in 0..=3 {
-        let frac = (step as f64) / 3.0;
-        let y = bottom - frac * plot_h;
-        let tick_bytes = ((max_bytes as f64) * frac).round() as u64;
-        let label = if step == 0 {
-            "0".to_string()
-        } else {
-            format_bytes(tick_bytes)
-        };
-        let dash = if step == 0 {
-            ""
-        } else {
-            r#" stroke-dasharray="3 3""#
-        };
+    for step in 0..=2 {
+        let y = 140 - 64 * step;
+        let label = format_bytes((max as f64 * step as f64 / 2.0).round() as u64);
         let _ = write!(
             svg,
-            r#"<line x1="{left:.1}" y1="{y:.1}" x2="{right:.1}" y2="{y:.1}" stroke="var(--border)" stroke-width="1"{dash}/><text x="{tx:.1}" y="{ty:.1}" text-anchor="end" fill="var(--muted)" font-size="10.5">{label}</text>"#,
-            tx = left - 8.0,
-            ty = y + 3.5,
-            label = xml_escape(&label),
+            r#"<path d="M84 {y}H640" stroke="var(--border)" stroke-width="1" vector-effect="non-scaling-stroke"/><text x="76" y="{}" text-anchor="end">{label}</text>"#,
+            y + 4
         );
     }
-
-    let count = series.len();
-    let slot = plot_w / (count as f64);
-    let bar_w = (slot * 0.64).clamp(4.0, 22.0);
-
-    for (idx, pt) in series.iter().enumerate() {
-        let x = left + (idx as f64) * slot + (slot - bar_w) / 2.0;
-        let total = pt.total_bytes();
-        let down_h = ((pt.download_bytes as f64) / (max_bytes as f64)) * plot_h;
-        let up_h = ((pt.upload_bytes as f64) / (max_bytes as f64)) * plot_h;
-        let down_y = bottom - down_h;
-        let up_y = down_y - up_h;
-        let tooltip = format!(
-            "{} · 上传 {} · 下载 {} · 合计 {}",
-            pt.date,
-            format_bytes(pt.upload_bytes),
-            format_bytes(pt.download_bytes),
-            format_bytes(total),
-        );
-
-        let _ = write!(
-            svg,
-            "<g tabindex=\"0\"><title>{}</title>",
-            xml_escape(&tooltip)
-        );
-        if down_h > 0.2 {
-            let _ = write!(
-                svg,
-                r#"<rect x="{x:.2}" y="{down_y:.2}" width="{bar_w:.2}" height="{down_h:.2}" rx="2" fill="var(--iris)"/>"#
-            );
-        }
-        if up_h > 0.2 {
-            let _ = write!(
-                svg,
-                r#"<rect x="{x:.2}" y="{up_y:.2}" width="{bar_w:.2}" height="{up_h:.2}" rx="2" fill="var(--foam)"/>"#
-            );
-        }
-        svg.push_str("</g>");
-
-        let show_tick = idx == 0 || idx + 1 == count || (count >= 10 && idx % 5 == 0);
-        if show_tick {
-            let short_date = pt.date.get(5..).unwrap_or(&pt.date);
-            let cx = x + bar_w / 2.0;
-            let _ = write!(
-                svg,
-                r#"<text x="{cx:.1}" y="206" text-anchor="middle" fill="var(--muted)" font-size="10.5">{}</text>"#,
-                xml_escape(short_date),
-            );
-        }
+    let height = |bytes: u64| (bytes as f64 / max as f64 * 128.0).round() as u32;
+    for (i, point) in series.iter().enumerate() {
+        let slot = 30 - series.len() + i;
+        let down_height = height(point.download_bytes);
+        let total_height = height(point.total_bytes());
+        let day = Day {
+            date: &point.date,
+            tick: (slot % 6 == 5).then(|| point.date.get(5..).unwrap_or(&point.date)),
+            x: 88 + 18 * slot,
+            top: 140 - total_height,
+            middle: 140 - down_height,
+            up_height: total_height - down_height,
+            down_height,
+            up: format_bytes(point.upload_bytes),
+            down: format_bytes(point.download_bytes),
+            total: format_bytes(point.total_bytes()),
+        };
+        day.render_into(&mut svg).expect("writing to a String");
     }
-
     svg.push_str("</svg>");
     svg
 }

@@ -72,6 +72,17 @@ pub fn provision_remote(
     settings: &ServerSettings,
     opts: &ProvisionOptions,
 ) -> Result<(), String> {
+    if !opts.dry_run && settings.requires_runtime_capability() {
+        let binary = "/usr/local/bin/sbm";
+        let probe = "if test -e /usr/local/bin/sbm; then echo installed; else echo absent; fi";
+        match session.run_remote(probe, None)?.stdout.trim() {
+            "installed" => crate::rollback::verify_portal_runtime_compatibility(
+                session, binary, None, settings,
+            )?,
+            "absent" => (),
+            _ => return Err("cannot determine whether /usr/local/bin/sbm is installed".into()),
+        }
+    }
     prepare_remote(session, settings, opts, true)?;
     // A fresh bootstrap has no units yet. Only resume an already published deployment.
     let root = validate_remote_root(&opts.remote_root)?;
@@ -570,7 +581,19 @@ mod tests {
             }
             let stdout = if joined.contains("sync --help") {
                 self.capability.into()
-            } else if joined.contains("then echo installed") {
+            } else if joined.contains("test -e /usr/local/bin/sbm") && self.capability == "fresh" {
+                "absent".into()
+            } else if joined.contains("_runtime-capabilities") {
+                if self.capability == "supported" {
+                    r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}"#
+                        .into()
+                } else {
+                    return Ok(CmdOutput {
+                        exit_code: 2,
+                        ..Default::default()
+                    });
+                }
+            } else if joined.contains("then echo installed") && self.capability != "fresh" {
                 "installed".into()
             } else if joined.contains(".sbm-migration-in-progress") {
                 "CLEAR".into()
@@ -633,6 +656,25 @@ nodes:
             "disabling hysteria2_port_range must strip any previously managed sbm-hy2-nat block"
         );
         assert!(!ufw_no_hop.contains("REDIRECT --to-ports"));
+
+        for capability in ["fresh", "supported", "legacy"] {
+            let runner = Arc::new(RecordingRunner {
+                capability,
+                commands: Mutex::default(),
+            });
+            let session = SshSession::with_runner("vps.example.com", runner.clone()).unwrap();
+            let mut contact = settings.clone();
+            contact.portal.contact = Some("private-contact".into());
+            let result = provision_remote(&session, &contact, &ProvisionOptions::default());
+            let commands = runner.commands.lock().unwrap().join("\n");
+            if capability != "legacy" {
+                result.unwrap();
+                assert!(commands.contains("private-contact"));
+            } else {
+                assert!(result.unwrap_err().contains("portal.contact"));
+                assert!(!commands.contains("private-contact"));
+            }
+        }
 
         for capability in ["supported", "legacy"] {
             let runner = Arc::new(RecordingRunner {

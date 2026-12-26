@@ -10,6 +10,7 @@ use sbm_web::{PORTAL_JS, THEME_BOOT_JS, render_portal_html};
 fn independent_quota_banner_is_escaped() {
     let mut m = base_model();
     m.usage = None;
+    m.traffic_enabled = false;
     m.quota_banner = Some(sbm_model::PortalQuotaBanner {
         node: sbm_model::QuotaProtectedNode {
             node_id: "main".into(),
@@ -36,6 +37,7 @@ fn independent_quota_banner_is_escaped() {
     );
     assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
 }
+
 #[test]
 fn only_positive_personal_quota_renders_progress() {
     let mut m = base_model();
@@ -55,9 +57,10 @@ fn only_positive_personal_quota_renders_progress() {
         resume_date: "2027-01-01".into(),
     });
     let personal = render_portal_html(&m).unwrap();
-    assert!(personal.contains("门户节点个人月配额") && personal.contains("预计 2027-01-01 重置"));
-    assert!(personal.contains("25.0%</span>") && personal.contains("width=\"150.00\""));
-    assert!(!personal.contains("12.0%"));
+    assert!(personal.contains(">12.0 GiB</dd>"));
+    assert!(personal.contains("个人配额\u{3000}2.00 GiB / 8.00 GiB · 25.0%</span>"));
+    assert!(personal.contains("预计 2027-01-01 重置") && personal.contains("width=\"150.00\""));
+    assert!(!personal.contains("12.0%") && !personal.contains("quota-clip"));
     m.usage
         .as_mut()
         .unwrap()
@@ -70,6 +73,8 @@ fn only_positive_personal_quota_renders_progress() {
 
 fn base_model() -> PortalViewModel {
     PortalViewModel {
+        nodes: vec![],
+        contact: None,
         quota_banner: None,
         username: "alice".to_string(),
         origin: "https://portal.example.com".to_string(),
@@ -133,6 +138,33 @@ fn rendered_html_has_zero_external_assets_and_small_js_budget() {
     assert!(!html.contains("@import"));
     assert!(!html.contains("fonts.googleapis.com"));
     assert!(!html.contains("cdn."));
+    assert!(html.contains("@supports (color: oklch(0 0 0))"));
+    assert!(!html.contains("box-shadow") && !html.contains("下载 JSON"));
+    assert!(html.contains(r#"<button type="button" class="qr-toggle" data-qr-toggle"#));
+    let theme = html
+        .split_once(r#"id="theme-toggle""#)
+        .unwrap()
+        .1
+        .split_once("</button>")
+        .unwrap()
+        .0;
+    assert!(theme.contains("aria-label") && theme.contains("title=") && theme.contains("<svg"));
+    assert!(!theme.contains("aria-pressed"));
+    assert!(PORTAL_JS.contains(r#"if (!document.execCommand("copy"))"#));
+    assert!(
+        html.contains("点击显示二维码") && html.contains("#111111") && html.contains("#ffffff")
+    );
+    assert!(!html.contains("<details open") && !html.contains("<summary>联系管理员</summary>"));
+    let footer = html.split_once("<footer>").unwrap().1;
+    let i_guide = footer.find("<summary>使用说明</summary>").unwrap();
+    let i_faq = footer.find("<summary>常见问题</summary>").unwrap();
+    let i_usage = footer.find("<summary>本期用量</summary>").unwrap();
+    assert!(i_guide < i_faq && i_faq < i_usage);
+    assert!(html.find("订阅链接").unwrap() < html.find("ipcheck.ing").unwrap());
+    assert!(!html.contains("浏览器等桌面应用也会走代理吗"));
+    assert!(!html.contains("可在面板中开启桌面范围"));
+    let guide = html.split_once("<summary>使用说明</summary>").unwrap().1;
+    assert!(guide.find("常用命令").unwrap() < guide.find("分流模式").unwrap());
 }
 
 #[test]
@@ -140,7 +172,7 @@ fn credential_is_masked_by_default_and_qr_is_privacy_blurred() {
     let html = render_portal_html(&base_model()).expect("render portal");
     assert!(html.contains(">https://portal.example.com/sub/Gs7N••••••••ky8w</span>"));
     assert!(html.contains(r#"data-blurred="true""#));
-    assert!(html.contains("点击查看订阅二维码"));
+    assert!(html.contains("点击显示二维码"));
     assert!(html.contains("订阅二维码，默认已模糊防窥"));
     assert!(html.contains(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
 }
@@ -165,11 +197,9 @@ fn ssr_preselects_detected_os_tab_and_filters_enabled_protocols() {
     }
 
     let html = render_portal_html(&base_model()).expect("render");
-    assert!(html.contains("<strong>Snell v6</strong>"));
-    assert!(html.contains("<strong>Trojan</strong>"));
-    assert!(html.contains("老牌兼容备用。对各类网络环境兼容性好"));
-    assert!(!html.contains("<strong>Hysteria2 + Brutal</strong>"));
-    assert!(!html.contains("<strong>Naive</strong>"));
+    let reference = html.split_once("<summary>使用说明</summary>").unwrap().1;
+    assert!(reference.contains("Snell v6") && reference.contains("Trojan"));
+    assert!(!reference.contains("Hysteria2") && !reference.contains("Naive"));
 }
 
 #[test]
@@ -182,7 +212,8 @@ fn domains_table_respects_flag_and_escapes_untrusted_text() {
     model.username = "alice<script>alert(1)</script>".to_string();
     model.top_domains[0].domain = "bad\"'><img src=x>.example".to_string();
     let shown = render_portal_html(&model).expect("render shown domains");
-    assert!(shown.contains("热门访问域名"));
+    assert!(shown.contains("<details><summary>查看热门访问域名</summary>"));
+    assert!(shown.contains("&#60;img src=x&#62;"));
     assert!(!shown.contains("<script>alert(1)</script>"));
     assert!(!shown.contains("<img src=x>"));
     assert!(
@@ -206,37 +237,78 @@ fn mobile_config_links_are_distinct_from_desktop_install_links() {
         .lines()
         .filter(|line| line.contains("data-copy-text=") && line.contains("?format=mobile"))
         .collect();
-    assert_eq!(buttons.len(), 2);
-    assert!(
-        buttons
-            .iter()
-            .all(|line| line.contains(">复制手机版配置链接</button>"))
+    assert_eq!(buttons.len(), 1);
+    assert!(buttons[0].contains(">复制配置链接</button>"));
+    assert_eq!(
+        html.matches(r#"data-copy-text="https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w""#)
+            .count(),
+        1
     );
-    let windows = html
-        .split_once(r#"<div class="os-panel" data-panel="windows">"#)
+    assert!(html.contains("install.sh") && html.contains("install.ps1"));
+    let (main, reference) = html.split_once("<footer>").unwrap();
+    for text in ["GNOME", "brutal", "TUN", "sbc mode tun"] {
+        assert!(!main.contains(text));
+    }
+    for command in [
+        "sbc on / off",
+        "sbc route ai-only",
+        "sbc mode tun",
+        "sbc check",
+    ] {
+        assert!(reference.contains(command));
+    }
+}
+
+#[test]
+fn nodes_and_contact_are_escaped_plain_text() {
+    let mut m = base_model();
+    m.nodes.push(sbm_model::PortalNodeSummary {
+        name: "<name>".into(),
+        is_default: true,
+        note: Some("<note>".into()),
+    });
+    m.contact = Some("https://example.org/<contact>".into());
+    m.daily_series[1].date = "2026-<date>".into();
+    let html = render_portal_html(&m).unwrap();
+    let nodes = html
+        .split_once(r#"<details id="nodes"><summary>可用节点</summary>"#)
         .unwrap()
         .1
-        .split_once("</ol>")
+        .split_once("</details>")
         .unwrap()
         .0;
-    assert!(windows.contains(">复制订阅链接</button>"));
-    assert!(!windows.contains("?format=mobile"));
+    assert!(nodes.contains("&#60;name&#62;") && nodes.contains("&#60;note&#62;"));
+    assert!(nodes.contains("默认") && !nodes.contains("Snell") && !nodes.contains("Trojan"));
+    assert!(html.contains("&#60;date&#62;") && !html.contains("<date>"));
+    assert!(html.contains("<details><summary>联系管理员</summary><p>https://example.org/&#60;contact&#62;</p></details>"));
+    assert!(!html.contains(r#"href="https://example.org/"#));
+    let footer = html.split_once("<footer>").unwrap().1;
+    let order = [
+        "<summary>使用说明</summary>",
+        "<summary>常见问题</summary>",
+        "<summary>可用节点</summary>",
+        "<summary>本期用量</summary>",
+        "<summary>联系管理员</summary>",
+    ]
+    .map(|marker| footer.find(marker).unwrap());
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(html.contains("建议在配置详情中开启自动更新。") && !html.contains("先选节点"));
+    m.nodes.push(sbm_model::PortalNodeSummary {
+        name: "other".into(),
+        is_default: false,
+        note: None,
+    });
+    let html = render_portal_html(&m).unwrap();
     assert!(
-        windows.contains("终端提示为英文；粘贴订阅链接时会隐藏显示，粘贴一次后直接按回车即可。")
+        html.contains("先选节点、再选线路") && !html.contains("建议在配置详情中开启自动更新。")
     );
 }
 
 #[test]
-fn quickstart_commands_match_sbc_cli_syntax() {
-    let mut model = base_model();
-    model.enabled_protocols.push(Protocol::Hysteria2);
-    let html = render_portal_html(&model).expect("render portal");
-    assert!(html.contains("安装完成后浏览器等桌面应用与终端默认都会走代理"));
-    assert!(html.contains("个人 GNOME 桌面安装后默认同时接管桌面应用与终端"));
-    assert!(html.contains("服务器或共享环境仅作用于终端"));
-    assert!(html.contains("默认作用于终端；重新打开终端"));
-    assert!(html.contains("sbc scope desktop on"));
-    assert!(html.contains("需要输入管理员密码"));
-    assert!(html.contains("sbc mode tun"));
-    assert!(html.contains("sbc config brutal"));
+fn usage_and_domains_are_absent_without_telemetry() {
+    let mut m = base_model();
+    m.show_user_domains = true;
+    m.usage = None;
+    let html = render_portal_html(&m).unwrap();
+    assert!(!html.contains("本期用量") && !html.contains("secret-domain.example"));
 }
