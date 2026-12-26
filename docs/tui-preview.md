@@ -26,20 +26,20 @@ pixi run tui-preview sbm --lang en
 
 在 `sbc` 中，空格和 `Enter` 都能展开节点、确认协议或操作浮层。方向键和 `h/j/k/l` 只移动光标，不切换实际线路。停在节点上时，右栏对比两种协议的传输方式和适用场景；进入协议后显示工作原理和限制。按 `d` 后，当前连接的诊断结果取代说明。要比较另一协议的下载速度，先确认切换再按 `s`。窄屏只显示两行摘要。
 
-左上角同时显示开关状态和 `o` 键对应的操作。是否省略节点选择取决于授权的节点数，不受某次测速是否超时影响。
+左上角显示开关状态，底部显示 `o` 键对应的操作。是否省略节点选择取决于授权的节点数，不受某次测速是否超时影响。
 
 在 `sbm` 中，`→` / `l`、空格或 `Enter` 从节点进入授权账户列表，再进入所选账户的全局详情。用量与连接数是全局示例值。按 `e` 编辑时，光标先落在来路节点；空格切换授权，`Enter` 一次保存。每个账户至少保留一个授权节点。
 
 `←` / `h` 或 `Esc` 逐层返回，保留列表位置和对照列。未保存时默认继续编辑。撤销来路节点的授权后，返回列表会选中下一行；没有下一行则选上一行。若列表为空，返回总览按 `a` 可重新授权。
 
-`Tab` 在两端切换并保留各自的状态。按大写 `L` 切换中英文，`?` 查看演示帮助，`Esc` 关闭浮层，`q` 退出。缺字时使用 `--icons unicode`，也可指定 `--icons nerd`。设置 `NO_COLOR=1` 可关闭强调色。
+`Tab` 在两端切换并保留各自的状态。按大写 `L` 切换中英文，`?` 查看演示帮助，`Esc` 关闭浮层，`q` 退出。图标统一使用 Unicode。设置 `NO_COLOR=1` 可关闭强调色。
 
 ## 固定尺寸预览
 
 ```sh
-pixi run tui-preview accounts --snapshot --width 80 --height 24 --icons unicode
-pixi run tui-preview diagnosis --snapshot --width 80 --height 24 --icons unicode
-pixi run tui-preview diagnosis --snapshot --width 60 --height 20 --icons unicode --lang en
+pixi run tui-preview accounts --snapshot --width 80 --height 24
+pixi run tui-preview diagnosis --snapshot --width 80 --height 24
+pixi run tui-preview diagnosis --snapshot --width 60 --height 20 --lang en
 cargo test --locked -p sbm-ui --example tui-preview
 ```
 

@@ -170,16 +170,6 @@ pub(super) fn guide(ui: &Ui, protocol: Protocol, tls: bool) -> [&'static str; 4]
     }
 }
 
-fn power(a: &AppState) -> Row {
-    let icon = a.ui.glyphs.power(a.enabled());
-    let (state, action) = if a.enabled() {
-        (a.t("已开启", "On"), a.t("关闭", "Turn off"))
-    } else {
-        (a.t("已关闭", "Off"), a.t("开启", "Turn on"))
-    };
-    Line::from(format!("{icon} {state}  [o {action}]")).bold()
-}
-
 fn status(a: &AppState, width: usize) -> Row {
     if a.status.is_none() {
         return if a.notice.is_some() {
@@ -198,11 +188,11 @@ fn status(a: &AppState, width: usize) -> Row {
         || a.t("线路未知", "Line unknown").to_owned(),
         |l| line_label(a, l),
     );
-    let route = if a.enabled()
+    let live_route = a.enabled()
         && a.status
             .as_ref()
-            .is_none_or(|s| !s.core_ready || s.live_route.is_none())
-    {
+            .is_some_and(|s| s.core_ready && s.live_route.is_some());
+    let route = if a.enabled() && !live_route {
         a.t("分流未知", "Route unknown")
     } else {
         route(&a.ui, a.route())
@@ -217,7 +207,10 @@ fn status(a: &AppState, width: usize) -> Row {
     };
     Line::from(vec![
         truncate_display(&label, available.saturating_sub(gap.len())).into(),
-        Span::raw(format!("{gap}{suffix}")).dim(),
+        a.ui.span(
+            format!("{gap}{suffix}"),
+            if live_route { Role::Info } else { Role::Muted },
+        ),
     ])
 }
 
@@ -290,16 +283,6 @@ fn line_label(a: &AppState, line: &crate::commands::selection::Line) -> String {
     format!("{name} · {}", line.protocol.as_str())
 }
 
-fn tier(ms: f64, fast: f64, slow: f64) -> Role {
-    if ms < fast {
-        Role::Ok
-    } else if ms < slow {
-        Role::Warn
-    } else {
-        Role::Error
-    }
-}
-
 fn probe_delay(a: &AppState, n: &Node, protocol: Option<usize>) -> Span<'static> {
     let mut probes = n
         .protocols
@@ -312,7 +295,7 @@ fn probe_delay(a: &AppState, n: &Node, protocol: Option<usize>) -> Span<'static>
         return a.ui.span("—", Role::Muted);
     }
     match probes.flatten().min() {
-        Some(ms) => a.ui.span(format!("{ms} ms"), tier(*ms as f64, 100., 250.)),
+        Some(ms) => a.ui.latency(*ms as f64),
         None => a.ui.span(a.t("失败", "Fail"), Role::Error),
     }
 }
@@ -346,43 +329,54 @@ fn node_usage(
         .filter(|q| q.node_id == n.id && q.limit_bytes > 0);
     let recorded = u.nodes.iter().find(|nu| nu.node_id == n.id);
     let protection = u.quota_protected_nodes.iter().find(|p| p.node_id == n.id);
-    let freshness = if quota.is_some() && s.quota_stale {
-        t("旧周期缓存", "Past cycle")
-    } else if s.usage_fresh {
-        t("最新", "fresh")
-    } else {
-        t("缓存", "cached")
+    let resets = |date: &str, suffix: &str| {
+        let text = format!("{} {date}{suffix}", t("重置", "Resets"));
+        let indent = width
+            .saturating_sub(sbm_ui::display_width(&text))
+            .clamp(2, 11);
+        Line::from(a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted))
     };
     let (mut rows, summary) = if let Some(q) = quota {
-        let amount = truncate_display(
-            &format!(
-                "{} / {} ({:.1}%)",
-                format_bytes(q.billed_bytes),
-                format_bytes(q.limit_bytes),
-                q.quota_percent().unwrap_or_default()
-            ),
-            value_width,
-        );
-        let concise = format!(
-            "{:.1}% · {freshness}",
-            q.quota_percent().unwrap_or_default()
-        );
-        (
-            vec![
-                field(a, label, amount.into()),
-                field(a, "", a.ui.span(freshness, Role::Muted)),
-            ],
-            concise.into(),
-        )
-    } else {
-        let value = if let Some(nu) = recorded {
-            Span::raw(truncate_display(
-                &format!("{} · {freshness}", format_bytes(nu.billed_bytes)),
-                value_width,
-            ))
+        let age = if s.quota_stale {
+            t(" · 旧周期", " · past cycle")
         } else {
-            a.ui.span(t("未采集用量", "Usage not collected"), Role::Muted)
+            ""
         };
+        let pct = format!("{:.1}%", q.quota_percent().unwrap_or_default());
+        let amount = format!(
+            "{} / {} ({pct})",
+            format_bytes(q.billed_bytes),
+            format_bytes(q.limit_bytes)
+        );
+        let mut rows = vec![field(
+            a,
+            label,
+            truncate_display(&amount, value_width).into(),
+        )];
+        let resume = clean(&q.resume_date);
+        if !resume.is_empty() {
+            rows.push(resets(&resume, age));
+        }
+        (rows, format!("{pct}{age}").into())
+    } else if let Some(nu) = recorded {
+        let value = Span::raw(format!(
+            "{} · {}",
+            format_bytes(nu.billed_bytes),
+            t("无限额", "unlimited")
+        ));
+        let mut rows = vec![field(a, label, value.clone())];
+        let end = clean(&u.cycle_end);
+        if !end.is_empty() {
+            let date = chrono::NaiveDate::parse_from_str(&end, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.succ_opt())
+                .map_or(end, |d| d.to_string());
+            rows.push(resets(&date, ""));
+        }
+        (rows, value)
+    } else {
+        let value =
+            a.ui.span(t("未采集用量", "Usage not collected"), Role::Muted);
         (vec![field(a, label, value.clone())], value)
     };
     let protection_text = protection.map(|p| crate::commands::protection_label(p, a.ui.zh));
@@ -396,18 +390,18 @@ fn node_usage(
     (rows, Some(summary), protection_text)
 }
 
-fn note_lines(note: &str, width: usize) -> Vec<Row> {
+fn note_lines(ui: &Ui, note: &str, width: usize) -> Vec<Row> {
     let mut used = 0;
     for (i, ch) in note.char_indices() {
         used += sbm_ui::display_width(ch.encode_utf8(&mut [0; 4]));
         if used > width {
             return vec![
-                Line::from(note[..i].to_owned()).dim(),
-                Line::from(truncate_display(note[i..].trim_start(), width)).dim(),
+                Line::from(ui.span(&note[..i], Role::Muted)),
+                Line::from(ui.span(truncate_display(note[i..].trim_start(), width), Role::Muted)),
             ];
         }
     }
-    vec![Line::from(note.to_owned()).dim()]
+    vec![Line::from(ui.span(note, Role::Muted))]
 }
 
 fn line_rows(a: &AppState) -> (Vec<Row>, Option<usize>) {
@@ -418,20 +412,22 @@ fn line_rows(a: &AppState) -> (Vec<Row>, Option<usize>) {
         .map(|f| {
             let n = &a.nodes[f.node];
             let protocol = f.protocol.map(|i| &n.protocols[i]);
-            let name = match protocol {
-                Some((p, _)) if a.nodes.len() > 1 => format!("   {}", p.as_str()),
-                Some((p, _)) => p.as_str().to_owned(),
-                None => truncate_display(&node_name(a, f.node), 15),
-            };
-            let mut spans = vec![Span::raw(pad_right_display(&name, 16))];
+            let nested = protocol.is_some() && a.nodes.len() > 1;
+            let current = a
+                .current()
+                .is_some_and(|l| l.node == n.id && protocol.is_none_or(|(p, _)| *p == l.protocol));
+            let gutter = a.ui.line_gutter(nested, current, a.enabled());
+            let budget = 16 - gutter.width();
+            let name =
+                protocol.map_or_else(|| node_name(a, f.node), |(p, _)| p.as_str().to_owned());
+            let name = Span::raw(pad_right_display(
+                &truncate_display(&name, budget - 1),
+                budget,
+            ));
+            let mut spans = vec![gutter, name];
             let delay = probe_delay(a, n, f.protocol);
             if delay.content != "—" {
                 spans.push(delay);
-            }
-            if a.current()
-                .is_some_and(|l| l.node == n.id && protocol.is_none_or(|(p, _)| *p == l.protocol))
-            {
-                spans.push(Span::raw(format!("  {}", a.ui.mark(a.enabled()))));
             }
             Line::from(spans)
         })
@@ -448,9 +444,7 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
     let active = a
         .current()
         .is_some_and(|l| l.node == n.id && p.is_none_or(|p| l.protocol == p));
-    let (label, role) = if !active {
-        (t("预览", "Preview"), Role::Muted)
-    } else if a.enabled() {
+    let (label, role) = if a.enabled() {
         (t("正在使用", "In use"), Role::Ok)
     } else {
         (t("已保存", "Saved"), Role::Muted)
@@ -458,6 +452,9 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
     let name = node_name(a, a.focus.node);
     let note = n.note.as_deref().filter(|_| !a.privacy_mask);
     let heading = |name: &str| {
+        if !active {
+            return Line::from(Span::raw(truncate_display(name, width)).bold());
+        }
         Line::from(vec![
             Span::raw(truncate_display(
                 name,
@@ -486,7 +483,10 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
                 ));
             }
             if let Some(note) = note {
-                full.push(Line::from(truncate_display(note, width)).dim());
+                full.push(Line::from(
+                    a.ui.span(truncate_display(note, width), Role::Muted),
+                ));
+                full.push(Line::default());
             }
         }
         full.extend([
@@ -510,7 +510,8 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
     let title = heading(&name);
     full.push(title.clone());
     if let Some(note) = note {
-        full.extend(note_lines(note, width));
+        full.extend(note_lines(&a.ui, note, width));
+        full.push(Line::default());
     }
     let latency = field(a, t("延迟", "Latency"), probe_delay(a, n, None));
     full.push(latency.clone());
@@ -534,7 +535,7 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
 
 fn ttfb(a: &AppState, ms: Option<f64>) -> Span<'static> {
     match ms {
-        Some(ms) => a.ui.span(format!("{ms:.0} ms"), tier(ms, 150., 400.)),
+        Some(ms) => a.ui.latency(ms),
         None => a.ui.span("—", Role::Muted),
     }
 }
@@ -854,7 +855,12 @@ fn dialog(a: &AppState, popup: Popup, width: u16, height: u16) -> Dialog {
     let ui = &a.ui;
     let t = |z, e| ui.t(z, e);
     let mut info = vec![];
-    let marker = |label: &str, active: bool| Line::from(format!("{}  {label}", ui.mark(active)));
+    let marker = |label: &str, active: bool| {
+        Line::from(vec![
+            ui.span(ui.mark(active), if active { Role::Ok } else { Role::Muted }),
+            Span::raw(format!("  {label}")),
+        ])
+    };
     let (title, items) = match popup {
         Popup::Menu => (
             t("菜单", "Menu"),
@@ -1135,8 +1141,23 @@ fn page(a: &AppState, area: ratatui::layout::Rect) -> Screen {
             } else {
                 t("保存", "Save")
             };
+            let select_key = if content_width < 40 {
+                "↵"
+            } else {
+                t("↵/空格", "↵/Space")
+            };
+            let power_hint = (
+                "o",
+                if a.enabled() {
+                    t("关闭", "Off")
+                } else {
+                    t("开启", "On")
+                },
+            );
+            let has_upgrade = s.banner.is_some() && !a.needs_reopen();
             s.keys = vec![
-                (t("↵/空格", "↵/Space"), action),
+                power_hint,
+                (select_key, action),
                 ("r", t("分流", "Route")),
                 ("p", t("延迟", "Probe")),
                 ("d", t("诊断", "Check")),
@@ -1144,7 +1165,7 @@ fn page(a: &AppState, area: ratatui::layout::Rect) -> Screen {
                 ("m", t("菜单", "Menu")),
                 ("q", t("退出", "Quit")),
             ];
-            if s.banner.is_some() && !a.needs_reopen() {
+            if has_upgrade {
                 s.keys.insert(0, ("u", t("更新", "Upgrade")));
             }
         }
@@ -1321,7 +1342,10 @@ fn page(a: &AppState, area: ratatui::layout::Rect) -> Screen {
             E::Status => t("读取状态", "Reading status").into(),
             _ => t("正在应用", "Applying").into(),
         };
-        s.heading = format!("{action}  {}", spinner(a.frame)).into();
+        s.heading = Line::from(vec![
+            Span::raw(format!("{action}  ")).bold(),
+            ui.span(spinner(a.frame), Role::Accent),
+        ]);
     }
     s
 }
@@ -1331,9 +1355,9 @@ pub fn draw(f: &mut Frame, a: &mut AppState) {
         f,
         &a.ui,
         if a.privacy_mask {
-            Header::SbcMasked(power(a))
+            Header::SbcMasked(a.ui.power(a.enabled()))
         } else {
-            Header::Sbc(power(a))
+            Header::Sbc(a.ui.power(a.enabled()))
         },
         page(a, f.area()),
         a.popup

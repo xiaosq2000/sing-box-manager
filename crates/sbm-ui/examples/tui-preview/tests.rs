@@ -22,30 +22,29 @@ fn scenes_render_at_both_breakpoints_in_both_languages() {
     for &scene in Scene::value_variants() {
         let app = App::new(scene);
         for zh in [false, true] {
-            for glyphs in [Glyphs::UNICODE, Glyphs::NERD_FONT] {
-                let ui = Ui { zh, glyphs, ..ui() };
-                for (w, h) in [
-                    (1, 1),
-                    (31, 9),
-                    (32, 10),
-                    (60, 20),
-                    (75, 24),
-                    (76, 24),
-                    (80, 24),
-                    (120, 34),
-                ] {
-                    let frame = snapshot(&app, &ui, w, h).unwrap();
-                    assert_eq!(frame.lines().count(), h as usize);
-                    assert!(
-                        frame
-                            .lines()
-                            .all(|line| sbm_ui::display_width(line) <= w as usize)
-                    );
-                    if w >= 60 {
-                        assert!(frame.contains("DEMO"), "{scene:?}: {frame}");
-                        assert!(!frame.contains('\u{fffd}'));
-                        assert_eq!(frame.contains('│'), w >= 76 && app.modal.is_none());
-                    }
+            let ui = Ui { zh, ..ui() };
+            for (w, h) in [
+                (1, 1),
+                (31, 9),
+                (32, 10),
+                (60, 20),
+                (75, 24),
+                (76, 15),
+                (76, 24),
+                (80, 24),
+                (120, 34),
+            ] {
+                let frame = snapshot(&app, &ui, w, h).unwrap();
+                assert_eq!(frame.lines().count(), h as usize);
+                assert!(
+                    frame
+                        .lines()
+                        .all(|line| sbm_ui::display_width(line) <= w as usize)
+                );
+                if w >= 60 {
+                    assert!(frame.contains("DEMO"), "{scene:?}: {frame}");
+                    assert!(!frame.contains(char::REPLACEMENT_CHARACTER));
+                    assert_eq!(frame.contains('│'), w >= 76 && app.modal.is_none());
                 }
             }
         }
@@ -102,12 +101,12 @@ fn power_is_first_and_hints_follow_content_instead_of_window_height() {
     for scene in [Scene::Sbc, Scene::Single, Scene::Diagnosis] {
         for (width, height) in [(60, 20), (80, 24), (120, 40)] {
             let mut app = App::new(scene);
-            for switch in ["● 已开启  [o 关闭]", "○ 已关闭  [o 开启]"] {
+            for (switch, action) in [("● 已开启", "o 关闭"), ("○ 已关闭", "o 开启")] {
                 let frame = snapshot(&app, &Ui { zh: true, ..ui() }, width, height).unwrap();
                 let rows: Vec<_> = frame.lines().collect();
                 assert!(rows[1].trim_start().starts_with(switch), "{frame}");
                 let hints = rows.iter().position(|row| row.contains("q 退出")).unwrap();
-                assert!(!rows[hints].contains("o "));
+                assert!(!frame.contains("[o ") && rows[hints].contains(action));
                 assert!(
                     rows[hints - 1].is_empty() && !rows[hints - 2].is_empty(),
                     "{frame}"
@@ -124,7 +123,7 @@ fn one_authorized_exit_has_protocols_as_the_root() {
     let mut app = App::new(Scene::Single);
     let before = screen(&app);
     assert_eq!(before.matches("Singapore").count(), 1);
-    assert!(before.contains("Protocols") && before.contains("▸  hysteria2"));
+    assert!(before.contains("Protocols") && before.contains("▸  ● hysteria2"));
     assert!(!before.contains("Expand") && !before.contains("Nodes"));
     app.input(Key::Up);
     app.input(Key::Esc);
@@ -140,7 +139,7 @@ fn one_authorized_exit_has_protocols_as_the_root() {
     app.input(Key::Down);
     app.input(Key::Down);
     let preview = screen(&app);
-    assert!(preview.contains("▸  trojan") && preview.contains("Singapore / hysteria2"));
+    assert!(preview.contains("▸    trojan") && preview.contains("Singapore / hysteria2"));
     press(&mut app, 'd');
     assert!(app.busy());
     app.now += 15;
@@ -151,7 +150,7 @@ fn one_authorized_exit_has_protocols_as_the_root() {
     app.input(Key::Enter);
     assert!(screen(&app).contains("Singapore / trojan"));
     app.input(Key::Esc);
-    assert!(screen(&app).contains("▸  trojan"));
+    assert!(screen(&app).contains("▸  ● trojan"));
 }
 
 #[test]
@@ -188,7 +187,7 @@ fn space_and_enter_confirm_the_same_client_actions() {
         app.input(confirm);
         app.input(Key::Down);
         app.input(confirm);
-        assert!(screen(&app).contains("● On  [o Turn off]   Tokyo / trojan"));
+        assert!(screen(&app).contains("● On   Tokyo / trojan"));
         press(&mut app, 'r');
         app.input(Key::Down);
         app.input(confirm);
@@ -262,7 +261,7 @@ fn protocol_guidance_follows_the_cursor_in_both_layouts() {
 fn browsing_and_probing_are_not_switching() {
     let mut app = App::new(Scene::Sbc);
     let start = screen(&app);
-    assert!(start.contains("▸  Tokyo") && !start.contains("48 ms"));
+    assert!(start.contains("▸    Tokyo") && !start.contains("48 ms"));
     press(&mut app, 'p');
     assert!(screen(&app).contains("0/4"));
     app.now += 20;
@@ -289,7 +288,7 @@ fn browsing_and_probing_are_not_switching() {
     assert!(screen(&app).contains("86.4 Mbps"));
     app.input(Key::Enter);
     let switched = screen(&app);
-    assert!(switched.contains("● On  [o Turn off]   Tokyo / trojan"));
+    assert!(switched.contains("● On   Tokyo / trojan"));
     assert!(!switched.contains("86.4 Mbps"));
 }
 
@@ -319,7 +318,7 @@ fn narrow_summary_and_details_do_not_lose_the_selected_path() {
 fn only_reopening_tun_asks_for_the_capture_mode() {
     let mut app = App::new(Scene::Sbc);
     press(&mut app, 'o');
-    assert!(screen(&app).contains("○ Off  [o Turn on]   Singapore / hysteria2   Saved"));
+    assert!(screen(&app).contains("○ Off   Singapore / hysteria2   Saved"));
     press(&mut app, 'o');
     assert!(app.modal.is_none());
     press(&mut app, 'm');
@@ -334,7 +333,7 @@ fn only_reopening_tun_asks_for_the_capture_mode() {
     press(&mut app, 'o');
     assert!(app.modal == Some(Modal::Mode));
     app.input(Key::Esc);
-    assert!(screen(&app).contains("○ Off  [o Turn on]   Singapore / hysteria2   Saved"));
+    assert!(screen(&app).contains("○ Off   Singapore / hysteria2   Saved"));
 }
 
 #[test]

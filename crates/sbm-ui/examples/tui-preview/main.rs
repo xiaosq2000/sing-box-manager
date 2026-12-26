@@ -33,13 +33,6 @@ enum Language {
     En,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Icons {
-    Auto,
-    Unicode,
-    Nerd,
-}
-
 #[derive(Parser)]
 #[command(about = "Interactive sbc & sbm design preview · simulated data only")]
 struct Args {
@@ -47,8 +40,7 @@ struct Args {
     scene: Scene,
     #[arg(long, value_enum, default_value = "zh")]
     lang: Language,
-    #[arg(long, value_enum, default_value = "auto")]
-    icons: Icons,
+
     /// Print one deterministic frame instead of opening the interactive preview.
     #[arg(long)]
     snapshot: bool,
@@ -316,11 +308,7 @@ fn main() -> io::Result<()> {
     let ui = Ui {
         zh: matches!(args.lang, Language::Zh),
         color: ColorPolicy::detect() == ColorPolicy::Enabled,
-        glyphs: match args.icons {
-            Icons::Auto => Glyphs::detect(),
-            Icons::Unicode => Glyphs::UNICODE,
-            Icons::Nerd => Glyphs::NERD_FONT,
-        },
+        glyphs: Glyphs::detect(),
     };
     let app = App::new(args.scene);
     if args.snapshot || !io::stdin().is_terminal() || !io::stdout().is_terminal() {

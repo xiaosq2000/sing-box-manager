@@ -1344,7 +1344,7 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
 
 #[test]
 fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
-    let mut app = AppState::new(Glyphs::NERD_FONT, ColorPolicy::Enabled);
+    let mut app = AppState::new(Glyphs::UNICODE, ColorPolicy::Enabled);
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let press = |app: &mut AppState, c| app.handle_key(key(KeyCode::Char(c)));
     app.connections = ConnectionsSnapshot {
@@ -1472,7 +1472,7 @@ fn tui_keyboard_mouse_filter_and_extreme_dimensions_matrix() {
 
 #[test]
 fn tui_popup_mouse_targets_match_visible_rows_and_clamp_at_both_ends() {
-    let mut app = AppState::new(Glyphs::NERD_FONT, ColorPolicy::Enabled);
+    let mut app = AppState::new(Glyphs::UNICODE, ColorPolicy::Enabled);
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     for (popup, count) in [
         (Popup::Menu, 6),

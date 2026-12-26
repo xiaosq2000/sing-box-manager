@@ -317,6 +317,12 @@ fn update_live(app: &mut AppState, msg: Live) {
     app.clamp_details();
 }
 
+fn needs_legacy_cache_migration(app: &AppState) -> bool {
+    app.status.as_ref().is_some_and(|s| s.installed)
+        && app.state.envelope.is_some()
+        && app.state.envelope_schema_revision != sbc_core::storage::ENVELOPE_CACHE_REVISION
+}
+
 pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("`sbc tui` requires an interactive terminal (TTY)".into());
@@ -333,6 +339,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
     let mut job: Option<JoinHandle<()>> = None;
     let start = Instant::now();
     let mut refresh = start;
+    let mut migrated_cache = false;
     let mut dirty = true;
     loop {
         if live.as_ref().is_some_and(|(page, _, _)| *page != app.page)
@@ -353,6 +360,30 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
         }
         while let Ok((generation, msg)) = rx.try_recv() {
             receive(&mut app, generation, msg);
+            dirty = true;
+        }
+        if !migrated_cache
+            && app.busy.is_none()
+            && job.as_ref().is_none_or(|j| j.is_finished())
+            && needs_legacy_cache_migration(&app)
+        {
+            migrated_cache = true;
+            app.generation += 1;
+            app.busy = Some(E::Refresh);
+            let generation = app.generation;
+            let st = storage.clone();
+            let out = tx.clone();
+            // Run through the managed foreground `job` pipeline so quit guards, periodic
+            // polling pauses, and `FileLock` serialization all apply; swallow offline errors
+            // silently so startup never flashes an unrequested error toast.
+            job = Some(tokio::spawn(async move {
+                if let Ok(result) = perform_refresh(&st).await
+                    && let Ok(msg) = snapshot(&st, result.usage_fetched_at).await
+                {
+                    let _ = out.send((generation, msg)).await;
+                }
+                let _ = out.send((generation, Update::Done(Ok(None)))).await;
+            }));
             dirty = true;
         }
         dirty |= sync_progress(&mut app, &mut progress_rx);
