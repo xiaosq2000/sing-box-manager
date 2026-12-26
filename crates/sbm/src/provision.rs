@@ -72,7 +72,7 @@ pub fn provision_remote(
     settings: &ServerSettings,
     opts: &ProvisionOptions,
 ) -> Result<(), String> {
-    prepare_remote(session, settings, opts)?;
+    prepare_remote(session, settings, opts, true)?;
     // A fresh bootstrap has no units yet. Only resume an already published deployment.
     let root = validate_remote_root(&opts.remote_root)?;
     let probe = format!(
@@ -95,6 +95,7 @@ pub(crate) fn prepare_remote(
     session: &SshSession,
     settings: &ServerSettings,
     opts: &ProvisionOptions,
+    write_initial_config: bool,
 ) -> Result<(), String> {
     let remote_root = validate_remote_root(&opts.remote_root)?;
     if settings.portal.health_port < 1024 {
@@ -128,12 +129,14 @@ pub(crate) fn prepare_remote(
     }
 
     // 3. Ship initial derived runtime.yaml (write-once if absent; strips client_signing_key & ssh_target).
-    ship_initial_config(
-        session,
-        &effective_settings.to_remote_runtime_yaml_for_root(&remote_root)?,
-        &remote_root,
-        opts.dry_run,
-    )?;
+    if write_initial_config {
+        ship_initial_config(
+            session,
+            &effective_settings.to_remote_runtime_yaml_for_root(&remote_root)?,
+            &remote_root,
+            opts.dry_run,
+        )?;
+    }
 
     // 4. Configure UFW + optional Hysteria2 port-hopping NAT redirect in one batched SSH call.
     configure_ufw(session, &effective_settings, opts.dry_run)?;

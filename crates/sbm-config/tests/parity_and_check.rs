@@ -94,6 +94,7 @@ fn sample_envelope(include_snell: bool) -> Envelope {
             rule_sets: default_rule_sets(),
         },
         nodes: vec![NodeSpec {
+            note: None,
             id: "main".to_string(),
             name: "vpn.example.com".to_string(),
             host: "vpn.example.com".to_string(),
@@ -214,7 +215,8 @@ fn sample_server_input(include_snell: bool, stats_enabled: bool) -> ServerConfig
 #[test]
 fn desktop_and_mobile_configs_match_all_golden_fixtures() {
     for (include_snell, prefix) in [(false, ""), (true, "-snell")] {
-        let env = sample_envelope(include_snell);
+        let mut env = sample_envelope(include_snell);
+        env.nodes[0].note = Some("presentation only".into());
 
         for os in [ClientOs::Linux, ClientOs::Darwin, ClientOs::Windows] {
             let rendered = synthesize_desktop_mixed(&env, &LocalClientOptions::defaults_for(os))

@@ -429,6 +429,7 @@ fn fixture_credentials(link: String) -> CredentialsStore {
 #[derive(Default)]
 struct Requests {
     envelopes: AtomicUsize,
+    not_modified: AtomicUsize,
     usage: AtomicUsize,
     sbc: AtomicUsize,
     core: AtomicUsize,
@@ -535,7 +536,11 @@ async fn serve_with_archive(
     } else {
         "0.7.0"
     };
-    let envelope = serde_json::to_vec(&fixture_envelope(floor, include_edge)).unwrap();
+    let mut envelope = fixture_envelope(floor, include_edge);
+    if etag == "notes" {
+        envelope.nodes[0].note = Some("new note".into());
+    }
+    let envelope = serde_json::to_vec(&envelope).unwrap();
     let requests = Arc::new(Requests::default());
     let counts = Arc::clone(&requests);
     let server = tokio::spawn(async move {
@@ -571,6 +576,7 @@ async fn serve_with_archive(
                     || (etag == "second" && request.contains("if-none-match:"))
                     || request.contains(&format!("if-none-match: \"{etag}\""))
                 {
+                    counts.not_modified.fetch_add(1, Ordering::Relaxed);
                     ("304 Not Modified", &[])
                 } else {
                     ("200 OK", &envelope)
@@ -1081,6 +1087,53 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
                 .unwrap();
             check(f.storage.load_state().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_etag_recovers_notes_without_verification_reload_or_tun_reapply() {
+        let f = Fixture::new("notes", true).await;
+        let svc = Service::default();
+        let update = executor(&f.storage, &svc, &f.key);
+        update.refresh(None).await.unwrap();
+        let calls = f.calls();
+        let mut state = f.storage.load_state().unwrap();
+        let rev = state.proxy_revision().unwrap();
+        // A v0.12 client kept the ETag but dropped the unknown wire field.
+        state.envelope.as_mut().unwrap().nodes[0].note = None;
+        state.envelope_schema_revision = 0;
+        state.active_tun = Some(ActiveTunState {
+            interface: "fixture".into(),
+            api_port: 19091,
+            source_hash: rev.clone(),
+            ipv6_policy: "fixture".into(),
+            since: "fixture".into(),
+            tun_update_available: false,
+        });
+        svc.active.store(true, Ordering::SeqCst);
+        for old in [None, Some("old note")] {
+            state.envelope.as_mut().unwrap().nodes[0].note = old.map(str::to_owned);
+            if old.is_some() {
+                state.etag = Some("\"previous\"".into());
+            }
+            f.storage.save_state(&state).unwrap();
+            let report = update.refresh(None).await.unwrap();
+            assert!(report.disk_committed && !report.updated && !report.subscription_verified);
+            assert!(!report.tun_reapply_needed);
+            assert_eq!(report.activation, ActivationStatus::NotRequested);
+            state = f.storage.load_state().unwrap();
+            assert_eq!(state.envelope_schema_revision, 1);
+            assert_eq!(
+                state.envelope.as_ref().unwrap().nodes[0].note.as_deref(),
+                Some("new note")
+            );
+            assert_eq!(state.proxy_revision().unwrap(), rev);
+            assert!(!state.active_tun.as_ref().unwrap().tun_update_available);
+            let hits = f.requests.not_modified.load(Ordering::Relaxed);
+            update.refresh(None).await.unwrap();
+            assert_eq!(f.requests.not_modified.load(Ordering::Relaxed), hits + 1);
+        }
+        assert_eq!(f.calls(), calls);
+        assert_eq!(svc.restarts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

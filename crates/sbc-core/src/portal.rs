@@ -121,7 +121,9 @@ impl PortalClient {
     ) -> Result<SubscriptionFetch, String> {
         self.emit(TransferEvent::FetchingSubscription);
         let cached = committed.and_then(|state| {
-            if state.link_id.as_deref() != Some(&link.link_id()) {
+            if state.envelope_schema_revision != crate::storage::ENVELOPE_CACHE_REVISION
+                || state.link_id.as_deref() != Some(&link.link_id())
+            {
                 return None;
             }
             let etag = state.etag.as_deref()?;
@@ -386,6 +388,7 @@ mod tests {
                 rule_sets: default_rule_sets(),
             },
             nodes: vec![NodeSpec {
+                note: None,
                 id: "main".to_string(),
                 name: "vpn.example.com".to_string(),
                 host: "vpn.example.com".to_string(),
@@ -512,6 +515,21 @@ mod tests {
             link_id: Some(link.link_id()),
             ..Default::default()
         };
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("envelope_schema_revision");
+        state = serde_json::from_value(legacy).unwrap();
+        assert_eq!(state.envelope_schema_revision, 0);
+        let migrated = client
+            .fetch_subscription(&link, Some(&state), "2.0.0")
+            .await
+            .unwrap();
+        assert!(!migrated.not_modified);
+        state.envelope_schema_revision = crate::storage::ENVELOPE_CACHE_REVISION;
+        state.envelope = Some(migrated.envelope);
+        state.etag = migrated.etag;
         assert!(
             client
                 .fetch_subscription(&link, Some(&state), "2.0.0")

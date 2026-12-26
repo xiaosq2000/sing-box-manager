@@ -51,6 +51,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
     nodes.insert(
         "main".to_string(),
         NodeSettings {
+            note: None,
             access: None,
             name: "Main Node".to_string(),
             host: "vpn.example.com".to_string(),
@@ -2280,6 +2281,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
     settings.nodes.clear();
 
     let base_node = |name: &str, host: &str, ip: &str, mult: f64, has_snell: bool| NodeSettings {
+        note: None,
         access: None,
         name: name.to_string(),
         host: host.to_string(),
@@ -3165,6 +3167,11 @@ fn sbm_check_validates_zero_secret_inventory_and_rejects_untrusted_signing_keys(
     fs::create_dir_all(&dir).unwrap();
     let xdg_dir = dir.join("xdg");
 
+    let help = Command::new(env!("CARGO_BIN_EXE_sbm"))
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("notes"));
     let valid_cfg = dir.join("valid.yaml");
     fs::write(
         &valid_cfg,
@@ -3181,6 +3188,7 @@ portal:
 nodes:
   n1:
     name: Main
+    note: "  Private line  "
     ssh_target: my-vps
     host: n1.example.com
     ip: 198.51.100.10
@@ -3212,6 +3220,8 @@ nodes:
     assert_eq!(parsed["portal"]["host"], "[redacted]");
     assert_eq!(parsed["portal"]["origin"], "https://[redacted]");
     assert_eq!(parsed["nodes"][0]["id"], "n1");
+    assert_eq!(parsed["nodes"][0]["note"], "[redacted]");
+    assert!(!stdout.contains("Private line"));
     assert_eq!(parsed["nodes"][0]["host"], "[redacted]");
     assert_eq!(parsed["nodes"][0]["ip"], "[redacted]");
     assert_eq!(parsed["nodes"][0]["tls_cert_path"], "[redacted]");
@@ -3245,6 +3255,7 @@ nodes:
     assert_eq!(revealed_json["portal"]["host"], "n1.example.com");
     assert_eq!(revealed_json["portal"]["origin"], "https://n1.example.com");
     assert_eq!(revealed_json["nodes"][0]["host"], "n1.example.com");
+    assert_eq!(revealed_json["nodes"][0]["note"], "Private line");
     assert_eq!(revealed_json["nodes"][0]["ip"], "198.51.100.10");
 
     let human = Command::new(sbm_bin)
@@ -3257,6 +3268,12 @@ nodes:
     assert!(human.status.success());
     let human_stdout = String::from_utf8_lossy(&human.stdout);
     assert!(human_stdout.contains("reserve 125 bytes, trigger at 875 billed bytes"));
+    assert!(human_stdout.contains("notes") && !human_stdout.contains("Private line"));
+    assert!(
+        human_stdout
+            .lines()
+            .any(|line| line.contains("Note (n1)") && line.contains("[redacted]"))
+    );
     assert!(human_stdout.contains("https://[redacted]"));
     assert!(human_stdout.contains("--reveal"));
     assert!(!human_stdout.contains("n1.example.com"));
@@ -3272,6 +3289,7 @@ nodes:
     assert!(human_revealed.status.success());
     let human_revealed_stdout = String::from_utf8_lossy(&human_revealed.stdout);
     assert!(human_revealed_stdout.contains("n1.example.com"));
+    assert!(human_revealed_stdout.contains("Private line"));
     assert!(human_revealed_stdout.contains("198.51.100.10"));
 
     // `sbm config` exposes plaintext vs SOPS encryption status in both text and JSON.

@@ -111,6 +111,7 @@ impl IsolatedEnv {
                         rule_sets: default_rule_sets(),
                     },
                     nodes: vec![NodeSpec {
+                        note: Some("private-note".into()),
                         id: "main".to_string(),
                         name: "vpn.example.com".to_string(),
                         host: "vpn.example.com".to_string(),
@@ -646,7 +647,15 @@ fn node_cli_persists_pairs_while_off_and_never_exports_endpoint_secrets() {
     assert_eq!(result["saved_line"]["node"], "main");
     assert!(result["live_line"].is_null());
     let output = String::from_utf8(list.stdout).unwrap();
-    for private in [SUB_TOKEN, "trojan-pw", "hy2-pw", "obfs-pw", "192.0.2.2"] {
+    for private in [
+        SUB_TOKEN,
+        "trojan-pw",
+        "hy2-pw",
+        "obfs-pw",
+        "192.0.2.2",
+        "private-note",
+        "\"note\"",
+    ] {
         assert!(!output.contains(private));
     }
     assert_eq!(

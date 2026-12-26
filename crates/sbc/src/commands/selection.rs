@@ -621,6 +621,7 @@ mod tests {
                         rule_sets: default_rule_sets(),
                     },
                     nodes: vec![NodeSpec {
+                        note: None,
                         id: String::new(),
                         name: String::new(),
                         host: "vpn.example.com".into(),

@@ -525,9 +525,27 @@ impl NodeSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for NodeSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeSettings")
+            .field("name", &self.name)
+            .field("access", &self.access)
+            .field("note", &self.note.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "ssh_target",
+                &self.ssh_target.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("provider", &self.provider.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettings {
+    /// Optional subscriber-facing single-line description (omitted from Edge runtime & synthesis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<NodeAccessMode>,
     /// Human-readable display label (defaults to node ID when omitted).
@@ -1216,6 +1234,10 @@ impl ServerSettings {
         let managed_tls_dir = self.tls_storage_dir();
 
         for (node_id, node) in &mut self.nodes {
+            if let Some(note) = &node.note {
+                node.note = sbm_model::validate_node_note(note)
+                    .map_err(|err| format!("nodes.{node_id}.note: {err}"))?;
+            }
             node.name = node.name.trim().to_string();
             if node.name.is_empty() {
                 node.name = node_id.clone();
@@ -1492,6 +1514,10 @@ impl ServerSettings {
     /// Portal node identifier (always present after [`Self::validate`]).
     pub fn portal_node_id(&self) -> &str {
         &self.portal.node
+    }
+
+    pub fn has_node_notes(&self) -> bool {
+        self.nodes.values().any(|node| node.note.is_some())
     }
 
     /// Reference to the portal node's settings (panics only if constructed without validation).
@@ -1971,6 +1997,39 @@ nodes:
 "#;
         let parsed_multi = ServerSettings::load_from_yaml_str(multi, "multi.yaml", None).unwrap();
         assert_eq!(parsed_multi.default_protocol, Protocol::Trojan);
+    }
+
+    #[test]
+    fn portal_notes_are_normalized_redacted_and_preserved() {
+        let base = "sing_box_version: 1.14.3\nportal: {host: vpn.example.org}\nnodes:\n  main:\n    host: vpn.example.org\n    ip: 192.0.2.1\n    tls: {enabled: false}\n";
+        for suffix in ["", "    note: null", "    note: '   '"] {
+            let raw = format!("{base}{suffix}");
+            let parsed = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap();
+            assert!(!parsed.has_node_notes());
+            assert!(!parsed.to_remote_runtime_yaml().unwrap().contains("note:"));
+            assert!(
+                !ServerSettings::load_existing_remote_yaml_str(&raw, "fixture")
+                    .unwrap()
+                    .has_node_notes()
+            );
+        }
+        let raw = format!("{base}    note: '  香港专线  '\n    ssh_target: private-alias");
+        let parsed = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap();
+        assert!(parsed.has_node_notes());
+        let debug = format!("{:?}", parsed.portal_node());
+        assert!(debug.contains("note: Some(\"[REDACTED]\")"));
+        assert!(!debug.contains("香港") && !debug.contains("private-alias"));
+        let yaml = parsed.to_remote_runtime_yaml().unwrap();
+        let remote = ServerSettings::load_existing_remote_yaml_str(&yaml, "fixture").unwrap();
+        assert_eq!(remote.portal_node().note.as_deref(), Some("香港专线"));
+        let invalid = format!("{base}    note: 'hidden/sub/token'");
+        for result in [
+            ServerSettings::load_from_yaml_str(&invalid, "fixture", None),
+            ServerSettings::load_existing_remote_yaml_str(&invalid, "fixture"),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.contains("note") && !err.contains("hidden"));
+        }
     }
 
     #[test]

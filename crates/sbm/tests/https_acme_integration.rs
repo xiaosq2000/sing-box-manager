@@ -524,6 +524,7 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
     nodes.insert(
         "main".to_string(),
         NodeSettings {
+            note: None,
             access: None,
             name: "Main".to_string(),
             host: "vpn.example.com".to_string(),
