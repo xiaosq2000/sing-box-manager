@@ -30,9 +30,9 @@ use sbm_config::{
 };
 use sbm_crypto::{canonical_etag, sha256_hex};
 use sbm_model::{
-    AccountSummary, ClientManifest, ENVELOPE_VERSION, Envelope, NodeSpec, NodeTlsSpec, PortalOs,
-    PortalViewModel, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, SUPPORTED_PROTOCOLS,
-    Secret, minimum_sing_box_version,
+    AccountSummary, ClientManifest, ENVELOPE_VERSION, Envelope, NodeSpec, NodeTlsSpec,
+    PortalNodeSummary, PortalOs, PortalViewModel, Protocol, ReleasePointer, RouteStrategy,
+    RoutingSpec, SUPPORTED_PROTOCOLS, Secret, minimum_sing_box_version,
 };
 use sbm_web::render_portal_html;
 use serde::Deserialize;
@@ -1189,7 +1189,7 @@ async fn subscription_page(
         held,
         default_protocol,
         effective_node_ids,
-        ..
+        default_node_id,
     }) = subscription_defaults(&state.settings, &snapshot.account, &snapshot.credentials)
     else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1216,6 +1216,35 @@ async fn subscription_page(
         }
     }
 
+    // Count only selectable names; inaccessible nodes must not affect labels.
+    let mut counts = HashMap::new();
+    let selectable: Vec<_> = state
+        .settings
+        .nodes
+        .iter()
+        .filter(|(id, _)| effective_node_ids.contains(*id))
+        .map(|(id, node)| {
+            let name = match node.name.trim() {
+                "" => id.as_str(),
+                name => name,
+            };
+            *counts.entry(name).or_insert(0usize) += 1;
+            (id, node, name)
+        })
+        .collect();
+    let nodes = selectable
+        .into_iter()
+        .map(|(id, node, name)| PortalNodeSummary {
+            name: if counts[name] > 1 {
+                format!("{name} ({id})")
+            } else {
+                name.to_owned()
+            },
+            is_default: id == &default_node_id,
+            note: node.note.clone(),
+        })
+        .collect();
+
     let traffic = if let Some(ids) = account.portal_nodes(&state.settings, effective_node_ids) {
         match portal_traffic(&state, &account, ids, true).await {
             Ok(traffic) => traffic,
@@ -1238,6 +1267,8 @@ async fn subscription_page(
     let stats_cfg = &state.settings.traffic_stats;
     let traffic_enabled = traffic.usage.is_some();
     let model = PortalViewModel {
+        nodes,
+        contact: state.settings.portal.contact.clone().map(Secret::new),
         quota_banner: traffic.banner,
         username: account.row.account.username,
         origin,

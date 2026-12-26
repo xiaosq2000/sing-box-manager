@@ -1,208 +1,141 @@
-//! Local browser preview generator rendering deterministic static HTML snapshots
-//! into `/tmp/sbm-web-preview/` for visual QA across themes, OS tabs, and quota states.
-
-use std::fs;
-use std::path::PathBuf;
-
+//! Deterministic, fixture-only subscriber pages for local browser review.
 use sbm_model::{
-    DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, PortalOs, PortalViewModel, Protocol,
-    RouteStrategy, Secret, Usage,
+    AccountQuotaUsage, DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, PortalNodeSummary,
+    PortalOs, PortalQuotaBanner, PortalViewModel, Protocol, QuotaDecision, QuotaEnforcement,
+    QuotaObservation, QuotaProtectedNode, RouteStrategy, Usage,
 };
 use sbm_web::render_portal_html;
+use std::{fmt::Write, fs, path::Path};
 
-fn sample_series(days: usize, scale_mib: u64) -> Vec<DailyTrafficPoint> {
-    (0..days)
-        .map(|i| {
-            let day = (i % 30) + 1;
-            let wave = ((i * 7 + 3) % 11 + 1) as u64;
+fn sample(os: PortalOs, multi: bool) -> PortalViewModel {
+    let mut nodes = Vec::new();
+    if multi {
+        nodes.push(PortalNodeSummary {
+            name: "lax-a".into(),
+            is_default: true,
+            note: Some("适合日常浏览和视频通话".into()),
+        });
+    }
+    nodes.push(PortalNodeSummary {
+        name: "lax-b".into(),
+        is_default: !multi,
+        note: Some("晚间高峰备用".into()),
+    });
+    let daily_series = (1..=30)
+        .map(|day| {
+            let unit = ((day * 7 + 3) % 11 + 1) << 26;
             DailyTrafficPoint {
                 date: format!("2026-11-{day:02}"),
-                upload_bytes: wave * 120 * scale_mib * 1024 * 1024 / 100,
-                download_bytes: wave * 640 * scale_mib * 1024 * 1024 / 100,
+                upload_bytes: unit,
+                download_bytes: unit * 7,
             }
         })
-        .collect()
+        .collect();
+    PortalViewModel {
+        nodes,
+        contact: Some("支持邮箱：help@example.org".into()),
+        quota_banner: None,
+        username: "alice".into(),
+        origin: "https://portal.example.com".into(),
+        subscription_url: "https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w".into(),
+        detected_os: os,
+        default_route: RouteStrategy::ChinaDirect,
+        default_protocol: Protocol::Snell,
+        enabled_protocols: vec![
+            Protocol::Snell,
+            Protocol::Trojan,
+            Protocol::Hysteria2,
+            Protocol::Naive,
+        ],
+        traffic_enabled: true,
+        daily_series,
+        show_user_domains: false,
+        top_domains: vec![],
+        usage: Some(Usage {
+            version: ENVELOPE_VERSION,
+            cycle_start: "2026-11-01".into(),
+            cycle_end: "2026-11-30".into(),
+            timezone: "Asia/Shanghai".into(),
+            updated_at: "2026-11-30 15:30".into(),
+            upload_bytes: 12 << 30,
+            download_bytes: 84 << 30,
+            total_bytes: 96 << 30,
+            billed_bytes: 96 << 30,
+            relay_multiplier: 1.0,
+            plan_total_bytes: None,
+            account_quota: None,
+            quota_protected_nodes: vec![],
+            nodes: vec![],
+        }),
+    }
 }
 
-fn main() {
-    let out_dir = PathBuf::from("/tmp/sbm-web-preview");
-    fs::create_dir_all(&out_dir).expect("create /tmp/sbm-web-preview");
-
-    let scenarios: Vec<(&str, &str, PortalViewModel)> = vec![
-        (
-            "normal-macos.html",
-            "Normal usage · macOS UA · 4 protocols",
-            PortalViewModel {
-                quota_banner: None,
-                username: "alice".to_string(),
-                origin: "https://portal.example.com".to_string(),
-                subscription_url: Secret::from(
-                    "https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w",
-                ),
-                detected_os: PortalOs::MacOs,
-                default_route: RouteStrategy::ChinaDirect,
-                default_protocol: Protocol::Snell,
-                enabled_protocols: vec![
-                    Protocol::Snell,
-                    Protocol::Trojan,
-                    Protocol::Hysteria2,
-                    Protocol::Naive,
-                ],
-                traffic_enabled: true,
-                usage: Some(Usage {
-                    version: ENVELOPE_VERSION,
-                    cycle_start: "2026-12-01".to_string(),
-                    cycle_end: "2026-12-31".to_string(),
-                    timezone: "Asia/Shanghai".to_string(),
-                    upload_bytes: 12 * 1024 * 1024 * 1024,
-                    download_bytes: 84 * 1024 * 1024 * 1024,
-                    total_bytes: 96 * 1024 * 1024 * 1024,
-                    account_quota: None,
-                    quota_protected_nodes: vec![],
-                    billed_bytes: 192 * 1024 * 1024 * 1024,
-                    relay_multiplier: 2.0,
-                    plan_total_bytes: Some(1024 * 1024 * 1024 * 1024),
-                    updated_at: "2026-12-08 15:30".to_string(),
-                    nodes: Vec::new(),
-                }),
-                daily_series: sample_series(30, 120),
-                show_user_domains: false,
-                top_domains: Vec::new(),
-            },
-        ),
-        (
-            "near-quota-linux-domains.html",
-            "Near quota warning (96%) · Linux UA · Top domains enabled",
-            PortalViewModel {
-                quota_banner: None,
-                username: "research-lab".to_string(),
-                origin: "https://portal.example.com".to_string(),
-                subscription_url: Secret::from(
-                    "https://portal.example.com/sub/ZY3JCODrsDneON5Luarfcg",
-                ),
-                detected_os: PortalOs::Linux,
-                default_route: RouteStrategy::AiOnly,
-                default_protocol: Protocol::Hysteria2,
-                enabled_protocols: vec![Protocol::Snell, Protocol::Trojan, Protocol::Hysteria2],
-                traffic_enabled: true,
-                usage: Some(Usage {
-                    version: ENVELOPE_VERSION,
-                    cycle_start: "2026-12-01".to_string(),
-                    cycle_end: "2026-12-31".to_string(),
-                    timezone: "Asia/Shanghai".to_string(),
-                    upload_bytes: 60 * 1024 * 1024 * 1024,
-                    download_bytes: 432 * 1024 * 1024 * 1024,
-                    total_bytes: 492 * 1024 * 1024 * 1024,
-                    account_quota: Some(sbm_model::AccountQuotaUsage {
-                        node_id: "main".to_string(),
-                        limit_bytes: 1024 * 1024 * 1024 * 1024,
-                        billed_bytes: 984 * 1024 * 1024 * 1024,
-                        resume_date: "2027-01-01".to_string(),
-                    }),
-                    quota_protected_nodes: vec![],
-                    billed_bytes: 984 * 1024 * 1024 * 1024,
-                    relay_multiplier: 2.0,
-                    plan_total_bytes: Some(1024 * 1024 * 1024 * 1024),
-                    updated_at: "2026-12-08 15:30".to_string(),
-                    nodes: Vec::new(),
-                }),
-                daily_series: sample_series(30, 320),
-                show_user_domains: true,
-                top_domains: vec![
-                    DomainTrafficRow {
-                        domain: "api.anthropic.com".to_string(),
-                        upload_bytes: 4 * 1024 * 1024 * 1024,
-                        download_bytes: 48 * 1024 * 1024 * 1024,
-                        connections: 1842,
-                    },
-                    DomainTrafficRow {
-                        domain: "github.com".to_string(),
-                        upload_bytes: 2 * 1024 * 1024 * 1024,
-                        download_bytes: 26 * 1024 * 1024 * 1024,
-                        connections: 930,
-                    },
-                    DomainTrafficRow {
-                        domain: "generativelanguage.googleapis.com".to_string(),
-                        upload_bytes: 1024 * 1024 * 1024,
-                        download_bytes: 14 * 1024 * 1024 * 1024,
-                        connections: 615,
-                    },
-                ],
-            },
-        ),
-        (
-            "empty-telemetry-windows.html",
-            "Empty telemetry · Windows UA · Single protocol",
-            PortalViewModel {
-                quota_banner: None,
-                username: "carol".to_string(),
-                origin: "https://portal.example.com".to_string(),
-                subscription_url: Secret::from(
-                    "https://portal.example.com/sub/VE04EfLaSqK76FY5daRSwg",
-                ),
-                detected_os: PortalOs::Windows,
-                default_route: RouteStrategy::ChinaDirect,
-                default_protocol: Protocol::Trojan,
-                enabled_protocols: vec![Protocol::Trojan],
-                traffic_enabled: true,
-                usage: Some(Usage {
-                    version: ENVELOPE_VERSION,
-                    cycle_start: "2026-12-01".to_string(),
-                    cycle_end: "2026-12-31".to_string(),
-                    timezone: "Asia/Shanghai".to_string(),
-                    upload_bytes: 0,
-                    download_bytes: 0,
-                    total_bytes: 0,
-                    billed_bytes: 0,
-                    relay_multiplier: 1.0,
-                    account_quota: None,
-                    quota_protected_nodes: vec![],
-                    plan_total_bytes: None,
-                    updated_at: "2026-12-08 15:30".to_string(),
-                    nodes: Vec::new(),
-                }),
-                daily_series: Vec::new(),
-                show_user_domains: false,
-                top_domains: Vec::new(),
-            },
-        ),
-        (
-            "mobile-ios.html",
-            "Mobile iOS UA · QR privacy blur & deep link",
-            PortalViewModel {
-                quota_banner: None,
-                username: "dave".to_string(),
-                origin: "https://portal.example.com".to_string(),
-                subscription_url: Secret::from(
-                    "https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w",
-                ),
-                detected_os: PortalOs::Ios,
-                default_route: RouteStrategy::GfwProxy,
-                default_protocol: Protocol::Snell,
-                enabled_protocols: vec![Protocol::Snell, Protocol::Hysteria2],
-                traffic_enabled: false,
-                usage: None,
-                daily_series: Vec::new(),
-                show_user_domains: false,
-                top_domains: Vec::new(),
-            },
-        ),
-    ];
-
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = Path::new("/tmp/sbm-web-preview");
+    fs::create_dir_all(dir)?;
+    let mut edge = sample(PortalOs::Android, false);
+    edge.usage = None;
+    edge.traffic_enabled = false;
+    edge.daily_series.clear();
+    let mut protected = edge.clone();
+    protected.detected_os = PortalOs::Windows;
+    protected.contact = None;
+    protected.quota_banner = Some(PortalQuotaBanner {
+        node: QuotaProtectedNode {
+            node_id: "lax-b".into(),
+            decision: QuotaDecision::Suspended,
+            enforcement: QuotaEnforcement::Verified,
+            observation: QuotaObservation::Disabled,
+            resume_date: Some("2026-12-01".into()),
+            node_protected: true,
+            node_blocked: true,
+            personal_exceeded: false,
+            privileged_exempt: false,
+            recovering: false,
+        },
+        subject_to_auto: false,
+        measured: false,
+    });
+    let mut capped = sample(PortalOs::Linux, true);
+    capped.usage.as_mut().unwrap().account_quota = Some(AccountQuotaUsage {
+        node_id: "lax-a".into(),
+        billed_bytes: 96 << 30,
+        limit_bytes: 100 << 30,
+        resume_date: "2026-12-01".into(),
+    });
+    capped.show_user_domains = true;
+    capped.top_domains = ["docs.example.org", "api.example.org"]
+        .into_iter()
+        .map(|domain| DomainTrafficRow {
+            domain: domain.into(),
+            upload_bytes: 1 << 30,
+            download_bytes: 8 << 30,
+            connections: 184,
+        })
+        .collect();
+    let mut empty = sample(PortalOs::MacOs, false);
+    empty.daily_series.clear();
+    let usage = empty.usage.as_mut().unwrap();
+    usage.upload_bytes = 0;
+    usage.download_bytes = 0;
+    usage.total_bytes = 0;
+    usage.billed_bytes = 0;
     let mut index = String::from(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>sbm-web Preview</title></head><body><h1>sbm-web Local Snapshots</h1><ul>",
+        "<!doctype html><meta charset=utf-8><title>订阅门户预览</title><h1>订阅门户预览</h1><ul>",
     );
-    for (filename, label, model) in scenarios {
-        let html = render_portal_html(&model).expect("render preview");
-        let dest = out_dir.join(filename);
-        fs::write(&dest, html).expect("write snapshot");
-        index.push_str(&format!(
-            "<li><a href=\"{filename}\">{filename}</a> — {label}</li>"
-        ));
-        println!("wrote {}", dest.display());
+    for (file, model) in [
+        ("multi-node-macos.html", sample(PortalOs::MacOs, true)),
+        ("single-node-ios.html", sample(PortalOs::Ios, false)),
+        ("edge-only-android.html", edge),
+        ("personal-quota-linux-domains.html", capped),
+        ("protected-no-usage-windows.html", protected),
+        ("empty-telemetry-macos.html", empty),
+    ] {
+        fs::write(dir.join(file), render_portal_html(&model)?)?;
+        writeln!(index, r#"<li><a href="{file}">{file}</a></li>"#)?;
     }
-    index.push_str("</ul></body></html>");
-    let index_path = out_dir.join("index.html");
-    fs::write(&index_path, index).expect("write index.html");
-    println!("wrote {}", index_path.display());
+    index.push_str("</ul>");
+    fs::write(dir.join("index.html"), index)?;
+    println!("{}/index.html", dir.display());
+    Ok(())
 }

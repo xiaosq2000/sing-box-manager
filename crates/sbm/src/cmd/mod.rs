@@ -120,6 +120,8 @@ impl ReleaseInputs {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(name = "_runtime-capabilities", hide = true)]
+    RuntimeCapabilities,
     /// Print binary version (or pass `--check` to query GitHub Releases read-only).
     Version(operator::VersionArgs),
 
@@ -131,7 +133,7 @@ enum Commands {
         /// Emit machine-readable JSON summary (strictly secret-free).
         #[arg(long)]
         json: bool,
-        /// Reveal unredacted hostnames, IP addresses, notes, TLS paths, and provider VEIDs.
+        /// Reveal unredacted hostnames, IP addresses, notes, portal contact, TLS paths, and provider VEIDs.
         #[arg(long)]
         reveal: bool,
     },
@@ -454,6 +456,10 @@ pub(super) fn run() -> Result<(), String> {
     }
 
     match cli.command.take().unwrap() {
+        Commands::RuntimeCapabilities => {
+            println!(r#"{{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}}"#);
+            Ok(())
+        }
         Commands::Version(args) => operator::version(&cli, build_version(), args, &ui),
         Commands::Check {
             signing_key,

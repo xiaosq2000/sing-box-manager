@@ -556,6 +556,7 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
         releases_root: dir.join("releases"),
         upstream_cache_root: dir.join("upstream"),
         portal: PortalSettings {
+            contact: None,
             node: "main".to_string(),
             host: "vpn.example.com".to_string(),
             allowed_hosts: vec!["localhost".to_string(), "127.0.0.1".to_string()],

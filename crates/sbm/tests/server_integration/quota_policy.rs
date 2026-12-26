@@ -433,9 +433,8 @@ async fn privileged_personal_suspension_uses_last_known_bytes_when_telemetry_fal
         assert_eq!(code, 200);
         assert!(html.contains("当前账户本月门户节点流量配额已达上限"));
         assert!(!html.contains("流量保护期"));
-        assert!(html.contains("门户节点个人月配额") && html.contains(">8 B</div>"));
-        assert!(html.contains("160.0%</span>"));
-        assert!(html.contains("<title>8 B / 5 B (160.0%)</title>"));
+        assert!(html.contains("个人配额\u{3000}8 B / 5 B · 160.0%</span>"));
+        assert!(html.contains(r#"aria-label="个人配额使用率 160.0%""#));
         assert!(html.contains("width=\"600.00\""));
         server.abort();
     }

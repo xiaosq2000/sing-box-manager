@@ -86,6 +86,7 @@ fn test_settings(dir: &Path) -> ServerSettings {
         releases_root: dir.join("releases"),
         upstream_cache_root: dir.join("upstream"),
         portal: PortalSettings {
+            contact: None,
             host: "vpn.example.com".to_string(),
             node: "main".to_string(),
             allowed_hosts: vec!["127.0.0.1".to_string(), "localhost".to_string()],
@@ -1397,7 +1398,8 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
     assert_eq!(resp.status().as_u16(), 200);
     let html =
         String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
-    assert!(html.contains("sbc scope desktop on"));
+    assert!(html.contains("ipcheck.ing"));
+    assert!(!html.contains("可在面板中开启桌面范围"));
     assert!(html.contains("sbc mode tun"));
     assert!(html.contains("https://vpn.example.com/install.sh"));
     assert!(!html.contains("http://127.0.0.1"));
@@ -3161,6 +3163,23 @@ fn snell_runtime_rejects_wrong_psk_wrong_userkey_and_disabled_user() {
 }
 
 #[test]
+fn runtime_capabilities_need_no_configuration() {
+    let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+        .args([
+            "--config",
+            "/nonexistent/fixture.yaml",
+            "_runtime-capabilities",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!({"schema_version": 1, "runtime_fields": ["nodes.note", "portal.contact"]})
+    );
+}
+
+#[test]
 fn sbm_check_validates_zero_secret_inventory_and_rejects_untrusted_signing_keys() {
     let dir = env::temp_dir().join(format!("sbm-check-cli-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -3181,6 +3200,7 @@ default_protocol: snell
 default_node: n1
 portal:
   node: n1
+  contact: "  Private contact  "
   host: n1.example.com
   https:
     mode: acme
@@ -3222,6 +3242,8 @@ nodes:
     assert_eq!(parsed["nodes"][0]["id"], "n1");
     assert_eq!(parsed["nodes"][0]["note"], "[redacted]");
     assert!(!stdout.contains("Private line"));
+    assert_eq!(parsed["portal"]["contact"], "[redacted]");
+    assert!(!stdout.contains("Private contact"));
     assert_eq!(parsed["nodes"][0]["host"], "[redacted]");
     assert_eq!(parsed["nodes"][0]["ip"], "[redacted]");
     assert_eq!(parsed["nodes"][0]["tls_cert_path"], "[redacted]");
@@ -3256,6 +3278,7 @@ nodes:
     assert_eq!(revealed_json["portal"]["origin"], "https://n1.example.com");
     assert_eq!(revealed_json["nodes"][0]["host"], "n1.example.com");
     assert_eq!(revealed_json["nodes"][0]["note"], "Private line");
+    assert_eq!(revealed_json["portal"]["contact"], "Private contact");
     assert_eq!(revealed_json["nodes"][0]["ip"], "198.51.100.10");
 
     let human = Command::new(sbm_bin)
@@ -3268,6 +3291,12 @@ nodes:
     assert!(human.status.success());
     let human_stdout = String::from_utf8_lossy(&human.stdout);
     assert!(human_stdout.contains("reserve 125 bytes, trigger at 875 billed bytes"));
+    assert!(
+        human_stdout
+            .lines()
+            .any(|line| line.contains("Contact") && line.contains("[redacted]"))
+    );
+    assert!(!human_stdout.contains("Private contact"));
     assert!(human_stdout.contains("notes") && !human_stdout.contains("Private line"));
     assert!(
         human_stdout
@@ -3290,6 +3319,7 @@ nodes:
     let human_revealed_stdout = String::from_utf8_lossy(&human_revealed.stdout);
     assert!(human_revealed_stdout.contains("n1.example.com"));
     assert!(human_revealed_stdout.contains("Private line"));
+    assert!(human_revealed_stdout.contains("Private contact"));
     assert!(human_revealed_stdout.contains("198.51.100.10"));
 
     // `sbm config` exposes plaintext vs SOPS encryption status in both text and JSON.

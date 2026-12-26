@@ -425,7 +425,91 @@ pub fn select_rollback_generation<'a>(
         })
 }
 
-pub(crate) fn supports_node_notes(session: &SshSession, binary: &str) -> Result<bool, String> {
+pub(crate) fn verify_portal_runtime_compatibility(
+    session: &SshSession,
+    binary: &str,
+    raw_runtime_yaml: Option<&str>,
+    settings: &ServerSettings,
+) -> Result<(), String> {
+    let mut notes = settings.has_node_notes();
+    let mut contact = settings.has_portal_contact();
+    // Rollback preserves the original keys, even those normalized away by validation.
+    if let Some(raw) = raw_runtime_yaml {
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)
+            .map_err(|_| "cannot inspect runtime.yaml for required capabilities")?;
+        contact |= yaml["portal"].get("contact").is_some();
+        notes |= yaml["nodes"]
+            .as_mapping()
+            .is_some_and(|nodes| nodes.values().any(|node| node.get("note").is_some()));
+    }
+    if !notes && !contact {
+        return Ok(());
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Capabilities {
+        schema_version: u32,
+        runtime_fields: Vec<String>,
+    }
+    let command = format!(
+        "sudo -n -u sbm {} _runtime-capabilities",
+        shell_quote(binary)
+    );
+    let note_error = "target sbm cannot read nodes.<id>.note in runtime.yaml";
+    let contact_error = "target sbm lacks confirmed support for portal.contact; upgrade sbm or remove portal.contact";
+    let out = session.run_remote_raw(&command, None)?;
+    if !out.success() {
+        if out.exit_code == 2 {
+            if contact {
+                return Err(contact_error.into());
+            }
+            // v0.13.x and v0.14 support notes but predate the machine-readable probe.
+            return supports_node_notes(session, binary)?
+                .then_some(())
+                .ok_or_else(|| note_error.into());
+        }
+        let detail = out.stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "remote sbm _runtime-capabilities probe failed with exit code {}",
+                out.exit_code
+            )
+        } else {
+            format!(
+                "remote sbm _runtime-capabilities probe failed (exit {}): {detail}",
+                out.exit_code
+            )
+        });
+    }
+    // Serde also accepts a positional array for a struct; the wire format is an object.
+    if !out.stdout.trim_start().starts_with('{') {
+        return Err("invalid sbm _runtime-capabilities response".into());
+    }
+    let caps: Capabilities = serde_json::from_str(&out.stdout)
+        .map_err(|_| "invalid sbm _runtime-capabilities response")?;
+    if caps.schema_version != 1 {
+        return Err("unsupported sbm _runtime-capabilities schema".into());
+    }
+    if contact
+        && !caps
+            .runtime_fields
+            .iter()
+            .any(|field| field == "portal.contact")
+    {
+        return Err(contact_error.into());
+    }
+    if notes
+        && !caps
+            .runtime_fields
+            .iter()
+            .any(|field| field == "nodes.note")
+    {
+        return Err(note_error.into());
+    }
+    Ok(())
+}
+
+fn supports_node_notes(session: &SshSession, binary: &str) -> Result<bool, String> {
     let out = session.run_remote(
         &format!("sudo -n -u sbm {} check --help", shell_quote(binary)),
         None,
@@ -624,12 +708,12 @@ pub fn rollback_remote(
     {
         return Err("rollback node_id differs from live Portal".into());
     }
-    if target_settings.has_node_notes() && !supports_node_notes(session, &target_binary)? {
-        return Err(
-            "unsafe rollback: target sbm cannot read nodes.<id>.note in the target runtime.yaml"
-                .into(),
-        );
-    }
+    verify_portal_runtime_compatibility(
+        session,
+        &target_binary,
+        Some(&merged_runtime_yaml),
+        &target_settings,
+    )?;
     if (live_settings.nodes.len() > 1
         || target_settings.nodes.len() > 1
         || target_settings.portal_node().access.is_some())
@@ -914,6 +998,12 @@ mod tests {
                     .push(String::from_utf8_lossy(bytes).to_string());
             }
 
+            if line.contains("_runtime-capabilities") {
+                return Ok(CmdOutput {
+                    exit_code: 2,
+                    ..Default::default()
+                });
+            }
             if line.contains("sudo ln -LT")
                 && self
                     .fail_binary_backup
@@ -973,6 +1063,71 @@ mod tests {
             }
             Ok(CmdOutput::default())
         }
+    }
+
+    #[test]
+    fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
+        struct Probe(&'static str);
+        impl CmdRunner for Probe {
+            fn run(&self, _: &str, args: &[String], _: Option<&[u8]>) -> Result<CmdOutput, String> {
+                assert!(args.join(" ").contains("_runtime-capabilities"));
+                Ok(CmdOutput {
+                    exit_code: if self.0.is_empty() { 2 } else { 0 },
+                    stdout: self.0.into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let settings =
+            ServerSettings::load_existing_remote_yaml_str(&sample_runtime_yaml(47071), "fixture")
+                .unwrap();
+        let verify = |reply, raw| {
+            let session =
+                SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
+            verify_portal_runtime_compatibility(&session, "/bin/sbm", Some(raw), &settings)
+        };
+        let both = r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}"#;
+        let contact = r#"{"schema_version":1,"runtime_fields":["portal.contact"]}"#;
+        for raw in ["portal: {contact: null}", "portal: {contact: '   '}"] {
+            assert!(verify("", raw).unwrap_err().contains("portal.contact"));
+            verify(contact, raw).unwrap();
+            for bad in [
+                "not json",
+                r#"[1,["portal.contact"]]"#,
+                "{}",
+                r#"{"schema_version":2,"runtime_fields":["portal.contact"]}"#,
+                r#"{"schema_version":1,"runtime_fields":["portal.contact",1]}"#,
+                r#"{"schema_version":1,"runtime_fields":["nodes.note"]}"#,
+            ] {
+                assert!(verify(bad, raw).is_err());
+            }
+        }
+        let raw = "portal: {contact: null}\nnodes: {main: {note: null}}";
+        assert!(verify(contact, raw).unwrap_err().contains("note"));
+        verify(both, raw).unwrap();
+        assert!(verify("invalid", "nodes: {main: {note: '  '}}").is_err());
+
+        struct TransportFail;
+        impl CmdRunner for TransportFail {
+            fn run(&self, _: &str, _: &[String], _: Option<&[u8]>) -> Result<CmdOutput, String> {
+                Ok(CmdOutput {
+                    exit_code: 1,
+                    stderr: "sudo: a password is required".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let session =
+            SshSession::with_runner("fixture.example.com", Arc::new(TransportFail)).unwrap();
+        let err = verify_portal_runtime_compatibility(
+            &session,
+            "/bin/sbm",
+            Some("portal: {contact: null}"),
+            &settings,
+        )
+        .unwrap_err();
+        assert!(err.contains("exit 1") && err.contains("password is required"));
+        assert!(!err.contains("upgrade sbm or remove portal.contact"));
     }
 
     #[test]

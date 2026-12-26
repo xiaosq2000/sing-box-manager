@@ -189,7 +189,8 @@ async fn disabled_stats_hide_usage_but_not_manual_protection() {
     );
     let html = portal_html(&state, token).await;
     assert!(html.contains("执行回执未知"));
-    assert!(!html.contains("class=\"metrics-row\""));
+    assert!(html.contains(r#"<aside class="notice" role="status">"#));
+    assert!(!html.contains("本期用量") && !html.contains("<summary>联系管理员</summary>"));
     drop((state, writer));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -227,7 +228,10 @@ async fn subscriber_usage_follows_selectable_nodes_consistently() {
     let settings = Arc::make_mut(&mut state.settings);
     let main = settings.nodes.get_mut("main").unwrap();
     main.name = "lax-a".into();
+    main.note = Some("Main note".into());
     let mut edge = main.clone();
+    edge.note = Some("Edge note".into());
+    settings.portal.contact = Some("Admin <private>".into());
     edge.name = "lax-b".into();
     edge.host = "edge.example.com".into();
     edge.ip = "198.51.100.2".into();
@@ -261,7 +265,34 @@ async fn subscriber_usage_follows_selectable_nodes_consistently() {
             )
             .unwrap();
 
+        let page = portal_html(&state, &token).await;
+        let nodes = page
+            .split_once(r#"<details id="nodes">"#)
+            .unwrap()
+            .1
+            .split_once("</details>")
+            .unwrap()
+            .0;
+        assert!(nodes.contains("lax-b") && nodes.contains("Edge note"));
+        assert!(!nodes.to_lowercase().contains("trojan"));
+        assert_eq!(nodes.contains("Main note"), includes_portal);
+        assert_eq!(page.contains("先选节点、再选线路"), includes_portal);
+        assert!(page.contains("Admin &#60;private&#62;") && page.contains("联系管理员"));
         if includes_portal {
+            assert!(nodes.contains("lax-a</strong><small>默认"));
+            assert!(nodes.find("lax-b").unwrap() < nodes.find("lax-a").unwrap());
+            Arc::make_mut(&mut state.settings)
+                .nodes
+                .get_mut("main")
+                .unwrap()
+                .name = " lax-b ".into();
+            let duplicate = portal_html(&state, &token).await;
+            assert!(duplicate.contains("lax-b (main)") && duplicate.contains("lax-b (lax-b)"));
+            Arc::make_mut(&mut state.settings)
+                .nodes
+                .get_mut("main")
+                .unwrap()
+                .name = "lax-a".into();
             record_traffic(&state.settings, account.id, "main", 123);
             record_traffic(&state.settings, account.id, "lax-b", 456);
             record_traffic(&state.settings, account.id, "revoked-edge", 789);
@@ -382,6 +413,8 @@ async fn subscriber_usage_follows_selectable_nodes_consistently() {
             let narrowed = portal_html(&state, &token).await;
             assert!(narrowed.contains("· 上传 123 B · 下载 0 B · 合计 123 B</title>"));
             assert!(narrowed.contains("generation-123.example.org"));
+            assert!(narrowed.contains("renamed") && !narrowed.contains("Edge note"));
+            assert!(narrowed.contains("建议在配置详情中开启自动更新。"));
             assert!(!narrowed.contains("generation-456.example.org"));
             Arc::make_mut(&mut state.settings)
                 .nodes
@@ -717,7 +750,7 @@ async fn portal_and_subscriptions_degrade_gracefully_across_missing_available_an
     )
     .unwrap();
     assert!(!html.contains(r#"class="metrics-row""#));
-    assert!(!html.contains("本周期已用流量"));
+    assert!(!html.contains("本期用量"));
     assert!(!html.contains("近 30 天流量趋势"));
     assert!(!html.contains("热门访问域名"));
     assert!(!html.contains("healthy.example"));

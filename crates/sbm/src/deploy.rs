@@ -276,8 +276,8 @@ pub fn deploy_remote(
                 acme_staging: opts.acme_staging,
                 dry_run: opts.dry_run,
             },
-            // Defer note-bearing runtime.yaml until the staged candidate passes its probe.
-            !settings.has_node_notes(),
+            // Defer capability-dependent runtime.yaml until the staged candidate passes its probe.
+            !settings.requires_runtime_capability(),
         )?;
     }
 
@@ -319,13 +319,16 @@ pub fn deploy_remote(
     )?;
     lock_down_remote_root(session, settings, &remote_root, opts.dry_run)?;
 
-    if !opts.dry_run && settings.has_node_notes() {
-        let candidate = format!("{remote_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
-        if !crate::rollback::supports_node_notes(session, &candidate)? {
-            return Err("selected release cannot read nodes.<id>.note; select a newer sbm or remove node notes".into());
-        }
-    }
     let derived_runtime_yaml = settings.to_remote_runtime_yaml_for_root(&remote_root)?;
+    if !opts.dry_run {
+        let candidate = format!("{remote_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+        crate::rollback::verify_portal_runtime_compatibility(
+            session,
+            &candidate,
+            Some(&derived_runtime_yaml),
+            settings,
+        )?;
+    }
     let gen_meta = DeploymentGenerationMeta {
         role: DeploymentRole::Portal,
         node_id: Some(settings.portal_node_id().into()),
@@ -1721,6 +1724,12 @@ mod tests {
                     ..Default::default()
                 });
             }
+            if line.contains("_runtime-capabilities") {
+                return Ok(CmdOutput {
+                    exit_code: 2,
+                    ..Default::default()
+                });
+            }
             if line.contains("check --help") {
                 return Ok(CmdOutput {
                     stdout: if self.note_support {
@@ -1962,6 +1971,25 @@ nodes:
                 assert!(write.is_some() && probe < write);
             }
         }
+        settings.portal.contact = Some("private".into());
+        let runner = Arc::new(live_runner(&settings, (2, 2)));
+        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+        assert!(
+            deploy_remote(&session, &settings, &opts)
+                .unwrap_err()
+                .contains("portal.contact")
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("_runtime-capabilities") && c.contains(&release))
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("check --help") || c.contains(".runtime.yaml."))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
