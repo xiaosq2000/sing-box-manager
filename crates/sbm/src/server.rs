@@ -25,7 +25,9 @@ use axum::routing::get;
 use bytes::Bytes;
 use chrono::Utc;
 use hyper::body::{Body as HttpBody, Frame};
-use sbm_config::{default_rule_sets, direct_exceptions_from_hosts, synthesize_mobile_tun};
+use sbm_config::{
+    ClientNodes, default_rule_sets, direct_exceptions_from_hosts, synthesize_mobile_tun,
+};
 use sbm_crypto::{canonical_etag, sha256_hex};
 use sbm_model::{
     AccountSummary, ClientManifest, ENVELOPE_VERSION, Envelope, NodeSpec, NodeTlsSpec, PortalOs,
@@ -790,13 +792,38 @@ async fn subscription(
                 )
                     .into_response();
             }
-            let Ok(cfg) = synthesize_mobile_tun(&envelope) else {
+            let Ok(effective_nodes) = ClientNodes::mobile(&envelope) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let includes_portal = effective_nodes
+                .nodes
+                .iter()
+                .any(|node| node.id == state.settings.portal_node_id());
+            let mut mobile_envelope = envelope.clone();
+            let mut mobile_hosts = Vec::with_capacity(effective_nodes.nodes.len() + 1);
+            mobile_hosts.push(state.settings.portal.host.as_str());
+            for node in &effective_nodes.nodes {
+                mobile_hosts.push(node.host.as_str());
+            }
+            mobile_envelope.routing.direct_exceptions = direct_exceptions_from_hosts(
+                &mobile_hosts,
+                &state.settings.routing.direct_domain_suffixes,
+            );
+            let effective_ids: HashSet<&str> = effective_nodes
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect();
+            mobile_envelope
+                .nodes
+                .retain(|node| effective_ids.contains(node.id.as_str()));
+            let Ok(cfg) = synthesize_mobile_tun(&mobile_envelope) else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
             let Ok(bytes) = serde_json::to_vec(&cfg) else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            (bytes, true)
+            (bytes, includes_portal)
         }
         _ => {
             return (

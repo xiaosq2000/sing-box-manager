@@ -163,6 +163,194 @@ async fn get(state: &AppState, token: String, kind: &str) -> Response {
     }
 }
 
+#[tokio::test]
+async fn mobile_subscription_groups_nodes_and_reports_only_portal_usage() {
+    let (mut state, mut writer, dir) = fixture();
+    let settings = Arc::make_mut(&mut state.settings);
+    let main = settings.nodes.get_mut("main").unwrap();
+    main.name = "lax-a".into();
+    let mut edge = main.clone();
+    edge.name = "lax-b".into();
+    edge.host = "edge.example.com".into();
+    edge.ip = "198.51.100.2".into();
+    settings.nodes.insert("lax-b".into(), edge);
+    writer.ensure_all_nodes_secrets(settings).unwrap();
+
+    for (username, includes_portal) in [("alice", true), ("bob", false)] {
+        let account = writer
+            .create_account(username, &[Protocol::Trojan])
+            .unwrap();
+        let token = account.subscription_token.expose_secret().clone();
+        let mut allowed_nodes = vec!["lax-b".into()];
+        if includes_portal {
+            allowed_nodes.push("main".into());
+        }
+        writer
+            .set_account_node_policy(
+                username,
+                &crate::store::AccountNodePolicy {
+                    mode: sbm_model::NodeSelectionMode::Manual,
+                    allowed_nodes,
+                    preferred_node: None,
+                },
+            )
+            .unwrap();
+
+        let response = get(&state, token.clone(), "mobile").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().contains_key("subscription-userinfo"),
+            includes_portal
+        );
+        let etag = response.headers()[header::ETAG].clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let out = &body["outbounds"];
+        assert_eq!(out[0]["tag"], "proxy");
+        if includes_portal {
+            assert_eq!(out[0]["outbounds"], json!(["lax-b", "lax-a"]));
+            assert_eq!(out[0]["default"], "lax-a");
+            assert_eq!(out[1]["outbounds"], json!(["lax-b · trojan"]));
+            assert_eq!(out[2]["outbounds"], json!(["lax-a · trojan"]));
+            assert_eq!(out[3]["tag"], "lax-b · trojan");
+            assert_eq!(out[3]["server"], "198.51.100.2");
+            assert_eq!(out[4]["tag"], "lax-a · trojan");
+            assert_eq!(out[4]["server"], "198.51.100.1");
+            assert_ne!(out[3]["password"], out[4]["password"]);
+
+            let explicit = subscription(
+                State(state.clone()),
+                AxumPath(token.clone()),
+                Query(HashMap::from([("format".into(), "mobile".into())])),
+                HeaderMap::new(),
+            )
+            .await;
+            assert_eq!(explicit.status(), StatusCode::OK);
+            assert_eq!(explicit.headers()[header::ETAG], etag);
+            assert!(explicit.headers().contains_key("subscription-userinfo"));
+        } else {
+            assert_eq!(out[0]["outbounds"], json!(["trojan"]));
+            assert_eq!(out[1]["server"], "198.51.100.2");
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag.clone());
+        let cached = subscription(
+            State(state.clone()),
+            AxumPath(token.clone()),
+            Query(HashMap::new()),
+            headers,
+        )
+        .await;
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers()[header::ETAG], etag);
+        assert_eq!(
+            cached.headers().contains_key("subscription-userinfo"),
+            includes_portal
+        );
+
+        if includes_portal {
+            Arc::make_mut(&mut state.settings)
+                .nodes
+                .get_mut("main")
+                .unwrap()
+                .name = "renamed".into();
+            let renamed = get(&state, token, "mobile").await;
+            assert_eq!(renamed.status(), StatusCode::OK);
+            assert_ne!(renamed.headers()[header::ETAG], etag);
+            Arc::make_mut(&mut state.settings)
+                .nodes
+                .get_mut("main")
+                .unwrap()
+                .name = "lax-a".into();
+        }
+    }
+
+    // Auto / Pinned selecting lax-b MUST preserve portal.host in direct exceptions (even when
+    // portal.host == main.host) AND omit Subscription-Userinfo because portal is absent from mobile outbounds.
+    let portal_host = state.settings.portal.host.clone();
+    for (username, mode) in [
+        ("auto-edge", sbm_model::NodeSelectionMode::Auto),
+        ("pinned-edge", sbm_model::NodeSelectionMode::Pinned),
+    ] {
+        let account = writer
+            .create_account(username, &[Protocol::Trojan])
+            .unwrap();
+        let token = account.subscription_token.expose_secret().clone();
+        writer
+            .set_account_node_policy(
+                username,
+                &crate::store::AccountNodePolicy {
+                    mode,
+                    allowed_nodes: vec!["main".into(), "lax-b".into()],
+                    preferred_node: Some("lax-b".into()),
+                },
+            )
+            .unwrap();
+        let resp = get(&state, token, "mobile").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key("subscription-userinfo"));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outbounds"][0]["outbounds"], json!(["trojan"]));
+        assert_eq!(body["outbounds"][1]["server"], "198.51.100.2");
+        let text = serde_json::to_string(&body).unwrap();
+        assert!(
+            text.contains(&portal_host),
+            "portal.host must stay in mobile direct exceptions for {username}"
+        );
+    }
+
+    // Snell-only account where only lax-b enables snell_port emits only lax-b and omits Subscription-Userinfo.
+    {
+        let settings = Arc::make_mut(&mut state.settings);
+        settings.nodes.get_mut("main").unwrap().snell_port = None;
+        settings.nodes.get_mut("lax-b").unwrap().snell_port = Some(10443);
+        let account = writer
+            .create_account("snell-edge", &[Protocol::Snell])
+            .unwrap();
+        let token = account.subscription_token.expose_secret().clone();
+        let resp = get(&state, token, "mobile").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key("subscription-userinfo"));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outbounds"][0]["outbounds"], json!(["snell"]));
+        assert_eq!(body["outbounds"][1]["server"], "198.51.100.2");
+    }
+
+    // Portal with access=explicit and empty allowed_nodes grants only default-access edge lax-b.
+    {
+        let settings = Arc::make_mut(&mut state.settings);
+        settings.nodes.get_mut("main").unwrap().access =
+            Some(crate::config::NodeAccessMode::Explicit);
+        settings.nodes.get_mut("lax-b").unwrap().access =
+            Some(crate::config::NodeAccessMode::Default);
+        let account = writer
+            .create_account("default-edge-only", &[Protocol::Trojan])
+            .unwrap();
+        let token = account.subscription_token.expose_secret().clone();
+        let resp = get(&state, token, "mobile").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key("subscription-userinfo"));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outbounds"][0]["outbounds"], json!(["trojan"]));
+        assert_eq!(body["outbounds"][1]["server"], "198.51.100.2");
+    }
+
+    drop((state, writer));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 async fn check_generation(response: Response, kind: &str, upload: u64) {
     assert_eq!(response.status(), StatusCode::OK);
     if kind == "mobile" {
