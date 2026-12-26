@@ -32,7 +32,7 @@ use sbm_ui::Ui;
 use serde_json::json;
 
 use crate::build_version;
-use crate::cli::{InstallArgs, JSON_SCHEMA_VERSION, UninstallArgs, theme_choice_from_setting};
+use crate::cli::{InstallArgs, JSON_SCHEMA_VERSION, UninstallArgs};
 use crate::platform::{
     build_controller, confirm_interactive, pick_loopback_port, read_subscription_link_from_stdin,
 };
@@ -566,7 +566,7 @@ pub async fn cmd_install(
             .map_err(|err| err.to_string())?
         );
     } else {
-        let ui = Ui::detect(theme_choice_from_setting(config_final.theme));
+        let ui = Ui::detect();
         println!(
             "{}",
             ui.ok(&format!(
@@ -731,7 +731,7 @@ pub async fn cmd_uninstall(
             .map_err(|err| err.to_string())?
         );
     } else {
-        let ui = Ui::detect(sbm_ui::ThemeChoice::Auto);
+        let ui = Ui::detect();
         println!("{}", ui.ok("sbc has been uninstalled"));
     }
     Ok(())

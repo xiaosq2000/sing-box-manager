@@ -1222,7 +1222,7 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
     assert!(!bad_proto.status.success());
     assert_eq!(parse_json(&bad_proto)["schema_version"], 1);
 
-    // Config mutations: port, brutal, auth, schedule, theme, link redaction
+    // Config mutations: port, brutal, auth, schedule, link redaction
     let port_set = env.run(&["config", "port", "10809", "--json"]);
     assert!(port_set.status.success());
     assert_eq!(parse_json(&port_set)["listen_port"], 10809);
@@ -1255,9 +1255,23 @@ fn cli_json_mutations_and_logs_preserve_redaction() {
         43200
     );
 
-    let theme = env.run(&["config", "theme", "rose-pine-dawn", "--json"]);
-    assert!(theme.status.success());
-    assert_eq!(parse_json(&theme)["theme"], "rose-pine-dawn");
+    for args in [
+        vec!["config", "theme"],
+        vec!["config", "theme", "rose-pine-dawn", "--json"],
+    ] {
+        let removed = env.run(&args);
+        assert_eq!(removed.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&removed.stderr).contains("unrecognized subcommand 'theme'")
+        );
+        assert!(removed.stdout.is_empty());
+    }
+    let port = env.run(&["config", "port", "--json"]);
+    assert!(port.status.success());
+    assert_eq!(
+        parse_json(&port),
+        serde_json::json!({"schema_version": 1, "listen_port": 10809})
+    );
 
     // Subscription link MUST be masked and NEVER leak raw bearer token.
     let link_out = env.run(&["config", "link", "--json"]);

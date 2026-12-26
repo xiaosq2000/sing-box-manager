@@ -30,7 +30,7 @@ use sbm::sync::{
     request_node_sync, sync_node_from_settings,
 };
 use sbm::systemd::{UnitRenderParams, render_systemd_units};
-use sbm_ui::{ColorPolicy, ThemeChoice, Ui, safe_text};
+use sbm_ui::{ColorPolicy, Ui, safe_text};
 use secret::SecretAction;
 use std::env;
 use std::fs;
@@ -446,7 +446,7 @@ fn forward_or_load(
 
 pub(super) fn run() -> Result<(), String> {
     let mut cli = Cli::parse();
-    let ui = Ui::detect(ThemeChoice::Auto);
+    let ui = Ui::detect();
 
     if cli.version_flag || cli.command.is_none() {
         println!("sbm {}", safe_text(build_version()));

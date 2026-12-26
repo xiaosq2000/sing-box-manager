@@ -15,7 +15,7 @@ use sbc_core::{
 };
 use sbm_model::{Protocol, ROUTE_STRATEGIES, RouteStrategy};
 use sbm_ui::{
-    GlyphMode, format_bytes, pad_right_display, truncate_display,
+    format_bytes, pad_right_display, truncate_display,
     tui::{self, Dialog, Header, Row, Screen, Ui, spinner},
 };
 
@@ -171,11 +171,7 @@ pub(super) fn guide(ui: &Ui, protocol: Protocol, tls: bool) -> [&'static str; 4]
 }
 
 fn power(a: &AppState) -> Row {
-    let icon = match (a.ui.glyphs.mode, a.enabled()) {
-        (GlyphMode::NerdFont, true) => "\u{f205}",
-        (GlyphMode::NerdFont, false) => "\u{f204}",
-        _ => a.ui.mark(a.enabled()),
-    };
+    let icon = a.ui.glyphs.power(a.enabled());
     let (state, action) = if a.enabled() {
         (a.t("已开启", "On"), a.t("关闭", "Turn off"))
     } else {

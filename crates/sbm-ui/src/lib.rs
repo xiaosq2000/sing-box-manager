@@ -1,5 +1,5 @@
 //! Shared terminal UI system for `sbc` and `sbm`:
-//! `safe_text`, CJK display-width helpers, Rosé Pine & terminal-default themes,
+//! `safe_text`, CJK display-width helpers, terminal-native ANSI colors,
 //! adaptive Nerd Font / Unicode glyphs, `NO_COLOR` policy, `clap` styles, and `Ui` formatter.
 
 mod progress;
@@ -8,11 +8,9 @@ pub mod tui;
 pub use progress::render_progress_bar;
 
 use std::env;
-use std::fmt;
 use std::io::{self, IsTerminal};
-use std::str::FromStr;
 
-use anstyle::{AnsiColor, Color, RgbColor as AnsiRgb, Style};
+use anstyle::{AnsiColor, Color, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Strip ANSI CSI/OSC escape sequences, C0/DEL/C1 controls, and BiDi override
@@ -142,128 +140,52 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 24-bit RGB color triple shared across CLI and TUI themes.
+/// Terminal palette roles shared by command output and interactive views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RgbColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
+pub enum SemanticRole {
+    Accent,
+    Ok,
+    Warn,
+    Error,
+    Info,
+    Muted,
 }
 
-impl RgbColor {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
+impl SemanticRole {
+    fn style(self) -> Style {
+        let color = match self {
+            Self::Accent => AnsiColor::Cyan,
+            Self::Ok => AnsiColor::Green,
+            Self::Warn => AnsiColor::Yellow,
+            Self::Error => AnsiColor::Red,
+            Self::Info => AnsiColor::Blue,
+            Self::Muted => return Style::new().dimmed(),
+        };
+        Style::new().fg_color(Some(Color::Ansi(color)))
     }
+}
 
-    pub const fn to_ansi(self) -> Color {
-        Color::Rgb(AnsiRgb(self.r, self.g, self.b))
+/// Split before the first changed version component, never inside a number.
+pub fn split_version_diff<'a>(old: &str, new: &'a str) -> (&'a str, &'a str) {
+    if old == new {
+        return (new, "");
     }
-}
-
-/// Supported TUI/CLI theme choices (converged to terminal-default + Rosé Pine Main/Dawn).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ThemeChoice {
-    #[default]
-    Auto,
-    RosePineMain,
-    RosePineDawn,
-}
-
-impl ThemeChoice {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::RosePineMain, Self::RosePineDawn];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::RosePineMain => "rose-pine-main",
-            Self::RosePineDawn => "rose-pine-dawn",
+    let mut boundary = 0;
+    for ((i, ch), prev) in new.char_indices().zip(old.chars()) {
+        if ch != prev {
+            break;
+        }
+        if matches!(ch, '.' | '-' | '_' | '+') {
+            boundary = i + 1;
         }
     }
-}
-
-impl fmt::Display for ThemeChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+    if new
+        .strip_prefix(old)
+        .is_some_and(|rest| rest.starts_with(['.', '-', '_', '+']))
+    {
+        boundary = old.len();
     }
-}
-
-impl FromStr for ThemeChoice {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" | "default" => Ok(Self::Auto),
-            "rose-pine-main" | "rose-pine" | "dark" => Ok(Self::RosePineMain),
-            "rose-pine-dawn" | "dawn" | "light" => Ok(Self::RosePineDawn),
-            other => Err(format!(
-                "unsupported theme '{other}'; choose auto, rose-pine-main, or rose-pine-dawn"
-            )),
-        }
-    }
-}
-
-/// Semantic truecolor palette matching `crates/sbm-web` Rosé Pine tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TuiTheme {
-    pub choice: ThemeChoice,
-    /// `None` means transparent (`Color::Reset`) so the TUI blends into the terminal canvas.
-    pub bg: Option<RgbColor>,
-    pub surface: RgbColor,
-    pub border: RgbColor,
-    pub text: RgbColor,
-    pub muted: RgbColor,
-    pub foam: RgbColor,
-    pub iris: RgbColor,
-    pub gold: RgbColor,
-    pub love: RgbColor,
-    pub pine: RgbColor,
-}
-
-impl TuiTheme {
-    /// Resolve palette tokens for `choice`.
-    pub const fn for_choice(choice: ThemeChoice) -> Self {
-        match choice {
-            ThemeChoice::Auto => Self {
-                choice: ThemeChoice::Auto,
-                bg: None,
-                surface: RgbColor::new(0x1f, 0x1d, 0x2e),
-                border: RgbColor::new(0x40, 0x3d, 0x52),
-                text: RgbColor::new(0xe0, 0xde, 0xf4),
-                muted: RgbColor::new(0x90, 0x8c, 0xaa),
-                foam: RgbColor::new(0x9c, 0xcf, 0xd8),
-                iris: RgbColor::new(0xc4, 0xa7, 0xe7),
-                gold: RgbColor::new(0xf6, 0xc1, 0x77),
-                love: RgbColor::new(0xeb, 0x6f, 0x92),
-                pine: RgbColor::new(0x31, 0x74, 0x8f),
-            },
-            ThemeChoice::RosePineMain => Self {
-                choice: ThemeChoice::RosePineMain,
-                bg: Some(RgbColor::new(0x19, 0x17, 0x24)),
-                surface: RgbColor::new(0x1f, 0x1d, 0x2e),
-                border: RgbColor::new(0x40, 0x3d, 0x52),
-                text: RgbColor::new(0xe0, 0xde, 0xf4),
-                muted: RgbColor::new(0x90, 0x8c, 0xaa),
-                foam: RgbColor::new(0x9c, 0xcf, 0xd8),
-                iris: RgbColor::new(0xc4, 0xa7, 0xe7),
-                gold: RgbColor::new(0xf6, 0xc1, 0x77),
-                love: RgbColor::new(0xeb, 0x6f, 0x92),
-                pine: RgbColor::new(0x31, 0x74, 0x8f),
-            },
-            ThemeChoice::RosePineDawn => Self {
-                choice: ThemeChoice::RosePineDawn,
-                bg: Some(RgbColor::new(0xfa, 0xf4, 0xed)),
-                surface: RgbColor::new(0xff, 0xfa, 0xf3),
-                border: RgbColor::new(0xdf, 0xda, 0xd9),
-                text: RgbColor::new(0x57, 0x52, 0x79),
-                muted: RgbColor::new(0x79, 0x75, 0x93),
-                foam: RgbColor::new(0x28, 0x69, 0x83),
-                iris: RgbColor::new(0x90, 0x7a, 0xa9),
-                gold: RgbColor::new(0xea, 0x9d, 0x34),
-                love: RgbColor::new(0xb4, 0x63, 0x7a),
-                pine: RgbColor::new(0x28, 0x69, 0x83),
-            },
-        }
-    }
+    new.split_at(boundary)
 }
 
 /// Terminal ANSI color policy respecting `NO_COLOR` and `TERM=dumb`.
@@ -360,6 +282,15 @@ pub fn locale_utf8(mut getenv: impl FnMut(&str) -> Option<String>) -> bool {
 }
 
 impl Glyphs {
+    pub fn power(&self, enabled: bool) -> &'static str {
+        match (self.mode, enabled) {
+            (GlyphMode::NerdFont, true) => "\u{f205}",
+            (GlyphMode::NerdFont, false) => "\u{f204}",
+            (GlyphMode::Unicode, true) => self.active,
+            (GlyphMode::Unicode, false) => self.inactive,
+        }
+    }
+
     pub const UNICODE: Self = Self {
         mode: GlyphMode::Unicode,
         brand: "◈",
@@ -446,23 +377,13 @@ pub fn clap_styles(color: ColorPolicy) -> ClapStyles {
         };
     }
     ClapStyles {
-        header: Style::new()
-            .bold()
-            .fg_color(Some(Color::Ansi(AnsiColor::Magenta))),
-        usage: Style::new()
-            .bold()
-            .fg_color(Some(Color::Ansi(AnsiColor::Cyan))),
-        literal: Style::new()
-            .bold()
-            .fg_color(Some(Color::Ansi(AnsiColor::Cyan))),
-        placeholder: Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow))),
-        valid: Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green))),
-        invalid: Style::new()
-            .bold()
-            .fg_color(Some(Color::Ansi(AnsiColor::Red))),
-        error: Style::new()
-            .bold()
-            .fg_color(Some(Color::Ansi(AnsiColor::Red))),
+        header: SemanticRole::Accent.style().bold(),
+        usage: SemanticRole::Accent.style().bold(),
+        literal: SemanticRole::Accent.style().bold(),
+        placeholder: SemanticRole::Warn.style(),
+        valid: SemanticRole::Ok.style(),
+        invalid: SemanticRole::Error.style().bold(),
+        error: SemanticRole::Error.style().bold(),
     }
 }
 
@@ -503,33 +424,28 @@ impl Spinner {
 /// Concise terminal formatter shared by `sbc` and `sbm` CLI subcommands.
 #[derive(Debug, Clone, Copy)]
 pub struct Ui {
-    pub theme: TuiTheme,
     pub glyphs: Glyphs,
     pub color: ColorPolicy,
 }
 
 impl Ui {
-    pub fn new(theme_choice: ThemeChoice, glyphs: Glyphs, color: ColorPolicy) -> Self {
-        Self {
-            theme: TuiTheme::for_choice(theme_choice),
-            glyphs,
-            color,
-        }
+    pub fn new(glyphs: Glyphs, color: ColorPolicy) -> Self {
+        Self { glyphs, color }
     }
 
-    pub fn detect(theme_choice: ThemeChoice) -> Self {
-        Self::new(theme_choice, Glyphs::detect(), ColorPolicy::detect())
+    pub fn detect() -> Self {
+        Self::new(Glyphs::detect(), ColorPolicy::detect())
     }
 
-    pub fn detect_stderr(theme_choice: ThemeChoice) -> Self {
-        Self::new(theme_choice, Glyphs::detect(), ColorPolicy::detect_stderr())
+    pub fn detect_stderr() -> Self {
+        Self::new(Glyphs::detect(), ColorPolicy::detect_stderr())
     }
 
-    fn paint(&self, text: &str, rgb: RgbColor, bold: bool) -> String {
+    fn paint(&self, text: &str, role: SemanticRole, bold: bool) -> String {
         if self.color == ColorPolicy::Disabled {
             return text.to_string();
         }
-        let mut style = Style::new().fg_color(Some(rgb.to_ansi()));
+        let mut style = role.style();
         if bold {
             style = style.bold();
         }
@@ -538,29 +454,31 @@ impl Ui {
 
     pub fn header(&self, title: &str) -> String {
         let clean = safe_text(title);
-        let mark = self.paint(self.glyphs.brand, self.theme.iris, true);
-        let heading = self.paint(&clean, self.theme.text, true);
-        format!("{mark} {heading}")
+        self.paint(
+            &format!("{} {clean}", self.glyphs.brand),
+            SemanticRole::Accent,
+            true,
+        )
     }
 
     pub fn ok(&self, message: &str) -> String {
-        let icon = self.paint(self.glyphs.ok, self.theme.foam, true);
+        let icon = self.paint(self.glyphs.ok, SemanticRole::Ok, true);
         format!("{icon} {}", safe_text(message))
     }
 
     pub fn warn(&self, message: &str) -> String {
-        let icon = self.paint(self.glyphs.warn, self.theme.gold, true);
+        let icon = self.paint(self.glyphs.warn, SemanticRole::Warn, true);
         format!("{icon} {}", safe_text(message))
     }
 
     pub fn err(&self, message: &str) -> String {
-        let icon = self.paint(self.glyphs.err, self.theme.love, true);
+        let icon = self.paint(self.glyphs.err, SemanticRole::Error, true);
         format!("{icon} {}", safe_text(message))
     }
 
     pub fn kv(&self, key: &str, value: &str, key_width: usize) -> String {
         let clean_key = pad_right_display(&safe_text(key), key_width);
-        let styled_key = self.paint(&clean_key, self.theme.muted, false);
+        let styled_key = self.paint(&clean_key, SemanticRole::Muted, false);
         format!("  {styled_key}  {}", safe_text(value))
     }
 
@@ -593,7 +511,7 @@ impl Ui {
             .enumerate()
             .map(|(idx, h)| {
                 let padded = pad_right_display(h, widths[idx]);
-                self.paint(&padded, self.theme.muted, true)
+                self.paint(&padded, SemanticRole::Accent, true)
             })
             .collect::<Vec<_>>()
             .join("  ");
@@ -601,7 +519,7 @@ impl Ui {
 
         let rule_len = widths.iter().sum::<usize>() + 2 * cols.saturating_sub(1);
         let rule = "─".repeat(rule_len);
-        lines.push(self.paint(&rule, self.theme.border, false));
+        lines.push(self.paint(&rule, SemanticRole::Muted, false));
 
         for row in &clean_rows {
             let rendered = row
@@ -639,15 +557,28 @@ mod tests {
     }
 
     #[test]
-    fn theme_and_glyph_detection_respect_environment() {
-        assert_eq!(TuiTheme::for_choice(ThemeChoice::Auto).bg, None);
-        assert!(TuiTheme::for_choice(ThemeChoice::RosePineMain).bg.is_some());
-        assert!(TuiTheme::for_choice(ThemeChoice::RosePineDawn).bg.is_some());
+    fn version_diff_keeps_components_whole() {
+        assert_eq!(split_version_diff("1.14.9", "1.14.10"), ("1.14.", "10"));
+        assert_eq!(split_version_diff("1.14", "1.14.1"), ("1.14", ".1"));
         assert_eq!(
-            ThemeChoice::from_str("rose-pine-dawn"),
-            Ok(ThemeChoice::RosePineDawn)
+            split_version_diff("1.14.0", "1.14.0-rc1"),
+            ("1.14.0", "-rc1")
         );
+        assert_eq!(split_version_diff("1.14.0-rc1", "1.14.0"), ("1.14.", "0"));
+        assert_eq!(split_version_diff("1", "1.1"), ("1", ".1"));
+        assert_eq!(split_version_diff("1.14", "1.145"), ("1.", "145"));
+        assert_eq!(split_version_diff("12", "13"), ("", "13"));
+        assert_eq!(split_version_diff("1", "1"), ("1", ""));
+        assert_eq!(split_version_diff("", "1.0.0"), ("", "1.0.0"));
+        assert_eq!(split_version_diff("-", "1.0.0"), ("", "1.0.0"));
+        for sep in ['-', '_', '+'] {
+            let new = format!("版{sep}rc12");
+            assert_eq!(split_version_diff(&format!("版{sep}rc11"), &new).1, "rc12");
+        }
+    }
 
+    #[test]
+    fn glyph_and_color_detection_respect_environment() {
         let nf = Glyphs::detect_with(|k| match k {
             "TERM_PROGRAM" => Some("ghostty".to_string()),
             "LANG" => Some("en_US.UTF-8".to_string()),
@@ -686,8 +617,23 @@ mod tests {
     }
 
     #[test]
+    fn cli_roles_use_the_terminal_palette() {
+        let ui = Ui::new(Glyphs::UNICODE, ColorPolicy::Enabled);
+        for (role, code) in [
+            (SemanticRole::Accent, 36),
+            (SemanticRole::Ok, 32),
+            (SemanticRole::Warn, 33),
+            (SemanticRole::Error, 31),
+            (SemanticRole::Info, 34),
+            (SemanticRole::Muted, 2),
+        ] {
+            assert_eq!(ui.paint("x", role, false), format!("\x1b[{code}mx\x1b[0m"));
+        }
+    }
+
+    #[test]
     fn ui_formatter_renders_plain_when_color_disabled() {
-        let ui = Ui::new(ThemeChoice::Auto, Glyphs::UNICODE, ColorPolicy::Disabled);
+        let ui = Ui::new(Glyphs::UNICODE, ColorPolicy::Disabled);
         assert_eq!(ui.ok("ready\x1b[31m!"), "✓ ready!");
         let tbl = ui.table(
             &["Mode", "Label"],

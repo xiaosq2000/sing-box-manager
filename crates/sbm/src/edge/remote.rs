@@ -465,7 +465,7 @@ pub fn status(s: &ServerSettings, root: &str, json: bool) -> Result<(), String> 
             .collect::<Vec<_>>();
         println!(
             "{}",
-            sbm_ui::Ui::detect(sbm_ui::ThemeChoice::Auto).table(
+            sbm_ui::Ui::detect().table(
                 &[
                     "Node",
                     "Name",

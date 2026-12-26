@@ -17,7 +17,7 @@ use sbc_core::service::ServiceManager;
 use sbc_core::state_machine::ScopeToggleOutcome;
 use sbc_core::storage::{
     AuthMode, BrutalOverride, CaptureMode, ClientStorage, DEFAULT_LOCAL_PROXY_USERNAME,
-    StoredProxyAuth, ThemeSetting, UpgradeMode, random_hex_secret,
+    StoredProxyAuth, UpgradeMode, random_hex_secret,
 };
 use sbc_core::supervisor::{ProxySnapshot, proxy_pid, read_log_tail, wait_proxy_applied};
 use sbc_core::trust::{SubscriptionLink, is_shared_host, should_enable_local_auth};
@@ -35,8 +35,7 @@ use crate::cli::{
     BrutalArgs, CheckArgs, CliError, ConfigCommand, InternalTunApplyArgs, IpArgs,
     JSON_SCHEMA_VERSION, LinkAction, LogsArgs, ModeArg, RouteArgs, ScheduleCommand, ScopeCommand,
     ServiceAction, SpeedArgs, auth_mode_str, format_duration_secs, parse_duration_secs,
-    parse_speed_size_mb, theme_choice_from_setting, theme_setting_str, upgrade_mode_str,
-    validate_brutal_pair,
+    parse_speed_size_mb, upgrade_mode_str, validate_brutal_pair,
 };
 use crate::platform::{
     build_controller, build_diagnostic_requester, clash_client_for_state, pick_loopback_port,
@@ -48,14 +47,6 @@ pub use selection::{
     LineStatus, apply_line_change, apply_protocol_change, available_protocols_from_state, cmd_node,
     cmd_protocol,
 };
-
-fn ui_for(storage: &ClientStorage) -> Ui {
-    let theme = storage
-        .load_config()
-        .map(|c| theme_choice_from_setting(c.theme))
-        .unwrap_or_default();
-    Ui::detect(theme)
-}
 
 fn print_json(value: &impl Serialize) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
@@ -78,7 +69,7 @@ pub async fn cmd_on(storage: &ClientStorage, json_out: bool) -> Result<(), CliEr
         }
         println!(
             "{}",
-            ui_for(storage).ok("Capture is already active in TUN mode")
+            Ui::detect().ok("Capture is already active in TUN mode")
         );
         return Ok(());
     }
@@ -96,7 +87,7 @@ pub async fn cmd_on(storage: &ClientStorage, json_out: bool) -> Result<(), CliEr
     }
     println!(
         "{}",
-        ui_for(storage).ok(&format!(
+        Ui::detect().ok(&format!(
             "Proxy capture enabled on 127.0.0.1:{}",
             cfg.listen_port
         ))
@@ -116,7 +107,7 @@ pub async fn cmd_off(storage: &ClientStorage, json_out: bool) -> Result<(), CliE
         }))?;
         return Ok(());
     }
-    println!("{}", ui_for(storage).ok("Capture disabled"));
+    println!("{}", Ui::detect().ok("Capture disabled"));
     Ok(())
 }
 
@@ -141,7 +132,7 @@ pub async fn cmd_mode(
                 }))?;
                 return Ok(());
             }
-            let ui = ui_for(storage);
+            let ui = Ui::detect();
             println!("{}", ui.header("Capture mode"));
             println!("{}", ui.kv("Mode", cfg.capture_mode.as_str(), 12));
             if cfg.capture_mode == CaptureMode::Proxy {
@@ -169,7 +160,7 @@ pub async fn cmd_mode(
             }
             println!(
                 "{}",
-                ui_for(storage).ok(&format!(
+                Ui::detect().ok(&format!(
                     "Switched to Proxy mode (127.0.0.1:{})",
                     cfg.listen_port
                 ))
@@ -189,7 +180,7 @@ pub async fn cmd_mode(
             }
             println!(
                 "{}",
-                ui_for(storage).ok(&format!(
+                Ui::detect().ok(&format!(
                     "Switched to Linux TUN mode ({}, {})",
                     active.interface, active.ipv6_policy
                 ))
@@ -494,7 +485,7 @@ pub async fn cmd_status(storage: &ClientStorage, json_out: bool) -> Result<(), C
         return Ok(());
     }
 
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     println!("{}", ui.header("sbc status"));
     if !snap.installed {
         println!("{}", ui.warn("Not installed; run `sbc install` first"));
@@ -738,7 +729,7 @@ pub async fn cmd_route(
         };
         println!(
             "{}",
-            ui_for(storage).ok(&format!("Route set to {} ({note})", strategy.as_str()))
+            Ui::detect().ok(&format!("Route set to {} ({note})", strategy.as_str()))
         );
         return Ok(());
     }
@@ -774,7 +765,7 @@ pub async fn cmd_route(
         return Ok(());
     }
 
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     if !args.list {
         println!(
             "{}",
@@ -955,7 +946,7 @@ pub async fn cmd_ip(
             Err(CliError::SilentFailure)
         };
     }
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     println!("{}", ui.header("Exit IP observation"));
     match &obs.ipv4 {
         Some(ip) => {
@@ -1167,7 +1158,7 @@ pub async fn cmd_check(
         };
     }
 
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     println!(
         "{}",
         ui.header(&format!(
@@ -1251,7 +1242,7 @@ pub async fn cmd_speed(
         };
     }
 
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     println!("{}", ui.header(&format!("Download speed ({size_mb} MB)")));
     if ok {
         let mbps = sample
@@ -1318,7 +1309,6 @@ pub async fn perform_upgrade(
 }
 
 fn show_update(
-    storage: &ClientStorage,
     report: UpdateReport,
     json_out: bool,
     message: String,
@@ -1335,7 +1325,7 @@ fn show_update(
         }
         print_json(&value)?;
     } else {
-        let ui = ui_for(storage);
+        let ui = Ui::detect();
         println!("{}", ui.ok(&message));
         if report.rules_not_updated {
             println!("{}", ui.warn("Rules not updated; kept trusted local rules"));
@@ -1385,7 +1375,7 @@ pub async fn cmd_refresh(storage: &ClientStorage, json_out: bool) -> Result<(), 
     } else {
         "Subscription is already up to date".into()
     };
-    show_update(storage, report, json_out, message, None)
+    show_update(report, json_out, message, None)
 }
 
 pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), CliError> {
@@ -1401,7 +1391,7 @@ pub async fn cmd_upgrade(storage: &ClientStorage, json_out: bool) -> Result<(), 
         report.sing_box_version,
         report.updated_rules
     );
-    show_update(storage, report, json_out, message, None)
+    show_update(report, json_out, message, None)
 }
 
 /// Execute `sbc scope desktop ...`.
@@ -1426,7 +1416,7 @@ pub async fn cmd_scope(
                 }))?;
                 return Ok(());
             }
-            let ui = ui_for(storage);
+            let ui = Ui::detect();
             println!("{}", ui.header("Desktop proxy scope"));
             println!(
                 "{}",
@@ -1464,7 +1454,7 @@ pub async fn cmd_scope(
             }
             println!(
                 "{}",
-                ui_for(storage).ok(&format!(
+                Ui::detect().ok(&format!(
                     "Desktop scope {} ({note})",
                     if on_off.as_bool() {
                         "enabled"
@@ -1478,7 +1468,7 @@ pub async fn cmd_scope(
     }
 }
 
-/// Execute `sbc config <port|brutal|auth|schedule|theme|link> ...`.
+/// Execute `sbc config <port|brutal|auth|schedule|link> ...`.
 pub async fn cmd_config(
     storage: &ClientStorage,
     action: &ConfigCommand,
@@ -1574,7 +1564,7 @@ pub async fn cmd_config(
                 }))?;
                 return Ok(());
             }
-            let ui = ui_for(storage);
+            let ui = Ui::detect();
             println!("{}", ui.ok(&format!("Local listen port set to {port}")));
             Ok(())
         }
@@ -1592,7 +1582,7 @@ pub async fn cmd_config(
                 }))?;
                 return Ok(());
             }
-            let ui = ui_for(storage);
+            let ui = Ui::detect();
             println!("{}", ui.kv("Policy", auth_mode_str(cfg.auth_mode), 12));
             println!(
                 "{}",
@@ -1654,7 +1644,7 @@ pub async fn cmd_config(
             }
             println!(
                 "{}",
-                ui_for(storage).ok(&format!(
+                Ui::detect().ok(&format!(
                     "Local auth policy set to {} (effective: {})",
                     auth_mode_str(next_mode),
                     if will_enable { "on" } else { "off" }
@@ -1664,37 +1654,6 @@ pub async fn cmd_config(
         }
         ConfigCommand::Schedule { target } => {
             cmd_config_schedule(storage, target.as_ref(), json_out).await
-        }
-        ConfigCommand::Theme { choice: None } => {
-            let cfg = storage.load_config()?;
-            if json_out {
-                print_json(&json!({
-                    "schema_version": JSON_SCHEMA_VERSION,
-                    "theme": theme_setting_str(cfg.theme),
-                }))?;
-                return Ok(());
-            }
-            println!("{}", theme_setting_str(cfg.theme));
-            Ok(())
-        }
-        ConfigCommand::Theme { choice: Some(arg) } => {
-            let setting: ThemeSetting = (*arg).into();
-            let _lock = FileLock::acquire(&storage.layout().lock_file())?;
-            let mut cfg = storage.load_config()?;
-            cfg.theme = setting;
-            storage.save_config(&cfg)?;
-            if json_out {
-                print_json(&json!({
-                    "schema_version": JSON_SCHEMA_VERSION,
-                    "theme": theme_setting_str(setting),
-                }))?;
-                return Ok(());
-            }
-            println!(
-                "{}",
-                ui_for(storage).ok(&format!("Theme set to {}", theme_setting_str(setting)))
-            );
-            Ok(())
         }
         ConfigCommand::Link { action: None } => {
             let creds = storage
@@ -1719,7 +1678,6 @@ pub async fn cmd_config(
             let link = SubscriptionLink::parse(&raw)?;
             let report = refresh(storage, Some(&link), progress::observer(json_out)).await?;
             show_update(
-                storage,
                 report,
                 json_out,
                 format!("Subscription link updated ({})", link.masked()),
@@ -1754,7 +1712,7 @@ async fn cmd_config_brutal(
             }))?;
             return Ok(());
         }
-        let ui = ui_for(storage);
+        let ui = Ui::detect();
         match cfg.brutal_override {
             Some(b) => println!(
                 "{}",
@@ -1821,7 +1779,7 @@ async fn cmd_config_brutal(
         }))?;
         return Ok(());
     }
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     match next_override {
         Some(b) => println!(
             "{}",
@@ -1849,7 +1807,7 @@ async fn cmd_config_schedule(
             }))?;
             return Ok(());
         }
-        let ui = ui_for(storage);
+        let ui = Ui::detect();
         println!("{}", ui.header("Maintenance schedules"));
         println!(
             "{}",
@@ -1921,7 +1879,7 @@ async fn cmd_config_schedule(
         }))?;
         return Ok(());
     }
-    println!("{}", ui_for(storage).ok("Maintenance schedule updated"));
+    println!("{}", Ui::detect().ok("Maintenance schedule updated"));
     Ok(())
 }
 
@@ -1981,7 +1939,7 @@ pub async fn cmd_service(
         }))?;
         return Ok(());
     }
-    println!("{}", ui_for(storage).ok(&format!("User service {label}")));
+    println!("{}", Ui::detect().ok(&format!("User service {label}")));
     Ok(())
 }
 

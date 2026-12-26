@@ -21,7 +21,7 @@ use sbc::tui::run_tui;
 use sbc_core::paths::Layout;
 use sbc_core::storage::ClientStorage;
 use sbm_model::redact_subscription_tokens;
-use sbm_ui::{ThemeChoice, Ui};
+use sbm_ui::Ui;
 use serde_json::json;
 
 fn main() -> ExitCode {
@@ -260,7 +260,7 @@ fn maybe_print_terminal_upgrade_hint(storage: &ClientStorage) {
         && let Some(message) =
             format_terminal_upgrade_hint(&notice, sbc_platform::detect_system_locale())
     {
-        let ui = Ui::detect_stderr(ThemeChoice::Auto);
+        let ui = Ui::detect_stderr();
         let _ = writeln!(io::stderr(), "{}", ui.warn(&message));
     }
 }
@@ -306,7 +306,7 @@ fn report_error(err: &str, json_out: bool) -> ExitCode {
             .unwrap_or_else(|_| "{\"schema_version\":1,\"error\":\"error\"}".to_string())
         );
     } else {
-        let ui = Ui::detect_stderr(ThemeChoice::Auto);
+        let ui = Ui::detect_stderr();
         eprintln!("{}", ui.err(&redacted));
     }
     ExitCode::FAILURE
