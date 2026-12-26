@@ -86,6 +86,46 @@ impl Ui {
         ])
     }
 
+    pub fn power(&self, enabled: bool) -> Row {
+        let icon = self.glyphs.power(enabled);
+        Line::from(if enabled {
+            self.span_bold(
+                format!("{icon} {}", self.t("已开启", "On")),
+                SemanticRole::Ok,
+            )
+        } else {
+            self.span(
+                format!("{icon} {}", self.t("已关闭", "Off")),
+                SemanticRole::Muted,
+            )
+        })
+    }
+
+    pub fn line_gutter(&self, nested: bool, current: bool, enabled: bool) -> Span<'static> {
+        let indent = if nested { "  " } else { "" };
+        if !current {
+            return Span::raw(format!("{indent}  "));
+        }
+        let role = if enabled {
+            SemanticRole::Ok
+        } else {
+            SemanticRole::Muted
+        };
+        self.span(format!("{indent}{} ", self.mark(enabled)), role)
+    }
+
+    pub fn latency(&self, ms: f64) -> Span<'static> {
+        let rounded = ms.round().max(0.0) as u64;
+        let role = if rounded <= 200 {
+            SemanticRole::Ok
+        } else if rounded <= 500 {
+            SemanticRole::Warn
+        } else {
+            SemanticRole::Error
+        };
+        self.span(format!("{rounded} ms"), role)
+    }
+
     pub fn mark(&self, on: bool) -> &'static str {
         if on {
             self.glyphs.active
@@ -134,7 +174,12 @@ fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize
     {
         let focus = cursor == Some(i);
         let pointer = if focus {
-            if let Some(name) = row.spans.first_mut() {
+            let label = row
+                .spans
+                .iter()
+                .position(|s| s.content.chars().any(char::is_alphanumeric))
+                .unwrap_or(0);
+            if let Some(name) = row.spans.get_mut(label) {
                 name.style = name.style.bold();
             }
             ui.span_bold(ui.glyphs.pointer, SemanticRole::Accent)
@@ -151,7 +196,7 @@ fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize
     }
 }
 
-fn footer(f: &mut Frame, rect: Rect, keys: Hints) {
+fn footer(f: &mut Frame, ui: &Ui, rect: Rect, keys: Hints) {
     let total: usize = keys
         .iter()
         .map(|(k, v)| display_width(k) + 1 + display_width(v))
@@ -171,16 +216,13 @@ fn footer(f: &mut Frame, rect: Rect, keys: Hints) {
         if i != last && used + space + size + reserve > rect.width as usize {
             continue;
         }
-        spans.push(Span::raw(format!("{}{} ", " ".repeat(space), k)).bold());
-        spans.push(Span::raw(v));
+        spans.push(Span::raw(" ".repeat(space)));
+        spans.push(ui.span_bold(k, SemanticRole::Accent));
+        spans.push(Span::raw(" "));
+        spans.push(ui.span(v, SemanticRole::Muted));
         used += space + size;
     }
-    line(
-        f,
-        rect,
-        rect.height.saturating_sub(1),
-        Line::from(spans).dim(),
-    );
+    line(f, rect, rect.height.saturating_sub(1), Line::from(spans));
 }
 
 /// Return `(content_width, inspector_width)` matching [`draw`]'s exact breakpoint geometry.
@@ -273,7 +315,9 @@ pub fn draw(
     }
     // A full-height modal can cover the header. Repaint the badge last.
     if let Some((popup, focus)) = dialog {
-        // Don't leave fragments of long labels poking out from behind a transparent overlay.
+        // Dim the header, not the modal's own footer shortcuts.
+        f.buffer_mut()
+            .set_style(area, Style::default().dim().remove_modifier(Modifier::BOLD));
         if main.height >= 15 {
             let mut hints = vec![];
             if !popup.items.is_empty() {
@@ -281,7 +325,7 @@ pub fn draw(
                 hints.push(("↵", ui.t("确认", "Select")));
             }
             hints.push(("Esc", ui.t("返回", "Back")));
-            footer(f, main, hints);
+            footer(f, ui, main, hints);
         }
         if !masked {
             line(f, main, 0, badge());
@@ -334,7 +378,15 @@ pub fn draw(
                 Line::from("│").dim(),
             );
         }
-        for (i, row) in page.detail.into_iter().enumerate() {
+        // Sacrifice note spacing before clipping a guide or protection row.
+        let mut detail = page.detail;
+        if client
+            && detail.len() > usize::from(height)
+            && let Some(gap) = detail.iter().position(|line| line.spans.is_empty())
+        {
+            detail.remove(gap);
+        }
+        for (i, row) in detail.into_iter().enumerate() {
             line(f, right, i as u16, row);
         }
     } else {
@@ -348,7 +400,10 @@ pub fn draw(
             line(f, body, body.height.saturating_sub(2) + i as u16, row);
         }
     }
-    line(f, left, 0, page.heading.dim());
+    let heading = page.heading;
+    let plain = heading.style == Style::default()
+        && heading.spans.iter().all(|s| s.style == Style::default());
+    line(f, left, 0, if plain { heading.dim() } else { heading });
     let list_rect = Rect::new(
         left.x,
         left.y + 1,
@@ -358,6 +413,7 @@ pub fn draw(
     let positions = list(f, ui, list_rect, page.rows, page.cursor);
     footer(
         f,
+        ui,
         Rect {
             height: start + height + gap + 1,
             ..main
@@ -369,8 +425,6 @@ pub fn draw(
 
 fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) -> ListArea {
     let area = f.area();
-    f.buffer_mut()
-        .set_style(area, Style::default().dim().remove_modifier(Modifier::BOLD));
     let width = (popup
         .items
         .iter()
@@ -397,7 +451,12 @@ fn modal(f: &mut Frame, ui: &Ui, popup: Dialog, focus: usize) -> ListArea {
     let rule = Line::from("─".repeat(content.width as usize)).dim();
     line(f, content, 0, rule.clone());
     line(f, content, height - 1, rule);
-    line(f, content, 1, Line::from(popup.title).bold());
+    line(
+        f,
+        content,
+        1,
+        Line::from(ui.span_bold(popup.title, SemanticRole::Info)),
+    );
     let y = if height >= count + 5 { 3 } else { 2 };
     let item_count = popup.items.len() as u16;
     let info_len = (height - y - 1)
@@ -582,5 +641,49 @@ mod tests {
         let plain_diff = plain.version_diff("1.14.9", "1.14.10");
         assert_eq!(plain_diff[0].style, Style::default().dim());
         assert_eq!(plain_diff[1].style, Style::default());
+
+        // Fractional latency rounds before tiering so displayed ms always matches color.
+        assert_eq!(colored.latency(200.3).content.as_ref(), "200 ms");
+        assert_eq!(colored.latency(200.3).style.fg, Some(Color::Green));
+        assert_eq!(colored.latency(200.6).content.as_ref(), "201 ms");
+        assert_eq!(colored.latency(200.6).style.fg, Some(Color::Yellow));
+        assert_eq!(colored.latency(500.3).content.as_ref(), "500 ms");
+        assert_eq!(colored.latency(500.3).style.fg, Some(Color::Yellow));
+        assert_eq!(colored.latency(500.6).content.as_ref(), "501 ms");
+        assert_eq!(colored.latency(500.6).style.fg, Some(Color::Red));
+
+        // Multi-span focused rows bold the label span, not a leading icon gutter.
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let mut area = ListArea::default();
+        terminal
+            .draw(|f| {
+                area = draw(
+                    f,
+                    &colored,
+                    Header::Sbc("● On".into()),
+                    Screen {
+                        status: "lax-b".into(),
+                        banner: None,
+                        heading: "Nodes".into(),
+                        rows: vec![Line::from(vec![
+                            colored.span("○ ", SemanticRole::Muted),
+                            Span::raw("lax-a"),
+                        ])],
+                        cursor: Some(0),
+                        detail: vec![],
+                        compact: Default::default(),
+                        keys: vec![("q", "Quit")],
+                    },
+                    None,
+                    "sbc",
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row_y = area.rect.y;
+        let row_x = area.rect.x;
+        // Pointer at +0, two spaces at +1..+3, gutter `○ ` at +3..+5, label `l` at +5.
+        assert!(!buf[(row_x + 3, row_y)].modifier.contains(Modifier::BOLD));
+        assert!(buf[(row_x + 5, row_y)].modifier.contains(Modifier::BOLD));
     }
 }

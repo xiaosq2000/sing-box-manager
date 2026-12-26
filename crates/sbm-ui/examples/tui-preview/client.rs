@@ -2,7 +2,7 @@ use ratatui::{
     style::Stylize,
     text::{Line, Span},
 };
-use sbm_ui::pad_right_display;
+use sbm_ui::{SemanticRole as Role, pad_right_display};
 
 use crate::{
     App, Key, Modal, navigate,
@@ -432,13 +432,7 @@ impl Client {
     }
 
     pub fn power(&self, ui: &Ui) -> Row {
-        let icon = ui.glyphs.power(self.enabled);
-        let (state, action) = if self.enabled {
-            (ui.t("已开启", "On"), ui.t("关闭", "Turn off"))
-        } else {
-            (ui.t("已关闭", "Off"), ui.t("开启", "Turn on"))
-        };
-        Line::from(format!("{icon} {state}  [o {action}]")).bold()
+        ui.power(self.enabled)
     }
 
     fn status(&self, ui: &Ui) -> Row {
@@ -451,7 +445,14 @@ impl Client {
         };
         Line::from(vec![
             self.path(self.live).into(),
-            Span::raw(format!("   {mode} · {}", routes(ui)[self.route])).dim(),
+            ui.span(
+                format!("   {mode} · {}", routes(ui)[self.route]),
+                if self.enabled {
+                    Role::Info
+                } else {
+                    Role::Muted
+                },
+            ),
         ])
     }
 
@@ -459,13 +460,12 @@ impl Client {
         let mut rows = vec![];
         let mut cursor = self.node;
         let single = self.protocols_only();
-        let row = |name: &str, latency: Option<u16>, active: bool, busy: bool| {
-            let mut spans = vec![Span::raw(pad_right_display(name, 16))];
+        let row = |name: &str, nested: bool, latency: Option<u16>, active: bool, busy: bool| {
+            let gutter = ui.line_gutter(nested, active, self.enabled);
+            let name = Span::raw(pad_right_display(name, 16 - gutter.width()));
+            let mut spans = vec![gutter, name];
             if let Some(ms) = latency {
-                spans.push(Span::raw(format!("{ms:>3} ms")).dim());
-            }
-            if active && self.enabled {
-                spans.push(Span::raw(format!("  {}", ui.glyphs.active)));
+                spans.push(ui.latency(ms.into()));
             }
             if busy {
                 spans.push("  …".into());
@@ -479,6 +479,7 @@ impl Client {
                     && !self.show_results;
                 rows.push(row(
                     node.name,
+                    false,
                     (n < complete).then_some(node.ms),
                     self.live.0 == n,
                     busy,
@@ -492,14 +493,10 @@ impl Client {
                     let busy = (n, p) == self.live
                         && self.check.is_some_and(|c| c.busy(now))
                         && !self.show_results;
-                    let name = if single {
-                        proto.name.to_owned()
-                    } else {
-                        format!("   {}", proto.name)
-                    };
                     let measured = if single { p < complete } else { n < complete };
                     rows.push(row(
-                        &name,
+                        proto.name,
+                        !single,
                         measured.then_some(node.latency(p)),
                         self.live == (n, p),
                         busy,
@@ -558,17 +555,15 @@ impl Client {
 
     fn protocol_guide(&self, ui: &Ui, target: String) -> (Vec<Row>, [Row; 2]) {
         let current = self.node == self.live.0 && self.protocol.is_none_or(|p| p == self.live.1);
-        let label = if !current {
-            ui.t("预览", "Preview")
-        } else if self.enabled {
-            ui.t("正在使用", "In use")
-        } else {
-            ui.t("已保存", "Saved")
-        };
-        let title = Line::from(vec![
-            Span::raw(target).bold(),
-            Span::raw(format!("   {label}")).dim(),
-        ]);
+        let mut title = Line::from(Span::raw(target).bold());
+        if current {
+            let (label, role) = if self.enabled {
+                (ui.t("正在使用", "In use"), Role::Ok)
+            } else {
+                (ui.t("已保存", "Saved"), Role::Muted)
+            };
+            title.spans.push(ui.span(format!("   {label}"), role));
+        }
 
         if let Some(p) = self.protocol {
             let protocol = &PROTOCOLS[p];
@@ -635,6 +630,14 @@ impl Client {
             detail,
             compact,
             keys: vec![
+                (
+                    "o",
+                    if self.enabled {
+                        t("关闭", "Off")
+                    } else {
+                        t("开启", "On")
+                    },
+                ),
                 (t("↵/空格", "↵/Space"), action),
                 ("r", t("路由", "Route")),
                 ("p", t("延迟", "Probe")),

@@ -30,6 +30,7 @@ name = "refresh_tests"
 path = "src/commands/refresh_tests.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 crossterm.workspace = true

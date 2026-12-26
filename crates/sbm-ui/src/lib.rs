@@ -1,6 +1,6 @@
 //! Shared terminal UI system for `sbc` and `sbm`:
 //! `safe_text`, CJK display-width helpers, terminal-native ANSI colors,
-//! adaptive Nerd Font / Unicode glyphs, `NO_COLOR` policy, `clap` styles, and `Ui` formatter.
+//! universal Unicode glyphs, `NO_COLOR` policy, `clap` styles, and `Ui` formatter.
 
 mod progress;
 pub mod tui;
@@ -250,17 +250,9 @@ impl ColorPolicy {
     }
 }
 
-/// Adaptive glyph mode (Nerd Font vs universal Unicode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlyphMode {
-    NerdFont,
-    Unicode,
-}
-
 /// Consistent iconography across CLI and TUI surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glyphs {
-    pub mode: GlyphMode,
     pub brand: &'static str,
     pub ok: &'static str,
     pub warn: &'static str,
@@ -283,16 +275,10 @@ pub fn locale_utf8(mut getenv: impl FnMut(&str) -> Option<String>) -> bool {
 
 impl Glyphs {
     pub fn power(&self, enabled: bool) -> &'static str {
-        match (self.mode, enabled) {
-            (GlyphMode::NerdFont, true) => "\u{f205}",
-            (GlyphMode::NerdFont, false) => "\u{f204}",
-            (GlyphMode::Unicode, true) => self.active,
-            (GlyphMode::Unicode, false) => self.inactive,
-        }
+        if enabled { self.active } else { self.inactive }
     }
 
     pub const UNICODE: Self = Self {
-        mode: GlyphMode::Unicode,
         brand: "◈",
         ok: "✓",
         warn: "▲",
@@ -303,49 +289,7 @@ impl Glyphs {
         arrow: "→",
     };
 
-    pub const NERD_FONT: Self = Self {
-        mode: GlyphMode::NerdFont,
-        brand: "\u{f0483}",
-        ok: "\u{f00c}",
-        warn: "\u{f071}",
-        err: "\u{f00d}",
-        active: "\u{f111}",
-        inactive: "\u{f10c}",
-        pointer: "\u{f054}",
-        arrow: "\u{f061}",
-    };
-
     pub fn detect() -> Self {
-        Self::detect_with(|key| env::var(key).ok())
-    }
-
-    pub fn detect_with<F>(mut getenv: F) -> Self
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        if !locale_utf8(&mut getenv) {
-            return Self::UNICODE;
-        }
-
-        if matches!(getenv("NERD_FONT").as_deref(), Some("1" | "true" | "TRUE"))
-            || matches!(getenv("HERDR_ENV").as_deref(), Some("1"))
-            || getenv("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
-        {
-            return Self::NERD_FONT;
-        }
-
-        if let Some(term_prog) = getenv("TERM_PROGRAM") {
-            let lower = term_prog.to_ascii_lowercase();
-            if term_prog.eq_ignore_ascii_case("iTerm.app")
-                || matches!(
-                    lower.as_str(),
-                    "ghostty" | "wezterm" | "rio" | "alacritty" | "kitty"
-                )
-            {
-                return Self::NERD_FONT;
-            }
-        }
-
         Self::UNICODE
     }
 }
@@ -578,20 +522,10 @@ mod tests {
     }
 
     #[test]
-    fn glyph_and_color_detection_respect_environment() {
-        let nf = Glyphs::detect_with(|k| match k {
-            "TERM_PROGRAM" => Some("ghostty".to_string()),
-            "LANG" => Some("en_US.UTF-8".to_string()),
-            _ => None,
-        });
-        assert_eq!(nf.mode, GlyphMode::NerdFont);
-
-        let uni = Glyphs::detect_with(|k| match k {
-            "TERM_PROGRAM" => Some("ghostty".to_string()),
-            "LANG" => Some("C".to_string()),
-            _ => None,
-        });
-        assert_eq!(uni.mode, GlyphMode::Unicode);
+    fn universal_glyphs_and_environment_color_policy() {
+        assert_eq!(Glyphs::detect(), Glyphs::UNICODE);
+        assert_eq!(Glyphs::detect().power(true), "●");
+        assert_eq!(Glyphs::detect().power(false), "○");
 
         assert_eq!(
             ColorPolicy::detect_with(|k| (k == "NO_COLOR").then(|| "1".to_string())),

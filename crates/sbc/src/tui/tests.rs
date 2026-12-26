@@ -356,6 +356,146 @@ fn multi() -> AppState {
 }
 
 #[test]
+fn legacy_cache_migration_requires_installed_outdated_envelope() {
+    let mut a = populated_state();
+    a.state.envelope_schema_revision = 0;
+    assert!(needs_legacy_cache_migration(&a));
+    a.state.envelope_schema_revision = sbc_core::storage::ENVELOPE_CACHE_REVISION;
+    assert!(!needs_legacy_cache_migration(&a));
+    a.state.envelope_schema_revision = 0;
+    a.status.as_mut().unwrap().installed = false;
+    assert!(!needs_legacy_cache_migration(&a));
+    a.status.as_mut().unwrap().installed = true;
+    a.state.envelope = None;
+    assert!(!needs_legacy_cache_migration(&a));
+}
+
+#[test]
+fn home_power_gutter_and_card_follow_the_current_line() {
+    let mut a = multi();
+    a.nodes[0].name = "Pacific".into();
+    a.nodes[0].note = Some("Short note".into());
+    for zh in [false, true] {
+        a.ui.zh = zh;
+        for mode in [CaptureMode::Proxy, CaptureMode::Off] {
+            a.config.capture_mode = mode;
+            let (icon, power, action) = if a.enabled() {
+                ("●", a.t("● 已开启", "● On"), a.t("o 关闭", "o Off"))
+            } else {
+                ("○", a.t("○ 已关闭", "○ Off"), a.t("o 开启", "o On"))
+            };
+            for (w, h) in [(32, 10), (76, 15), (80, 24)] {
+                a.delays.clear();
+                let before = screen(&mut a, w, h);
+                a.delays
+                    .insert(a.nodes[0].protocols[0].1.clone(), Some(200));
+                let after = screen(&mut a, w, h);
+                let gutter = |view: &str| {
+                    view.lines()
+                        .find(|s| s.contains(&format!("{icon} Pacific")))
+                        .unwrap()
+                        .find(icon)
+                };
+                assert_eq!(gutter(&before), gutter(&after));
+                assert!(
+                    after.contains(power) && !after.contains("[o ") && after.contains(action),
+                    "{after}"
+                );
+                if w >= 76 {
+                    let mut lines = after.lines().skip_while(|s| !s.contains("Short note"));
+                    lines.next().unwrap();
+                    assert!(lines.next().unwrap().ends_with('│'), "{after}");
+                    assert!(lines.next().unwrap().contains(a.t("延迟", "Latency")));
+                }
+            }
+            a.focus.node = 1;
+            let view = screen(&mut a, 80, 24);
+            assert!(!view.contains("Preview") && !view.contains("预览"));
+            a.focus.node = 0;
+        }
+    }
+}
+
+#[test]
+fn home_and_route_dialog_preserve_semantic_contrast() {
+    use ratatui::style::{Color::*, Modifier};
+    let mut a = multi();
+    a.ui.zh = false;
+    a.state.pending_upgrade = None;
+    a.status.as_mut().unwrap().pending_upgrade = None;
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for color in [true, false] {
+        a.ui.color = color;
+        let fg = |c| if color { c } else { Reset };
+        a.popup = None;
+        let frame = term.draw(|f| render::draw(f, &mut a)).unwrap();
+        let power = &frame.buffer[(3, 1)];
+        assert_eq!(power.fg, fg(Green));
+        assert!(power.modifier.contains(Modifier::BOLD));
+        let key = frame
+            .buffer
+            .content()
+            .windows(5)
+            .find(|cells| cells.iter().map(|c| c.symbol()).collect::<String>() == "o Off")
+            .unwrap();
+        assert_eq!(key[0].fg, fg(Cyan));
+        assert!(key[0].modifier.contains(Modifier::BOLD));
+        assert!(!key[0].modifier.contains(Modifier::DIM));
+        assert!(key[2].modifier.contains(Modifier::DIM));
+        assert!(
+            frame
+                .buffer
+                .content()
+                .iter()
+                .any(|c| c.symbol() == "P" && c.fg == fg(Blue))
+        );
+        a.popup = Some(Popup::Route);
+        let frame = term.draw(|f| render::draw(f, &mut a)).unwrap();
+        let cells = frame.buffer.content();
+        assert!(
+            cells.iter().any(|c| c.symbol() == "R"
+                && c.fg == fg(Blue)
+                && c.modifier.contains(Modifier::BOLD))
+        );
+        assert!(cells.iter().any(|c| c.symbol() == "●"
+            && c.fg == fg(Green)
+            && !c.modifier.contains(Modifier::DIM)));
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "○" && c.modifier.contains(Modifier::DIM))
+        );
+    }
+}
+
+#[test]
+fn probe_and_ttfb_share_inclusive_latency_tiers() {
+    use ratatui::style::Color::*;
+    let mut a = multi();
+    a.ui.color = true;
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for (ms, color) in [(200, Green), (201, Yellow), (500, Yellow), (501, Red)] {
+        a.delays.insert(a.nodes[0].protocols[0].1.clone(), Some(ms));
+        let mut site = site_result();
+        site.median_ttfb_ms = Some(ms as f64);
+        a.diag.sites = vec![site];
+        for page in [Page::Home, Page::Diagnostics] {
+            a.page = page;
+            let frame = term.draw(|f| render::draw(f, &mut a)).unwrap();
+            let cells = frame
+                .buffer
+                .content()
+                .windows(6)
+                .find(|cells| {
+                    cells.iter().map(|c| c.symbol()).collect::<String>() == format!("{ms} ms")
+                })
+                .unwrap();
+            assert!(cells.iter().all(|c| c.fg == color));
+        }
+    }
+}
+
+#[test]
 fn narrow_home_keeps_the_live_route_visible() {
     let mut a = populated_state();
     a.ui.zh = true;
@@ -1343,13 +1483,14 @@ fn usage_is_joined_by_id_not_position_default_or_aggregate() {
     }
     a.focus.node = 1;
     let view = screen(&mut a, 80, 24);
-    for text in ["125 B / 500 B (25.0%)", "fresh", "Suspended"] {
+    for text in ["125 B / 500 B (25.0%)", "Resets 2027-01-01", "Suspended"] {
         assert!(view.contains(text), "{view}");
     }
     a.status.as_mut().unwrap().usage_fresh = false;
-    assert!(screen(&mut a, 80, 24).contains("cached"));
+    assert!(!view.contains("fresh"));
+    assert_eq!(screen(&mut a, 80, 24), view);
     a.status.as_mut().unwrap().quota_stale = true;
-    assert!(screen(&mut a, 80, 24).contains("Past cycle"));
+    assert!(screen(&mut a, 80, 24).contains("Resets 2027-01-01 · past cycle"));
     a.status
         .as_mut()
         .unwrap()
@@ -1359,7 +1500,10 @@ fn usage_is_joined_by_id_not_position_default_or_aggregate() {
         .account_quota = None;
     let view = screen(&mut a, 80, 24);
     assert!(
-        view.contains("321 B · cached") && view.contains("Suspended"),
+        view.contains("321 B · unlimited")
+            && view.contains("Resets 2027-01-01")
+            && view.contains("Suspended")
+            && !view.contains("cached"),
         "{view}"
     );
     a.status.as_mut().unwrap().usage = None;
@@ -1774,31 +1918,28 @@ fn terminal_matrix_is_transparent_and_ansi16_only() {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         for zh in [false, true] {
             a.ui.zh = zh;
-            for glyphs in [Glyphs::UNICODE, Glyphs::NERD_FONT] {
-                a.ui.glyphs = glyphs;
-                for color in [false, true] {
-                    a.ui.color = color;
-                    for masked in [false, true] {
-                        a.privacy_mask = masked;
-                        for page in PAGES {
-                            a.page = page;
-                            a.diag.visible = page == Page::Home;
-                            a.busy = (page == Page::Diagnostics).then_some(app::AppEffect::Speed);
-                            for popup in [None, Some(Popup::ConfirmUpgrade)] {
-                                a.popup = popup;
-                                // Inspect the complete frame, including wide-glyph continuation
-                                // cells that a terminal backend need not repaint individually.
-                                let frame = term.draw(|f| render::draw(f, &mut a)).unwrap();
-                                for cell in frame.buffer.content() {
-                                    assert_eq!(cell.bg, Reset);
-                                    if !color {
-                                        assert_eq!(cell.fg, Reset);
-                                    }
-                                    assert!(matches!(
-                                        cell.fg,
-                                        Reset | Red | Green | Yellow | Blue | Cyan
-                                    ));
+            for color in [false, true] {
+                a.ui.color = color;
+                for masked in [false, true] {
+                    a.privacy_mask = masked;
+                    for page in PAGES {
+                        a.page = page;
+                        a.diag.visible = page == Page::Home;
+                        a.busy = (page == Page::Diagnostics).then_some(app::AppEffect::Speed);
+                        for popup in [None, Some(Popup::ConfirmUpgrade)] {
+                            a.popup = popup;
+                            // Inspect the complete frame, including wide-glyph continuation
+                            // cells that a terminal backend need not repaint individually.
+                            let frame = term.draw(|f| render::draw(f, &mut a)).unwrap();
+                            for cell in frame.buffer.content() {
+                                assert_eq!(cell.bg, Reset);
+                                if !color {
+                                    assert_eq!(cell.fg, Reset);
                                 }
+                                assert!(matches!(
+                                    cell.fg,
+                                    Reset | Red | Green | Yellow | Blue | Cyan
+                                ));
                             }
                         }
                     }
@@ -1806,4 +1947,69 @@ fn terminal_matrix_is_transparent_and_ansi16_only() {
             }
         }
     }
+}
+
+#[test]
+fn narrow_home_footer_keeps_select_and_sanitizes_usage_dates() {
+    for zh in [false, true] {
+        let mut a = multi();
+        a.ui.zh = zh;
+        // With upgrade banner at 32x10, ZH fits all four (u, o, ↵, q); EN fits u, o, q (and ↵ at 33 cols or when Off).
+        let with_banner = screen(&mut a, 32, 10);
+        assert!(
+            with_banner.contains("u ") && with_banner.contains("o ") && with_banner.contains("q "),
+            "zh={zh}: {with_banner}"
+        );
+        if zh {
+            assert!(with_banner.contains("↵ "), "{with_banner}");
+        } else {
+            let wide33 = screen(&mut a, 33, 10);
+            assert!(
+                wide33.contains("u ") && wide33.contains("o ") && wide33.contains("↵ "),
+                "{wide33}"
+            );
+        }
+        // Without upgrade banner at 32x10, `o`, `↵`, `r`, and `q` all fit.
+        a.status.as_mut().unwrap().pending_upgrade = None;
+        let without_banner = screen(&mut a, 32, 10);
+        assert!(
+            without_banner.contains("o ")
+                && without_banner.contains("↵ ")
+                && without_banner.contains("r ")
+                && without_banner.contains("q "),
+            "zh={zh}: {without_banner}"
+        );
+    }
+
+    // Untrimmed/ANSI-polluted cycle_end and resume_date must be sanitized before rendering.
+    let mut a = multi();
+    a.ui.zh = false;
+    let u = a.status.as_mut().unwrap().usage.as_mut().unwrap();
+    u.cycle_end = "  \x1b[31m2027-01-02\x1b[0m  ".into();
+    u.nodes.push(sbm_model::NodeUsageSummary {
+        node_id: "main".into(),
+        upload_bytes: 0,
+        download_bytes: 2048,
+        total_bytes: 2048,
+        billing_multiplier: 1.0,
+        billed_bytes: 2048,
+    });
+    a.focus = app::Focus {
+        node: 0,
+        protocol: None,
+    };
+    let unlimited = screen(&mut a, 80, 24);
+    assert!(unlimited.contains("Resets 2027-01-03"), "{unlimited}");
+    assert!(!unlimited.contains('\x1b'));
+
+    let u = a.status.as_mut().unwrap().usage.as_mut().unwrap();
+    u.account_quota = Some(sbm_model::AccountQuotaUsage {
+        node_id: "main".into(),
+        billed_bytes: 1024,
+        limit_bytes: 2048,
+        resume_date: "\x1b[31m2027-02-01\x1b[0m".into(),
+    });
+    let quoted = screen(&mut a, 80, 24);
+    assert!(quoted.contains("Resets 2027-02-01"), "{quoted}");
+    assert!(!quoted.contains('\x1b'));
 }
