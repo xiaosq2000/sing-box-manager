@@ -129,6 +129,7 @@ pub(super) fn run_check_command(
                     "host": host,
                     "ip": ip,
                     "access": node.access_label(),
+                    "note": node.note.as_deref().map(|n| if reveal { n } else { REDACTED }),
                     "billing_multiplier": node.billing_multiplier,
                     "tls_enabled": node.tls.enabled,
                     "tls_cert_path": tls_cert_path,
@@ -345,13 +346,31 @@ pub(super) fn run_check_command(
             )
         );
     }
+    for (id, node) in &settings.nodes {
+        if let Some(note) = &node.note {
+            println!(
+                "{}",
+                ui.kv(
+                    &format!("Note ({id})"),
+                    if reveal { note } else { REDACTED },
+                    16
+                )
+            );
+        }
+    }
     if !reveal {
-        let note = if any_provider {
-            "hostnames, IPs, TLS paths, and provider VEIDs redacted (pass --reveal to inspect)"
+        let notes = if settings.has_node_notes() {
+            " notes,"
         } else {
-            "hostnames, IPs, and TLS paths redacted (pass --reveal to inspect)"
+            ""
         };
-        println!("{}", ui.kv("Note", note, 16));
+        let paths = if any_provider {
+            "TLS paths, and provider VEIDs"
+        } else {
+            "and TLS paths"
+        };
+        let note = format!("hostnames, IPs,{notes} {paths} redacted (pass --reveal to inspect)");
+        println!("{}", ui.kv("Note", &note, 16));
     }
     Ok(())
 }

@@ -377,6 +377,7 @@ pub async fn cmd_install(
             } else {
                 None
             },
+            envelope_schema_revision: sbc_core::storage::ENVELOPE_CACHE_REVISION,
             envelope: Some(fetched.envelope),
             link_id: previous.link_id.clone(),
             rule_role_digests: staged_rules.digests.clone(),

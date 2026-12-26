@@ -546,6 +546,7 @@ fn build_account_envelope(state: &AppState, snapshot: &SubscriptionSnapshot) -> 
             node.name.clone()
         };
         nodes.push(NodeSpec {
+            note: node.note.clone(),
             id: node_id.clone(),
             name: display_name,
             host: node.host.clone(),

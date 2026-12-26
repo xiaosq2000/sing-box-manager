@@ -120,10 +120,15 @@ impl SubscriptionSnapshot {
         {
             return Err("subscription node has no supported protocol; run `sbc upgrade`".into());
         }
+        // Presentation metadata belongs only in the cached wire envelope.
+        let mut nodes = env.nodes.clone();
+        for node in &mut nodes {
+            node.note = None;
+        }
         let routing = &env.routing;
         Ok(Self {
             account: env.account.clone(),
-            nodes: env.nodes.clone(),
+            nodes,
             default_route: routing.default_route,
             default_protocol: routing.default_protocol,
             default_node: routing.default_node.clone(),

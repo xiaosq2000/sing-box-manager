@@ -1111,6 +1111,7 @@ fn three_os_install_proxy_hotswitch_upgrade_refresh_and_uninstall() {
             rule_sets: rule_sets.clone(),
         },
         nodes: vec![NodeSpec {
+            note: None,
             id: "e2e-main".to_string(),
             name: "127.0.0.1".to_string(),
             host: "127.0.0.1".to_string(),

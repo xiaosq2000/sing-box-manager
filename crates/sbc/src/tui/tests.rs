@@ -50,6 +50,7 @@ fn populated_state() -> AppState {
                 rule_sets: Vec::new(),
             },
             nodes: vec![NodeSpec {
+                note: None,
                 id: "main".to_string(),
                 name: "vpn.example.com".to_string(),
                 host: "vpn.example.com".to_string(),

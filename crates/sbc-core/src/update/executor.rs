@@ -239,6 +239,7 @@ impl<'a> UpdateExecutor<'a> {
                     Some((cfg.selection_revision, SelectionFallback::PolicyChanged));
             }
             next.select_link(link_id.clone());
+            next.envelope_schema_revision = crate::storage::ENVELOPE_CACHE_REVISION;
             next.envelope = Some(fetched.envelope);
             next.etag = fetched.etag;
             usage = Some(portal.fetch_usage(&link).await);

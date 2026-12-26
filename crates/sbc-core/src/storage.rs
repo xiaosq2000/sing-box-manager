@@ -317,9 +317,14 @@ pub fn valid_installed_version(raw: Option<&str>) -> Option<&str> {
     raw.filter(|version| semver::Version::parse(version).is_ok())
 }
 
+/// Bump when older clients may have discarded fields covered by the stored ETag.
+pub const ENVELOPE_CACHE_REVISION: u32 = 1;
+
 /// Typed client runtime state persisted in `<config>/state.json` (`0600`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClientState {
+    #[serde(default)]
+    pub envelope_schema_revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<Envelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -903,6 +908,7 @@ mod tests {
                 rule_sets: default_rule_sets(),
             },
             nodes: vec![NodeSpec {
+                note: None,
                 id: "main".to_string(),
                 name: "vpn.example.com".to_string(),
                 host: "vpn.example.com".to_string(),
@@ -1084,6 +1090,33 @@ mod tests {
         assert_ne!(rev, state.proxy_revision().unwrap());
         state.rule_role_digests.remove(sbm_config::GFWLIST_TAG);
         assert!(state.proxy_revision().is_err());
+    }
+
+    #[test]
+    fn wire_notes_never_enter_runtime_fingerprints() {
+        let mut env = sample_envelope();
+        let legacy = serde_json::to_vec(&env).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy).contains("\"note\""));
+        env = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(env.nodes[0].note, None);
+        let fingerprint = |env: &Envelope| {
+            let snap = crate::model::SubscriptionSnapshot::from_envelope(env, "99.0.0").unwrap();
+            assert!(snap.nodes.iter().all(|n| n.note.is_none()));
+            serde_json::to_vec(&snap.runtime_fingerprint_fields()).unwrap()
+        };
+        let baseline = fingerprint(&env);
+        for note in ["private-a", "private-b"] {
+            env.nodes[0].note = Some(note.into());
+            let debug = format!("{:?}", env.nodes[0]);
+            assert!(!debug.contains(note) && debug.contains("Some(\"[REDACTED]\")"));
+            assert_eq!(fingerprint(&env), baseline);
+        }
+        env.nodes[0].note = None;
+        assert_eq!(serde_json::to_vec(&env).unwrap(), legacy);
+        let mut json = serde_json::to_value(&env).unwrap();
+        json["nodes"][0]["note"] = "secret\nline".into();
+        let err = serde_json::from_value::<Envelope>(json).unwrap_err();
+        assert!(!err.to_string().contains("secret"));
     }
 
     #[test]

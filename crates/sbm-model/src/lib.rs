@@ -793,9 +793,69 @@ const fn default_billing_multiplier() -> f64 {
     1.0
 }
 
+pub const MAX_NODE_NOTE_CHARS: usize = 120;
+pub const MAX_NODE_NOTE_BYTES: usize = 360;
+
+pub fn validate_node_note(raw: &str) -> Result<Option<String>, String> {
+    // Check before trimming so a trailing newline or tab cannot disappear.
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c as u32,
+                0x061C | 0x200E | 0x200F | 0x2028..=0x202E | 0x2066..=0x2069
+            )
+    }) {
+        return Err("node note contains a control, line separator or bidirectional marker".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_NODE_NOTE_BYTES || trimmed.chars().count() > MAX_NODE_NOTE_CHARS {
+        return Err(format!(
+            "node note exceeds {MAX_NODE_NOTE_CHARS} characters or {MAX_NODE_NOTE_BYTES} UTF-8 bytes"
+        ));
+    }
+    if trimmed.to_ascii_lowercase().contains("/sub/")
+        || redact_subscription_tokens(trimmed) != trimmed
+    {
+        return Err("node note must not contain subscription links".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn deserialize_node_note<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let raw = Option::<String>::deserialize(d)
+        .map_err(|_| serde::de::Error::custom("invalid node note"))?;
+    validate_node_note(raw.as_deref().unwrap_or_default()).map_err(serde::de::Error::custom)
+}
+
+impl fmt::Debug for NodeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeSpec")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("note", &self.note.as_ref().map(|_| "[REDACTED]"))
+            .field("host", &self.host)
+            .field("ip", &self.ip)
+            .field("billing_multiplier", &self.billing_multiplier)
+            .field("tls", &self.tls)
+            .field("protocols", &self.protocols)
+            .finish()
+    }
+}
+
 /// Single proxy server node entry inside [`Envelope`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_node_note"
+    )]
+    pub note: Option<String>,
     #[serde(default)]
     pub id: String,
     pub name: String,
@@ -1156,6 +1216,34 @@ mod tests {
             "1.2.0"
         );
         assert!(parse_version("1.2.3junk").is_none());
+    }
+
+    #[test]
+    fn node_notes_are_bounded_single_lines_with_value_free_errors() {
+        assert_eq!(validate_node_note(" 　"), Ok(None));
+        assert_eq!(validate_node_note(" 香港　"), Ok(Some("香港".into())));
+        let limit = "界".repeat(120);
+        assert_eq!(validate_node_note(&limit), Ok(Some(limit.clone())));
+        let mut invalid = vec![
+            "x".repeat(121),
+            format!("{}😀", "界".repeat(119)),
+            "https://example.invalid/sub/secret".into(),
+            "prefix /SuB/".into(),
+            "\x1b[31msecret".into(),
+            "\x1b]0;secret\x07".into(),
+        ];
+        for cp in (0..=31)
+            .chain(127..=159)
+            .chain([0x061c, 0x200e, 0x200f])
+            .chain(0x2028..=0x202e)
+            .chain(0x2066..=0x2069)
+        {
+            invalid.push(format!("secret{}", char::from_u32(cp).unwrap()));
+        }
+        for raw in invalid {
+            let err = validate_node_note(&raw).unwrap_err();
+            assert!(!err.contains(&raw) && !err.contains("secret"));
+        }
     }
 
     #[test]

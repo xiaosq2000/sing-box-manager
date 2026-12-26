@@ -131,6 +131,14 @@ fn edge_spec_binds_runtime_except_staging() {
     let (dir, s) = fixture();
     let edge = s.to_edge_runtime_config("edge").unwrap();
     let digest = edge.node_spec_digest();
+    let mut noted = s.clone();
+    noted.nodes.get_mut("edge").unwrap().note = Some("private".into());
+    let projection = noted.to_edge_runtime_config("edge").unwrap();
+    assert_eq!(projection.node_spec_digest(), digest);
+    assert_eq!(
+        serde_yaml_ng::to_string(&projection).unwrap(),
+        serde_yaml_ng::to_string(&edge).unwrap()
+    );
     let changed = |mutate: fn(&mut sbm::edge::EdgeRuntimeConfig)| {
         let mut cfg = edge.clone();
         mutate(&mut cfg);
@@ -223,6 +231,73 @@ fn projection_access_resolution_and_acme_plan() {
         .listen_plan()
         .unwrap();
     assert_eq!((manual.alpn_port, manual.http_port), (None, None));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn node_notes_only_invalidate_authorized_sbc_responses() {
+    let (dir, mut s) = fixture();
+    let mut db = Store::open(&s.database_path).unwrap();
+    let account = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let _telemetry = TelemetryStore::open(&telemetry_db_path(&s.database_path)).unwrap();
+    let mobile = format!("/sub/{}", account.subscription_token.expose_secret());
+    let desktop = format!("{mobile}?format=sbc");
+    let mut render = |settings: &ServerSettings| {
+        let input = sbm::sync::build_server_input(settings, &mut db).unwrap();
+        serde_json::to_vec(&sbm_config::synthesize_server(&input).unwrap()).unwrap()
+    };
+    let config = render(&s);
+    let (port, initial) = wal_server(&s).await;
+    let (code, headers, baseline) = http_request(port, "GET", &desktop, &[]).await;
+    assert_eq!(code, 200);
+    assert!(!baseline.contains("\"note\""));
+    let original = headers["etag"].clone();
+    let (code, headers, profile) = http_request(port, "GET", &mobile, &[]).await;
+    assert_eq!(code, 200);
+    let mobile_tag = headers["etag"].clone();
+    initial.abort();
+
+    let mut previous = original.clone();
+    for (note, hidden, changed) in [
+        (None, "private-1", false),
+        (Some("line A"), "private-1", true),
+        (Some("line A"), "private-2", false),
+        (Some("line B"), "private-2", true),
+        (None, "private-2", true),
+    ] {
+        s.nodes.get_mut("main").unwrap().note = note.map(str::to_owned);
+        s.nodes.get_mut("edge").unwrap().note = Some(hidden.into());
+        assert_eq!(render(&s), config);
+        let (port, server) = wal_server(&s).await;
+        let (code, headers, body) = http_request(port, "GET", &desktop, &[]).await;
+        assert_eq!(code, 200);
+        let tag = &headers["etag"];
+        assert_eq!(tag, &sbm_crypto::canonical_etag(body.as_bytes()));
+        assert_eq!(tag != &previous, changed);
+        assert!(!body.contains(hidden));
+        let env: Envelope = serde_json::from_str(&body).unwrap();
+        assert_eq!(env.nodes.len(), 1);
+        assert_eq!(env.nodes[0].note.as_deref(), note);
+        if note.is_none() {
+            assert_eq!(body, baseline);
+            assert_eq!(tag, &original);
+        }
+        for (validator, status) in [(&previous, if changed { 200 } else { 304 }), (tag, 304)] {
+            assert_eq!(
+                http_request(port, "GET", &desktop, &[("if-none-match", validator)])
+                    .await
+                    .0,
+                status
+            );
+        }
+        previous = tag.clone();
+        let (code, headers, body) = http_request(port, "GET", &mobile, &[]).await;
+        assert_eq!(code, 200);
+        assert_eq!(headers["etag"], mobile_tag);
+        assert_eq!(body, profile);
+        server.abort();
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -358,7 +433,9 @@ async fn authorization_policy_and_export_are_consistent() {
     let alice = db.get_account("alice").unwrap().unwrap();
     let bob = db.get_account("bob").unwrap().unwrap();
     assert_eq!(bob.node_policy.allowed_nodes, ["edge"]);
-    let (port, server) = wal_server(&s).await;
+    let mut noted = s.clone();
+    noted.nodes.get_mut("edge").unwrap().note = Some("private-edge".into());
+    let (port, server) = wal_server(&noted).await;
     for (account, allowed) in [(&alice, false), (&bob, true)] {
         for suffix in ["?format=sbc", "?format=mobile", "/"] {
             let (code, _, body) = http_request(
@@ -372,6 +449,10 @@ async fn authorization_policy_and_export_are_consistent() {
             )
             .await;
             assert_eq!(code, 200, "{suffix}");
+            assert_eq!(
+                body.contains("private-edge"),
+                allowed && suffix == "?format=sbc"
+            );
             if suffix != "/" {
                 assert_eq!(body.contains("edge.example.org"), allowed, "{suffix}")
             } else if !allowed {

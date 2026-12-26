@@ -425,6 +425,17 @@ pub fn select_rollback_generation<'a>(
         })
 }
 
+pub(crate) fn supports_node_notes(session: &SshSession, binary: &str) -> Result<bool, String> {
+    let out = session.run_remote(
+        &format!("sudo -n -u sbm {} check --help", shell_quote(binary)),
+        None,
+    )?;
+    Ok(out
+        .stdout
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| word == "notes"))
+}
+
 fn supports_edge_access(session: &SshSession, binary: &str) -> Result<bool, String> {
     let out = session.run_remote(
         &format!("sudo -n -u sbm {} sync --help", shell_quote(binary)),
@@ -612,6 +623,12 @@ pub fn rollback_remote(
             .is_some_and(|id| id != live_settings.portal_node_id())
     {
         return Err("rollback node_id differs from live Portal".into());
+    }
+    if target_settings.has_node_notes() && !supports_node_notes(session, &target_binary)? {
+        return Err(
+            "unsafe rollback: target sbm cannot read nodes.<id>.note in the target runtime.yaml"
+                .into(),
+        );
     }
     if (live_settings.nodes.len() > 1
         || target_settings.nodes.len() > 1
@@ -1077,6 +1094,44 @@ mod tests {
                     || c.contains("systemctl")
                     || c.contains("sudo mv"))
         );
+        // A pre-note binary with reconcile support can still restore its own note-less snapshot.
+        for target_has_notes in [false, true] {
+            let noted = |port| {
+                sample_runtime_yaml(port).replace("  main:\n", "  main:\n    note: private\n")
+            };
+            let runner = Arc::new(ScriptedRollbackRunner {
+                target_schema: crate::store::SCHEMA_VERSION,
+                legacy: false.into(),
+                fail_binary_backup: false.into(),
+                inventory_stdout: inv_stdout.clone(),
+                target_manifest_json: manifest_json.clone(),
+                live_runtime_yaml: noted(47072),
+                snap_runtime_yaml: if target_has_notes {
+                    noted(47071)
+                } else {
+                    sample_runtime_yaml(47071)
+                },
+                calls: Default::default(),
+                stdin_payloads: Default::default(),
+            });
+            let ssh = SshSession::with_runner("rollback", runner.clone()).unwrap();
+            let result = rollback_remote(&ssh, &RollbackOptions::default());
+            let calls = runner.calls.lock().unwrap();
+            assert_eq!(
+                calls.iter().any(|c| c.contains("check --help")),
+                target_has_notes
+            );
+            if target_has_notes {
+                assert!(result.unwrap_err().contains("nodes.<id>.note"));
+                assert!(
+                    calls
+                        .iter()
+                        .all(|c| !c.contains("systemctl") && !c.contains("_backup-db"))
+                );
+            } else {
+                result.unwrap();
+            }
+        }
         for (live, snapshot, access_only, modern) in [
             (true, false, false, false),
             (false, true, false, false),

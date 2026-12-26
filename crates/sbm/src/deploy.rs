@@ -276,6 +276,8 @@ pub fn deploy_remote(
                 acme_staging: opts.acme_staging,
                 dry_run: opts.dry_run,
             },
+            // Defer note-bearing runtime.yaml until the staged candidate passes its probe.
+            !settings.has_node_notes(),
         )?;
     }
 
@@ -317,6 +319,12 @@ pub fn deploy_remote(
     )?;
     lock_down_remote_root(session, settings, &remote_root, opts.dry_run)?;
 
+    if !opts.dry_run && settings.has_node_notes() {
+        let candidate = format!("{remote_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
+        if !crate::rollback::supports_node_notes(session, &candidate)? {
+            return Err("selected release cannot read nodes.<id>.note; select a newer sbm or remove node notes".into());
+        }
+    }
     let derived_runtime_yaml = settings.to_remote_runtime_yaml_for_root(&remote_root)?;
     let gen_meta = DeploymentGenerationMeta {
         role: DeploymentRole::Portal,
@@ -1652,6 +1660,7 @@ mod tests {
         has_live_sbm: bool,
         schema: (i64, i64),
         fail_backup: bool,
+        note_support: bool,
         marker: std::sync::atomic::AtomicBool,
         fail_once: Mutex<Option<&'static str>>,
         old_binary: Option<&'static str>,
@@ -1670,6 +1679,7 @@ mod tests {
                 has_live_sbm: false,
                 schema: (2, 2),
                 fail_backup: false,
+                note_support: false,
                 marker: Default::default(),
                 fail_once: Mutex::default(),
                 old_binary: None,
@@ -1705,6 +1715,23 @@ mod tests {
                 });
             }
             self.calls.lock().unwrap().push(line.clone());
+            if line.contains("/etc/os-release") {
+                return Ok(CmdOutput {
+                    stdout: "ID=ubuntu".into(),
+                    ..Default::default()
+                });
+            }
+            if line.contains("check --help") {
+                return Ok(CmdOutput {
+                    stdout: if self.note_support {
+                        "IPs, notes, TLS paths"
+                    } else {
+                        "IPs, TLS paths"
+                    }
+                    .into(),
+                    ..Default::default()
+                });
+            }
 
             use std::sync::atomic::Ordering::SeqCst;
             let mut fail = self.fail_once.lock().unwrap();
@@ -1899,6 +1926,43 @@ nodes:
         runner.max_seq = 3;
         runner.schema = schema;
         runner
+    }
+
+    #[test]
+    fn deployment_checks_staged_binary_before_publishing_notes() {
+        let dir = std::env::temp_dir().join(format!("sbm-note-deploy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (mut settings, release) = setup_fixture_repo(&dir);
+        let mut opts = DeployOptions::production(dir.clone(), BTreeMap::new());
+        for (notes, supported, bootstrap) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            opts.bootstrap = bootstrap;
+            let mut runner = live_runner(&settings, (2, 2));
+            runner.note_support = supported;
+            let runner = Arc::new(runner);
+            let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+            settings.nodes.get_mut("main").unwrap().note = notes.then(|| "private".into());
+            let result = deploy_remote(&session, &settings, &opts);
+            let calls = runner.calls.lock().unwrap();
+            let probe = calls.iter().position(|c| c.contains("check --help"));
+            assert_eq!(probe.is_some(), notes);
+            if let Some(index) = probe {
+                assert!(calls[index].contains(&release));
+            }
+            let write = calls.iter().position(|c| c.contains(".runtime.yaml."));
+            if notes && !supported {
+                assert!(result.unwrap_err().contains("nodes.<id>.note"));
+                assert!(write.is_none());
+            } else {
+                result.unwrap();
+                assert!(write.is_some() && probe < write);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
