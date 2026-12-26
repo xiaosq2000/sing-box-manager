@@ -83,6 +83,7 @@ pub struct Focus {
 pub struct Node {
     pub id: String,
     pub name: String,
+    pub note: Option<String>,
     pub protocols: Vec<(Protocol, String)>,
     pub tls: bool,
 }
@@ -146,6 +147,7 @@ impl UpgradeConfirmContext {
 }
 
 pub struct AppState {
+    pub privacy_mask: bool,
     pub reopen_required: bool,
     pub upgrade_progress: Option<UpgradeProgress>,
     confirm_upgrade_context: Option<UpgradeConfirmContext>,
@@ -189,6 +191,7 @@ impl AppState {
             },
             page: Page::Home,
             popup: None,
+            privacy_mask: false,
             reopen_required: false,
             upgrade_progress: None,
             confirm_upgrade_context: None,
@@ -300,6 +303,14 @@ impl AppState {
                 self.confirm_upgrade_context = Some(context);
             }
         }
+        let rebuild = self.state.envelope != state.envelope;
+        // The old snapshot is about to be replaced. Normalize only presentation
+        // fields there, so future operational fields still participate in equality.
+        if rebuild && let (Some(old), Some(new)) = (&mut self.state.envelope, &state.envelope) {
+            for (before, after) in old.nodes.iter_mut().zip(&new.nodes) {
+                before.note.clone_from(&after.note);
+            }
+        }
         let changed = self.state.envelope != state.envelope
             || self.state.rule_role_digests != state.rule_role_digests
             || self.config.capture_mode != config.capture_mode
@@ -323,11 +334,11 @@ impl AppState {
         {
             self.diag = Diagnostics::default();
         }
-        if changed || status.lines.live_line.is_none() {
+        if changed || (self.live().is_some() && status.lines.live_line.is_none()) {
             self.delays.clear();
             self.connections = ConnectionsSnapshot::default();
         }
-        if !changed && self.status.is_some() {
+        if !changed && !rebuild && self.status.is_some() {
             self.status = Some(status);
             self.config = config;
             self.state = state;
@@ -348,6 +359,11 @@ impl AppState {
                         Node {
                             id: node.id.clone(),
                             name,
+                            note: node
+                                .note
+                                .as_deref()
+                                .map(safe_text)
+                                .filter(|s| !s.is_empty()),
                             protocols: node
                                 .protocols
                                 .enabled_protocols()
@@ -584,6 +600,10 @@ impl AppState {
             self.details_index = 0;
             return None;
         }
+        if key == Key::Char('M') {
+            self.privacy_mask = !self.privacy_mask;
+            return None;
+        }
         if key == Key::Char('q') {
             return Some(E::Quit);
         }
@@ -677,7 +697,10 @@ impl AppState {
             },
         }?;
         if self.busy.is_some() {
-            self.notify(self.t("任务进行中，请稍候", "Wait for the current task"));
+            self.show_feedback(Feedback::Message(
+                "任务进行中，请稍候",
+                "Wait for the current task",
+            ));
             return None;
         }
         if matches!(
@@ -685,10 +708,10 @@ impl AppState {
             E::Probe | E::Diagnose | E::Sites(_) | E::Ip(_) | E::Speed
         ) && self.live().is_none()
         {
-            self.notify(if !self.enabled() {
-                self.t("代理已关闭", "Proxy is off")
+            self.show_feedback(if !self.enabled() {
+                Feedback::Message("代理已关闭", "Proxy is off")
             } else {
-                self.t(
+                Feedback::Message(
                     "当前线路状态未确认，请先检查代理状态",
                     "No verified live connection",
                 )

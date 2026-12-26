@@ -19,6 +19,7 @@ pub struct Ui {
 
 pub enum Header {
     Sbc(Row),
+    SbcMasked(Row),
     Sbm,
 }
 
@@ -78,8 +79,9 @@ impl Ui {
     }
 
     pub fn field(&self, label: &str, value: &str) -> Row {
+        let width = display_width(label).saturating_add(2).max(14);
         Line::from(vec![
-            self.span(pad_right_display(label, 14), SemanticRole::Muted),
+            self.span(pad_right_display(label, width), SemanticRole::Muted),
             value.to_owned().into(),
         ])
     }
@@ -181,6 +183,22 @@ fn footer(f: &mut Frame, rect: Rect, keys: Hints) {
     );
 }
 
+/// Return `(content_width, inspector_width)` matching [`draw`]'s exact breakpoint geometry.
+pub fn pane_widths(area: Rect, client: bool) -> (usize, usize) {
+    let x = ((area.width.saturating_sub(100)) / 2).max(if area.width >= 60 { 3 } else { 1 });
+    let top = u16::from(area.height >= 12);
+    let main_width = usize::from(area.width.saturating_sub(2 * x));
+    let main_height = area.height.saturating_sub(top * 2);
+    let wide = area.width >= 76 && main_height >= 13;
+    let inspector_width = if wide {
+        let left_width = main_width * if client { 44 } else { 48 } / 100;
+        main_width.saturating_sub(left_width + 3)
+    } else {
+        main_width
+    };
+    (main_width, inspector_width)
+}
+
 pub fn draw(
     f: &mut Frame,
     ui: &Ui,
@@ -190,9 +208,24 @@ pub fn draw(
     tag: &'static str,
 ) -> ListArea {
     let area = f.area();
-    let client = matches!(header, Header::Sbc(_));
+    let client = !matches!(header, Header::Sbm);
+    let masked = matches!(header, Header::SbcMasked(_));
+    let tag = if masked {
+        ui.t("[隐私]", "[MASKED]")
+    } else {
+        tag
+    };
+    let badge = || {
+        if masked {
+            Line::from(ui.span_bold(tag, SemanticRole::Warn))
+                .not_dim()
+                .right_aligned()
+        } else {
+            Line::from(tag).dim().right_aligned()
+        }
+    };
     if area.width < 32 || area.height < 10 {
-        line(f, area, 0, tag.into());
+        line(f, area, 0, badge());
         line(
             f,
             area,
@@ -210,7 +243,7 @@ pub fn draw(
     };
     let mut header_rows = 1;
     match header {
-        Header::Sbc(power) => {
+        Header::Sbc(power) | Header::SbcMasked(power) => {
             // Keep the entire switch visible; wrap the path as a unit in splits.
             let offset = power.width() as u16 + 3;
             line(f, headline, 0, power);
@@ -238,7 +271,7 @@ pub fn draw(
             line(f, headline, 0, status);
         }
     }
-    line(f, main, 0, Line::from(tag).dim().right_aligned());
+    // A full-height modal can cover the header. Repaint the badge last.
     if let Some((popup, focus)) = dialog {
         // Don't leave fragments of long labels poking out from behind a transparent overlay.
         if main.height >= 15 {
@@ -250,8 +283,17 @@ pub fn draw(
             hints.push(("Esc", ui.t("返回", "Back")));
             footer(f, main, hints);
         }
-        return modal(f, ui, popup, focus);
+        if !masked {
+            line(f, main, 0, badge());
+        }
+        let positions = modal(f, ui, popup, focus);
+        if masked {
+            // Row zero is at most the top rule, never a modal title or item.
+            line(f, Rect { y: area.y, ..main }, 0, badge());
+        }
+        return positions;
     }
+    line(f, main, 0, badge());
     if let Some(banner) = page.banner {
         line(f, main, header_rows, banner);
         header_rows += 1;
@@ -430,6 +472,58 @@ mod tests {
                 assert_eq!(area.index(x, y + 2), None);
                 assert_eq!(terminal.backend().buffer()[(x + 3, y)].symbol(), "O");
             }
+        }
+    }
+
+    #[test]
+    fn masked_header_survives_full_height_clear_without_moving_items() {
+        for height in [10, 12] {
+            let ui = Ui {
+                zh: false,
+                color: true,
+                glyphs: Glyphs::UNICODE,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(32, height)).unwrap();
+            let mut area = ListArea::default();
+            terminal
+                .draw(|f| {
+                    area = draw(
+                        f,
+                        &ui,
+                        Header::SbcMasked("On".into()),
+                        Screen {
+                            status: "Proxy".into(),
+                            banner: None,
+                            heading: Row::default(),
+                            rows: vec![],
+                            cursor: None,
+                            detail: vec![],
+                            compact: Default::default(),
+                            keys: vec![],
+                        },
+                        Some((
+                            Dialog {
+                                title: "A full width dialog title",
+                                info: vec![],
+                                items: vec!["Item".into(); 6],
+                            },
+                            0,
+                        )),
+                        "sbc",
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for (i, ch) in "[MASKED]".chars().enumerate() {
+                let cell = &buffer[(23 + i as u16, 0)];
+                assert_eq!(cell.symbol(), ch.to_string());
+                assert_eq!(cell.fg, Color::Yellow);
+                assert!(cell.modifier.contains(Modifier::BOLD));
+                assert!(!cell.modifier.contains(Modifier::DIM));
+            }
+            let Rect { x, y, .. } = area.rect;
+            assert_eq!(area.index(x, y + 5), Some(5));
+            assert_eq!(buffer[(x + 3, y + 5)].symbol(), "I");
         }
     }
 

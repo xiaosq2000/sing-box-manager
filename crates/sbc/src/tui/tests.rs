@@ -299,7 +299,13 @@ fn subscription_quota_is_bilingual_and_fits_compact_dialog() {
             assert!(cli.contains(label), "{cli}");
             assert!(narrow.contains(label), "{narrow}");
         }
-        assert!(screen(&mut app, 80, 24).contains("2026-01-11T10:00:00Z"));
+        let wide = screen(&mut app, 80, 24);
+        assert!(wide.contains("2026-01-11T10:00:00Z"), "{wide}");
+        if zh {
+            assert!(wide.contains("已记录用量    "), "{wide}");
+        } else {
+            assert!(wide.contains("Recorded usage  "), "{wide}");
+        }
     }
     let status = app.status.as_mut().unwrap();
     status.usage_fresh = true;
@@ -449,11 +455,16 @@ fn single_node_does_not_diagnose_the_browsing_cursor() {
     assert_eq!(a.focused_line(), Some(line("main", Protocol::Trojan)));
     assert!(screen(&mut a, 80, 24).contains("TCP + TLS"));
     assert_eq!(press(&mut a, 'd'), Some(E::Diagnose));
-    assert!(screen(&mut a, 80, 24).contains("当前连接 · hysteria2"));
+    assert!(screen(&mut a, 80, 24).contains("当前路径出口 · 国内直连 · hysteria2"));
     assert_eq!(press(&mut a, ' '), None);
     assert_eq!(press(&mut a, 'j'), None);
     assert!(!a.diag.visible);
-    receive(&mut a, 1, Update::Latency(Some(39)));
+    let path = LivePath::capture(&a);
+    receive(
+        &mut a,
+        1,
+        Update::Diagnostic(path, Observation::Latency(Some(39))),
+    );
     receive(&mut a, 1, Update::Done(Ok(None)));
     press(&mut a, 'v');
     assert!(screen(&mut a, 60, 20).contains("39 ms"));
@@ -1212,4 +1223,587 @@ fn live_connection_refresh_preserves_selection_by_id() {
     );
     assert_eq!(a.details_index, 0);
     assert_eq!(press(&mut a, 'x'), Some(E::Close("c2".to_string())));
+}
+
+#[test]
+fn node_card_and_single_protocol_root_keep_notes_separate_from_guides() {
+    for mut a in [multi(), populated_state()] {
+        a.ui.zh = false;
+        let single = a.nodes.len() == 1;
+        let mut state = a.state.clone();
+        let node = &mut state.envelope.as_mut().unwrap().nodes[0];
+        node.name = "Pacific".into();
+        node.billing_multiplier = 9.75;
+        a.apply_snapshot(a.status.clone().unwrap(), a.config.clone(), state);
+        let view = screen(&mut a, 80, 24);
+        assert!(view.contains("Pacific") && !view.contains("9.75"), "{view}");
+        assert_eq!(view.contains("QUIC / UDP"), single, "{view}");
+        assert_eq!(a.focus.protocol.is_some(), single);
+        let mut state = a.state.clone();
+        state.envelope.as_mut().unwrap().nodes[0].note =
+            Some(format!("首选{}末尾", "测试".repeat(30)));
+        a.apply_snapshot(a.status.clone().unwrap(), a.config.clone(), state);
+        for (w, h) in [(76, 15), (80, 24)] {
+            let view = screen(&mut a, w, h);
+            assert!(
+                view.contains("首选") && view.contains('…') && !view.contains("末尾"),
+                "{w}x{h}: {view}"
+            );
+            assert_eq!(
+                view.lines().filter(|s| s.contains("测试")).count(),
+                if single { 1 } else { 2 }
+            );
+        }
+        let compact = screen(&mut a, 32, 10);
+        assert!(
+            compact.lines().count() <= 10
+                && compact.lines().all(|l| sbm_ui::display_width(l) <= 32),
+            "{compact}"
+        );
+        if !single {
+            let view = screen(&mut a, 80, 24);
+            assert!(
+                view.contains("trojan · hysteria2") && view.contains("In use"),
+                "{view}"
+            );
+            assert!(!view.contains("TCP + TLS"));
+            press(&mut a, 'l');
+            let view = screen(&mut a, 80, 24);
+            assert!(
+                view.contains("TCP + TLS") || view.contains("QUIC / UDP"),
+                "{view}"
+            );
+        }
+    }
+}
+
+#[test]
+fn note_refresh_keeps_selected_protocol_and_measurements() {
+    let mut a = multi();
+    a.focus = app::Focus {
+        node: 1,
+        protocol: Some(0),
+    };
+    let line = a.focused_line();
+    let tag = a.nodes[1].protocols[0].1.clone();
+    a.delays.insert(tag.clone(), Some(47));
+    a.diag.latency = Some(51);
+    a.connections.connections.push(Default::default());
+    let mut state = a.state.clone();
+    state.envelope.as_mut().unwrap().nodes[1].note = Some("Updated note".into());
+    a.apply_snapshot(a.status.clone().unwrap(), a.config.clone(), state);
+    assert_eq!(a.focused_line(), line);
+    assert_eq!(a.delays[&tag], Some(47));
+    assert_eq!(a.diag.latency, Some(51));
+    assert_eq!(a.connections.connections.len(), 1);
+    press(&mut a, 'h');
+    let view = screen(&mut a, 80, 24);
+    assert!(
+        view.contains("Updated note") && view.contains("47 ms"),
+        "{view}"
+    );
+    let mut state = a.state.clone();
+    state.envelope.as_mut().unwrap().nodes[1].host = "different.invalid".into();
+    a.apply_snapshot(a.status.clone().unwrap(), a.config.clone(), state);
+    assert!(
+        a.delays.is_empty() && a.diag.latency.is_none() && a.connections.connections.is_empty()
+    );
+}
+
+#[test]
+fn usage_is_joined_by_id_not_position_default_or_aggregate() {
+    let mut a = multi();
+    a.ui.zh = false;
+    // The non-default node is the only one with portal telemetry.
+    let u = a.status.as_mut().unwrap().usage.as_mut().unwrap();
+    u.nodes.push(sbm_model::NodeUsageSummary {
+        node_id: "edge".into(),
+        billed_bytes: 321,
+        total_bytes: 123,
+        download_bytes: 123,
+        upload_bytes: 0,
+        billing_multiplier: 2.61,
+    });
+    u.account_quota = Some(sbm_model::AccountQuotaUsage {
+        node_id: "edge".into(),
+        billed_bytes: 125,
+        limit_bytes: 500,
+        resume_date: "2027-01-01".into(),
+    });
+    u.quota_protected_nodes.push(
+        serde_json::from_value(serde_json::json!({
+            "node_id":"edge","decision":"suspended","enforcement":"verified","observation":"healthy"
+        }))
+        .unwrap(),
+    );
+    let view = screen(&mut a, 80, 24);
+    assert!(view.contains("Usage not collected"), "{view}");
+    for text in ["0 B", "125 B", "321 B", "Suspended", "GiB"] {
+        assert!(!view.contains(text), "{view}");
+    }
+    a.focus.node = 1;
+    let view = screen(&mut a, 80, 24);
+    for text in ["125 B / 500 B (25.0%)", "fresh", "Suspended"] {
+        assert!(view.contains(text), "{view}");
+    }
+    a.status.as_mut().unwrap().usage_fresh = false;
+    assert!(screen(&mut a, 80, 24).contains("cached"));
+    a.status.as_mut().unwrap().quota_stale = true;
+    assert!(screen(&mut a, 80, 24).contains("Past cycle"));
+    a.status
+        .as_mut()
+        .unwrap()
+        .usage
+        .as_mut()
+        .unwrap()
+        .account_quota = None;
+    let view = screen(&mut a, 80, 24);
+    assert!(
+        view.contains("321 B · cached") && view.contains("Suspended"),
+        "{view}"
+    );
+    a.status.as_mut().unwrap().usage = None;
+    assert!(screen(&mut a, 80, 24).contains("Unavailable"));
+}
+
+fn observed_ip() -> IpObservation {
+    IpObservation {
+        schema_version: 1,
+        ipv4: Some("192.0.2.33".into()),
+        ipv4_error: None,
+        ipv4_ttfb_ms: Some(112.),
+        ipv6: Some("2001:db8::33".into()),
+        ipv6_error: None,
+        ipv6_ttfb_ms: Some(283.),
+        details: Some(sbc_core::diagnostic::IpDetails {
+            country: "US".into(),
+            region: "CA".into(),
+            city: "Los Angeles".into(),
+            asn: 12345,
+            organization: "Example Org".into(),
+        }),
+    }
+}
+
+fn sample() -> DiagnosticSample {
+    DiagnosticSample {
+        transport: "responded".into(),
+        issue: String::new(),
+        http_status: Some(200),
+        http_outcome: "ok".into(),
+        first_response_ms: Some(77.),
+        payload_bytes: 123,
+        transfer_ms: Some(45.),
+        mbit_per_second: Some(65.1),
+        stop_reason: String::new(),
+        body: vec![],
+    }
+}
+
+#[test]
+fn observed_exit_is_current_path_only_and_failures_replace_identity() {
+    for strategy in [RouteStrategy::AiOnly, RouteStrategy::Direct] {
+        let mut a = multi();
+        a.ui.zh = false;
+        a.status.as_mut().unwrap().live_route = Some(strategy);
+        a.diag.ip = Some(observed_ip());
+        let view = screen(&mut a, 80, 24);
+        assert!(!view.contains("192.0.2.33") && !view.contains("Example Org"));
+        a.diag.visible = true;
+        for page in [Page::Home, Page::Diagnostics] {
+            a.page = page;
+            let view = screen(&mut a, 80, 24);
+            assert!(
+                view.contains(&format!("Observed exit · {}", strategy.as_str())),
+                "{view}"
+            );
+            for text in [
+                "192.0.2.33 (112 ms)",
+                "US · Los Angeles",
+                "AS12345 · Example Org",
+                "2001:db8::33 (283 ms)",
+            ] {
+                assert!(view.contains(text), "{view}");
+            }
+        }
+        for key in ['i', 'd'] {
+            a.diag.ip = Some(observed_ip());
+            press(&mut a, key);
+            let path = LivePath::capture(&a);
+            let seq = a.generation;
+            let mut failed = observed_ip();
+            failed.ipv4 = None;
+            failed.ipv4_ttfb_ms = None;
+            failed.ipv4_error = Some("unreachable".into());
+            receive(
+                &mut a,
+                seq,
+                Update::Diagnostic(path, Observation::Ip(Box::new(failed))),
+            );
+            receive(&mut a, seq, Update::Done(Ok(None)));
+            let view = screen(&mut a, 80, 24);
+            assert!(
+                view.contains("Failed") && view.contains("2001:db8::33"),
+                "{view}"
+            );
+            assert!(
+                !view.contains("Los Angeles")
+                    && !view.contains("Example Org")
+                    && !view.contains("192.0.2.33")
+            );
+        }
+        let mut compact_a = multi();
+        compact_a.ui.zh = false;
+        compact_a.status.as_mut().unwrap().live_route = Some(strategy);
+        let mut ip = observed_ip();
+        ip.ipv4 = Some("198.51.100.123".into());
+        ip.details.as_mut().unwrap().country = "Singapore".into();
+        ip.details.as_mut().unwrap().city = "Singapore".into();
+        compact_a.diag.ip = Some(ip);
+        compact_a.diag.latency = Some(123);
+        compact_a.diag.speed = Some(sample());
+        compact_a.diag.visible = true;
+        compact_a.page = Page::Diagnostics;
+        let wide_sg = screen(&mut compact_a, 80, 24);
+        assert!(
+            wide_sg.contains("Singapore") && !wide_sg.contains("Singapore · Singapore"),
+            "{wide_sg}"
+        );
+        assert!(
+            wide_sg.contains("Sites") && !wide_sg.contains("0/0"),
+            "{wide_sg}"
+        );
+        // Wide-but-short split (76x14) uses compact layout cleanly without dropping protocol.
+        let wide_short = screen(&mut compact_a, 76, 14);
+        assert!(wide_short.contains("198.51.100.123"), "{wide_short}");
+        // 32x10 compact diagnostics must preserve exit IPv4 even with latency + Mbps speed.
+        let tiny = screen(&mut compact_a, 32, 10);
+        assert!(
+            tiny.contains("198.51.100.123") && tiny.contains("123 ms"),
+            "{tiny}"
+        );
+        // Speed test in flight renders spinner, never a fabricated percentage bar.
+        compact_a.busy = Some(app::AppEffect::Speed);
+        let spinning = screen(&mut compact_a, 80, 24);
+        assert!(
+            spinning.contains("⠋") && !spinning.contains('%'),
+            "{spinning}"
+        );
+    }
+}
+
+#[test]
+fn late_observations_require_same_generation_line_and_route() {
+    for change in 0..3 {
+        let mut a = populated_state();
+        press(&mut a, 'd');
+        let path = LivePath::capture(&a);
+        let seq = a.generation;
+        let s = a.status.as_mut().unwrap();
+        match change {
+            0 => a.generation += 1,
+            1 => s.live_route = Some(RouteStrategy::Direct),
+            _ => s.lines.live_line = Some(line("main", Protocol::Trojan)),
+        }
+        for item in [
+            Observation::Latency(Some(55)),
+            Observation::Ip(Box::new(observed_ip())),
+            Observation::Speed(Box::new(sample())),
+            Observation::Sites(vec![site_result()]),
+        ] {
+            receive(&mut a, seq, Update::Diagnostic(path.clone(), item));
+        }
+        assert!(
+            a.diag.ip.is_none()
+                && a.diag.speed.is_none()
+                && a.diag.sites.is_empty()
+                && a.diag.latency.is_none()
+        );
+    }
+}
+
+fn site_result() -> CheckTargetResult {
+    CheckTargetResult {
+        id: "github".into(),
+        category: "global".into(),
+        url: "CAN-url".into(),
+        passed: 0,
+        total: 1,
+        ok: false,
+        http_status: Some(403),
+        http_outcome: "CAN-outcome".into(),
+        issue: "CAN-siteissue".into(),
+        median_ttfb_ms: Some(401.),
+        samples: vec![],
+    }
+}
+
+fn canaries() -> AppState {
+    use sbc_core::clash::{ClashConnection, ClashConnectionMetadata};
+    let mut a = multi();
+    let mut state = a.state.clone();
+    let env = state.envelope.as_mut().unwrap();
+    env.nodes[0].id = "can-id".into();
+    env.nodes[0].name = "CAN-name".into();
+    env.nodes[0].note = Some("CAN-note".into());
+    env.routing.default_node = Some("can-id".into());
+    state.active_tun.as_mut().unwrap().since = "CAN-since".into();
+    let mut s = a.status.take().unwrap();
+    s.account = Some("CAN-account".into());
+    s.last_refresh_at = Some("CAN-refresh".into());
+    s.usage_fetched_at = Some("CAN-usage".into());
+    s.desktop_scope_state = "CAN-desktop".into();
+    s.lines.live_line = Some(line("can-id", Protocol::Trojan));
+    s.lines.saved_line = Some(line("can-id", Protocol::Hysteria2));
+    s.lines
+        .node_labels
+        .insert("can-id".into(), "CAN-label".into());
+    s.sbc_version = "CAN-version".into();
+    s.pending_upgrade.as_mut().unwrap().sbc_version = Some("1.0.1-CAN-target".into());
+    s.usage.as_mut().unwrap().account_quota = Some(sbm_model::AccountQuotaUsage {
+        node_id: "can-id".into(),
+        billed_bytes: 778,
+        limit_bytes: 941,
+        resume_date: "CAN-resume".into(),
+    });
+    a.apply_snapshot(s, a.config.clone(), state);
+    assert_eq!(a.nodes[0].note.as_deref(), Some("CAN-note"));
+    a.diag.ip = Some(IpObservation {
+        schema_version: 1,
+        ipv4: Some("CAN-v4".into()),
+        ipv6: Some("CAN-v6".into()),
+        ipv4_error: Some("CAN-err4".into()),
+        ipv6_error: Some("CAN-err6".into()),
+        ipv4_ttfb_ms: Some(123.),
+        ipv6_ttfb_ms: Some(157.),
+        details: Some(sbc_core::diagnostic::IpDetails {
+            country: "CAN-country".into(),
+            city: "CAN-city".into(),
+            region: "CAN-region".into(),
+            asn: 4199987654,
+            organization: "CAN-isp".into(),
+        }),
+    });
+    let mut custom = site_result();
+    custom.id = "CAN-siteid".into();
+    custom.http_status = None;
+    a.diag.sites = vec![site_result(), custom];
+    a.diag.latency = Some(43);
+    a.diag.speed = Some(DiagnosticSample {
+        issue: "CAN-speed".into(),
+        ..sample()
+    });
+    a.conn_filter = "CAN-filter".into();
+    a.connections.connections.push(ClashConnection {
+        id: "CAN-connid".into(),
+        metadata: ClashConnectionMetadata {
+            network: "CAN-net".into(),
+            host: "CAN-host-CAN-filter".into(),
+            destination_ip: "CAN-dest".into(),
+            destination_port: "CAN-port".into(),
+            ..Default::default()
+        },
+        chains: vec!["CAN-chain".into()],
+        rule: "CAN-rule".into(),
+        rule_payload: "CAN-payload".into(),
+        download: 432,
+        upload: 123,
+        ..Default::default()
+    });
+    a.logs = vec!["CAN-log".into()];
+    a.notify("CAN-feedback");
+    a
+}
+
+const POPUPS: [Popup; 7] = [
+    Popup::Menu,
+    Popup::Route,
+    Popup::Mode,
+    Popup::Subscription,
+    Popup::Scopes,
+    Popup::ConfirmUpgrade,
+    Popup::Help,
+];
+const PAGES: [Page; 4] = [Page::Home, Page::Diagnostics, Page::Connections, Page::Logs];
+
+#[test]
+fn masked_render_allowlist_covers_all_pages_modals_and_compact_previews() {
+    let mut a = canaries();
+    press(&mut a, 'M');
+    for phase in 0..3 {
+        a.diag.visible = phase != 0;
+        a.busy = (phase != 0).then_some(E::Upgrade);
+        a.upgrade_progress = match phase {
+            0 => None,
+            1 => Some(UpgradeProgress::Downloading {
+                resource: "CAN-resource".into(),
+                received: 1,
+                total: Some(2),
+            }),
+            _ => Some(UpgradeProgress::Retry {
+                attempt: 1,
+                max_attempts: 3,
+                reason: "CAN-retry".into(),
+            }),
+        };
+        if phase == 1 {
+            let ip = a.diag.ip.as_mut().unwrap();
+            ip.ipv4_error = None;
+            ip.ipv6_error = None;
+            a.diag.speed = Some(sample());
+            a.show_feedback(Feedback::Refresh(
+                "已刷新",
+                "Refreshed",
+                Some("CAN-detail".into()),
+            ));
+        }
+        if phase == 2 {
+            a.notice = None;
+        }
+        for zh in [false, true] {
+            a.ui.zh = zh;
+            for (w, h) in [(32, 10), (80, 24)] {
+                for page in PAGES {
+                    a.page = page;
+                    for popup in std::iter::once(None).chain(POPUPS.map(Some)) {
+                        a.popup = popup;
+                        let view = screen(&mut a, w, h);
+                        for secret in ["CAN-", "can-id", "4199987654", "778 B", "941 B"] {
+                            assert!(!view.contains(secret), "{page:?} {popup:?}: {view}");
+                        }
+                        assert!(
+                            view.contains(a.t("[隐私]", "[MASKED]")),
+                            "{page:?} {popup:?}: {view}"
+                        );
+                        if popup.is_none() && !zh && w == 80 {
+                            match page {
+                                Page::Home if phase == 0 => assert!(
+                                    view.contains("Node 1") && view.contains("Node 2"),
+                                    "{view}"
+                                ),
+                                Page::Home | Page::Diagnostics => {
+                                    assert!(
+                                        view.contains("github")
+                                            && view.contains('✗')
+                                            && view.contains("401 ms")
+                                            && view.contains("43 ms"),
+                                        "{view}"
+                                    );
+                                    if phase != 0 {
+                                        assert!(view.contains("65.1 Mbps"), "{view}");
+                                    }
+                                }
+                                Page::Connections => assert!(
+                                    view.contains("Conn #1 · conn") && view.contains("432 B"),
+                                    "{view}"
+                                ),
+                                Page::Logs => assert!(view.contains("Logs hidden"), "{view}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn toggling_mask_redraws_existing_data_without_mutating_it() {
+    let mut a = canaries();
+    a.ui.zh = false;
+    a.diag.ip.as_mut().unwrap().ipv4_error = None;
+    for (page, popup, text) in [
+        (Page::Logs, None, "CAN-log"),
+        (Page::Connections, None, "CAN-host"),
+        (Page::Diagnostics, None, "CAN-v4"),
+        (Page::Home, None, "CAN-feedback"),
+        (Page::Home, None, "CAN-note"),
+        (Page::Home, Some(Popup::Subscription), "CAN-account"),
+        (Page::Home, Some(Popup::Mode), "CAN-since"),
+    ] {
+        a.page = page;
+        a.popup = popup;
+        for masked in [false, true, false] {
+            if masked != a.privacy_mask {
+                press(&mut a, 'M');
+            }
+            let view = screen(&mut a, 80, 24);
+            assert_eq!(view.contains(text), !masked, "{text}: {view}");
+        }
+    }
+}
+
+#[test]
+fn mask_shortcut_respects_filter_busy_and_pending_confirmation() {
+    let mut a = populated_state();
+    a.page = Page::Connections;
+    for masked in [false, true] {
+        a.privacy_mask = masked;
+        press(&mut a, '/');
+        press(&mut a, 'M');
+        assert_eq!(a.privacy_mask, masked);
+        assert_eq!(a.conn_filter, "M");
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        a.conn_filter.clear();
+    }
+    a.page = Page::Home;
+    press(&mut a, 'u');
+    press(&mut a, 'j');
+    press(&mut a, 'M');
+    assert!(!a.privacy_mask);
+    assert_eq!((a.popup, a.choice), (Some(Popup::ConfirmUpgrade), 1));
+    assert_eq!(press(&mut a, ' '), Some(E::Upgrade));
+    press(&mut a, 'M');
+    assert!(a.privacy_mask);
+    assert_eq!(a.busy, Some(E::Upgrade));
+}
+
+#[test]
+fn terminal_matrix_is_transparent_and_ansi16_only() {
+    use ratatui::style::Color::*;
+    let mut a = canaries();
+    for (w, h) in [
+        (31, 9),
+        (32, 10),
+        (40, 12),
+        (75, 15),
+        (76, 15),
+        (80, 24),
+        (120, 34),
+    ] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for zh in [false, true] {
+            a.ui.zh = zh;
+            for glyphs in [Glyphs::UNICODE, Glyphs::NERD_FONT] {
+                a.ui.glyphs = glyphs;
+                for color in [false, true] {
+                    a.ui.color = color;
+                    for masked in [false, true] {
+                        a.privacy_mask = masked;
+                        for page in PAGES {
+                            a.page = page;
+                            a.diag.visible = page == Page::Home;
+                            a.busy = (page == Page::Diagnostics).then_some(app::AppEffect::Speed);
+                            for popup in [None, Some(Popup::ConfirmUpgrade)] {
+                                a.popup = popup;
+                                // Inspect the complete frame, including wide-glyph continuation
+                                // cells that a terminal backend need not repaint individually.
+                                let frame = term.draw(|f| render::draw(f, &mut a)).unwrap();
+                                for cell in frame.buffer.content() {
+                                    assert_eq!(cell.bg, Reset);
+                                    if !color {
+                                        assert_eq!(cell.fg, Reset);
+                                    }
+                                    assert!(matches!(
+                                        cell.fg,
+                                        Reset | Red | Green | Yellow | Blue | Cyan
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
