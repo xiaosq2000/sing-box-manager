@@ -432,11 +432,7 @@ impl Client {
     }
 
     pub fn power(&self, ui: &Ui) -> Row {
-        let icon = match (ui.glyphs.mode, self.enabled) {
-            (sbm_ui::GlyphMode::NerdFont, true) => "\u{f205}",
-            (sbm_ui::GlyphMode::NerdFont, false) => "\u{f204}",
-            _ => ui.mark(self.enabled),
-        };
+        let icon = ui.glyphs.power(self.enabled);
         let (state, action) = if self.enabled {
             (ui.t("已开启", "On"), ui.t("关闭", "Turn off"))
         } else {

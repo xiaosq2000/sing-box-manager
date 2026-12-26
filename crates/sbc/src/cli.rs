@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use sbc_core::storage::{AuthMode, ThemeSetting, UpgradeMode};
+use sbc_core::storage::{AuthMode, UpgradeMode};
 use sbm_model::MAX_BRUTAL_MBPS;
-use sbm_ui::{ColorPolicy, ThemeChoice};
+use sbm_ui::ColorPolicy;
 
 use crate::build_version;
 
@@ -192,7 +192,7 @@ pub enum Command {
     /// Hidden dynamic completion helper
     #[command(name = "__complete", hide = true)]
     InternalComplete {
-        /// Completion category (`routes`, `nodes`, `protocols`, `themes`, `presets`, `modes`, `auth`, `shells`)
+        /// Completion category (`routes`, `nodes`, `protocols`, `presets`, `modes`, `auth`, `shells`)
         kind: String,
     },
 }
@@ -230,39 +230,6 @@ impl From<AuthArg> for AuthMode {
             AuthArg::Off => Self::Off,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ThemeArg {
-    Auto,
-    #[value(name = "rose-pine-main")]
-    RosePineMain,
-    #[value(name = "rose-pine-dawn")]
-    RosePineDawn,
-}
-
-impl From<ThemeArg> for ThemeSetting {
-    fn from(value: ThemeArg) -> Self {
-        match value {
-            ThemeArg::Auto => Self::Auto,
-            ThemeArg::RosePineMain => Self::RosePineMain,
-            ThemeArg::RosePineDawn => Self::RosePineDawn,
-        }
-    }
-}
-
-/// Convert persisted `ThemeSetting` into `sbm_ui::ThemeChoice`.
-pub const fn theme_choice_from_setting(setting: ThemeSetting) -> ThemeChoice {
-    match setting {
-        ThemeSetting::Auto => ThemeChoice::Auto,
-        ThemeSetting::RosePineMain => ThemeChoice::RosePineMain,
-        ThemeSetting::RosePineDawn => ThemeChoice::RosePineDawn,
-    }
-}
-
-/// Canonical string label for persisted `ThemeSetting`.
-pub const fn theme_setting_str(setting: ThemeSetting) -> &'static str {
-    theme_choice_from_setting(setting).as_str()
 }
 
 /// Canonical string label for `AuthMode`.
@@ -435,11 +402,6 @@ pub enum ConfigCommand {
     Schedule {
         #[command(subcommand)]
         target: Option<ScheduleCommand>,
-    },
-    /// Show or select CLI output theme (`auto`, `rose-pine-main`, `rose-pine-dawn`)
-    Theme {
-        /// Target theme
-        choice: Option<ThemeArg>,
     },
     /// Show masked subscription link or replace from stdin
     Link {

@@ -1,5 +1,5 @@
 //! Shared frameless list, preview, shortcuts and modal layout. No application state or I/O.
-use crate::{Glyphs, Spinner, display_width, pad_right_display};
+use crate::{Glyphs, SemanticRole, Spinner, display_width, pad_right_display, split_version_diff};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -40,13 +40,46 @@ pub struct Dialog {
 }
 
 impl Ui {
+    pub fn style(&self, role: SemanticRole) -> Style {
+        if role == SemanticRole::Muted {
+            return Style::default().dim();
+        }
+        if !self.color {
+            return Style::default();
+        }
+        match role {
+            SemanticRole::Accent => Style::default().fg(Color::Cyan),
+            SemanticRole::Ok => Style::default().fg(Color::Green),
+            SemanticRole::Warn => Style::default().fg(Color::Yellow),
+            SemanticRole::Error => Style::default().fg(Color::Red),
+            SemanticRole::Info => Style::default().fg(Color::Blue),
+            SemanticRole::Muted => Style::default().dim(),
+        }
+    }
+
+    pub fn span(&self, text: impl Into<String>, role: SemanticRole) -> Span<'static> {
+        Span::styled(text.into(), self.style(role))
+    }
+
+    pub fn span_bold(&self, text: impl Into<String>, role: SemanticRole) -> Span<'static> {
+        self.span(text, role).bold()
+    }
+
+    pub fn version_diff(&self, old: &str, new: &str) -> Vec<Span<'static>> {
+        let (prefix, tail) = split_version_diff(old, new);
+        vec![
+            self.span(prefix, SemanticRole::Muted),
+            self.span(tail, SemanticRole::Ok),
+        ]
+    }
+
     pub fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.zh { zh } else { en }
     }
 
     pub fn field(&self, label: &str, value: &str) -> Row {
         Line::from(vec![
-            Span::raw(pad_right_display(label, 14)).dim(),
+            self.span(pad_right_display(label, 14), SemanticRole::Muted),
             value.to_owned().into(),
         ])
     }
@@ -102,8 +135,7 @@ fn list(f: &mut Frame, ui: &Ui, rect: Rect, rows: Vec<Row>, cursor: Option<usize
             if let Some(name) = row.spans.first_mut() {
                 name.style = name.style.bold();
             }
-            let p = Span::raw(ui.glyphs.pointer).bold();
-            if ui.color { p.fg(Color::Cyan) } else { p }
+            ui.span_bold(ui.glyphs.pointer, SemanticRole::Accent)
         } else {
             Span::raw(" ")
         };
@@ -399,5 +431,62 @@ mod tests {
                 assert_eq!(terminal.backend().buffer()[(x + 3, y)].symbol(), "O");
             }
         }
+    }
+
+    #[test]
+    fn semantic_styles_and_version_diff_respect_color_policy() {
+        let colored = Ui {
+            zh: false,
+            color: true,
+            glyphs: Glyphs::UNICODE,
+        };
+        assert_eq!(
+            colored.style(SemanticRole::Accent),
+            Style::default().fg(Color::Cyan)
+        );
+        assert_eq!(
+            colored.style(SemanticRole::Ok),
+            Style::default().fg(Color::Green)
+        );
+        assert_eq!(
+            colored.style(SemanticRole::Warn),
+            Style::default().fg(Color::Yellow)
+        );
+        assert_eq!(
+            colored.style(SemanticRole::Error),
+            Style::default().fg(Color::Red)
+        );
+        assert_eq!(
+            colored.style(SemanticRole::Info),
+            Style::default().fg(Color::Blue)
+        );
+        assert_eq!(colored.style(SemanticRole::Muted), Style::default().dim());
+
+        let diff = colored.version_diff("1.14.9", "1.14.10");
+        assert_eq!(diff.len(), 2);
+        assert_eq!(diff[0].content.as_ref(), "1.14.");
+        assert_eq!(diff[0].style, Style::default().dim());
+        assert_eq!(diff[1].content.as_ref(), "10");
+        assert_eq!(diff[1].style, Style::default().fg(Color::Green));
+
+        let plain = Ui {
+            color: false,
+            ..colored
+        };
+        for role in [
+            SemanticRole::Accent,
+            SemanticRole::Ok,
+            SemanticRole::Warn,
+            SemanticRole::Error,
+            SemanticRole::Info,
+        ] {
+            let st = plain.style(role);
+            assert_eq!(st.fg, None);
+            assert_eq!(st.bg, None);
+        }
+        assert_eq!(plain.style(SemanticRole::Muted), Style::default().dim());
+        let plain_diff = plain.version_diff("1.14.9", "1.14.10");
+        assert_eq!(plain_diff[0].style, Style::default().dim());
+        assert_eq!(plain_diff[1].style, Style::default());
     }
 }

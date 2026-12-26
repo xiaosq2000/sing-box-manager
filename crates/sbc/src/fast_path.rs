@@ -16,7 +16,6 @@ use sbc_core::trust::is_shared_host;
 use sbc_core::tun::TUN_ACTIVE_MARKER;
 use sbc_core::update::UpgradeNotice;
 use sbm_model::{ClientOs, ROUTE_STRATEGIES, SUPPORTED_PROTOCOLS};
-use sbm_ui::ThemeChoice;
 
 use crate::build_version;
 use crate::cli::{Cli, CompletionShellArg, EnvArgs, EnvFormatArg, InitShellArg, OnOffArg};
@@ -180,10 +179,6 @@ _sbc_dynamic_complete() {
             COMPREPLY=( $(compgen -W "$(sbc __complete protocols 2>/dev/null)" -- "$cur") )
             return 0
             ;;
-        theme)
-            COMPREPLY=( $(compgen -W "$(sbc __complete themes 2>/dev/null)" -- "$cur") )
-            return 0
-            ;;
     esac
     _sbc "$@"
 }
@@ -233,7 +228,6 @@ _sbc_complete_protocols() {
 complete -c sbc -n "__fish_seen_subcommand_from route" -a "(sbc __complete routes 2>/dev/null)"
 complete -c sbc -n "__fish_seen_subcommand_from node" -a "(sbc __complete nodes 2>/dev/null)"
 complete -c sbc -n "__fish_seen_subcommand_from protocol" -a "(sbc __complete protocols 2>/dev/null)"
-complete -c sbc -n "__fish_seen_subcommand_from theme" -a "(sbc __complete themes 2>/dev/null)"
 "#,
             );
         }
@@ -248,10 +242,6 @@ complete -c sbc -n "__fish_seen_subcommand_from theme" -a "(sbc __complete theme
             script = script.replace("'sbc;route' {", &inject("'sbc;route' {", "routes"));
             script = script.replace("'sbc;node' {", &inject("'sbc;node' {", "nodes"));
             script = script.replace("'sbc;protocol' {", &inject("'sbc;protocol' {", "protocols"));
-            script = script.replace(
-                "'sbc;config;theme' {",
-                &inject("'sbc;config;theme' {", "themes"),
-            );
         }
     }
 
@@ -306,10 +296,6 @@ pub fn dynamic_completions(storage: &ClientStorage, kind: &str) -> Vec<String> {
                 .map(|p| p.as_str().to_string())
                 .collect()
         }
-        "themes" => ThemeChoice::ALL
-            .iter()
-            .map(|t| t.as_str().to_string())
-            .collect(),
         "presets" => vec![
             "default".to_string(),
             "china".to_string(),
@@ -408,6 +394,7 @@ mod tests {
             let script = render_completion(sh).unwrap();
             assert!(script.contains("sbc __complete"));
             for hidden in [
+                "theme",
                 "_upgrade-hint",
                 "_tun-apply",
                 "_tun-off",
@@ -435,7 +422,7 @@ mod tests {
 
         assert_eq!(dynamic_completions(&storage, "routes").len(), 5);
         assert_eq!(dynamic_completions(&storage, "protocols").len(), 4);
-        assert_eq!(dynamic_completions(&storage, "themes").len(), 3);
+        assert!(dynamic_completions(&storage, "themes").is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

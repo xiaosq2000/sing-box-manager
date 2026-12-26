@@ -62,16 +62,6 @@ pub enum AuthMode {
     Off,
 }
 
-/// TUI color theme selection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ThemeSetting {
-    #[default]
-    Auto,
-    RosePineMain,
-    RosePineDawn,
-}
-
 /// Built-in supervisor upgrade check schedule policy (`off` or `check`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -216,8 +206,6 @@ pub struct ClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brutal_override: Option<BrutalOverride>,
     #[serde(default)]
-    pub theme: ThemeSetting,
-    #[serde(default)]
     pub schedules: MaintenanceSchedules,
 }
 
@@ -235,7 +223,6 @@ impl Default for ClientConfig {
             active_protocol: None,
             selection_revision: 0,
             brutal_override: None,
-            theme: ThemeSetting::Auto,
             schedules: MaintenanceSchedules::default(),
         }
     }
@@ -934,6 +921,29 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn legacy_themes_are_ignored_and_dropped_on_save() {
+        let root = env::temp_dir().join(format!("sbc-legacy-config-{}", std::process::id()));
+        let storage = ClientStorage::new(Layout::in_dir(&root));
+        let expected = ClientConfig {
+            listen_port: 10809,
+            active_route: RouteStrategy::AiOnly,
+            active_node: Some("example".into()),
+            ..ClientConfig::default()
+        };
+        storage.save_config(&expected).unwrap();
+        let path = storage.layout.config_file();
+        let original = fs::read_to_string(&path).unwrap();
+        for theme in ["auto", "rose-pine-main", "rose-pine-dawn", "solarized"] {
+            fs::write(&path, format!("theme = \"{theme}\"\n{original}")).unwrap();
+            let cfg = storage.load_config().unwrap();
+            assert_eq!(cfg, expected);
+            storage.save_config(&cfg).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

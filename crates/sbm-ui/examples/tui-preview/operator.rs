@@ -524,7 +524,9 @@ impl Operator {
         } else {
             t("模拟部署中", "Simulating")
         };
-        let versions = "0.3.9  →  0.4.0";
+        let mut versions = vec![Span::raw("0.3.9  →  ")];
+        versions.extend(ui.version_diff("0.3.9", "0.4.0"));
+        let versions = Line::from(versions);
         Screen {
             banner: None,
             status: t("模拟部署  /  hk-portal", "Demo deploy  /  hk-portal").into(),
@@ -533,7 +535,7 @@ impl Operator {
             cursor: None,
             detail: vec![
                 Line::from(phase).bold(),
-                versions.into(),
+                versions.clone(),
                 ui.field(t("发布包", "Release"), "rel-a4c8"),
                 Line::from(if self.busy(now) {
                     t("返回不会取消任务", "Returning keeps the task running")
@@ -542,7 +544,7 @@ impl Operator {
                 })
                 .dim(),
             ],
-            compact: [versions.into(), phase.into()],
+            compact: [versions, phase.into()],
             keys: vec![
                 ("Esc", t("返回总览", "Back to fleet")),
                 ("q", t("退出", "Quit")),

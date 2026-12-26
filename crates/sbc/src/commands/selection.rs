@@ -9,11 +9,11 @@ use sbc_core::storage::{CaptureMode, ClientConfig, ClientState, ClientStorage, S
 use sbc_core::supervisor::{ProxySnapshot, proxy_snapshot};
 use sbm_config::ClientNodes;
 use sbm_model::{NodeSelectionMode, NodeSpec, Protocol, SUPPORTED_PROTOCOLS};
-use sbm_ui::safe_text;
+use sbm_ui::{Ui, safe_text};
 use serde::Serialize;
 use serde_json::json;
 
-use super::{print_json, ui_for};
+use super::print_json;
 use crate::cli::{CliError, JSON_SCHEMA_VERSION};
 use crate::platform::clash_client_for_state;
 
@@ -279,7 +279,7 @@ pub async fn cmd_node(
         }))?;
         return Ok(());
     }
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     println!(
         "{}",
         ui.header(&format!(
@@ -313,7 +313,7 @@ pub async fn cmd_node(
     Ok(())
 }
 
-pub(super) fn print_lines(ui: &sbm_ui::Ui, lines: &LineStatus, off: bool) {
+pub(super) fn print_lines(ui: &Ui, lines: &LineStatus, off: bool) {
     let live = lines.live_line.as_ref().map(|l| lines.display_label(l));
     let saved = lines.saved_line.as_ref().map(|l| lines.display_label(l));
     println!(
@@ -359,7 +359,7 @@ pub async fn cmd_protocol(
         }))?;
         return Ok(());
     }
-    let ui = ui_for(storage);
+    let ui = Ui::detect();
     print_lines(&ui, &lines, cfg.capture_mode == CaptureMode::Off);
     let rows = available
         .iter()
@@ -403,7 +403,7 @@ async fn change(
             Some(name) => format!("{name} / {}", line.protocol.as_str()),
             None => line.label(),
         };
-        println!("{}", ui_for(storage).ok(&format!("{label} ({note})")));
+        println!("{}", Ui::detect().ok(&format!("{label} ({note})")));
     }
     Ok(())
 }

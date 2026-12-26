@@ -224,8 +224,7 @@ def prepare(assets: Path, binary: Path) -> None:
         'auth_mode = "off"\n'
         'capture_mode = "off"\n'
         'active_route = "china-direct"\n'
-        'active_protocol = "trojan"\n'
-        'theme = "auto"\n\n'
+        'active_protocol = "trojan"\n\n'
         "[proxy_scopes]\n"
         "shell = true\n"
         "desktop = false\n\n"

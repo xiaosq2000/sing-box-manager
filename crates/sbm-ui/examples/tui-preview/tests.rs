@@ -53,32 +53,45 @@ fn scenes_render_at_both_breakpoints_in_both_languages() {
 }
 
 #[test]
-fn only_the_cursor_has_an_accent_and_no_cell_paints_a_background() {
+fn terminal_palette_and_cursor_respect_color_policy() {
     for color in [true, false] {
-        for scene in [
-            Scene::Sbc,
-            Scene::Single,
-            Scene::Menu,
-            Scene::Sbm,
-            Scene::Accounts,
-            Scene::Account,
-            Scene::Deploy,
-        ] {
+        for &scene in Scene::value_variants() {
             let app = App::new(scene);
             let ui = Ui { color, ..ui() };
             let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
             term.draw(|f| app.draw(f, &ui)).unwrap();
             let cells = &term.backend().buffer().content;
-            assert!(cells.iter().all(|c| c.bg == Color::Reset));
-            let accent: Vec<_> = cells
-                .iter()
-                .filter(|c| c.fg != Color::Reset)
-                .map(|c| c.symbol())
-                .collect();
+            assert!(cells.iter().all(|c| c.bg == Color::Reset), "{scene:?}");
             if color {
-                assert_eq!(accent, ["▸"]);
+                assert!(
+                    cells.iter().all(|c| matches!(
+                        c.fg,
+                        Color::Reset
+                            | Color::Cyan
+                            | Color::Green
+                            | Color::Yellow
+                            | Color::Red
+                            | Color::Blue
+                    )),
+                    "{scene:?}"
+                );
+                if !matches!(scene, Scene::Progress) {
+                    assert!(
+                        cells
+                            .iter()
+                            .any(|c| c.symbol() == "▸" && c.fg == Color::Cyan),
+                        "{scene:?}"
+                    );
+                } else {
+                    let green: String = cells
+                        .iter()
+                        .filter(|c| c.fg == Color::Green)
+                        .map(|c| c.symbol())
+                        .collect();
+                    assert_eq!(green, "4.0");
+                }
             } else {
-                assert!(accent.is_empty());
+                assert!(cells.iter().all(|c| c.fg == Color::Reset), "{scene:?}");
             }
         }
     }
