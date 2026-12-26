@@ -421,7 +421,7 @@ fn desktop_local_overrides_and_tun_rules_synthesize_cleanly() {
 }
 
 #[test]
-fn desktop_nodes_are_distinct_and_stable_without_changing_mobile() {
+fn desktop_and_mobile_node_defaults_survive_reordering() {
     let mut env = sample_envelope(true);
     let mut edge = env.nodes[0].clone();
     edge.id = "edge".into();
@@ -460,13 +460,241 @@ fn desktop_nodes_are_distinct_and_stable_without_changing_mobile() {
             assert_eq!(&out[i + 1]["tag"], tag);
         }
     }
+    env.nodes[1].protocols.snell = None;
+    env.nodes[0].name = "lax-a".into();
+    env.nodes[1].name = "lax-b".into();
+    let before = mobile_outbounds(&env);
+    assert_eq!(
+        before[0]["outbounds"],
+        serde_json::json!(["lax-a", "lax-b"])
+    );
+    assert_eq!(before[0]["default"], "lax-a");
+    assert_eq!(before[1]["default"], "lax-a · snell");
+    assert_eq!(before[2]["default"], "lax-b · trojan");
+    assert_eq!(before[7]["server"], "192.0.2.24");
     env.nodes.reverse();
     let cfg = serde_json::to_value(synthesize_desktop_mixed(&env, &opts).unwrap()).unwrap();
     assert_eq!(cfg["outbounds"][0]["default"], "edge:trojan");
-    let mobile = serde_json::to_value(synthesize_mobile_tun(&env).unwrap()).unwrap();
-    assert_eq!(mobile["outbounds"][0]["default"], "snell");
+    let after = mobile_outbounds(&env);
+    assert_eq!(after[0]["outbounds"], serde_json::json!(["lax-b", "lax-a"]));
+    assert_eq!(after[0]["default"], before[0]["default"]);
+    assert_eq!(after[1], before[2]);
+    assert_eq!(after[2], before[1]);
     opts.active_protocol = Some(Protocol::Naive);
     assert!(synthesize_desktop_mixed(&env, &opts).is_err());
+}
+
+#[test]
+fn mobile_single_effective_node_is_flat_and_private() {
+    let mut env = sample_envelope(true);
+    let flat = serde_json::to_value(synthesize_mobile_tun(&env).unwrap()).unwrap();
+    assert_eq!(flat, load_golden("mobile-snell"));
+    assert_eq!(flat["outbounds"][0]["default"], "snell");
+    let mut edge = env.nodes[0].clone();
+    edge.id = "edge".into();
+    edge.name = "Hidden node".into();
+    edge.host = "hidden.example.org".into();
+    edge.tls.server_name = Some(edge.host.clone());
+    edge.ip = "192.0.2.33".into();
+    edge.protocols = NodeProtocols::default();
+    env.nodes.insert(0, edge);
+    // Even in Manual mode, an empty-protocol node omitted from outbounds must not leak via direct_exceptions.
+    env.routing
+        .direct_exceptions
+        .domains
+        .push("HIDDEN.EXAMPLE.ORG".into());
+    env.routing
+        .direct_exceptions
+        .ip_cidrs
+        .push("192.0.2.33/32".into());
+    assert_eq!(
+        serde_json::to_value(synthesize_mobile_tun(&env).unwrap()).unwrap(),
+        flat
+    );
+    env.nodes[0].protocols.trojan = Some(TrojanEndpoint {
+        port: 443,
+        password: Secret::from("hidden-edge-password"),
+    });
+    for mode in [
+        sbm_model::NodeSelectionMode::Pinned,
+        sbm_model::NodeSelectionMode::Auto,
+    ] {
+        env.routing.node_selection_mode = mode;
+        assert_eq!(
+            serde_json::to_value(synthesize_mobile_tun(&env).unwrap()).unwrap(),
+            flat
+        );
+    }
+
+    // Non-canonical IPv6 / shared host / operator direct_domain_suffixes must stay intact on the selected node.
+    let mut shared = sample_envelope(true);
+    shared.nodes[0].ip = "2001:db8::1".into();
+    shared.nodes[0].host = "vpn.example.com".into();
+    let mut hidden = shared.nodes[0].clone();
+    hidden.id = "edge".into();
+    hidden.host = " vpn.example.com ".into();
+    hidden.ip = "2001:0db8::1".into();
+    shared.nodes.push(hidden);
+    shared.routing.node_selection_mode = sbm_model::NodeSelectionMode::Auto;
+    shared.routing.direct_exceptions = sbm_model::DirectExceptions {
+        domains: vec!["vpn.example.com".into()],
+        domain_suffixes: vec!["vpn.example.com".into(), "example.org".into()],
+        ip_cidrs: vec!["2001:db8::1/128".into()],
+    };
+    let rendered = serde_json::to_value(synthesize_mobile_tun(&shared).unwrap()).unwrap();
+    let rendered_str = serde_json::to_string(&rendered).unwrap();
+    assert!(rendered_str.contains("vpn.example.com"));
+    assert!(rendered_str.contains("example.org"));
+    assert!(rendered_str.contains("2001:db8::1/128"));
+
+    // Distinct hidden IPv6 CIDR in non-canonical form is still scrubbed cleanly.
+    shared.nodes[1].host = "secret-edge.example.net".into();
+    shared.nodes[1].ip = "2001:db8::2".into();
+    shared
+        .routing
+        .direct_exceptions
+        .domains
+        .push("SECRET-EDGE.EXAMPLE.NET.".into());
+    shared
+        .routing
+        .direct_exceptions
+        .ip_cidrs
+        .push("2001:0db8::2/128".into());
+    let scrubbed = serde_json::to_string(&synthesize_mobile_tun(&shared).unwrap()).unwrap();
+    assert!(!scrubbed.to_ascii_lowercase().contains("secret-edge"));
+    assert!(!scrubbed.contains("2001:0db8::2"));
+    assert!(!scrubbed.contains("2001:db8::2"));
+    assert!(scrubbed.contains("vpn.example.com"));
+    assert!(scrubbed.contains("example.org"));
+}
+
+fn mobile_outbounds(env: &Envelope) -> Vec<Value> {
+    let out = serde_json::to_value(synthesize_mobile_tun(env).unwrap().outbounds).unwrap();
+    let out = out.as_array().unwrap();
+    let tags: Vec<_> = out.iter().map(|o| o["tag"].as_str().unwrap()).collect();
+    assert_eq!(
+        tags.iter().collect::<std::collections::HashSet<_>>().len(),
+        out.len()
+    );
+    assert_eq!(tags[0], "proxy");
+    assert_eq!(&tags[tags.len() - 2..], ["direct", "direct-system"]);
+    let groups = out[0]["outbounds"].as_array().unwrap();
+    assert_eq!(groups.len(), env.nodes.len());
+    for selector in &out[..=groups.len()] {
+        assert_eq!(selector["type"], "selector");
+        assert_eq!(selector["interrupt_exist_connections"], true);
+        assert!(
+            selector["outbounds"]
+                .as_array()
+                .unwrap()
+                .contains(&selector["default"])
+        );
+    }
+    let mut leaf = groups.len() + 1;
+    for (i, node) in env.nodes.iter().enumerate() {
+        let group = groups[i].as_str().unwrap();
+        assert_eq!(tags[i + 1], group);
+        let enabled = node.protocols.enabled_protocols();
+        let expected: Vec<_> = enabled.iter().map(|p| format!("{group} · {p}")).collect();
+        assert_eq!(out[i + 1]["outbounds"], serde_json::json!(expected));
+        for (tag, p) in expected.iter().zip(enabled) {
+            assert_eq!(tags[leaf], tag);
+            assert_eq!(out[leaf]["type"], p.as_str());
+            assert_eq!(out[leaf]["server"], node.ip);
+            leaf += 1;
+        }
+    }
+    assert_eq!(leaf + 2, out.len());
+    out.clone()
+}
+
+#[test]
+fn mobile_group_tags_are_sanitized_globally_unique_and_order_independent() {
+    let check = |cases: &[(&str, &str, &str)]| {
+        let mut env = sample_envelope(true);
+        let template = env.nodes[0].clone();
+        env.nodes = cases
+            .iter()
+            .map(|&(id, name, _)| NodeSpec {
+                id: id.into(),
+                name: name.into(),
+                ..template.clone()
+            })
+            .collect();
+        env.routing.default_node = Some(cases[0].0.into());
+        let mut expected: Vec<_> = cases.iter().map(|c| c.2).collect();
+        for _ in 0..2 {
+            let out = mobile_outbounds(&env);
+            assert_eq!(out[0]["outbounds"], serde_json::json!(expected));
+            assert_eq!(out[0]["default"], cases[0].2);
+            env.nodes.reverse();
+            expected.reverse();
+        }
+    };
+    check(&[("main", "lax", "lax (main)"), ("edge", "lax", "lax (edge)")]);
+    check(&[
+        ("main", "proxy", "proxy (main)"),
+        ("a", "direct", "direct (a)"),
+        ("b", "direct-system", "direct-system (b)"),
+        ("c", "snell", "snell (c)"),
+        ("d", "trojan", "trojan (d)"),
+        ("e", "naive", "naive (e)"),
+        ("f", "hysteria2", "hysteria2 (f)"),
+    ]);
+    check(&[
+        ("main", "", "main"),
+        ("a", " \t\n ", "a"),
+        ("zw", "\u{200b}\u{2060}\u{feff}", "zw"),
+        (
+            "b",
+            "\u{200e}\u{200f}\u{061c}\u{202a}\u{202e}\u{2066}\u{2069}",
+            "b",
+        ),
+        ("c", "  東\u{202d}京 \u{2003}  l\0a\u{2067}x   ", "東京 lax"),
+        ("d", "Tokyo\tJP\n01", "Tokyo JP 01"),
+    ]);
+    check(&[
+        ("proxy", "", "proxy (proxy)"),
+        ("direct", "", "direct (direct)"),
+    ]);
+    check(&[
+        ("main", "lax", "lax (main)"),
+        ("b", "lax · snell", "lax · snell (b)"),
+    ]);
+    check(&[
+        ("main", "lax", "node:main"),
+        ("b", "lax", "lax (b)"),
+        ("c", "lax (main)", "lax (main) (c)"),
+        ("k", "node:main", "node:main (k)"),
+        ("m", "node:main · snell", "node:main · snell (m)"),
+    ]);
+}
+
+#[test]
+fn mobile_pinned_and_invalid_ids_fail_closed() {
+    let mut env = sample_envelope(true);
+    let mut other = env.nodes[0].clone();
+    other.id = "other".into();
+    env.nodes.push(other);
+
+    env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Pinned;
+    env.routing.default_node = Some("missing".into());
+    assert!(synthesize_mobile_tun(&env).is_err());
+
+    env.routing.default_node = None;
+    assert!(synthesize_mobile_tun(&env).is_err());
+
+    env.routing.node_selection_mode = sbm_model::NodeSelectionMode::Manual;
+    env.routing.default_node = Some("main".into());
+    env.nodes[1].id.clear();
+    assert!(synthesize_mobile_tun(&env).is_err());
+
+    // Legacy single-node envelope with empty node ID stays valid and flat.
+    let mut legacy = sample_envelope(true);
+    legacy.nodes[0].id.clear();
+    legacy.routing.default_node = None;
+    let rendered = serde_json::to_value(synthesize_mobile_tun(&legacy).unwrap()).unwrap();
+    assert_eq!(rendered["outbounds"][0]["default"], "snell");
 }
 
 #[test]
@@ -659,8 +887,14 @@ fn all_synthesized_profiles_pass_real_sing_box_check() {
         hy2.port_range = Some("20000:50000".to_string());
     }
 
+    let flat = synthesize_mobile_tun(&env)
+        .unwrap()
+        .to_json_pretty()
+        .unwrap();
+    run_sing_box_check(&binary, "mobile-tun-flat", &flat);
     let mut other = env.nodes[0].clone();
     other.id = "second".into();
+    other.protocols.snell = None;
     other.ip = "192.0.2.91".into();
     other.protocols.naive = None;
     env.nodes.push(other);
@@ -701,7 +935,7 @@ fn all_synthesized_profiles_pass_real_sing_box_check() {
         .expect("mobile tun")
         .to_json_pretty()
         .expect("json");
-    run_sing_box_check(&binary, "mobile-tun", &mobile_json);
+    run_sing_box_check(&binary, "mobile-tun-grouped", &mobile_json);
 
     // Server configs require TLS enabled for Hysteria2/Naive; use an ephemeral keypair
     // generated by `sing-box generate tls-keypair` to validate full TLS + Snell + services: api.
