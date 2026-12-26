@@ -1,6 +1,6 @@
 # sing-box-manager 未来路线图
 
-> 2026-12-26 · 基线 `v0.13.0`（已移除内建 RGB 配色主题与 `sbc config theme`，统一 `sbm-ui` CLI/TUI 为透明终端原生 ANSI 16 色语义，落地纯展示态 `nodes.<id>.note` 与全链路兼容/降级护栏，并升级 `sbc` 极简节点卡片、诚实用量、`ipcheck.ing` 风格当前路径诊断仪表盘与 `M` 键白名单式隐私遮罩；更早基线含 `v0.12.0` 统一 HTTP 重试/鉴权提示、`sbm version --check`、本地只读多节点账单 `sbm billing`、发布模块拆分与 HTTP 传输收敛、`v0.11.x` 多节点无状态边缘、`nodes.<id>.access: explicit`、`nodes.<id>.name`、`sbm check` 默认脱敏、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
+> 2026-12-26 · 基线 `v0.13.1`（已移除内建 RGB 配色主题与 `sbc config theme` 及 Nerd Font 依赖，统一 `sbm-ui` CLI/TUI 为纯 Unicode 与透明终端原生 ANSI 16 色层次，落地纯展示态 `nodes.<id>.note` 与全链路兼容/降级护栏，并升级 `sbc` 极简节点卡片、自然语言用量/重置日与跨太平洋延迟着色、`ipcheck.ing` 风格当前路径诊断仪表盘、旧缓存首次启动自动静默刷新及 `M` 键白名单式隐私遮罩；更早基线含 `v0.12.0` 统一 HTTP 重试/鉴权提示、`sbm version --check`、本地只读多节点账单 `sbm billing`、发布模块拆分与 HTTP 传输收敛、`v0.11.x` 多节点无状态边缘、`nodes.<id>.access: explicit`、`nodes.<id>.name`、`sbm check` 默认脱敏、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个用户可见主题，按顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
@@ -36,7 +36,7 @@
 
 **TL;DR：** 重构订阅者 Web 门户的节点介绍卡片、信息密度与视觉交互，并新增可选纯文本 `portal.contact` 管理员联系方式（默认折叠、仅对已鉴权订阅者可见）。
 
-- **Web 门户体验重构**：在 [sbm-web](../crates/sbm-web/src/lib.rs) 中全面升级订阅者门户的视觉层次、移动端/桌面端导入引导、用量与配额状态呈现，并直接复用 `v0.13.0` 落地的 `nodes.<id>.note` 渲染各节点介绍卡片（具体页面方案在 `v0.13.0` 发版后通过 `/grill-me` 细化）。
+- **Web 门户体验重构**：在 [sbm-web](../crates/sbm-web/src/lib.rs) 中全面升级订阅者门户的视觉层次、移动端/桌面端导入引导、用量与配额状态呈现，并直接复用 `v0.13.0` 落地的 `nodes.<id>.note` 渲染各节点介绍卡片（具体页面方案通过 `/grill-me` 细化）。
 - **可选管理员联系方式 `portal.contact`**：在 [config.rs](../crates/sbm/src/config.rs) 的 `portal.contact` 新增可选极简纯文本字段（1–2 行，配合 `Option` + `skip_serializing_if` 保历史兼容），走声明式配置边界（`inventory.sops.yaml` → `runtime.yaml` → `Envelope` 可选字段，不进 `sbm.db`）；Rust 层以 `Secret<String>` 脱敏，不影响 `sing-box` 合成配置与客户端指纹。仅向已鉴权订阅者展示（Web 门户默认折叠/点开查看，按需同步在 `sbc` TUI 帮助与异常区展示）。
 
 ---

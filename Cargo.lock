@@ -1540,7 +1540,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sbc"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "sbc-core"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "sbc-platform"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "sbm"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-config"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "sbm-model",
  "serde",
@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-crypto"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-model"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "semver",
  "serde",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-ui"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anstyle",
  "clap",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "sbm-web"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "askama",
  "qrcode",
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "flate2",
  "sbm-crypto",
