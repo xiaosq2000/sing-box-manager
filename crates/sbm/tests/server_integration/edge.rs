@@ -92,6 +92,11 @@ fn record_edge_receipt_requires_existing_matching_portal_and_known_edge() {
         invalid["receipt"]["verification_level"] = json!(bad_level);
         submit(&invalid, false);
     }
+    for timestamp in [0, -1] {
+        let mut invalid = payload.clone();
+        invalid["receipt"]["verified_at_unix"] = json!(timestamp);
+        submit(&invalid, false);
+    }
     let mut future = payload.clone();
     future["receipt"]["verified_at_unix"] =
         json!(Utc::now().timestamp() + sbm::quota::PROVIDER_MAX_FUTURE_SKEW_SECS + 60);
@@ -119,7 +124,14 @@ fn record_edge_receipt_requires_existing_matching_portal_and_known_edge() {
         submit_raw(&exact_bytes, &[], true).0,
         json!({"recorded":true})
     );
+    let before = Utc::now().timestamp();
     assert_eq!(submit(&payload, true).0, json!({"recorded":true}));
+    let verified = db
+        .get_node_enforcement_receipt("edge")
+        .unwrap()
+        .unwrap()
+        .verified_at_unix;
+    assert!((before..=Utc::now().timestamp()).contains(&verified));
     payload["receipt"]["applied_generation"] = json!(generation - 1);
     assert_eq!(submit(&payload, true).0, json!({"recorded":false}));
     assert_eq!(

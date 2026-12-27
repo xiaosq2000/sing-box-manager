@@ -7,8 +7,19 @@ use sbm::{
 };
 use serde_json::json;
 
-#[derive(clap::Subcommand, Debug, Clone, Copy)]
+#[derive(clap::Subcommand, Debug, Clone)]
 pub enum Action {
+    /// Query providers on this workstation and reconcile Portal and Edge enforcement.
+    Sync {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long,default_value=sbm::provision::DEFAULT_REMOTE_ROOT)]
+        remote_root: String,
+    },
     /// Compare current policy with the last root receipt without writing any state.
     Status {
         #[arg(long)]
@@ -31,8 +42,79 @@ pub enum Action {
     },
 }
 
+pub(super) fn sync(
+    cli: &super::Cli,
+    node: Option<&str>,
+    dry_run: bool,
+    json: bool,
+    remote_root: &str,
+) -> Result<(), String> {
+    use sbm::quota_sync::{self, QuotaSyncOptions};
+    use sbm_ui::{Ui, safe_text};
+    if cli.remote.is_some() {
+        return Err("sbm quota sync always runs locally on the operator workstation (provider API keys never leave the workstation); omit --remote".into());
+    }
+    let project_root = super::resolve_project_root();
+    let dotenv = super::load_local_env(&project_root);
+    let s = ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+    let report = quota_sync::run(
+        &s,
+        QuotaSyncOptions {
+            node,
+            dry_run,
+            remote_root,
+            lock_path: None,
+        },
+    )?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        let rows = report
+            .nodes
+            .iter()
+            .map(|r| {
+                let mut details = r.drift_reasons.clone();
+                if let Some(err) = r.error.as_deref() {
+                    details.push(err)
+                }
+                vec![
+                    safe_text(&r.node_id),
+                    if r.name.trim().is_empty() {
+                        "-".into()
+                    } else {
+                        safe_text(&r.name)
+                    },
+                    r.role.into(),
+                    safe_text(&format!(
+                        "{} ({})",
+                        r.provider.as_deref().unwrap_or("-"),
+                        r.provider_status
+                    )),
+                    r.ingest_action.into(),
+                    r.sync_action.into(),
+                    safe_text(&details.join(", ")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            Ui::detect().table(
+                &[
+                    "Node", "Name", "Role", "Provider", "Ingest", "Sync", "Detail"
+                ],
+                &rows
+            )
+        );
+    }
+    report.result()
+}
+
 pub fn run(s: &ServerSettings, action: Action) -> Result<(), String> {
     let (mode, json) = match action {
+        Action::Sync { .. } => return Err("quota sync requires workstation dispatch".into()),
         Action::Status { json } => return status(s, json),
         Action::Protect { json } => (Some(OverrideMode::Protect), json),
         Action::Allow { json } => (Some(OverrideMode::Allow), json),

@@ -147,6 +147,10 @@ enum Commands {
         #[arg(long)]
         digest_only: bool,
     },
+    #[command(name = "_quota-sync-portal-info", hide = true)]
+    QuotaSyncPortalInfo,
+    #[command(name = "_ingest-provider-observation", hide = true)]
+    IngestProviderObservation,
     #[command(name = "_record-edge-receipt", hide = true)]
     RecordEdgeReceipt,
     #[command(name = "_edge-state", hide = true)]
@@ -460,7 +464,7 @@ fn record_edge_receipt(settings: &ServerSettings) -> Result<(), String> {
     if input.len() > MAX_RECEIPT_BYTES {
         return Err("edge receipt exceeds 4 KiB".into());
     }
-    let payload: sbm::edge::EdgeReceiptWrite =
+    let mut payload: sbm::edge::EdgeReceiptWrite =
         serde_json::from_slice(&input).map_err(|_| "invalid edge receipt")?;
     let id = &payload.receipt.node_id;
     if settings.node(id).is_none() || id == settings.portal_node_id() {
@@ -471,6 +475,9 @@ fn record_edge_receipt(settings: &ServerSettings) -> Result<(), String> {
         "verified_restarted" | "verified_unchanged"
     ) {
         return Err("invalid edge receipt verification_level".into());
+    }
+    if payload.receipt.verified_at_unix <= 0 {
+        return Err("invalid edge receipt timestamp".into());
     }
     if payload.receipt.verified_at_unix
         > chrono::Utc::now()
@@ -489,6 +496,7 @@ fn record_edge_receipt(settings: &ServerSettings) -> Result<(), String> {
     {
         return Err("edge receipt applied_generation out of bounds".into());
     }
+    payload.receipt.verified_at_unix = chrono::Utc::now().timestamp();
     let recorded = db.record_node_enforcement_receipt(&payload.receipt)?;
     println!("{}", serde_json::json!({"recorded": recorded}));
     Ok(())
@@ -536,6 +544,30 @@ pub(super) fn run() -> Result<(), String> {
             let path = ServerSettings::resolve_config_path(cli.config.as_deref())?;
             let s = ServerSettings::load(Some(&path))?;
             println!("{}", sbm::edge::remote::portal_report(&s, &path)?);
+            Ok(())
+        }
+        Commands::QuotaSyncPortalInfo => {
+            if cli.remote.is_some() {
+                return Err("_quota-sync-portal-info is local only".into());
+            }
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let info = sbm::quota_sync::portal_info(&settings)?;
+            println!(
+                "{}",
+                serde_json::to_string(&info).map_err(|_| "serialize quota sync info")?
+            );
+            Ok(())
+        }
+        Commands::IngestProviderObservation => {
+            if cli.remote.is_some() {
+                return Err("_ingest-provider-observation is local only".into());
+            }
+            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let response = sbm::quota_sync::ingest(&settings, std::io::stdin().lock())?;
+            println!(
+                "{}",
+                serde_json::to_string(&response).map_err(|_| "serialize observation response")?
+            );
             Ok(())
         }
         Commands::RecordEdgeReceipt => {
@@ -639,6 +671,15 @@ pub(super) fn run() -> Result<(), String> {
             };
             account::run_account_command(&settings, action, &ui)
         }
+        Commands::Quota {
+            action:
+                quota::Action::Sync {
+                    node,
+                    dry_run,
+                    json,
+                    remote_root,
+                },
+        } => quota::sync(&cli, node.as_deref(), dry_run, json, &remote_root),
         Commands::Quota { action } => {
             let Some(settings) = forward_or_load_local_settings(&cli)? else {
                 return Ok(());
@@ -807,6 +848,37 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn quota_sync_workstation_only() {
+        let cli = Cli::try_parse_from([
+            "sbm",
+            "quota",
+            "sync",
+            "--node",
+            "lax-b",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command,Some(Commands::Quota{action:quota::Action::Sync{node:Some(id),dry_run:true,json:true,remote_root}}) if id=="lax-b" && remote_root==DEFAULT_REMOTE_ROOT)
+        );
+        let local = Cli::try_parse_from(["sbm", "quota", "sync", "--local"]).unwrap();
+        assert!(local.local && local.remote.is_none());
+        assert!(matches!(
+            local.command,
+            Some(Commands::Quota {
+                action: quota::Action::Sync { .. }
+            })
+        ));
+        let cli = Cli::try_parse_from(["sbm", "quota", "sync", "--remote", "vps"]).unwrap();
+        assert!(
+            quota::sync(&cli, None, false, false, DEFAULT_REMOTE_ROOT)
+                .unwrap_err()
+                .contains("omit --remote")
+        );
     }
 
     #[test]
