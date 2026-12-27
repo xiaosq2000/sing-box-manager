@@ -580,11 +580,19 @@ mod tests {
                     .push(String::from_utf8_lossy(data).into_owned());
             }
             let stdout = if joined.contains("sync --help") {
-                self.capability.into()
+                if self.capability == "legacy" {
+                    "legacy"
+                } else {
+                    "supported"
+                }
+                .into()
             } else if joined.contains("test -e /usr/local/bin/sbm") && self.capability == "fresh" {
                 "absent".into()
             } else if joined.contains("_runtime-capabilities") {
                 if self.capability == "supported" {
+                    r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota"]}"#
+                        .into()
+                } else if self.capability == "v0.15" {
                     r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}"#
                         .into()
                 } else {
@@ -657,22 +665,34 @@ nodes:
         );
         assert!(!ufw_no_hop.contains("REDIRECT --to-ports"));
 
-        for capability in ["fresh", "supported", "legacy"] {
-            let runner = Arc::new(RecordingRunner {
-                capability,
-                commands: Mutex::default(),
-            });
-            let session = SshSession::with_runner("vps.example.com", runner.clone()).unwrap();
-            let mut contact = settings.clone();
-            contact.portal.contact = Some("private-contact".into());
-            let result = provision_remote(&session, &contact, &ProvisionOptions::default());
-            let commands = runner.commands.lock().unwrap().join("\n");
-            if capability != "legacy" {
-                result.unwrap();
-                assert!(commands.contains("private-contact"));
+        for (field, marker) in [
+            ("portal.contact", "private-contact"),
+            ("nodes.quota", "billing_day: 7"),
+        ] {
+            let mut guarded = settings.clone();
+            if field == "portal.contact" {
+                guarded.portal.contact = Some(marker.into());
             } else {
-                assert!(result.unwrap_err().contains("portal.contact"));
-                assert!(!commands.contains("private-contact"));
+                guarded.nodes.get_mut("main").unwrap().billing_day = Some(7);
+            }
+            for capability in ["fresh", "supported", "v0.15", "legacy"] {
+                let runner = Arc::new(RecordingRunner {
+                    capability,
+                    commands: Mutex::default(),
+                });
+                let session = SshSession::with_runner("vps.example.com", runner.clone()).unwrap();
+                let result = provision_remote(&session, &guarded, &ProvisionOptions::default());
+                let commands = runner.commands.lock().unwrap().join("\n");
+                let allowed = capability == "fresh"
+                    || capability == "supported"
+                    || (capability == "v0.15" && field == "portal.contact");
+                if allowed {
+                    result.unwrap();
+                    assert!(commands.contains(marker));
+                } else {
+                    assert!(result.unwrap_err().contains(field));
+                    assert!(!commands.contains(marker));
+                }
             }
         }
 

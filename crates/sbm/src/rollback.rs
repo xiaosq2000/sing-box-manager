@@ -433,16 +433,32 @@ pub(crate) fn verify_portal_runtime_compatibility(
 ) -> Result<(), String> {
     let mut notes = settings.has_node_notes();
     let mut contact = settings.has_portal_contact();
+    // When raw_runtime_yaml is supplied (deploy derived YAML or rollback historical snapshot),
+    // derive node-quota capability strictly from keys written under `nodes.<id>` so rolling back
+    // to a historical v0.7..v0.15 snapshot (whose legacy `traffic_stats.billing_day` was projected
+    // onto `settings.portal_node()` in memory) does not falsely require `nodes.quota`.
+    let mut quota = raw_runtime_yaml.is_none() && settings.has_node_quota_fields();
     // Rollback preserves the original keys, even those normalized away by validation.
     if let Some(raw) = raw_runtime_yaml {
         let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)
             .map_err(|_| "cannot inspect runtime.yaml for required capabilities")?;
         contact |= yaml["portal"].get("contact").is_some();
-        notes |= yaml["nodes"]
-            .as_mapping()
-            .is_some_and(|nodes| nodes.values().any(|node| node.get("note").is_some()));
+        if let Some(nodes) = yaml["nodes"].as_mapping() {
+            for node in nodes.values() {
+                notes |= node.get("note").is_some();
+                quota |= [
+                    "billing_day",
+                    "plan_total",
+                    "plan_total_bytes",
+                    "privileged_reserve",
+                    "protection_source",
+                ]
+                .iter()
+                .any(|key| node.get(*key).is_some());
+            }
+        }
     }
-    if !notes && !contact {
+    if !notes && !contact && !quota {
         return Ok(());
     }
 
@@ -455,11 +471,15 @@ pub(crate) fn verify_portal_runtime_compatibility(
         "sudo -n -u sbm {} _runtime-capabilities",
         shell_quote(binary)
     );
+    let quota_error = "target sbm lacks confirmed support for nodes.quota; upgrade sbm or select a snapshot without node quota fields";
     let note_error = "target sbm cannot read nodes.<id>.note in runtime.yaml";
     let contact_error = "target sbm lacks confirmed support for portal.contact; upgrade sbm or remove portal.contact";
     let out = session.run_remote_raw(&command, None)?;
     if !out.success() {
         if out.exit_code == 2 {
+            if quota {
+                return Err(quota_error.into());
+            }
             if contact {
                 return Err(contact_error.into());
             }
@@ -489,6 +509,14 @@ pub(crate) fn verify_portal_runtime_compatibility(
         .map_err(|_| "invalid sbm _runtime-capabilities response")?;
     if caps.schema_version != 1 {
         return Err("unsupported sbm _runtime-capabilities schema".into());
+    }
+    if quota
+        && !caps
+            .runtime_fields
+            .iter()
+            .any(|field| field == "nodes.quota")
+    {
+        return Err(quota_error.into());
     }
     if contact
         && !caps
@@ -737,8 +765,8 @@ pub fn rollback_remote(
             false
         };
         if configured
-            || live_settings.traffic_stats.privileged_reserve.is_some()
-            || target_settings.traffic_stats.privileged_reserve.is_some()
+            || live_settings.any_node_has_privileged_reserve()
+            || target_settings.any_node_has_privileged_reserve()
         {
             return Err(
                 "rollback target lacks sync --reconcile; quota enforcement is configured".into(),
@@ -955,6 +983,7 @@ mod tests {
     struct ScriptedRollbackRunner {
         inventory_stdout: String,
         target_schema: i64,
+        db_quota: bool,
         legacy: std::sync::atomic::AtomicBool,
         fail_binary_backup: std::sync::atomic::AtomicBool,
         target_manifest_json: String,
@@ -1019,7 +1048,7 @@ mod tests {
             }
             if line.contains("quota status --json") {
                 return Ok(CmdOutput {
-                    stdout: serde_json::json!({"quota_configured":true}).to_string(),
+                    stdout: serde_json::json!({"quota_configured": self.db_quota}).to_string(),
                     ..Default::default()
                 });
             }
@@ -1070,9 +1099,19 @@ mod tests {
         struct Probe(&'static str);
         impl CmdRunner for Probe {
             fn run(&self, _: &str, args: &[String], _: Option<&[u8]>) -> Result<CmdOutput, String> {
+                if args.join(" ").contains("check --help") && self.0 == "legacy-notes" {
+                    return Ok(CmdOutput {
+                        stdout: "IPs, notes, TLS paths".into(),
+                        ..Default::default()
+                    });
+                }
                 assert!(args.join(" ").contains("_runtime-capabilities"));
                 Ok(CmdOutput {
-                    exit_code: if self.0.is_empty() { 2 } else { 0 },
+                    exit_code: if matches!(self.0, "" | "legacy-notes") {
+                        2
+                    } else {
+                        0
+                    },
                     stdout: self.0.into(),
                     ..Default::default()
                 })
@@ -1081,7 +1120,7 @@ mod tests {
         let settings =
             ServerSettings::load_existing_remote_yaml_str(&sample_runtime_yaml(47071), "fixture")
                 .unwrap();
-        let verify = |reply, raw| {
+        let verify = |reply, raw: &str| {
             let session =
                 SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
             verify_portal_runtime_compatibility(&session, "/bin/sbm", Some(raw), &settings)
@@ -1106,6 +1145,53 @@ mod tests {
         assert!(verify(contact, raw).unwrap_err().contains("note"));
         verify(both, raw).unwrap();
         assert!(verify("invalid", "nodes: {main: {note: '  '}}").is_err());
+
+        verify("legacy-notes", "nodes: {main: {note: null}}").unwrap();
+        let quota = r#"{"schema_version":1,"runtime_fields":["nodes.quota"]}"#;
+        for key in [
+            "billing_day",
+            "plan_total",
+            "plan_total_bytes",
+            "privileged_reserve",
+            "protection_source",
+        ] {
+            let raw = format!("nodes: {{edge: {{{key}: null}}}}");
+            for reply in ["", both] {
+                assert!(verify(reply, &raw).unwrap_err().contains("nodes.quota"));
+            }
+            verify(quota, &raw).unwrap();
+        }
+        let mut normalized = settings.clone();
+        normalized.nodes.get_mut("main").unwrap().billing_day = Some(1);
+        for reply in ["", both, quota] {
+            let session =
+                SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
+            let result =
+                verify_portal_runtime_compatibility(&session, "/bin/sbm", None, &normalized);
+            assert_eq!(result.is_ok(), reply == quota);
+        }
+
+        // Historical v0.7..v0.15 snapshot with legacy traffic_stats.{billing_day, plan_total_bytes}
+        // projects onto target_settings in memory, yet writes zero `nodes.<id>` quota keys on
+        // rollback and must succeed against both v0.15 (`both`) and pre-v0.15 (exit 2) binaries.
+        let v15_raw = format!(
+            "{}traffic_stats:\n  enabled: true\n  timezone: Asia/Shanghai\n  billing_day: 1\n  plan_total_bytes: 1024\n",
+            sample_runtime_yaml(47071)
+        );
+        let v15_settings =
+            ServerSettings::load_existing_remote_yaml_str(&v15_raw, "v15-snapshot").unwrap();
+        assert!(v15_settings.has_node_quota_fields());
+        for reply in ["", both] {
+            let session =
+                SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
+            verify_portal_runtime_compatibility(
+                &session,
+                "/bin/sbm",
+                Some(&v15_raw),
+                &v15_settings,
+            )
+            .unwrap();
+        }
 
         struct TransportFail;
         impl CmdRunner for TransportFail {
@@ -1218,6 +1304,7 @@ mod tests {
         let old_runner = Arc::new(ScriptedRollbackRunner {
             // A v0.9 binary cannot roll back a migrated v4 database.
             target_schema: 3,
+            db_quota: false,
             legacy: Default::default(),
             fail_binary_backup: Default::default(),
             inventory_stdout: inv_stdout.clone(),
@@ -1249,6 +1336,26 @@ mod tests {
                     || c.contains("systemctl")
                     || c.contains("sudo mv"))
         );
+        // No database quota and a quota-free target: live node intent alone blocks downgrade.
+        let runner = Arc::new(ScriptedRollbackRunner {
+            target_schema: crate::store::SCHEMA_VERSION,
+            db_quota: false,
+            legacy: true.into(),
+            fail_binary_backup: false.into(),
+            inventory_stdout: inv_stdout.clone(),
+            target_manifest_json: manifest_json.clone(),
+            live_runtime_yaml: sample_runtime_yaml(47072).replace(
+                "  main:\n",
+                "  main:\n    protection_source: provider\n    privileged_reserve: 10%\n",
+            ),
+            snap_runtime_yaml: sample_runtime_yaml(47071),
+            calls: Default::default(),
+            stdin_payloads: Default::default(),
+        });
+        let ssh = SshSession::with_runner("rollback", runner).unwrap();
+        let err = rollback_remote(&ssh, &RollbackOptions::default()).unwrap_err();
+        assert!(err.contains("quota enforcement is configured"), "{err}");
+
         // A pre-note binary with reconcile support can still restore its own note-less snapshot.
         for target_has_notes in [false, true] {
             let noted = |port| {
@@ -1256,6 +1363,7 @@ mod tests {
             };
             let runner = Arc::new(ScriptedRollbackRunner {
                 target_schema: crate::store::SCHEMA_VERSION,
+                db_quota: false,
                 legacy: false.into(),
                 fail_binary_backup: false.into(),
                 inventory_stdout: inv_stdout.clone(),
@@ -1303,6 +1411,7 @@ mod tests {
             };
             let legacy = Arc::new(ScriptedRollbackRunner {
                 target_schema: crate::store::SCHEMA_VERSION,
+                db_quota: false,
                 legacy: (!modern).into(),
                 fail_binary_backup: false.into(),
                 inventory_stdout: inv_stdout.clone(),
@@ -1335,6 +1444,7 @@ mod tests {
         }
         let runner = Arc::new(ScriptedRollbackRunner {
             target_schema: crate::store::SCHEMA_VERSION,
+            db_quota: true,
             legacy: std::sync::atomic::AtomicBool::new(true),
             fail_binary_backup: std::sync::atomic::AtomicBool::new(true),
             inventory_stdout: inv_stdout,

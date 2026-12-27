@@ -315,11 +315,12 @@ pub fn execution_digest(rendered_json: &str, cert_pem_sha256: Option<&str>) -> S
 
 pub fn current_cycle(s: &ServerSettings, now: DateTime<Utc>) -> Result<CycleIdentity, String> {
     let stats = &s.traffic_stats;
-    let cycle = billing_cycle_for_date(local_date(now, &stats.timezone)?, stats.billing_day);
+    let billing_day = s.portal_node().effective_billing_day();
+    let cycle = billing_cycle_for_date(local_date(now, &stats.timezone)?, billing_day);
     Ok(CycleIdentity::new(
         s.portal_node_id(),
         &stats.timezone,
-        stats.billing_day,
+        billing_day,
         &cycle,
     ))
 }
@@ -333,7 +334,10 @@ pub(crate) fn sample(
     initialized: bool,
 ) -> Result<(BilledUsage, bool), String> {
     let stats = &s.traffic_stats;
-    let cycle = billing_cycle_for_date(local_date(now, &stats.timezone)?, stats.billing_day);
+    let cycle = billing_cycle_for_date(
+        local_date(now, &stats.timezone)?,
+        s.portal_node().effective_billing_day(),
+    );
     db.read_snapshot(|db| {
         let usage = db.portal_cycle_billed_usage(s, &cycle)?;
         let fresh =
@@ -574,7 +578,7 @@ impl EffectiveRoster {
         );
         Ok(Self {
             quota_configured: capped
-                || s.traffic_stats.privileged_reserve.is_some()
+                || s.any_node_has_privileged_reserve()
                 || override_mode.is_some(),
             roster,
             secrets: db.get_node_secrets(node)?,

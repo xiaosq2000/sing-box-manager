@@ -457,7 +457,9 @@ pub(super) fn run() -> Result<(), String> {
 
     match cli.command.take().unwrap() {
         Commands::RuntimeCapabilities => {
-            println!(r#"{{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}}"#);
+            println!(
+                r#"{{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota"]}}"#
+            );
             Ok(())
         }
         Commands::Version(args) => operator::version(&cli, build_version(), args, &ui),

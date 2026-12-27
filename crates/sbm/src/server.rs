@@ -1005,8 +1005,9 @@ async fn portal_traffic(
     let active_allow = account.node_override.as_ref().is_some_and(|o| {
         o.cycle == identity.cycle_identity && o.mode == crate::quota::OverrideMode::Allow
     });
+    let plan_and_reserve = s.resolved_plan_reserve()?;
     let subject_to_auto = s.traffic_stats.enabled
-        && ((!active_allow && !a.privileged && s.traffic_stats.privileged_reserve.is_some())
+        && ((!active_allow && !a.privileged && plan_and_reserve.is_some())
             || a.monthly_quota_bytes.is_some());
     let previously_suspended = receipt
         .as_ref()
@@ -1014,7 +1015,7 @@ async fn portal_traffic(
     // Don't scan the shared pool on ordinary subscriptions without any quota policy.
     let needs_policy = previously_suspended
         || account.node_override.is_some()
-        || s.traffic_stats.privileged_reserve.is_some()
+        || plan_and_reserve.is_some()
         || a.monthly_quota_bytes.is_some();
     let mut traffic = PortalTraffic::default();
     let reading = if s.traffic_stats.enabled {
@@ -1040,7 +1041,10 @@ async fn portal_traffic(
                     };
                     let mut domains = vec![];
                     if page && stats.record_domains && stats.show_user_domains {
-                        let cycle = billing_cycle_for_date(today, stats.billing_day);
+                        let cycle = billing_cycle_for_date(
+                            today,
+                            settings.portal_node().effective_billing_day(),
+                        );
                         if let (Some((start, end)), _) =
                             intersect_domain_window(cycle.start, cycle.end, today)
                         {
@@ -1109,7 +1113,7 @@ async fn portal_traffic(
             .as_ref()
             .map(|o| (o.cycle.clone(), o.mode)),
         observation: input,
-        plan_and_reserve: s.resolved_plan_reserve()?,
+        plan_and_reserve,
     });
     let access = &d.accounts[&a.id];
     let personal = access.personal_blocked;

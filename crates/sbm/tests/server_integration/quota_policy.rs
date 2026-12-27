@@ -181,8 +181,8 @@ fn roster_exports_only_service_owned_certificate_digests() {
 #[test]
 fn observation_matrix_re_evaluates_current_intent_without_crossing_identity_boundaries() {
     let (dir, mut s) = fixture();
-    s.traffic_stats.plan_total_bytes = Some(100);
-    s.traffic_stats.privileged_reserve = Some("10B".parse().unwrap());
+    s.nodes.get_mut("main").unwrap().plan_total_bytes = Some(100);
+    s.nodes.get_mut("main").unwrap().privileged_reserve = Some("10B".parse().unwrap());
     assert!(export_roster_json(&s, false, true).is_err());
     assert!(!s.database_path.exists());
     let mut db = Store::open(&s.database_path).unwrap();
@@ -540,7 +540,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
 #[tokio::test]
 async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     let (dir, mut s) = fixture();
-    s.traffic_stats.privileged_reserve = Some("10B".parse().unwrap());
+    s.nodes.get_mut("main").unwrap().privileged_reserve = Some("10B".parse().unwrap());
     let mut db = Store::open(&s.database_path).unwrap();
     db.ensure_all_nodes_secrets(&s).unwrap();
     let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
