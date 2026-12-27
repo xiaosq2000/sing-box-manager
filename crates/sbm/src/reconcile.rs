@@ -489,6 +489,10 @@ impl NodeAdmission {
         })
     }
 
+    pub(crate) fn has_provider_observation(&self) -> bool {
+        self.provider.is_some()
+    }
+
     pub(crate) fn has_override(&self) -> bool {
         self.node_override.is_some()
     }

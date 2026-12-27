@@ -7,7 +7,9 @@ use serde::Serialize;
 use super::*;
 use crate::model::{ArtifactCatalog, SubscriptionSnapshot, build_version};
 use crate::paths::{FileLock, Layout, current_platform_tag, now_utc_rfc3339};
-use crate::portal::{PortalClient, ProgressObserver, TransferEvent, UsageFetchResult};
+use crate::portal::{
+    PortalClient, ProgressObserver, QuotaFetchResult, TransferEvent, UsageFetchResult,
+};
 use crate::service::ServiceManager;
 use crate::storage::{
     ClientConfig, ClientState, ClientStorage, CredentialsStore, PendingUpgrade, SelectionFallback,
@@ -57,6 +59,8 @@ pub struct UpdateReport {
     /// Only populated for a fresh, accepted usage response from this refresh.
     #[serde(skip)]
     pub usage_fetched_at: Option<String>,
+    #[serde(skip)]
+    pub quota_fetched_at: Option<String>,
     pub activation: ActivationStatus,
     pub activation_error: Option<String>,
     pub pending_activation_retry: bool,
@@ -218,7 +222,8 @@ impl<'a> UpdateExecutor<'a> {
         };
         let mut next = original.clone();
         let mut usage = None;
-        // The software path must never touch the subscription or usage endpoints.
+        let mut quota = None;
+        // The software path must never touch subscription, usage, or quota endpoints.
         let subscription = if software {
             SubscriptionFetch::Skipped
         } else {
@@ -242,7 +247,9 @@ impl<'a> UpdateExecutor<'a> {
             next.envelope_schema_revision = crate::storage::ENVELOPE_CACHE_REVISION;
             next.envelope = Some(fetched.envelope);
             next.etag = fetched.etag;
-            usage = Some(portal.fetch_usage(&link).await);
+            let (u, q) = tokio::join!(portal.fetch_usage(&link), portal.fetch_quota(&link));
+            usage = Some(u);
+            quota = Some(q);
             if fetched.not_modified {
                 SubscriptionFetch::NotModified
             } else {
@@ -274,6 +281,12 @@ impl<'a> UpdateExecutor<'a> {
             usage: match usage.as_ref().map(|u| &u.result) {
                 Some(Ok(UsageFetchResult::Available(..))) => UsageFetch::Available,
                 Some(Ok(UsageFetchResult::Disabled)) => UsageFetch::Disabled,
+                Some(Err(_)) => UsageFetch::Failed,
+                None => UsageFetch::Skipped,
+            },
+            quota: match quota.as_ref().map(|u| &u.result) {
+                Some(Ok(QuotaFetchResult::Available(..))) => UsageFetch::Available,
+                Some(Ok(QuotaFetchResult::Unsupported)) => UsageFetch::Disabled,
                 Some(Err(_)) => UsageFetch::Failed,
                 None => UsageFetch::Skipped,
             },
@@ -374,6 +387,15 @@ impl<'a> UpdateExecutor<'a> {
             && next.apply_usage_commit(outcome)
         {
             report.usage_fetched_at = next.usage_fetched_at.clone();
+        }
+        let commit_quota = actions.iter().any(|action| {
+            matches!(action, Action::CommitState(change) if change.quota != UsageCommit::Preserve)
+        });
+        if commit_quota
+            && let Some(outcome) = quota
+            && next.apply_quota_commit(outcome)
+        {
+            report.quota_fetched_at = next.quota_fetched_at.clone();
         }
         let (mut activation, host) = staged.publish(
             layout,

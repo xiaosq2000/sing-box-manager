@@ -138,6 +138,7 @@ pub struct RemoteObservation {
     pub subscription: SubscriptionFetch,
     pub manifest: ManifestFetch,
     pub usage: UsageFetch,
+    pub quota: UsageFetch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +203,7 @@ pub enum VerifyCandidate {
 pub struct CommitState {
     pub subscription: SubscriptionCommit,
     pub usage: UsageCommit,
+    pub quota: UsageCommit,
     /// Desired notice after commit; `None` clears a stale notice.
     pub pending_upgrade: Option<UpgradeNotice>,
 }

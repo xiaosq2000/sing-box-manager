@@ -959,6 +959,8 @@ pub struct QuotaProtectedNode {
     pub observation: QuotaObservation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub node_protected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -969,6 +971,16 @@ pub struct QuotaProtectedNode {
     pub privileged_exempt: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovering: bool,
+}
+
+/// Multi-node quota protection status (`GET /sub/<token>/quota`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaStatus {
+    pub version: u32,
+    pub observed_at: String,
+    pub timezone: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<QuotaProtectedNode>,
 }
 
 /// Structured traffic and billing quota payload (`GET /sub/<token>/usage`).
@@ -1045,6 +1057,7 @@ impl DomainTrafficRow {
 /// Portal-only notice, independent of subscription and usage wire formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortalQuotaBanner {
+    pub node_name: String,
     pub node: QuotaProtectedNode,
     pub subject_to_auto: bool,
     pub measured: bool,
@@ -1072,7 +1085,7 @@ impl fmt::Debug for PortalNodeSummary {
 pub struct PortalViewModel {
     pub nodes: Vec<PortalNodeSummary>,
     pub contact: Option<Secret<String>>,
-    pub quota_banner: Option<PortalQuotaBanner>,
+    pub quota_banners: Vec<PortalQuotaBanner>,
     pub username: String,
     pub origin: String,
     pub subscription_url: Secret<String>,
@@ -1090,6 +1103,43 @@ pub struct PortalViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_wire_is_additive() {
+        #[derive(Deserialize, Serialize)]
+        struct LegacyNode {
+            node_id: String,
+            decision: QuotaDecision,
+            enforcement: QuotaEnforcement,
+            observation: QuotaObservation,
+        }
+        let mut node: QuotaProtectedNode = serde_json::from_value(serde_json::json!({
+            "node_id": "edge", "decision": "suspended", "enforcement": "verified", "observation": "healthy"
+        })).unwrap();
+        assert_eq!(node.reset_at_unix, None);
+        node.reset_at_unix = Some(1800000000);
+        let legacy: LegacyNode =
+            serde_json::from_value(serde_json::to_value(&node).unwrap()).unwrap();
+        assert_eq!(legacy.node_id, "edge");
+        let old = serde_json::to_value(legacy).unwrap();
+        assert_eq!(
+            serde_json::from_value::<QuotaProtectedNode>(old)
+                .unwrap()
+                .reset_at_unix,
+            None
+        );
+        let mut status = QuotaStatus {
+            version: ENVELOPE_VERSION,
+            observed_at: "2026-01-01T00:00:00Z".into(),
+            timezone: "UTC".into(),
+            nodes: vec![node],
+        };
+        for _ in 0..2 {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(serde_json::from_str::<QuotaStatus>(&json).unwrap(), status);
+            status.nodes.clear();
+        }
+    }
 
     #[test]
     fn loopback_requires_a_bare_host_or_bracketed_ipv6() {

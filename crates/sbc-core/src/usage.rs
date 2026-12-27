@@ -1,9 +1,9 @@
-//! Link-scoped usage cache. Server accounting time and client request time are independent.
+//! Link-scoped usage and protection caches. Server accounting time and client request time are independent.
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use chrono_tz::Tz;
-use sbm_model::Usage;
+use sbm_model::{QuotaProtectedNode, QuotaStatus, Usage};
 
-use crate::portal::{UsageFetchResult, UsageOutcome};
+use crate::portal::{QuotaFetchResult, QuotaOutcome, UsageFetchResult, UsageOutcome};
 use crate::storage::ClientState;
 
 fn timestamp(raw: &str) -> Option<DateTime<Utc>> {
@@ -19,6 +19,9 @@ impl ClientState {
             self.usage = None;
             self.usage_fetched_at = None;
             self.usage_fetch_started_at = None;
+            self.quota_status = None;
+            self.quota_fetched_at = None;
+            self.quota_fetch_started_at = None;
         }
     }
 
@@ -54,6 +57,45 @@ impl ClientState {
         self.usage.is_some()
     }
 
+    /// Apply to the latest state under the writer lock. Only an accepted 200 is fresh.
+    pub fn apply_quota_commit(&mut self, outcome: QuotaOutcome) -> bool {
+        if self.link_id.as_ref() != Some(&outcome.link_id)
+            || self
+                .quota_fetch_started_at
+                .as_deref()
+                .and_then(timestamp)
+                .is_some_and(|t| t >= outcome.started_at)
+        {
+            return false;
+        }
+        match outcome.result {
+            Err(_) => return false,
+            Ok(QuotaFetchResult::Unsupported) => {
+                self.quota_status = None;
+                self.quota_fetched_at = None;
+            }
+            Ok(QuotaFetchResult::Available(quota, received)) => {
+                self.quota_status = Some(*quota);
+                self.quota_fetched_at = Some(received.to_rfc3339_opts(SecondsFormat::Nanos, true));
+            }
+        }
+        // A 404 is a tombstone for older requests, even though no quota remains.
+        self.quota_fetch_started_at = Some(
+            outcome
+                .started_at
+                .to_rfc3339_opts(SecondsFormat::Nanos, true),
+        );
+        self.quota_status.is_some()
+    }
+
+    pub fn display_quota(&self, fresh: bool) -> Option<Vec<QuotaProtectedNode>> {
+        Some(project_quota_for_display(
+            self.quota_status.as_ref()?,
+            fresh,
+            Utc::now(),
+        ))
+    }
+
     pub fn display_usage(&self, fresh: bool) -> Option<ProjectedUsage> {
         Some(project_usage_for_display(
             self.usage.as_ref()?,
@@ -77,6 +119,38 @@ pub fn usage_today(usage: &Usage, now: DateTime<Utc>) -> Option<NaiveDate> {
     )
 }
 
+fn node_notice_current(
+    n: &QuotaProtectedNode,
+    today: Option<NaiveDate>,
+    now: DateTime<Utc>,
+) -> bool {
+    if let Some(ts) = n.reset_at_unix {
+        return now.timestamp() < ts;
+    }
+    n.resume_date
+        .as_deref()
+        .and_then(|date| date.parse::<NaiveDate>().ok())
+        .zip(today)
+        .is_some_and(|(reset, today)| reset > today)
+}
+
+pub fn project_quota_for_display(
+    quota: &QuotaStatus,
+    fresh: bool,
+    now: DateTime<Utc>,
+) -> Vec<QuotaProtectedNode> {
+    let mut nodes = quota.nodes.clone();
+    if !fresh {
+        let today = quota
+            .timezone
+            .parse::<Tz>()
+            .ok()
+            .map(|tz| now.with_timezone(&tz).date_naive());
+        nodes.retain(|n| node_notice_current(n, today, now));
+    }
+    nodes
+}
+
 /// Never mutate the cache or use the client's local calendar to age a server decision.
 pub fn project_usage_for_display(usage: &Usage, fresh: bool, now: DateTime<Utc>) -> ProjectedUsage {
     let mut usage = usage.clone();
@@ -92,7 +166,7 @@ pub fn project_usage_for_display(usage: &Usage, fresh: bool, now: DateTime<Utc>)
         |date: &str| today.is_some_and(|d| date.parse::<NaiveDate>().is_ok_and(|reset| reset > d));
     usage
         .quota_protected_nodes
-        .retain(|n| n.resume_date.as_deref().is_some_and(current));
+        .retain(|n| node_notice_current(n, today, now));
     let quota_stale = usage
         .account_quota
         .as_ref()
@@ -174,6 +248,93 @@ mod tests {
                 && state.usage_fetched_at.is_none()
                 && state.usage_fetch_started_at.is_none()
         );
+    }
+
+    #[test]
+    fn quota_cache_is_independent_and_tombstones_late_responses() {
+        let mut state = ClientState::default();
+        state.select_link("a".into());
+        assert!(state.apply_usage_commit(response(1, Ok(Some(sample())))));
+        let result = |ns, supported| {
+            let started_at = DateTime::from_timestamp(1769900000, ns).unwrap();
+            QuotaOutcome {
+                link_id: "a".into(),
+                started_at,
+                result: Ok(if supported {
+                    QuotaFetchResult::Available(
+                        Box::new(QuotaStatus {
+                            version: 1,
+                            observed_at: started_at.to_rfc3339(),
+                            timezone: "UTC".into(),
+                            nodes: vec![],
+                        }),
+                        started_at,
+                    )
+                } else {
+                    QuotaFetchResult::Unsupported
+                }),
+            }
+        };
+        assert!(state.apply_quota_commit(result(2, true)));
+        assert_eq!(state.display_quota(false), Some(vec![]));
+        assert!(!state.apply_quota_commit(result(1, false)));
+        assert!(state.quota_status.is_some());
+        assert!(!state.apply_quota_commit(result(4, false)));
+        assert!(!state.apply_quota_commit(result(3, true)));
+        assert!(state.quota_status.is_none() && state.quota_fetched_at.is_none());
+        assert!(state.quota_fetch_started_at.is_some());
+        assert_eq!(state.usage, Some(sample()));
+        assert!(state.apply_quota_commit(result(5, true)));
+        state.select_link("b".into());
+        assert!(!state.apply_quota_commit(result(6, true)));
+        assert!(
+            state.quota_status.is_none()
+                && state.quota_fetched_at.is_none()
+                && state.quota_fetch_started_at.is_none()
+        );
+    }
+
+    #[test]
+    fn precise_provider_reset_overrides_calendar_midnight_in_both_caches() {
+        let mut usage = sample();
+        let reset = timestamp("2026-02-01T10:00:00Z").unwrap();
+        for precise in [true, false] {
+            usage.quota_protected_nodes[0].reset_at_unix = precise.then_some(reset.timestamp());
+            let status = QuotaStatus {
+                version: 1,
+                observed_at: usage.updated_at.clone(),
+                timezone: usage.timezone.clone(),
+                nodes: usage.quota_protected_nodes.clone(),
+            };
+            for seconds in [-1, 0, 1] {
+                let now = reset + chrono::Duration::seconds(seconds);
+                let nodes = project_quota_for_display(&status, false, now);
+                assert_eq!(nodes.len(), usize::from(precise && seconds < 0));
+                assert_eq!(
+                    nodes,
+                    project_usage_for_display(&usage, false, now)
+                        .usage
+                        .quota_protected_nodes
+                );
+                assert_eq!(project_quota_for_display(&status, true, now), status.nodes);
+            }
+        }
+        // Invalid timezone still honors an explicit positive reset_at_unix, while <= 0 expires.
+        let mut status = QuotaStatus {
+            version: 1,
+            observed_at: usage.updated_at.clone(),
+            timezone: "bad".into(),
+            nodes: usage.quota_protected_nodes.clone(),
+        };
+        status.nodes[0].reset_at_unix = Some(reset.timestamp());
+        assert_eq!(
+            project_quota_for_display(&status, false, reset - chrono::Duration::seconds(1)).len(),
+            1
+        );
+        for non_positive in [0, -1] {
+            status.nodes[0].reset_at_unix = Some(non_positive);
+            assert!(project_quota_for_display(&status, false, reset).is_empty());
+        }
     }
 
     #[test]

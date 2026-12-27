@@ -8,7 +8,7 @@
 //! - `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer` on all `/sub/*` routes.
 //! - Manifest-allowlisted `/sub/{token}/files/{*path}` streamed asynchronously with path traversal prevention.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -23,7 +23,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hyper::body::{Body as HttpBody, Frame};
 use sbm_config::{
     ClientNodes, default_rule_sets, direct_exceptions_from_hosts, synthesize_mobile_tun,
@@ -31,8 +31,9 @@ use sbm_config::{
 use sbm_crypto::{canonical_etag, sha256_hex};
 use sbm_model::{
     AccountSummary, ClientManifest, ENVELOPE_VERSION, Envelope, NodeSpec, NodeTlsSpec,
-    PortalNodeSummary, PortalOs, PortalViewModel, Protocol, ReleasePointer, RouteStrategy,
-    RoutingSpec, SUPPORTED_PROTOCOLS, Secret, minimum_sing_box_version,
+    PortalNodeSummary, PortalOs, PortalQuotaBanner, PortalViewModel, Protocol, QuotaStatus,
+    ReleasePointer, RouteStrategy, RoutingSpec, SUPPORTED_PROTOCOLS, Secret,
+    minimum_sing_box_version,
 };
 use sbm_web::render_portal_html;
 use serde::Deserialize;
@@ -179,6 +180,7 @@ pub fn build_public_router(state: AppState) -> Router {
         .route("/sub/{token}", get(subscription))
         .route("/sub/{token}/", get(subscription_page))
         .route("/sub/{token}/usage", get(subscription_usage))
+        .route("/sub/{token}/quota", get(subscription_quota))
         .route("/sub/{token}/files/{*path}", get(subscription_file))
         .fallback(static_or_silent_404)
         .layer(middleware::from_fn_with_state(
@@ -204,6 +206,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sub/{token}", get(subscription))
         .route("/sub/{token}/", get(subscription_page))
         .route("/sub/{token}/usage", get(subscription_usage))
+        .route("/sub/{token}/quota", get(subscription_quota))
         .route("/sub/{token}/files/{*path}", get(subscription_file))
         .fallback(static_or_silent_404)
         .layer(middleware::from_fn_with_state(
@@ -905,18 +908,57 @@ async fn subscription(
 
 struct PortalAccount {
     row: AccountWithCredentials,
+    defaults: Option<SubscriptionDefaults>,
     database_identity: String,
     admission: crate::reconcile::NodeAdmission,
+    edge_views: BTreeMap<String, crate::reconcile::EdgeQuotaView>,
+    now: DateTime<Utc>,
 }
 
 impl PortalAccount {
-    fn portal_nodes(
-        &self,
-        settings: &ServerSettings,
-        ids: HashSet<String>,
-    ) -> Option<HashSet<String>> {
-        (self.row.account.enabled && ids.contains(settings.portal_node_id())).then_some(ids)
+    fn portal_nodes(&self, settings: &ServerSettings, ids: &HashSet<String>) -> bool {
+        self.row.account.enabled && ids.contains(settings.portal_node_id())
     }
+}
+
+fn load_portal_account(
+    store: &Store,
+    settings: &ServerSettings,
+    row: AccountWithCredentials,
+    require_portal: bool,
+) -> Result<PortalAccount, String> {
+    use crate::reconcile::{NodeAdmission, load_edge_quota_view};
+    let now = Utc::now();
+    let defaults = subscription_defaults(settings, &row.account, &row.credentials);
+    let mut edge_views = BTreeMap::new();
+    if row.account.enabled
+        && let Some(defaults) = &defaults
+        && (!require_portal
+            || defaults
+                .effective_node_ids
+                .contains(settings.portal_node_id()))
+    {
+        for (id, node) in &settings.nodes {
+            if id == settings.portal_node_id() || !defaults.effective_node_ids.contains(id) {
+                continue;
+            }
+            let admission = NodeAdmission::in_snapshot(store, id)?;
+            if node.privileged_reserve.is_some()
+                || admission.has_override()
+                || admission.has_provider_observation()
+            {
+                edge_views.insert(id.clone(), load_edge_quota_view(settings, store, id, now)?);
+            }
+        }
+    }
+    Ok(PortalAccount {
+        now,
+        defaults,
+        edge_views,
+        row,
+        database_identity: store.database_identity()?,
+        admission: NodeAdmission::in_snapshot(store, settings.portal_node_id())?,
+    })
 }
 
 fn portal_account(
@@ -924,19 +966,55 @@ fn portal_account(
     settings: &ServerSettings,
     row: AccountWithCredentials,
 ) -> Result<PortalAccount, String> {
-    Ok(PortalAccount {
-        row,
-        database_identity: store.database_identity()?,
-        admission: crate::reconcile::NodeAdmission::in_snapshot(store, settings.portal_node_id())?,
-    })
+    load_portal_account(store, settings, row, false)
+}
+
+fn usage_account(
+    store: &Store,
+    settings: &ServerSettings,
+    row: AccountWithCredentials,
+) -> Result<PortalAccount, String> {
+    load_portal_account(store, settings, row, true)
 }
 
 #[derive(Default)]
 struct PortalTraffic {
+    nodes: Vec<PortalNodeSummary>,
     usage: Option<sbm_model::Usage>,
     daily: Vec<sbm_model::DailyTrafficPoint>,
     domains: Vec<sbm_model::DomainTrafficRow>,
-    banner: Option<sbm_model::PortalQuotaBanner>,
+    banners: Vec<PortalQuotaBanner>,
+}
+
+async fn subscription_quota(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    let mut account = match state.authenticated(token, portal_account).await {
+        Ok(data) if data.row.account.enabled => data,
+        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(status) => return status.into_response(),
+    };
+    let s = &state.settings;
+    let Some(defaults) = account.defaults.take() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match portal_traffic(&state, &account, defaults.effective_node_ids, false, None).await {
+        Ok(traffic) => (
+            private_headers(None),
+            axum::Json(QuotaStatus {
+                version: ENVELOPE_VERSION,
+                observed_at: account.now.to_rfc3339(),
+                timezone: s.traffic_stats.timezone.clone(),
+                nodes: traffic.banners.into_iter().map(|b| b.node).collect(),
+            }),
+        )
+            .into_response(),
+        Err(err) => {
+            eprintln!("sbm subscription quota unavailable: {err}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
 
 async fn subscription_usage(
@@ -946,24 +1024,26 @@ async fn subscription_usage(
     if !state.settings.traffic_stats.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let account = match state.authenticated(token, portal_account).await {
+    let mut account = match state.authenticated(token, usage_account).await {
         Ok(data) => data,
         Err(status) => return status.into_response(),
     };
-    let Some(defaults) = subscription_defaults(
-        &state.settings,
-        &account.row.account,
-        &account.row.credentials,
-    ) else {
+    let Some(defaults) = account.defaults.take() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(ids) = account.portal_nodes(&state.settings, defaults.effective_node_ids) else {
+    let ids = defaults.effective_node_ids;
+    if !account.portal_nodes(&state.settings, &ids) {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    match portal_traffic(&state, &account, ids, false).await {
+    }
+    match portal_traffic(&state, &account, ids, true, None).await {
         Ok(PortalTraffic {
-            usage: Some(usage), ..
-        }) => (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response(),
+            usage: Some(mut usage),
+            banners,
+            ..
+        }) => {
+            usage.quota_protected_nodes = banners.into_iter().map(|b| b.node).collect();
+            (StatusCode::OK, private_headers(None), axum::Json(usage)).into_response()
+        }
         Ok(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(err) => {
             eprintln!("sbm usage quota unavailable: {err}");
@@ -972,14 +1052,157 @@ async fn subscription_usage(
     }
 }
 
-// Both endpoints have released the credentials transaction before reading root evidence
-// or acquiring a telemetry reader. Page-only charts share the same billing snapshot.
+fn selectable_node_labels(
+    settings: &ServerSettings,
+    effective_node_ids: &HashSet<String>,
+) -> BTreeMap<String, String> {
+    // Count only selectable names; inaccessible nodes must not affect labels.
+    let mut counts = HashMap::new();
+    let selectable: Vec<_> = settings
+        .nodes
+        .iter()
+        .filter(|(id, _)| effective_node_ids.contains(*id))
+        .map(|(id, node)| {
+            let name = match node.name.trim() {
+                "" => id.as_str(),
+                name => name,
+            };
+            *counts.entry(name).or_insert(0usize) += 1;
+            (id, name)
+        })
+        .collect();
+
+    selectable
+        .into_iter()
+        .map(|(id, name)| {
+            let label = if counts[name] > 1 {
+                format!("{name} ({id})")
+            } else {
+                name.to_owned()
+            };
+            (id.clone(), label)
+        })
+        .collect()
+}
+
+fn edge_banner(
+    id: &str,
+    node_name: String,
+    node: &crate::config::NodeSettings,
+    a: &AccountRecord,
+    view: &crate::reconcile::EdgeQuotaView,
+) -> Option<PortalQuotaBanner> {
+    use crate::quota::OverrideMode;
+    use sbm_model::{QuotaDecision, QuotaEnforcement, QuotaObservation, QuotaProtectedNode};
+    let d = &view.policy;
+    let access = d.accounts.get(&a.id)?;
+    let provider = node.is_provider_managed();
+    let reserve = node.privileged_reserve.is_some();
+    let subject_to_auto =
+        reserve && !a.privileged && d.active_override != Some(OverrideMode::Allow) && provider;
+    let degraded = provider
+        && ((subject_to_auto && (d.node_degraded || !d.provider_measured))
+            || (!subject_to_auto && reserve && d.node_degraded));
+    let measured = !degraded || d.provider_measured;
+    let enforcement = match view.enforcement {
+        "verified" => QuotaEnforcement::Verified,
+        "pending" => QuotaEnforcement::Pending,
+        _ => QuotaEnforcement::Unknown,
+    };
+    // Global Edge roster_digest includes other tenants: an unprotected healthy Edge
+    // awaiting a peer-tenant push must not emit a false Allowed/Pending notice.
+    if !(d.node_protected
+        || (subject_to_auto && (degraded || enforcement == QuotaEnforcement::Unknown)))
+    {
+        return None;
+    }
+    Some(PortalQuotaBanner {
+        node_name,
+        subject_to_auto,
+        measured,
+        node: QuotaProtectedNode {
+            node_id: id.into(),
+            decision: if access.is_suspended() {
+                QuotaDecision::Suspended
+            } else if subject_to_auto && degraded && !measured {
+                QuotaDecision::Unknown
+            } else {
+                QuotaDecision::Allowed
+            },
+            enforcement,
+            observation: if !provider {
+                QuotaObservation::Disabled
+            } else if degraded {
+                QuotaObservation::Degraded
+            } else {
+                QuotaObservation::Healthy
+            },
+            resume_date: access
+                .resume_date
+                .or(d.node_resume_date)
+                .map(|d| d.to_string()),
+            reset_at_unix: if provider { d.node_reset_unix } else { None },
+            node_protected: d.node_protected,
+            node_blocked: access.node_blocked,
+            personal_exceeded: false,
+            privileged_exempt: d.node_protected && a.privileged,
+            recovering: false,
+        },
+    })
+}
+
 async fn portal_traffic(
     state: &AppState,
     account: &PortalAccount,
     ids: HashSet<String>,
-    page: bool,
+    include_usage: bool,
+    page_default: Option<&str>,
 ) -> Result<PortalTraffic, String> {
+    let s = &state.settings;
+    let mut traffic = PortalTraffic::default();
+    // One ordered projection for both wire formats and the page, including labels.
+    for (id, name) in selectable_node_labels(s, &ids) {
+        if let Some(default) = page_default {
+            traffic.nodes.push(PortalNodeSummary {
+                name: name.clone(),
+                is_default: id == default,
+                note: s.nodes[&id].note.clone(),
+            });
+        }
+        if !account.row.account.enabled {
+            continue;
+        }
+        if id == s.portal_node_id() {
+            portal_meter(
+                state,
+                account,
+                &ids,
+                include_usage,
+                page_default.is_some(),
+                name,
+                &mut traffic,
+            )
+            .await?;
+        } else if let Some(view) = account.edge_views.get(&id)
+            && let Some(banner) = edge_banner(&id, name, &s.nodes[&id], &account.row.account, view)
+        {
+            traffic.banners.push(banner);
+        }
+    }
+    Ok(traffic)
+}
+
+// The credentials transaction is released before reading root evidence or telemetry.
+// Page-only charts share the same billing snapshot.
+async fn portal_meter(
+    state: &AppState,
+    account: &PortalAccount,
+    ids: &HashSet<String>,
+    include_usage: bool,
+    page: bool,
+    node_name: String,
+    traffic: &mut PortalTraffic,
+) -> Result<(), String> {
     use crate::quota::{AccountPolicyInput, MonthlyQuota, OverrideMode, PersonalQuotaInput};
     use crate::reconcile::{Identity, ReconcileStatus, current_cycle, observe, sample};
     use sbm_model::{
@@ -987,7 +1210,7 @@ async fn portal_traffic(
     };
     let s = &state.settings;
     let a = &account.row.account;
-    let now = Utc::now();
+    let now = account.now;
     let identity = Identity {
         format_version: 1,
         node_id: s.portal_node_id().into(),
@@ -1012,8 +1235,10 @@ async fn portal_traffic(
         || account.admission.has_override()
         || reserve
         || a.monthly_quota_bytes.is_some();
-    let mut traffic = PortalTraffic::default();
-    let reading = if s.traffic_stats.enabled {
+    let needs_telemetry = s.traffic_stats.enabled
+        && (include_usage || (needs_policy && (!provider || a.monthly_quota_bytes.is_some())));
+    let reading = if needs_telemetry {
+        let ids = ids.clone();
         let settings = Arc::clone(s);
         let account_id = a.id;
         let initialized = identity.initialized(receipt.as_ref());
@@ -1023,7 +1248,11 @@ async fn portal_traffic(
             .read_optional(move |t| {
                 t.read_snapshot(|t| {
                     let stats = &settings.traffic_stats;
-                    let usage = t.user_usage_for_nodes(account_id, &settings, now, Some(&ids))?;
+                    let usage = if include_usage {
+                        Some(t.user_usage_for_nodes(account_id, &settings, now, Some(&ids))?)
+                    } else {
+                        None
+                    };
                     let sample = if needs_policy {
                         Some(sample(t, &settings, now, initialized)?)
                     } else {
@@ -1058,13 +1287,15 @@ async fn portal_traffic(
             .await;
         match result {
             Ok(Some((usage, sample, daily, domains))) => {
-                traffic.usage = Some(usage);
+                traffic.usage = usage;
                 traffic.daily = daily;
                 traffic.domains = domains;
                 Ok(sample)
             }
             Ok(None) => {
-                traffic.usage = Some(TelemetryStore::empty_usage(s, now)?);
+                if include_usage {
+                    traffic.usage = Some(TelemetryStore::empty_usage(s, now)?);
+                }
                 if page {
                     traffic.daily = TelemetryStore::empty_daily_series(today, 30);
                 }
@@ -1079,9 +1310,9 @@ async fn portal_traffic(
         Ok(None)
     };
     if !needs_policy {
-        return Ok(traffic);
+        return Ok(());
     }
-    let date = crate::time::resume_date_after(identity.cycle_identity.cycle_end).to_string();
+    let personal_resume_date = crate::time::resume_date_after(identity.cycle_identity.cycle_end);
     let accounts = vec![AccountPolicyInput {
         account_id: a.id,
         privileged: a.privileged,
@@ -1097,7 +1328,7 @@ async fn portal_traffic(
                 .get(&a.id)
                 .copied()
                 .unwrap_or(0),
-            resume_date: date,
+            resume_date: personal_resume_date.to_string(),
         });
     }
     let d = account.admission.evaluate(
@@ -1123,12 +1354,12 @@ async fn portal_traffic(
     // measurements never leak onto exempt/personal-only accounts, and an uninitialized
     // provider reserve is honestly reported as degraded/unknown.
     let provider_degraded = provider
-        && ((subject_to_node_auto && (d.node_degraded || d.node_reset_unix.is_none()))
+        && ((subject_to_node_auto && (d.node_degraded || !d.provider_measured))
             || (!subject_to_auto && reserve && d.node_degraded));
     let local_degraded = observation.health() == "degraded"
         && ((!provider && (subject_to_node_auto || !subject_to_auto)) || subject_to_personal_auto);
     let degraded = provider_degraded || local_degraded;
-    let measured = (!provider_degraded || d.node_reset_unix.is_some())
+    let measured = (!provider_degraded || d.provider_measured)
         && (!local_degraded || observation.last_known_node_billed_bytes.is_some());
     // Global roster digests include other tenants. Only compare this user's causes.
     let enforcement = match receipt.as_ref().filter(|p| p.verified_for(&identity, now)) {
@@ -1149,7 +1380,7 @@ async fn portal_traffic(
         || recovering
         || (subject_to_auto && (degraded || enforcement != QuotaEnforcement::Verified)))
     {
-        return Ok(traffic);
+        return Ok(());
     }
     let status = QuotaProtectedNode {
         node_id: identity.node_id,
@@ -1172,23 +1403,27 @@ async fn portal_traffic(
             .resume_date
             .or(d.node_resume_date)
             .map(|d| d.to_string()),
+        reset_at_unix: if provider
+            && (!personal
+                || (access.node_blocked && d.node_resume_date >= Some(personal_resume_date)))
+        {
+            d.node_reset_unix
+        } else {
+            None
+        },
         node_protected: d.node_protected,
         node_blocked: access.node_blocked,
         personal_exceeded: personal,
         privileged_exempt: exempt,
         recovering,
     };
-    if page {
-        traffic.banner = Some(sbm_model::PortalQuotaBanner {
-            node: status.clone(),
-            subject_to_auto,
-            measured,
-        });
-    }
-    if let Some(usage) = &mut traffic.usage {
-        usage.quota_protected_nodes.push(status);
-    }
-    Ok(traffic)
+    traffic.banners.push(PortalQuotaBanner {
+        node_name,
+        node: status,
+        subject_to_auto,
+        measured,
+    });
+    Ok(())
 }
 
 async fn subscription_page(
@@ -1196,20 +1431,20 @@ async fn subscription_page(
     AxumPath(token): AxumPath<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let account = match state.authenticated(token.clone(), portal_account).await {
+    let mut account = match state.authenticated(token.clone(), portal_account).await {
         Ok(data) => data,
         Err(status) => return status.into_response(),
     };
-    let snapshot = &account.row;
     let Some(SubscriptionDefaults {
         held,
         default_protocol,
         effective_node_ids,
         default_node_id,
-    }) = subscription_defaults(&state.settings, &snapshot.account, &snapshot.credentials)
+    }) = account.defaults.take()
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let snapshot = &account.row;
     // Preserve the profile-readiness gate without reading any secret values or
     // holding the authentication snapshot while checking deployment metadata.
     let Ok(metadata) = state.readers.read(Store::list_node_secrets).await else {
@@ -1232,45 +1467,20 @@ async fn subscription_page(
         }
     }
 
-    // Count only selectable names; inaccessible nodes must not affect labels.
-    let mut counts = HashMap::new();
-    let selectable: Vec<_> = state
-        .settings
-        .nodes
-        .iter()
-        .filter(|(id, _)| effective_node_ids.contains(*id))
-        .map(|(id, node)| {
-            let name = match node.name.trim() {
-                "" => id.as_str(),
-                name => name,
-            };
-            *counts.entry(name).or_insert(0usize) += 1;
-            (id, node, name)
-        })
-        .collect();
-    let nodes = selectable
-        .into_iter()
-        .map(|(id, node, name)| PortalNodeSummary {
-            name: if counts[name] > 1 {
-                format!("{name} ({id})")
-            } else {
-                name.to_owned()
-            },
-            is_default: id == &default_node_id,
-            note: node.note.clone(),
-        })
-        .collect();
-
-    let traffic = if let Some(ids) = account.portal_nodes(&state.settings, effective_node_ids) {
-        match portal_traffic(&state, &account, ids, true).await {
-            Ok(traffic) => traffic,
-            Err(e) => {
-                eprintln!("sbm portal quota unavailable: {e}");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
+    let traffic = match portal_traffic(
+        &state,
+        &account,
+        effective_node_ids,
+        true,
+        Some(&default_node_id),
+    )
+    .await
+    {
+        Ok(traffic) => traffic,
+        Err(e) => {
+            eprintln!("sbm portal quota unavailable: {e}");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-    } else {
-        PortalTraffic::default()
     };
     let ua = req_headers
         .get(header::USER_AGENT)
@@ -1283,9 +1493,9 @@ async fn subscription_page(
     let stats_cfg = &state.settings.traffic_stats;
     let traffic_enabled = traffic.usage.is_some();
     let model = PortalViewModel {
-        nodes,
+        nodes: traffic.nodes,
         contact: state.settings.portal.contact.clone().map(Secret::new),
-        quota_banner: traffic.banner,
+        quota_banners: traffic.banners,
         username: account.row.account.username,
         origin,
         subscription_url: Secret::new(subscription_url),

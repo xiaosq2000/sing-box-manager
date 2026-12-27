@@ -250,7 +250,7 @@ pub async fn cmd_install(
         &catalog.sbc_version,
     )?;
     let initial_link_id = storage.load_state().unwrap_or_default().link_id;
-    let usage = portal.fetch_usage(&link).await;
+    let (usage, quota) = tokio::join!(portal.fetch_usage(&link), portal.fetch_quota(&link));
 
     let route_override = match &args.route {
         Some(raw) => Some(RouteStrategy::parse_with_alias(raw)?),
@@ -385,6 +385,9 @@ pub async fn cmd_install(
             usage: previous.usage.take(),
             usage_fetched_at: previous.usage_fetched_at.take(),
             usage_fetch_started_at: previous.usage_fetch_started_at.take(),
+            quota_status: previous.quota_status.take(),
+            quota_fetched_at: previous.quota_fetched_at.take(),
+            quota_fetch_started_at: previous.quota_fetch_started_at.take(),
             installed_sbc_version: Some(local_version.clone()),
             installed_sing_box_version: Some(catalog.sing_box_version.clone()),
             pending_upgrade: None,
@@ -396,6 +399,7 @@ pub async fn cmd_install(
         state.select_link(link.link_id());
         state.etag = fetched.etag;
         state.apply_usage_commit(usage);
+        state.apply_quota_commit(quota);
         state.reconcile_selection(&cfg, &fetched.snapshot)?;
 
         // Synthesize candidate runtime config BEFORE committing any files to disk.

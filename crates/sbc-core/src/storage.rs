@@ -10,8 +10,8 @@ use sbm_config::{
     SingBoxConfig, synthesize_desktop_mixed, synthesize_desktop_tun,
 };
 use sbm_model::{
-    ClientOs, ENVELOPE_VERSION, Envelope, MAX_BRUTAL_MBPS, Protocol, RouteStrategy, Secret, Usage,
-    serialize_wire_secret,
+    ClientOs, ENVELOPE_VERSION, Envelope, MAX_BRUTAL_MBPS, Protocol, QuotaStatus, RouteStrategy,
+    Secret, Usage, serialize_wire_secret,
 };
 use serde::{Deserialize, Serialize};
 
@@ -346,6 +346,12 @@ pub struct ClientState {
     pub usage_fetched_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_fetch_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_status: Option<QuotaStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_fetch_started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sbc_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

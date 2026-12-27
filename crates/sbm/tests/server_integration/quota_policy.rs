@@ -331,7 +331,19 @@ async fn portal_provider_protection_without_local_statistics() {
         &s.traffic_stats.timezone,
     )
     .unwrap();
-    assert!(html.contains(&format!("门户节点当前处于流量保护期，预计于 {reset} 恢复")));
+    assert!(html.contains(&format!(
+        "Main Node 当前处于流量保护期，预计于 {reset} 恢复"
+    )));
+    let (code, _, body) = http_request(port, "GET", &format!("{url}quota"), &[]).await;
+    assert_eq!(code, 200);
+    let quota: sbm_model::QuotaStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(quota.nodes[0].reset_at_unix, Some(obs.next_reset_unix));
+    assert_eq!(
+        http_request(port, "GET", &format!("{url}usage"), &[])
+            .await
+            .0,
+        404
+    );
     server.abort();
     drop(db);
     fs::remove_dir_all(dir).unwrap();
@@ -398,6 +410,21 @@ async fn portal_local_personal_meter_and_provider_reserve_are_independent() {
     )
     .unwrap();
     assert_eq!(protected["resume_date"], reset.to_string());
+    assert_eq!(protected["reset_at_unix"], obs.next_reset_unix);
+    let alice_url = format!("/sub/{}/quota", alice.subscription_token.expose_secret());
+    let both = || async {
+        let (code, _, body) = http_request(port, "GET", &alice_url, &[]).await;
+        assert_eq!(code, 200);
+        let mut status: sbm_model::QuotaStatus = serde_json::from_str(&body).unwrap();
+        let n = status.nodes.remove(0);
+        assert!(n.personal_exceeded && n.node_blocked);
+        n
+    };
+    assert_eq!(both().await.reset_at_unix, None);
+    obs.next_reset_unix += 40 * 86400;
+    obs.observation_generation += 1;
+    db.upsert_provider_observation(&obs).unwrap();
+    assert_eq!(both().await.reset_at_unix, Some(obs.next_reset_unix));
     db.set_account_privilege("bob", true).unwrap();
     let exempt = status().await;
     assert_eq!(exempt["privileged_exempt"], true);
@@ -629,7 +656,7 @@ async fn privileged_personal_suspension_uses_last_known_bytes_when_telemetry_fal
         assert!(n.node_protected && !n.node_blocked && n.personal_exceeded && !n.privileged_exempt);
         let (code, _, html) = http_request(port, "GET", &url, &[]).await;
         assert_eq!(code, 200);
-        assert!(html.contains("当前账户本月门户节点流量配额已达上限"));
+        assert!(html.contains("当前账户本月 Main Node 流量配额已达上限"));
         assert!(!html.contains("流量保护期"));
         assert!(html.contains("个人配额\u{3000}8 B / 5 B · 160.0%</span>"));
         assert!(html.contains(r#"aria-label="个人配额使用率 160.0%""#));
@@ -695,8 +722,8 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     );
     let both = html().await;
     assert!(
-        both.contains("门户节点当前处于流量保护期")
-            && both.contains("当前账户本月门户节点流量配额已达上限")
+        both.contains("Main Node 当前处于流量保护期")
+            && both.contains("当前账户本月 Main Node 流量配额已达上限")
             && both.contains("按最近已知计量判断")
     );
     db.set_account_privilege("alice", true).unwrap();
@@ -714,7 +741,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     assert!(
         html()
             .await
-            .contains("门户节点处于流量保护期，当前账户不受此次限制")
+            .contains("Main Node 处于流量保护期，当前账户不受此次限制")
     );
     db.set_account_node_policy(
         "alice",
@@ -728,7 +755,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     db.set_account_quota("alice", Some(MonthlyQuota::new(5).unwrap()))
         .unwrap();
     let excluded = html().await;
-    assert!(!excluded.contains("当前账户本月门户节点流量配额已达上限"));
+    assert!(!excluded.contains("当前账户本月 Main Node 流量配额已达上限"));
     assert!(!excluded.contains("流量保护期") && !excluded.contains("流量统计降级"));
     server.abort();
     drop(db);
@@ -775,7 +802,7 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     db.set_node_quota_override(&cycle, OverrideMode::Protect)
         .unwrap();
     let pending = html().await;
-    assert!(pending.contains("门户节点处于流量保护期，当前账户不受此次限制"));
+    assert!(pending.contains("Main Node 处于流量保护期，当前账户不受此次限制"));
     assert!(!pending.contains("等待执行确认") && !pending.contains("流量统计降级"));
     db.set_account_privilege("alice", false).unwrap();
     assert!(html().await.contains("等待执行确认"));
@@ -788,7 +815,7 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     );
     let suspended = html().await;
     let date = cycle.cycle_end.succ_opt().unwrap();
-    assert!(suspended.contains(&format!("门户节点当前处于流量保护期，预计于 {date} 恢复")));
+    assert!(suspended.contains(&format!("Main Node 当前处于流量保护期，预计于 {date} 恢复")));
     assert!(!suspended.contains("等待执行确认"));
     db.set_node_quota_override(&cycle, OverrideMode::Allow)
         .unwrap();
@@ -911,7 +938,7 @@ async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
         http_request(port, "GET", &url, &[])
             .await
             .2
-            .contains("门户节点当前处于流量保护期，预计于")
+            .contains("Main Node 当前处于流量保护期，预计于")
     );
     assert_eq!(
         http_request(port, "GET", &format!("{url}usage"), &[])
@@ -937,6 +964,102 @@ async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
             .contains("流量保护期")
     );
     server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn portal_provider_combined_with_personal_quota_same_day_and_manual_override_reset_unix() {
+    use chrono::TimeZone;
+    use sbm_model::QuotaStatus;
+    let (dir, mut s) = fixture();
+    s.traffic_stats.enabled = true;
+    s.traffic_stats.timezone = "UTC".into();
+    let mut obs = provider_fixture(&mut s, "main");
+    let now = Utc::now();
+    let cycle = current_cycle(&s, now).unwrap();
+    let personal_resume = cycle.cycle_end.succ_opt().unwrap();
+    // Provider resets at 18:00 UTC on the EXACT same calendar date as personal_resume!
+    let same_day_reset = Utc
+        .from_utc_datetime(&personal_resume.and_hms_opt(18, 0, 0).unwrap())
+        .timestamp();
+    obs.next_reset_unix = same_day_reset;
+    obs.used_bytes = 95; // triggers automatic node protection
+
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    db.upsert_provider_observation(&obs).unwrap();
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    db.set_account_quota("alice", Some(MonthlyQuota::new(5).unwrap()))
+        .unwrap();
+    let mut telemetry = TelemetryStore::open(&telemetry_db_path(&s.database_path)).unwrap();
+    telemetry
+        .apply_usage_deltas(
+            &[UsageRowDelta {
+                node_id: "main".into(),
+                usage_date: cycle.cycle_start,
+                account_id: alice.id,
+                protocol: "trojan".into(),
+                upload_bytes: 10,
+                download_bytes: 0,
+            }],
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+    telemetry
+        .record_collector_health("main", now, true)
+        .unwrap();
+    publish(&s, EffectiveRoster::load(&s, &db).unwrap());
+
+    let (port, server) = wal_server(&s).await;
+    let quota_url = format!("/sub/{}/quota", alice.subscription_token.expose_secret());
+    let fetch = || async {
+        let (code, _, body) = http_request(port, "GET", &quota_url, &[]).await;
+        assert_eq!(code, 200);
+        serde_json::from_str::<QuotaStatus>(&body).unwrap()
+    };
+
+    // Combined Portal provider + personal quota resetting on same calendar day preserves exact reset_at_unix.
+    let combined = fetch().await;
+    let n = &combined.nodes[0];
+    assert!(n.node_blocked && n.personal_exceeded);
+    assert_eq!(
+        n.resume_date.as_deref(),
+        Some(personal_resume.to_string().as_str())
+    );
+    assert_eq!(n.reset_at_unix, Some(same_day_reset));
+
+    // Manual Protect outlasting both provider reset and personal quota emits override expiry.
+    let later = same_day_reset + 10 * 86400;
+    db.set_node_quota_override_with_expiry(&cycle, OverrideMode::Protect, Some(later))
+        .unwrap();
+    let extended = fetch().await;
+    assert_eq!(extended.nodes[0].reset_at_unix, Some(later));
+    assert_eq!(
+        extended.nodes[0].resume_date.as_deref(),
+        Some(
+            chrono::DateTime::from_timestamp(later, 0)
+                .unwrap()
+                .date_naive()
+                .to_string()
+                .as_str()
+        )
+    );
+
+    // Non-automatic manual Protect expiring earlier than provider reset (no personal quota exceeded)
+    // emits the earlier override expiry rather than lingering until provider reset.
+    db.set_account_quota("alice", None).unwrap();
+    obs.used_bytes = 10;
+    obs.observation_generation += 1;
+    db.upsert_provider_observation(&obs).unwrap();
+    let earlier = now.timestamp() + 3600;
+    db.set_node_quota_override_with_expiry(&cycle, OverrideMode::Protect, Some(earlier))
+        .unwrap();
+    let shortened = fetch().await;
+    assert_eq!(shortened.nodes[0].reset_at_unix, Some(earlier));
+
+    server.abort();
+    drop(telemetry);
     drop(db);
     fs::remove_dir_all(dir).unwrap();
 }

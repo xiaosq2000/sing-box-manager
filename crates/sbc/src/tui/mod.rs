@@ -5,9 +5,9 @@ pub mod render;
 mod tests;
 
 use crate::commands::{
-    CheckTargetResult, IpObservation, StatusSnapshot, apply_line_change, apply_route_change,
-    perform_refresh, perform_upgrade, refresh_usage, run_check_matrix, run_ip_observation,
-    run_speed_test, selection::current_snapshot, status_for,
+    CheckTargetResult, IpObservation, LiveFetch, StatusSnapshot, apply_line_change,
+    apply_route_change, perform_refresh, perform_upgrade, refresh_usage, run_check_matrix,
+    run_ip_observation, run_speed_test, selection::current_snapshot, status_for,
 };
 use crate::platform::{build_controller, clash_client_for_state};
 use app::{AppEffect as E, AppState, Feedback, Page, UpgradeProgress, clean};
@@ -237,10 +237,10 @@ fn receive(app: &mut AppState, generation: u64, msg: Update) {
     }
 }
 
-async fn snapshot(st: &ClientStorage, usage: Option<String>) -> Result<Update, String> {
+async fn snapshot(st: &ClientStorage, fetched: LiveFetch) -> Result<Update, String> {
     let cfg = st.load_config()?;
     let state = st.load_state()?;
-    let status = status_for(st, usage, &cfg, &state).await?;
+    let status = status_for(st, fetched, &cfg, &state).await?;
     Ok(Update::Snapshot(Box::new((status, cfg, state))))
 }
 
@@ -378,7 +378,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
             // silently so startup never flashes an unrequested error toast.
             job = Some(tokio::spawn(async move {
                 if let Ok(result) = perform_refresh(&st).await
-                    && let Ok(msg) = snapshot(&st, result.usage_fetched_at).await
+                    && let Ok(msg) = snapshot(&st, result.into()).await
                 {
                     let _ = out.send((generation, msg)).await;
                 }
@@ -407,7 +407,7 @@ pub async fn run_tui(storage: &ClientStorage) -> Result<(), String> {
             let out = tx.clone();
             let generation = app.generation;
             job = Some(tokio::spawn(async move {
-                let msg = snapshot(&st, None)
+                let msg = snapshot(&st, LiveFetch::default())
                     .await
                     .unwrap_or_else(Update::Unavailable);
                 let _ = out.send((generation, msg)).await;
@@ -665,7 +665,7 @@ async fn run_action(
             } else {
                 ("订阅已是最新", "Subscription up to date")
             };
-            return Ok(Some(Feedback::Refresh(zh, en, result.usage_fetched_at)));
+            return Ok(Some(Feedback::Refresh(zh, en, result.into())));
         }
         E::Upgrade => {
             let observer = upgrade_observer(seq, progress);

@@ -270,6 +270,30 @@ async fn completed_tamper_oversize_and_http_rejections_never_retry() {
 }
 
 #[tokio::test]
+async fn quota_rejects_wrong_version_and_echoed_credentials() {
+    for (version, timezone, expected) in [
+        (99, "UTC", "unsupported quota version"),
+        (1, TOKEN, "refusing to cache"),
+    ] {
+        let body = serde_json::json!({
+            "version": version, "observed_at": "2026-01-01T00:00:00Z", "timezone": timezone,
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let link = serve(vec![(response, Some(b""))]).await;
+        let err = PortalClient::default()
+            .fetch_quota(&link)
+            .await
+            .result
+            .unwrap_err();
+        assert!(err.contains(expected) && !err.contains(TOKEN));
+    }
+}
+
+#[tokio::test]
 async fn metadata_timeout_names_resource_and_phase() {
     let client = PortalClient {
         timeout: Duration::from_millis(150),

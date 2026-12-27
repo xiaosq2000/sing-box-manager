@@ -128,6 +128,9 @@ fn populated_state() -> AppState {
         quota_stale: false,
         cycle_stale: false,
         usage_fetched_at: None,
+        quota_fetched_at: None,
+        quota_nodes: vec![],
+        quota_fresh: false,
         usage: Some(Usage {
             account_quota: None,
             quota_protected_nodes: vec![],
@@ -184,6 +187,7 @@ fn status_reports_only_account_specific_suspension_causes() {
         enforcement: sbm_model::QuotaEnforcement::Verified,
         observation: sbm_model::QuotaObservation::Healthy,
         resume_date: None,
+        reset_at_unix: None,
         node_protected: true,
         node_blocked: false,
         personal_exceeded: true,
@@ -354,6 +358,54 @@ fn multi() -> AppState {
     a.apply_snapshot(a.status.clone().unwrap(), a.config.clone(), state);
     press(&mut a, 'h');
     a
+}
+
+#[test]
+fn authoritative_edge_notice_without_usage_and_empty_quota_after_recovery() {
+    let mut a = multi();
+    a.ui.zh = false;
+    a.focus.node = 1;
+    let s = a.status.as_mut().unwrap();
+    let notice = serde_json::from_value(serde_json::json!({
+        "node_id":"edge", "decision":"suspended", "enforcement":"verified",
+        "observation":"healthy", "node_blocked":true, "resume_date":"2099-02-01"
+    }))
+    .unwrap();
+    s.usage.as_mut().unwrap().quota_protected_nodes.push(notice);
+    assert!(
+        s.usage_lines(false, false)
+            .join("\n")
+            .contains("Suspended · edge")
+    );
+    s.quota_fetched_at = Some("2026-01-01T00:00:00Z".into());
+    // Stale cached /quota must not mask fresh /usage during a split transient /quota failure.
+    assert!(
+        s.usage_lines(false, false)
+            .join("\n")
+            .contains("Suspended · edge")
+    );
+    // Fresh empty /quota after recovery supersedes /usage.
+    s.quota_fresh = true;
+    assert!(!s.usage_lines(false, false).join("\n").contains("Suspended"));
+    s.quota_fresh = false;
+    s.usage_fresh = false;
+    s.quota_nodes = s.usage.take().unwrap().quota_protected_nodes;
+    assert!(
+        s.usage_lines(false, false)
+            .join("\n")
+            .contains("Suspended · edge")
+    );
+    let view = screen(&mut a, 80, 24);
+    assert!(
+        view.contains("Suspended") && !view.contains("0 B"),
+        "{view}"
+    );
+    a.popup = Some(Popup::Subscription);
+    let view = screen(&mut a, 80, 24);
+    assert!(
+        view.contains("2099-02-01") && view.contains("Suspended"),
+        "{view}"
+    );
 }
 
 #[test]
@@ -1779,6 +1831,20 @@ fn canaries() -> AppState {
     s.account = Some("CAN-account".into());
     s.last_refresh_at = Some("CAN-refresh".into());
     s.usage_fetched_at = Some("CAN-usage".into());
+    s.quota_fetched_at = Some("CAN-quota-at".into());
+    s.quota_nodes = vec![sbm_model::QuotaProtectedNode {
+        node_id: "can-id".into(),
+        decision: sbm_model::QuotaDecision::Suspended,
+        enforcement: sbm_model::QuotaEnforcement::Verified,
+        observation: sbm_model::QuotaObservation::Healthy,
+        resume_date: Some("CAN-quota-resume".into()),
+        reset_at_unix: None,
+        node_protected: true,
+        node_blocked: true,
+        personal_exceeded: false,
+        privileged_exempt: false,
+        recovering: false,
+    }];
     s.desktop_scope_state = "CAN-desktop".into();
     s.lines.live_line = Some(line("can-id", Protocol::Trojan));
     s.lines.saved_line = Some(line("can-id", Protocol::Hysteria2));
@@ -1881,7 +1947,10 @@ fn masked_render_allowlist_covers_all_pages_modals_and_compact_previews() {
             a.show_feedback(Feedback::Refresh(
                 "已刷新",
                 "Refreshed",
-                Some("CAN-detail".into()),
+                crate::commands::LiveFetch {
+                    usage_fetched_at: Some("CAN-detail".into()),
+                    quota_fetched_at: Some("CAN-quota".into()),
+                },
             ));
         }
         if phase == 2 {
