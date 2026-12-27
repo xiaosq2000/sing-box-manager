@@ -248,7 +248,7 @@ enum Commands {
         action: AccountAction,
     },
 
-    /// Inspect or override portal quota protection for this billing cycle.
+    /// Sync, inspect, or override quota protection on the Portal and Edges.
     Quota {
         #[command(subcommand)]
         action: quota::Action,
@@ -681,7 +681,7 @@ pub(super) fn run() -> Result<(), String> {
                 },
         } => quota::sync(&cli, node.as_deref(), dry_run, json, &remote_root),
         Commands::Quota { action } => {
-            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+            let Some(settings) = forward_or_load(&cli, fanout::quota_targets(&action))? else {
                 return Ok(());
             };
             quota::run(&settings, action)
@@ -879,6 +879,19 @@ mod tests {
                 .unwrap_err()
                 .contains("omit --remote")
         );
+    }
+
+    #[test]
+    fn quota_node_options() {
+        for args in [
+            "status --node lax-b --json",
+            "protect --node lax-b --until 2027-02-01",
+            "allow --node lax-b --until 2027-02-01T00:00:00Z",
+            "auto --node lax-b",
+        ] {
+            Cli::try_parse_from(["sbm", "quota"].into_iter().chain(args.split_whitespace()))
+                .unwrap();
+        }
     }
 
     #[test]

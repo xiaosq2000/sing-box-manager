@@ -23,6 +23,285 @@ fn fixture() -> (PathBuf, ServerSettings) {
 }
 
 #[test]
+fn multi_node_quota_cli_and_receipts() {
+    use sbm::{
+        provider::ProviderConfig,
+        quota::{MonthlyQuota, NodeEnforcementReceipt},
+    };
+    use serde_json::{Value, json};
+    let (dir, mut s) = fixture();
+    s.nodes.get_mut("edge").unwrap().name.clear();
+    s.nodes.get_mut("main").unwrap().name = "vpn.example.com".into();
+    s.traffic_stats.timezone = "Asia/Shanghai".into();
+    let mut manual = s.nodes["edge"].clone();
+    manual.host = "manual-edge.example.org".into();
+    manual.ssh_target = Some("manual-edge-alias".into());
+    manual.name = "Manual Edge".into();
+    manual.provider = None;
+    manual.protection_source = None;
+    manual.privileged_reserve = None;
+    manual.plan_total_bytes = None;
+    manual.tls = Default::default();
+    s.nodes.insert("manual-edge".into(), manual);
+    let mut obs = quota_policy::provider_fixture(&mut s, "edge");
+    s.nodes.get_mut("edge").unwrap().provider = Some(ProviderConfig::Kiwivm {
+        veid: "987654321".into(),
+        api_key_env: Some("TEST_KIWIVM_KEY".into()),
+        api_key: None,
+    });
+    s.validate().unwrap();
+    obs.used_bytes = 30;
+    fs::write(
+        dir.join("fixture.yaml"),
+        serde_yaml_ng::to_string(&s).unwrap(),
+    )
+    .unwrap();
+    let mut missing_db_settings = s.clone();
+    missing_db_settings.database_path = dir.join("missing.db");
+    assert!(
+        WireNodeRoster::export(&missing_db_settings, "main")
+            .unwrap_err()
+            .contains("portal")
+    );
+    let mut db = Store::open(&s.database_path).unwrap();
+    assert!(sbm::reconcile::load_edge_quota_view(&s, &db, "main", chrono::Utc::now()).is_err());
+    let cli = |args: &str, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .current_dir(&dir)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("TEST_KIWIVM_KEY", "super-secret-kiwivm-api-key")
+            .args(["--local", "--config", "fixture.yaml", "quota"])
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), ok, "{args}: {err}");
+        if ok {
+            String::from_utf8(out.stdout).unwrap()
+        } else {
+            err
+        }
+    };
+    let run =
+        |args: &str| serde_json::from_str::<Value>(&cli(&format!("{args} --json"), true)).unwrap();
+    let edge = || run("status --node edge");
+    let manual_edge = || run("status --node manual-edge");
+    for action in ["protect", "allow", "auto"] {
+        assert!(
+            cli(action, false)
+                .contains("multiple nodes configured (edge, main, manual-edge); specify --node")
+        );
+    }
+    for action in ["status", "protect", "allow", "auto"] {
+        assert!(cli(&format!("{action} --node absent"), false).contains("unknown node"));
+    }
+    assert!(
+        cli("protect --node main --until 2099-01-01", false)
+            .contains("only supported for provider-managed")
+    );
+    assert!(
+        cli("protect --node manual-edge --until 2099-01-01", false).contains("non-provider nodes")
+    );
+    assert_eq!(manual_edge()["protection_source"], "manual");
+    assert_eq!(manual_edge()["observation_health"], "disabled");
+    assert!(manual_edge()["provider_observation"].is_null());
+    assert_eq!(run("protect --node manual-edge")["sync_requested"], false);
+    assert_eq!(manual_edge()["desired"]["node_protected"], true);
+    assert_eq!(run("auto --node manual-edge")["sync_requested"], false);
+    assert_eq!(manual_edge()["desired"]["node_protected"], false);
+    assert!(cli("allow --node edge", false).contains("sbm quota sync --node edge"));
+    assert!(cli("allow --node edge --until 2000-01-01", false).contains("in the future"));
+    assert!(cli("protect --node edge --until bad", false).contains("YYYY-MM-DD"));
+    assert_eq!(edge()["observation_health"], "uninitialized");
+    for (args, instant) in [
+        (
+            "protect --node edge --until 2099-02-01",
+            "2099-01-31T16:00:00Z",
+        ),
+        (
+            "allow --node edge --until 2099-02-01T00:00:00Z",
+            "2099-02-01T00:00:00Z",
+        ),
+    ] {
+        let ts = chrono::DateTime::parse_from_rfc3339(instant)
+            .unwrap()
+            .timestamp();
+        let saved = run(args);
+        assert_eq!(saved["expires_at_unix"], ts);
+        assert_eq!(saved["sync_requested"], false);
+        assert_eq!(
+            db.get_node_quota_override("edge")
+                .unwrap()
+                .unwrap()
+                .expires_at_unix,
+            Some(ts)
+        );
+        assert_eq!(
+            edge()["desired"]["override_expires_at"],
+            saved["expires_at"]
+        );
+    }
+    let mut expired = obs.clone();
+    expired.next_reset_unix = obs.observed_at_unix - 1;
+    db.upsert_provider_observation(&expired).unwrap();
+    assert!(cli("protect --node edge", false).contains("no active provider billing cycle"));
+    assert_eq!(edge()["observation_health"], "degraded");
+    obs.observation_generation += 1;
+    db.upsert_provider_observation(&obs).unwrap();
+    assert_eq!(run("auto --node edge")["sync_requested"], false);
+    assert!(db.get_node_quota_override("edge").unwrap().is_none());
+    let report = run("status");
+    let portal = run("status --node main");
+    for key in [
+        "identity",
+        "desired",
+        "reserve_bytes",
+        "threshold_bytes",
+        "enforcement",
+        "execution",
+        "last_observation",
+        "observation",
+        "measurement",
+        "quota_configured",
+    ] {
+        assert!(report.get(key).is_some(), "{key}");
+        assert!(portal.get(key).is_some());
+        assert_eq!(report[key], report["nodes"][1][key]);
+    }
+    assert_eq!(report["quota_configured"].as_bool(), Some(true));
+    assert_eq!(report["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(report["nodes"][0], edge());
+    assert_eq!(report["nodes"][1]["node_id"], "main");
+    assert_eq!(report["nodes"][2], manual_edge());
+    assert_eq!(edge()["threshold_bytes"], 90);
+    assert_eq!(edge()["provider_observation"]["used_bytes"], 30);
+    assert_eq!(edge()["enforcement"], "unknown");
+    let raw_edge_json = cli("status --node edge --json", true);
+    let raw_edge_detail = cli("status --node edge", true);
+    for secret in [
+        "987654321",
+        "TEST_KIWIVM_KEY",
+        "super-secret-kiwivm-api-key",
+        "database_identity",
+    ] {
+        assert!(!raw_edge_json.contains(secret), "{secret}: {raw_edge_json}");
+        assert!(
+            !raw_edge_detail.contains(secret),
+            "{secret}: {raw_edge_detail}"
+        );
+    }
+    assert!(raw_edge_detail.contains("next_reset"));
+    let table = cli("status", true);
+    assert!(
+        table.contains("Enforcement")
+            && table.contains("[redacted]")
+            && table.contains("manual")
+            && !table.contains("vpn.example.com"),
+        "{table}"
+    );
+    assert!(
+        table
+            .lines()
+            .any(|line| line.split_whitespace().take(3).eq(["edge", "-", "edge"])),
+        "{table}"
+    );
+
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db
+        .create_account_with_policy(
+            "alice",
+            &[Protocol::Trojan],
+            false,
+            None,
+            Some((
+                &s,
+                AccountNodePolicy {
+                    allowed_nodes: vec!["edge".into()],
+                    ..Default::default()
+                },
+            )),
+        )
+        .unwrap();
+    db.create_account_with_policy(
+        "disabled-admin",
+        &[Protocol::Trojan],
+        true,
+        None,
+        Some((
+            &s,
+            AccountNodePolicy {
+                allowed_nodes: vec!["edge".into()],
+                ..Default::default()
+            },
+        )),
+    )
+    .unwrap();
+    db.set_account_enabled("disabled-admin", false).unwrap();
+    db.create_account("portalonly", &[Protocol::Trojan])
+        .unwrap();
+    db.create_account_with_options("admin", &[Protocol::Trojan], true, None)
+        .unwrap();
+    let wire = WireNodeRoster::export(&s, "edge").unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let zero_receipt = NodeEnforcementReceipt {
+        node_id: "edge".into(),
+        applied_generation: 0,
+        roster_digest: wire.roster_digest.clone(),
+        verification_level: "verified_unchanged".into(),
+        verified_at_unix: now,
+    };
+    assert!(db.record_node_enforcement_receipt(&zero_receipt).unwrap());
+    assert_eq!(edge()["enforcement"], "unknown");
+    let mut receipt = NodeEnforcementReceipt {
+        node_id: "edge".into(),
+        applied_generation: wire.authorization_generation.unwrap(),
+        roster_digest: wire.roster_digest,
+        verification_level: "verified_restarted".into(),
+        verified_at_unix: now - 2800,
+    };
+    for (level, at, expected) in [
+        ("verified_restarted", now - 2800, "unknown"),
+        ("unverified", now, "unknown"),
+        ("verified_unchanged", now, "verified"),
+    ] {
+        receipt.verification_level = level.into();
+        receipt.verified_at_unix = at;
+        assert!(db.record_node_enforcement_receipt(&receipt).unwrap());
+        assert_eq!(edge()["enforcement"], expected);
+    }
+    db.set_account_quota("alice", Some(MonthlyQuota::new(100).unwrap()))
+        .unwrap();
+    assert!(db.authorization_generation().unwrap() > receipt.applied_generation);
+    assert_eq!(edge()["enforcement"], "verified");
+    assert_eq!(
+        run("protect --node edge")["expires_at_unix"],
+        obs.next_reset_unix
+    );
+    let protected = edge();
+    assert_eq!(protected["enforcement"], "pending");
+    assert_eq!(
+        protected["desired"]["suspended_account_ids"],
+        json!([alice.id])
+    );
+    assert_eq!(protected["desired"]["zero_privileged_warning"], true);
+    run("allow --node edge");
+    assert_eq!(edge()["enforcement"], "verified");
+    receipt.verified_at_unix = now + 600;
+    db.record_node_enforcement_receipt(&receipt).unwrap();
+    assert_eq!(edge()["enforcement"], "unknown");
+    receipt.applied_generation = db.authorization_generation().unwrap() + 1;
+    receipt.verified_at_unix = now;
+    db.record_node_enforcement_receipt(&receipt).unwrap();
+    assert_eq!(edge()["enforcement"], "unknown");
+    assert!(!s.sync_trigger_path.exists());
+    assert_eq!(run("protect --node main")["sync_requested"], true);
+    assert!(s.sync_trigger_path.exists());
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn record_edge_receipt_requires_existing_matching_portal_and_known_edge() {
     use serde_json::json;
     use std::io::Write;

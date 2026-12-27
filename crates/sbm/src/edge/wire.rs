@@ -147,63 +147,92 @@ impl WireNodeRoster {
     }
 
     pub fn export(s: &ServerSettings, id: &str) -> Result<Self, String> {
+        s.to_edge_runtime_config(id)?;
+        s.require_explicit_edge_access(id)?;
+        Store::open_read_only(&s.database_path)?
+            .read_snapshot(|db| Self::export_in_snapshot(s, db, id, chrono::Utc::now()))
+    }
+
+    pub(crate) fn export_in_snapshot(
+        s: &ServerSettings,
+        db: &Store,
+        id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, String> {
+        let roster = crate::reconcile::edge_projection(s, db, id, now)?.roster;
+        Self::from_projection(s, db, id, roster)
+    }
+
+    pub(crate) fn from_projection(
+        s: &ServerSettings,
+        db: &Store,
+        id: &str,
+        r: ServerRoster,
+    ) -> Result<Self, String> {
         let edge = s.to_edge_runtime_config(id)?;
         s.require_explicit_edge_access(id)?;
-        let store = Store::open_read_only(&s.database_path)?;
-        store.read_snapshot(|db| {
-            let secrets = db.get_node_secrets(id)?.ok_or_else(|| {
-                format!(
-                    "missing node_secrets for {id}; run sbm deploy {} first",
-                    s.portal_node_id()
-                )
-            })?;
-            let snell = edge.node.snell_port.is_some();
-            let mut accounts = db.accounts_with_credentials()?;
-            let evaluation = crate::reconcile::evaluate_edge_admission(
-                s,
-                db,
-                id,
-                chrono::Utc::now(),
-                &accounts,
-            )?;
-            for row in &mut accounts {
-                if evaluation
-                    .accounts
-                    .get(&row.account.id)
-                    .is_some_and(crate::quota::AccountAccessDecision::is_suspended)
-                {
-                    row.account.enabled = false;
-                }
-            }
-            let r = Store::project_roster(accounts, id, s.nodes[id].effective_access(), snell);
-            let mut roster = Vec::new();
-            for (protocol, entries) in [
-                (Protocol::Trojan, r.trojan),
-                (Protocol::Hysteria2, r.hysteria2),
-                (Protocol::Naive, r.naive),
-                (Protocol::Snell, r.snell),
-            ] {
-                roster.extend(entries.into_iter().filter(|c| c.enabled).map(|c| Grant {
-                    protocol,
-                    account_id: c.account_id,
-                    principal: c.principal,
-                    secret: c.secret,
-                }));
-            }
-            let mut wire = Self {
-                format_version: 1,
-                node_id: id.into(),
-                database_identity: db.database_identity()?,
-                authorization_generation: Some(db.authorization_generation()?),
-                node_spec_digest: edge.node_spec_digest(),
-                roster_digest: String::new(),
-                hysteria2_obfs: secrets.hysteria2_obfs,
-                snell_psk: snell.then_some(secrets.snell_psk),
-                roster,
-            };
-            wire.roster_digest = wire.digest();
-            Ok(wire)
-        })
+        let secrets = db.get_node_secrets(id)?.ok_or_else(|| {
+            format!(
+                "missing node_secrets for {id}; run sbm deploy {} first",
+                s.portal_node_id()
+            )
+        })?;
+        Self::build_wire(db, id, &edge, secrets, r)
+    }
+
+    pub(crate) fn from_projection_if_provisioned(
+        s: &ServerSettings,
+        db: &Store,
+        id: &str,
+        r: ServerRoster,
+    ) -> Result<Option<Self>, String> {
+        let Ok(edge) = s.to_edge_runtime_config(id) else {
+            return Ok(None);
+        };
+        if s.require_explicit_edge_access(id).is_err() {
+            return Ok(None);
+        }
+        let Some(secrets) = db.get_node_secrets(id)? else {
+            return Ok(None);
+        };
+        Self::build_wire(db, id, &edge, secrets, r).map(Some)
+    }
+
+    fn build_wire(
+        db: &Store,
+        id: &str,
+        edge: &EdgeRuntimeConfig,
+        secrets: crate::store::NodeSecretSet,
+        r: ServerRoster,
+    ) -> Result<Self, String> {
+        let snell = edge.node.snell_port.is_some();
+        let mut roster = Vec::new();
+        for (protocol, entries) in [
+            (Protocol::Trojan, r.trojan),
+            (Protocol::Hysteria2, r.hysteria2),
+            (Protocol::Naive, r.naive),
+            (Protocol::Snell, r.snell),
+        ] {
+            roster.extend(entries.into_iter().filter(|c| c.enabled).map(|c| Grant {
+                protocol,
+                account_id: c.account_id,
+                principal: c.principal,
+                secret: c.secret,
+            }));
+        }
+        let mut wire = Self {
+            format_version: 1,
+            node_id: id.into(),
+            database_identity: db.database_identity()?,
+            authorization_generation: Some(db.authorization_generation()?),
+            node_spec_digest: edge.node_spec_digest(),
+            roster_digest: String::new(),
+            hysteria2_obfs: secrets.hysteria2_obfs,
+            snell_psk: snell.then_some(secrets.snell_psk),
+            roster,
+        };
+        wire.roster_digest = wire.digest();
+        Ok(wire)
     }
 
     pub fn render(self, cfg: &EdgeRuntimeConfig) -> Result<String, String> {

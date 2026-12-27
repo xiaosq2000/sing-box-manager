@@ -149,6 +149,39 @@ fn workstation_commit_states_and_sequential_fanout() {
         assert!(calls.is_empty(), "{calls}");
         assert!(err.contains("unknown node"), "{err}");
     }
+    for (args, expected) in [
+        (
+            "quota protect --node edge",
+            "mutation\nidentity-main\nidentity-edge\npush-edge\n",
+        ),
+        (
+            "quota allow --node edge",
+            "mutation\nidentity-main\nidentity-edge\npush-edge\n",
+        ),
+        (
+            "quota auto --node edge",
+            "mutation\nidentity-main\nidentity-edge\npush-edge\n",
+        ),
+        ("quota protect --node main", "mutation\n"),
+        ("quota allow --node main", "mutation\n"),
+        ("quota auto --node main", "mutation\n"),
+        ("quota protect --node edge --no-edge-sync", "mutation\n"),
+    ] {
+        let (calls, err, _) = run(&args.split_whitespace().collect::<Vec<_>>(), "", true);
+        assert_eq!(calls, expected);
+        if args.contains("--no-edge-sync") {
+            assert!(
+                err.contains("if 'edge' is an Edge node, run 'sbm sync --node edge'"),
+                "{err}"
+            );
+        }
+    }
+    let (calls, err, _) = run(&["quota", "protect", "--node", "main"], "missing", true);
+    assert_eq!(calls, "mutation\n");
+    assert!(
+        err.contains("If 'main' is an Edge node, run sbm sync --node main with an inventory."),
+        "{err}"
+    );
     let all = "mutation\nidentity-main\nidentity-edge\npush-edge\nidentity-second\npush-second\n";
     for args in [
         "add alice --show-link --json",

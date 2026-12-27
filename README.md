@@ -2,7 +2,7 @@
 
 `sing-box-manager` is a pure-Rust toolchain shipping two static binaries:
 
-- **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, SOPS-encrypted `inventory.sops.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `version`, `check`, `billing`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `sync`).
+- **`sbm`**: single-binary VPS portal & pure-Rust node manager with built-in TLS 1.3 / HTTP/2 + Let's Encrypt ACMEv2 (`TLS-ALPN-01` & `HTTP-01`, zero Nginx/Certbot/Python/Bash installers on VPS), strictly `GET`-only subscriber page, SOPS-encrypted `inventory.sops.yaml`, server-owned SQLite WAL secrets & multi-node subscription envelopes, Ed25519-signed client downloads, embedded `install.sh` / `install.ps1`, in-process `sing-box` gRPC traffic collector, sequential immutable deployment generations (`deployments/dep-<seq>/`), and local operator CLI (`config`, `key`, `version`, `check`, `billing`, `release`, `deploy`, `rollback`, `gc`, `provision`, `tls`, `account`, `secret`, `traffic`, `live`, `quota`, `sync`).
 - **`sbc`**: cross-platform client CLI and interactive Ratatui line selector (Linux including systemd TUN, macOS, Windows) with Ed25519-verified upgrade checks and zero-restart route/protocol/node switching.
 
 ## Quick start
@@ -118,6 +118,15 @@ sbm rollback
 sbm check
 sbm billing
 sbm billing --node main --json
+
+# 6. Sync provider billing from the workstation, then compare policy with enforcement:
+sbm quota sync
+sbm quota status
+sbm quota status --node main
 ```
+
+Use `sbm quota protect --node <id>` to suspend non-privileged accounts, `sbm quota allow --node <id>` to override shared protection, or `sbm quota auto --node <id>` to clear the override. Personal quotas still apply. Multi-node writes require `--node`. Overrides last through the local billing cycle or until the observed provider reset. Provider nodes also accept `--until` with a date (midnight in the billing timezone) or RFC3339 timestamp.
+
+For unattended polling every 15 minutes, see [docs/quota-sync-systemd.md](docs/quota-sync-systemd.md).
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and [LICENSE](LICENSE) (GPLv3).

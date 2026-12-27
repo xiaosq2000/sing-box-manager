@@ -3,10 +3,11 @@ use crate::{
     config::ServerSettings,
     quota::{
         AccountPolicyInput, ActiveNodeOverride, BilledUsage, CycleIdentity, MonthlyQuota,
-        NodePolicyInput, NodeProtectionSourceInput, OverrideMode, PersonalQuotaInput,
-        PolicyEvaluation, ProviderObservation, UsageObservation, evaluate_node_policy,
+        NodeEnforcementReceipt, NodePolicyInput, NodeProtectionSourceInput, OverrideMode,
+        PROVIDER_MAX_FUTURE_SKEW_SECS, PersonalQuotaInput, PolicyEvaluation, ProviderObservation,
+        UsageObservation, evaluate_node_policy,
     },
-    store::{AccountWithCredentials, NodeSecretSet, Store},
+    store::{AccountWithCredentials, NodeQuotaOverride, NodeSecretSet, Store},
     telemetry::{TelemetryStore, telemetry_db_path},
     time::{billing_cycle_for_date, local_date},
 };
@@ -475,7 +476,7 @@ fn policy_accounts(rows: &[AccountWithCredentials]) -> Result<Vec<AccountPolicyI
 /// Capture node intent alongside credentials, before any separate telemetry read.
 pub(crate) struct NodeAdmission {
     node_id: String,
-    node_override: Option<ActiveNodeOverride>,
+    node_override: Option<NodeQuotaOverride>,
     provider: Option<ProviderObservation>,
 }
 
@@ -483,13 +484,7 @@ impl NodeAdmission {
     pub(crate) fn in_snapshot(db: &Store, node_id: &str) -> Result<Self, String> {
         Ok(Self {
             node_id: node_id.into(),
-            node_override: db
-                .get_node_quota_override(node_id)?
-                .map(|o| ActiveNodeOverride {
-                    mode: o.mode,
-                    cycle: o.cycle,
-                    expires_at_unix: o.expires_at_unix,
-                }),
+            node_override: db.get_node_quota_override(node_id)?,
             provider: db.get_provider_observation(node_id)?,
         })
     }
@@ -530,25 +525,166 @@ impl NodeAdmission {
         };
         Ok(evaluate_node_policy(&NodePolicyInput {
             protection,
-            node_override: self.node_override.clone(),
+            node_override: self.node_override.as_ref().map(|o| ActiveNodeOverride {
+                mode: o.mode,
+                cycle: o.cycle.clone(),
+                expires_at_unix: o.expires_at_unix,
+            }),
             personal,
             accounts,
         }))
     }
 }
 
-pub(crate) fn evaluate_edge_admission(
+// The digest and zero-user warning must reflect enabled protocol grants, not
+// just account flags. Keep the projection identical for both node roles.
+fn project_policy(
+    s: &ServerSettings,
+    node: &str,
+    mut rows: Vec<AccountWithCredentials>,
+    policy: &PolicyEvaluation,
+) -> Result<(Decision, sbm_config::ServerRoster), String> {
+    let mut decision = Decision {
+        decision_digest: String::new(),
+        automatic_protection: policy.automatic_protection,
+        node_protected: policy.node_protected,
+        override_mode: policy.active_override,
+        personal_exceeded_ids: vec![],
+        suspended_account_ids: vec![],
+        zero_privileged_warning: false,
+    };
+    for row in &mut rows {
+        let a = &mut row.account;
+        let d = &policy.accounts[&a.id];
+        if d.personal_blocked {
+            decision.personal_exceeded_ids.push(a.id)
+        }
+        if d.is_suspended() {
+            decision.suspended_account_ids.push(a.id);
+            a.enabled = false;
+        }
+    }
+    let roster = Store::project_roster(
+        rows,
+        node,
+        s.nodes[node].effective_access(),
+        s.nodes[node].snell_port.is_some(),
+    );
+    let enabled = [
+        &roster.trojan,
+        &roster.hysteria2,
+        &roster.naive,
+        &roster.snell,
+    ]
+    .map(|users| {
+        users
+            .iter()
+            .filter(|u| u.enabled)
+            .map(|u| u.account_id)
+            .collect::<Vec<_>>()
+    });
+    decision.zero_privileged_warning = decision.node_protected && enabled.iter().all(Vec::is_empty);
+    decision.decision_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(&decision, enabled)).map_err(|e| e.to_string())?)
+    );
+    Ok((decision, roster))
+}
+
+pub(crate) struct EdgeProjection {
+    admission: NodeAdmission,
+    policy: PolicyEvaluation,
+    decision: Decision,
+    pub(crate) roster: sbm_config::ServerRoster,
+}
+
+pub(crate) fn edge_projection(
     s: &ServerSettings,
     db: &Store,
     node_id: &str,
     now: DateTime<Utc>,
-    accounts: &[AccountWithCredentials],
-) -> Result<PolicyEvaluation, String> {
-    NodeAdmission::in_snapshot(db, node_id)?.evaluate(s, now, None, policy_accounts(accounts)?)
+) -> Result<EdgeProjection, String> {
+    let admission = NodeAdmission::in_snapshot(db, node_id)?;
+    let mut rows = db.accounts_with_credentials()?;
+    rows.retain(|r| s.account_allows_node(&r.account.node_policy, node_id));
+    let policy = admission.evaluate(s, now, None, policy_accounts(&rows)?)?;
+    let (decision, roster) = project_policy(s, node_id, rows, &policy)?;
+    Ok(EdgeProjection {
+        admission,
+        policy,
+        decision,
+        roster,
+    })
+}
+
+pub const EDGE_RECEIPT_FRESHNESS_SECS: i64 = crate::quota::PROVIDER_FRESHNESS_SECS;
+
+pub struct EdgeQuotaView {
+    pub policy: PolicyEvaluation,
+    pub decision: Decision,
+    pub provider_observation: Option<ProviderObservation>,
+    pub node_override: Option<NodeQuotaOverride>,
+    pub receipt: Option<NodeEnforcementReceipt>,
+    pub live_roster_digest: Option<String>,
+    pub enforcement: &'static str,
+}
+
+/// Call inside Store::read_snapshot. No Edge connection or local telemetry needed.
+pub fn load_edge_quota_view(
+    s: &ServerSettings,
+    db: &Store,
+    node_id: &str,
+    now: DateTime<Utc>,
+) -> Result<EdgeQuotaView, String> {
+    if node_id == s.portal_node_id() {
+        return Err(format!(
+            "node {node_id:?} is the portal node, not an edge node"
+        ));
+    }
+    let EdgeProjection {
+        admission,
+        policy,
+        decision,
+        roster,
+    } = edge_projection(s, db, node_id, now)?;
+    // Finish the same export without loading accounts twice. Unprovisioned
+    // secrets prevent verification, not policy evaluation, while DB errors propagate.
+    let live_roster_digest =
+        crate::edge::WireNodeRoster::from_projection_if_provisioned(s, db, node_id, roster)?
+            .map(|w| w.roster_digest);
+    let receipt = db.get_node_enforcement_receipt(node_id)?;
+    let generation = db.authorization_generation()?;
+    let now = now.timestamp();
+    let valid = receipt.as_ref().filter(|r| {
+        matches!(
+            r.verification_level.as_str(),
+            "verified_restarted" | "verified_unchanged"
+        ) && (1..=generation).contains(&r.applied_generation)
+            && now.saturating_sub(r.verified_at_unix) <= EDGE_RECEIPT_FRESHNESS_SECS
+            && r.verified_at_unix <= now.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS)
+    });
+    // A Portal-only change can advance the global generation without changing grants.
+    let enforcement = match (valid, live_roster_digest.as_ref()) {
+        (Some(r), Some(live)) if &r.roster_digest == live => "verified",
+        (Some(_), Some(_)) => "pending",
+        _ => "unknown",
+    };
+    Ok(EdgeQuotaView {
+        policy,
+        decision,
+        provider_observation: admission.provider,
+        node_override: admission.node_override,
+        receipt,
+        live_roster_digest,
+        enforcement,
+    })
 }
 
 /// Policy and its exact projection onto the portal protocol credentials.
 pub struct EffectiveRoster {
+    pub policy: PolicyEvaluation,
+    pub provider_observation: Option<ProviderObservation>,
+    pub node_override: Option<NodeQuotaOverride>,
     pub quota_configured: bool,
     pub(crate) roster: sbm_config::ServerRoster,
     pub(crate) secrets: Option<NodeSecretSet>,
@@ -581,7 +717,13 @@ impl EffectiveRoster {
         store.read_snapshot(|db| Self::in_snapshot(s, db))
     }
     pub(crate) fn in_snapshot(s: &ServerSettings, db: &Store) -> Result<Self, String> {
-        let now = Utc::now();
+        Self::in_snapshot_at(s, db, Utc::now())
+    }
+    pub fn in_snapshot_at(
+        s: &ServerSettings,
+        db: &Store,
+        now: DateTime<Utc>,
+    ) -> Result<Self, String> {
         let cycle = current_cycle(s, now)?;
         let node = s.portal_node_id();
         let identity = Identity {
@@ -620,52 +762,11 @@ impl EffectiveRoster {
             }),
             accounts,
         )?;
-        let mut decision = Decision {
-            decision_digest: String::new(),
-            automatic_protection: policy.automatic_protection,
-            node_protected: policy.node_protected,
-            override_mode: policy.active_override,
-            personal_exceeded_ids: vec![],
-            suspended_account_ids: vec![],
-            zero_privileged_warning: false,
-        };
-        for row in &mut rows {
-            let a = &mut row.account;
-            let d = &policy.accounts[&a.id];
-            if d.personal_blocked {
-                decision.personal_exceeded_ids.push(a.id)
-            }
-            if d.is_suspended() {
-                decision.suspended_account_ids.push(a.id);
-                a.enabled = false;
-            }
-        }
-        let roster = Store::project_roster(
-            rows,
-            node,
-            s.portal_node().effective_access(),
-            s.portal_node().snell_port.is_some(),
-        );
-        let enabled = [
-            &roster.trojan,
-            &roster.hysteria2,
-            &roster.naive,
-            &roster.snell,
-        ]
-        .map(|users| {
-            users
-                .iter()
-                .filter(|u| u.enabled)
-                .map(|u| u.account_id)
-                .collect::<Vec<_>>()
-        });
-        decision.zero_privileged_warning =
-            decision.node_protected && enabled.iter().all(Vec::is_empty);
-        decision.decision_digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(&decision, enabled)).map_err(|e| e.to_string())?)
-        );
+        let (decision, roster) = project_policy(s, node, rows, &policy)?;
         Ok(Self {
+            policy,
+            provider_observation: admission.provider,
+            node_override: admission.node_override,
             quota_configured: capped
                 || s.any_node_has_privileged_reserve()
                 || db.has_node_quota_state()?,
