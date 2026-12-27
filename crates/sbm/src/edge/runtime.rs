@@ -9,9 +9,26 @@ use chrono::Utc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path, process::Command};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub const CONFLICT: &str = "EDGE_REVISION_CONFLICT";
+pub const STALE_GENERATION: &str = "EDGE_STALE_GENERATION";
+
+// Keep status.json readable by strict v1 rollback binaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeAuthorizationFence {
+    pub format_version: u32,
+    pub node_id: String,
+    pub database_identity: String,
+    pub applied_generation: i64,
+    pub updated_at: String,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +53,10 @@ pub struct EdgeState {
     pub role: String,
     pub node_id: String,
     pub wire_version: u32,
+    #[serde(default)]
+    pub supports_generation_fence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_generation: Option<i64>,
     pub current_generation: Option<String>,
     pub generation_matches_runtime: bool,
     pub runtime_node_spec_digest: String,
@@ -82,6 +103,40 @@ impl EdgeRuntimeConfig {
         }
         Ok(Some(s))
     }
+    fn fence_path(&self) -> PathBuf {
+        self.reconcile_status_path.with_file_name("edge-fence.json")
+    }
+    fn read_fence(&self) -> Result<Option<EdgeAuthorizationFence>, String> {
+        let bytes = match fs::read(self.fence_path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let fence: EdgeAuthorizationFence =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid edge authorization fence")?;
+        if fence.format_version != 1
+            || fence.node_id != self.node_id
+            || fence.database_identity.is_empty()
+            || fence.applied_generation < 1
+        {
+            return Err("invalid edge authorization fence identity or generation".into());
+        }
+        Ok(Some(fence))
+    }
+    fn write_fence(&self, database_identity: &str, applied_generation: i64) -> Result<(), String> {
+        if applied_generation < 1 {
+            return Err("invalid authorization generation".into());
+        }
+        let bytes = serde_json::to_vec(&EdgeAuthorizationFence {
+            format_version: 1,
+            node_id: self.node_id.clone(),
+            database_identity: database_identity.into(),
+            applied_generation,
+            updated_at: Utc::now().to_rfc3339(),
+        })
+        .map_err(|e| e.to_string())?;
+        reconcile::publish_file(&self.fence_path(), &bytes)
+    }
     fn pem(&self) -> Result<Option<Vec<u8>>, String> {
         match self.target() {
             Some(t) if t.cert_path.starts_with(&self.tls_storage_dir) => {
@@ -116,14 +171,24 @@ impl EdgeRuntimeConfig {
         let current_generation = deployment_dir(path)
             .and_then(|dir| fs::read_link(dir).ok())
             .and_then(|p| p.file_name()?.to_str().map(String::from));
+        let status = self.status()?;
+        let fence = self.read_fence()?;
         Ok(EdgeState {
+            supports_generation_fence: true,
+            applied_generation: fence
+                .filter(|f| {
+                    status
+                        .as_ref()
+                        .is_none_or(|s| s.database_identity == f.database_identity)
+                })
+                .map(|f| f.applied_generation),
             wire_version: 1,
             role: self.role.clone(),
             node_id: self.node_id.clone(),
             current_generation,
             generation_matches_runtime: sync::verify_generation(path).is_ok(),
             runtime_node_spec_digest: self.node_spec_digest(),
-            status: self.status()?,
+            status,
             sing_box_active: instance.is_some(),
             sing_box_invocation_id: instance,
             tls_status: tls_status.into(),
@@ -209,12 +274,34 @@ impl EdgeRuntimeConfig {
         push: Push,
         rollback: bool,
         install: Option<&sync::ApplyNodeOptions<'_>>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<i64>, String> {
+        let fence = self.read_fence()?;
         let revision = prior.as_ref().map_or(0, |s| s.revision);
         if revision != push.expected_revision {
             return Err(CONFLICT.into());
         }
         let d = push.roster.summary();
+        if let (Some(a), Some(b)) = (push.authorization_generation, d.authorization_generation)
+            && a != b
+        {
+            return Err("authorization generation mismatch".into());
+        }
+        let incoming_gen = push.authorization_generation.or(d.authorization_generation);
+        let applied = fence
+            .filter(|f| f.database_identity == d.database_identity)
+            .map(|f| f.applied_generation);
+        match (applied, incoming_gen) {
+            (Some(_), None) => return Err(STALE_GENERATION.into()),
+            (_, Some(generation)) => {
+                if generation < 1 {
+                    return Err("invalid authorization generation".into());
+                }
+                if applied.is_some_and(|prior| generation < prior) {
+                    return Err(STALE_GENERATION.into());
+                }
+            }
+            (None, None) => {}
+        }
         let rendered = push.roster.render_for(self, rollback)?;
         let config_sha256 = sha(&rendered);
         let cert_pem_sha256 = self.cert_hash()?;
@@ -235,13 +322,20 @@ impl EdgeRuntimeConfig {
             && self.config_hash().as_ref() == Some(&config_sha256)
         {
             s.verification_level = VerificationLevel::VerifiedUnchanged;
-            return s.publish(self);
+            // A no-op preserves the revision, but must still fence older rosters.
+            if let Some(generation) = incoming_gen
+                && applied != Some(generation)
+            {
+                self.write_fence(&d.database_identity, generation)?;
+            }
+            s.publish(self)?;
+            return Ok(incoming_gen);
         }
         let status = EdgeStatus {
             format_version: 1,
             role: "edge".into(),
             node_id: d.node_id,
-            database_identity: d.database_identity,
+            database_identity: d.database_identity.clone(),
             revision,
             node_spec_digest: self.node_spec_digest(),
             roster_digest: d.roster_digest,
@@ -254,7 +348,7 @@ impl EdgeRuntimeConfig {
             updated_at: String::new(),
         };
         if let Some(opts) = install {
-            return sync::install_dataplane(opts, &self.sing_box_service, &rendered, |prev| {
+            sync::install_dataplane(opts, &self.sing_box_service, &rendered, |prev| {
                 if let Some(path) = opts.config_path
                     && let Some((root, meta)) = self.staged(path)?
                 {
@@ -267,24 +361,29 @@ impl EdgeRuntimeConfig {
                     return Ok(());
                 }
                 status.commit(self, prev)
-            });
+            })?;
+        } else {
+            let opts = sync::SyncOptions {
+                output_path: &self.server_config_path,
+                sing_box_binary: &self.sing_box_binary,
+                systemd_service: &self.sing_box_service,
+                dry_run: false,
+                reload_service: true,
+                force: push.force,
+                reconcile: false,
+            };
+            sync::replace_config(
+                &opts,
+                &rendered,
+                || Ok(true),
+                || status.commit(self, instance.as_deref()),
+            )?;
         }
-        let opts = sync::SyncOptions {
-            output_path: &self.server_config_path,
-            sing_box_binary: &self.sing_box_binary,
-            systemd_service: &self.sing_box_service,
-            dry_run: false,
-            reload_service: true,
-            force: push.force,
-            reconcile: false,
-        };
-        sync::replace_config(
-            &opts,
-            &rendered,
-            || Ok(true),
-            || status.commit(self, instance.as_deref()),
-        )?;
-        Ok(())
+        // Once status is committed, a fence I/O error must not roll back the dataplane.
+        if let Some(generation) = incoming_gen {
+            self.write_fence(&d.database_identity, generation)?;
+        }
+        Ok(incoming_gen)
     }
 }
 fn publish_generation(root: &Path, meta: &DeploymentGenerationMeta) -> Result<(), String> {
@@ -435,7 +534,7 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
         }),
         _ => None,
     };
-    cfg.push(prior, push, rollback, opts.as_ref())?;
+    let applied_generation = cfg.push(prior, push, rollback, opts.as_ref())?;
     let receipt = cfg.status()?.ok_or("missing edge receipt")?;
     let outcome = if receipt.verification_level == VerificationLevel::VerifiedUnchanged {
         "unchanged"
@@ -444,7 +543,110 @@ pub fn run(path: &Path, sysroot: Option<&Path>, op: Operation<'_>) -> Result<(),
     };
     println!(
         "{}",
-        serde_json::json!({"outcome":outcome,"revision":receipt.revision,"roster_digest":receipt.roster_digest})
+        serde_json::json!({
+            "outcome": outcome,
+            "revision": receipt.revision,
+            "roster_digest": receipt.roster_digest,
+            "applied_generation": applied_generation,
+            "verified_at_unix": Utc::now().timestamp(),
+        })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerSettings;
+
+    #[test]
+    fn read_fence_rejects_structurally_invalid_files_and_fence_blocks_downgrades() {
+        let dir = std::env::temp_dir().join(format!(
+            "sbm-edge-fence-unit-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let yaml = r#"
+sing_box_version: 1.14.10
+portal:
+  node: main
+  host: vpn.example.com
+  https: { mode: off }
+  health_host: 127.0.0.1
+  health_port: 47071
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls: { enabled: false }
+  edge:
+    access: explicit
+    host: edge.example.com
+    ip: 198.51.100.2
+    tls: { enabled: false }
+"#;
+        let settings = ServerSettings::load_from_yaml_str(yaml, "fixture", None).unwrap();
+        let mut cfg = settings.to_edge_runtime_config("edge").unwrap();
+        cfg.reconcile_status_path = dir.join("status.json");
+        let fence_path = cfg.fence_path();
+        assert!(cfg.read_fence().unwrap().is_none());
+
+        for bad in [
+            "{",
+            r#"{"format_version":2,"node_id":"edge","database_identity":"db1","applied_generation":1,"updated_at":"2026-01-01T00:00:00Z"}"#,
+            r#"{"format_version":1,"node_id":"other","database_identity":"db1","applied_generation":1,"updated_at":"2026-01-01T00:00:00Z"}"#,
+            r#"{"format_version":1,"node_id":"edge","database_identity":"","applied_generation":1,"updated_at":"2026-01-01T00:00:00Z"}"#,
+            r#"{"format_version":1,"node_id":"edge","database_identity":"db1","applied_generation":0,"updated_at":"2026-01-01T00:00:00Z"}"#,
+            r#"{"format_version":1,"node_id":"edge","database_identity":"db1","applied_generation":1,"updated_at":"2026-01-01T00:00:00Z","extra":true}"#,
+        ] {
+            fs::write(&fence_path, bad).unwrap();
+            assert!(cfg.read_fence().is_err(), "expected invalid fence: {bad}");
+        }
+
+        // Valid fence at generation 5 rejects None, Some(0), and Some(4).
+        fs::write(
+            &fence_path,
+            r#"{"format_version":1,"node_id":"edge","database_identity":"db1","applied_generation":5,"updated_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let valid = cfg.read_fence().unwrap().unwrap();
+        assert_eq!(valid.applied_generation, 5);
+
+        let dummy_roster = |generation: Option<i64>| {
+            let mut r: super::super::WireNodeRoster = serde_json::from_value(serde_json::json!({
+                "format_version": 1,
+                "node_id": "edge",
+                "database_identity": "db1",
+                "node_spec_digest": cfg.node_spec_digest(),
+                "roster_digest": "deadbeef",
+                "hysteria2_obfs": "obfs",
+                "roster": []
+            }))
+            .unwrap();
+            r.authorization_generation = generation;
+            r
+        };
+        for (push_gen, expected_err) in [
+            (None, STALE_GENERATION),
+            (Some(0), "invalid authorization generation"),
+            (Some(4), STALE_GENERATION),
+        ] {
+            let err = cfg
+                .push(
+                    None,
+                    Push {
+                        expected_revision: 0,
+                        authorization_generation: push_gen,
+                        force: true,
+                        roster: dummy_roster(None),
+                    },
+                    false,
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.contains(expected_err), "{push_gen:?} -> {err}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

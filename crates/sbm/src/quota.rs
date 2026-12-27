@@ -244,6 +244,7 @@ pub struct ProviderObservation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeEnforcementReceipt {
     pub node_id: String,
     pub applied_generation: i64,

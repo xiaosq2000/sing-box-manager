@@ -99,6 +99,8 @@ impl CmdRunner for HostPair {
             out.stdout = serde_json::to_string(&EdgeState {
                 role: "edge".into(),
                 node_id: "edge".into(),
+                supports_generation_fence: true,
+                applied_generation: None,
                 wire_version: if fault == "wire" { 2 } else { 1 },
                 current_generation: self
                     .generations
@@ -159,7 +161,17 @@ impl CmdRunner for HostPair {
             } else if self.conflict.swap(false, Ordering::SeqCst) {
                 out.exit_code = 1;
                 out.stderr = crate::edge::CONFLICT.into()
+            } else {
+                out.stdout = serde_json::json!({
+                    "outcome": "restarted",
+                    "applied_generation": push.authorization_generation,
+                    "roster_digest": push.roster.roster_digest,
+                })
+                .to_string();
             }
+        } else if line.contains("_record-edge-receipt") {
+            assert!(portal);
+            out.stdout = r#"{"recorded":true}"#.into();
         } else if let Some(input) = input {
             let content = std::str::from_utf8(input).unwrap();
             if line.contains("runtime.yaml") {

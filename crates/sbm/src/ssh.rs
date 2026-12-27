@@ -253,6 +253,8 @@ impl SshSession {
         if !out.success() {
             return Err(if out.stderr.contains(crate::edge::CONFLICT) {
                 crate::edge::CONFLICT.into()
+            } else if out.stderr.contains(crate::edge::STALE_GENERATION) {
+                crate::edge::STALE_GENERATION.into()
             } else if out.stderr.contains("old access may still be valid") {
                 if out.stderr.contains("also failed")
                     || out.stderr.contains("rollback restart failed")

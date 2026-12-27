@@ -1,5 +1,8 @@
 //! Workstation-only orchestration. Neither VPS knows how to connect to the other.
-use super::{CONFLICT, EdgeState, NodeRosterDigest, Push, WireNodeRoster};
+use super::{
+    CONFLICT, EdgeReceiptWrite, EdgeState, NodeRosterDigest, Push, STALE_GENERATION, WireNodeRoster,
+};
+use crate::quota::NodeEnforcementReceipt;
 use crate::{
     config::ServerSettings,
     deploy::DeploymentRole,
@@ -8,6 +11,7 @@ use crate::{
     reconcile::{self, VerificationLevel},
     ssh::{SshSession, shell_quote},
 };
+use chrono::Utc;
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -67,6 +71,29 @@ pub(crate) fn live_roster(portal: &SshSession, id: &str) -> Result<WireNodeRoste
     Ok(roster)
 }
 
+pub fn record_edge_receipt(
+    portal: &SshSession,
+    database_identity: &str,
+    receipt: &NodeEnforcementReceipt,
+) -> Result<bool, String> {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        recorded: bool,
+    }
+    let input = serde_json::to_vec(&EdgeReceiptWrite {
+        database_identity: database_identity.into(),
+        receipt: receipt.clone(),
+    })
+    .map_err(|_| "serialize edge receipt")?;
+    let raw = portal.run_remote_secret(
+        "sudo -n -u sbm env SBM_LOCAL=1 /usr/local/bin/sbm _record-edge-receipt",
+        Some(&input),
+    )?;
+    serde_json::from_str::<Response>(raw.expose_secret())
+        .map(|response| response.recorded)
+        .map_err(|_| "invalid Portal receipt response".into())
+}
+
 pub fn push(
     portal: &SshSession,
     edge: &SshSession,
@@ -89,6 +116,8 @@ pub(crate) fn push_inner(
     #[derive(serde::Deserialize)]
     struct Receipt {
         outcome: EdgeSyncOutcome,
+        applied_generation: Option<i64>,
+        roster_digest: Option<String>,
     }
 
     let runtime = shell_quote(&format!("{root}/config/inventory/runtime.yaml"));
@@ -102,6 +131,7 @@ pub(crate) fn push_inner(
         ""
     };
     let command = format!("sudo -n /usr/local/bin/sbm --config {runtime} {operation}{flag}");
+    let mut conflict = CONFLICT.to_owned();
     for _ in 0..3 {
         let current = state(edge, id, root)?;
         if package.is_none()
@@ -109,7 +139,11 @@ pub(crate) fn push_inner(
         {
             return Err("edge generation drift; redeploy edge".into());
         }
-        let roster = live_roster(portal, id)?;
+        let mut roster = live_roster(portal, id)?;
+        // Both Push and its nested roster are strict v1 types on legacy Edges.
+        let exported_gen = roster.authorization_generation.take();
+        let db_identity = roster.database_identity.clone();
+        let roster_digest = roster.roster_digest.clone();
         if let Some(cfg) = rollback {
             if cfg.node_spec_digest() != current.runtime_node_spec_digest {
                 return Err("rollback runtime changed".into());
@@ -122,24 +156,67 @@ pub(crate) fn push_inner(
         }
         let input = serde_json::to_vec(&Push {
             expected_revision: current.revision(),
+            authorization_generation: if current.supports_generation_fence {
+                exported_gen
+            } else {
+                None
+            },
             force,
             roster,
         })
         .map_err(|_| "serialize edge push")?;
-        match edge.run_remote_secret(&command, Some(&input)) {
-            Ok(raw) if raw.expose_secret().trim().is_empty() => {
-                return Ok(EdgeSyncOutcome::Restarted);
+        let reply = match edge.run_remote_secret(&command, Some(&input)) {
+            Ok(raw) if raw.expose_secret().trim().is_empty() => Receipt {
+                outcome: EdgeSyncOutcome::Restarted,
+                applied_generation: None,
+                roster_digest: None,
+            },
+            Ok(raw) => serde_json::from_str::<Receipt>(raw.expose_secret())
+                .map_err(|_| "invalid edge receipt")?,
+            Err(e) if e == CONFLICT || e == STALE_GENERATION => {
+                conflict = e;
+                continue;
             }
-            Ok(raw) => {
-                return serde_json::from_str::<Receipt>(raw.expose_secret())
-                    .map(|r| r.outcome)
-                    .map_err(|_| "invalid edge receipt".into());
-            }
-            Err(e) if e == CONFLICT => continue,
             Err(e) => return Err(e),
+        };
+        if let Some(applied) = reply.applied_generation
+            && Some(applied) != exported_gen
+        {
+            return Err("edge receipt applied_generation mismatch".into());
         }
+        if current.supports_generation_fence
+            && exported_gen.is_some()
+            && reply.applied_generation != exported_gen
+        {
+            return Err("edge receipt missing applied_generation".into());
+        }
+        if let Some(ref digest) = reply.roster_digest
+            && digest != &roster_digest
+        {
+            return Err("edge receipt roster_digest mismatch".into());
+        }
+        if let Some(applied_generation) = exported_gen {
+            let receipt = NodeEnforcementReceipt {
+                node_id: id.into(),
+                applied_generation,
+                roster_digest,
+                verification_level: match reply.outcome {
+                    EdgeSyncOutcome::Restarted => "verified_restarted",
+                    EdgeSyncOutcome::Unchanged => "verified_unchanged",
+                }
+                .into(),
+                verified_at_unix: Utc::now().timestamp(),
+            };
+            if let Err(err) = record_edge_receipt(portal, &db_identity, &receipt) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "WARNING: Edge {id} synced, but Portal receipt writeback failed ({err})"
+                );
+            }
+        }
+        return Ok(reply.outcome);
     }
-    Err(format!("{CONFLICT}; retry sbm sync --node {id}"))
+    Err(format!("{conflict}; retry sbm sync --node {id}"))
 }
 pub fn verified_portal(s: &ServerSettings, portal: &SshSession) -> Result<(), String> {
     if !HostIdentity::new(DeploymentRole::Portal, s.portal_node_id()).verify(portal)? {

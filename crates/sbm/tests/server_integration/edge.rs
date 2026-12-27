@@ -23,6 +23,118 @@ fn fixture() -> (PathBuf, ServerSettings) {
 }
 
 #[test]
+fn record_edge_receipt_requires_existing_matching_portal_and_known_edge() {
+    use serde_json::json;
+    use std::io::Write;
+    let (dir, s) = fixture();
+    fs::write(
+        dir.join("fixture.yaml"),
+        serde_yaml_ng::to_string(&s).unwrap(),
+    )
+    .unwrap();
+    let submit_raw = |raw: &[u8], extra_args: &[&str], ok| -> (serde_json::Value, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .current_dir(&dir)
+            .env("SBM_LOCAL", "1")
+            .env("HOME", &dir)
+            .args(extra_args)
+            .args(["--config", "fixture.yaml", "_record-edge-receipt"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(raw).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.success(), ok, "{stderr}");
+        let stdout = if ok {
+            serde_json::from_slice(&out.stdout).unwrap()
+        } else {
+            serde_json::Value::Null
+        };
+        (stdout, stderr)
+    };
+    let submit = |payload: &serde_json::Value, ok| {
+        submit_raw(&serde_json::to_vec(payload).unwrap(), &[], ok)
+    };
+    let mut payload = json!({"database_identity":"wrong", "receipt":{
+        "node_id":"edge", "applied_generation":1, "roster_digest":"digest",
+        "verification_level":"verified_unchanged", "verified_at_unix":123
+    }});
+    submit(&payload, false);
+    assert!(!s.database_path.exists());
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let generation = db.authorization_generation().unwrap();
+    submit(&payload, false);
+    payload["database_identity"] = json!(db.database_identity().unwrap());
+    payload["receipt"]["applied_generation"] = json!(generation);
+    // Reject --remote forwarding explicitly.
+    submit_raw(
+        &serde_json::to_vec(&payload).unwrap(),
+        &["--remote", "example.invalid"],
+        false,
+    );
+    for id in [s.portal_node_id(), "unknown"] {
+        let mut invalid = payload.clone();
+        invalid["receipt"]["node_id"] = json!(id);
+        submit(&invalid, false);
+    }
+    // Reject out-of-bounds generation, invalid verification_level, and far-future timestamp.
+    for bad_gen in [0, generation + 1, i64::MAX] {
+        let mut invalid = payload.clone();
+        invalid["receipt"]["applied_generation"] = json!(bad_gen);
+        submit(&invalid, false);
+    }
+    for bad_level in ["", "unverified", "custom"] {
+        let mut invalid = payload.clone();
+        invalid["receipt"]["verification_level"] = json!(bad_level);
+        submit(&invalid, false);
+    }
+    let mut future = payload.clone();
+    future["receipt"]["verified_at_unix"] =
+        json!(Utc::now().timestamp() + sbm::quota::PROVIDER_MAX_FUTURE_SKEW_SECS + 60);
+    submit(&future, false);
+    let mut invalid = payload.clone();
+    invalid["unexpected"] = json!(true);
+    submit(&invalid, false);
+    let mut invalid = payload.clone();
+    invalid["receipt"]["unexpected"] = json!(true);
+    submit(&invalid, false);
+    // Exact 4096 vs 4097 byte stdin boundary.
+    let base_len = serde_json::to_vec(&payload).unwrap().len();
+    let mut exact_4096 = payload.clone();
+    exact_4096["receipt"]["roster_digest"] = json!("d".repeat(6 + 4096 - base_len));
+    let exact_bytes = serde_json::to_vec(&exact_4096).unwrap();
+    assert_eq!(exact_bytes.len(), 4096);
+    let mut over_4097 = payload.clone();
+    over_4097["receipt"]["roster_digest"] = json!("d".repeat(6 + 4097 - base_len));
+    let over_bytes = serde_json::to_vec(&over_4097).unwrap();
+    assert_eq!(over_bytes.len(), 4097);
+    let (_, over_err) = submit_raw(&over_bytes, &[], false);
+    assert!(over_err.contains("exceeds 4 KiB"), "{over_err}");
+    assert!(db.get_node_enforcement_receipt("edge").unwrap().is_none());
+    assert_eq!(
+        submit_raw(&exact_bytes, &[], true).0,
+        json!({"recorded":true})
+    );
+    assert_eq!(submit(&payload, true).0, json!({"recorded":true}));
+    payload["receipt"]["applied_generation"] = json!(generation - 1);
+    assert_eq!(submit(&payload, true).0, json!({"recorded":false}));
+    assert_eq!(
+        db.get_node_enforcement_receipt("edge")
+            .unwrap()
+            .unwrap()
+            .applied_generation,
+        generation
+    );
+    assert_eq!(db.authorization_generation().unwrap(), generation);
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn provider_admission_filters_wire_grants_and_restores_them() {
     use sbm::quota::OverrideMode;
     let (dir, mut s) = fixture();
@@ -800,10 +912,14 @@ esac
         out
     };
     let call = |cmd, push, ok| invoke(cmd, push, ok, false);
-    let push = |revision| Push {
-        expected_revision: revision,
-        force: false,
-        roster: export(),
+    let push = |revision| {
+        let mut roster = export();
+        Push {
+            expected_revision: revision,
+            force: false,
+            authorization_generation: roster.authorization_generation.take(),
+            roster,
+        }
     };
     let receipt = root.join("var/lib/sbm-reconcile/status.json");
     let status = || serde_json::from_slice::<EdgeStatus>(&fs::read(&receipt).unwrap()).unwrap();
@@ -888,6 +1004,75 @@ esac
         "unchanged"
     );
     assert_eq!(status().revision, 2);
+    // Both operators observe revision 2. Revoke Alice before the enable push arrives.
+    let absent = fs::read_to_string(&config).unwrap();
+    assert!(!absent.contains("u.1"));
+    let instance = fs::read(root.join("instance")).unwrap();
+    let fence_path = receipt.with_file_name("edge-fence.json");
+    let fence = || {
+        serde_json::from_slice::<sbm::edge::EdgeAuthorizationFence>(&fs::read(&fence_path).unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        fence().applied_generation,
+        db.authorization_generation().unwrap()
+    );
+    db.set_account_enabled("alice", true).unwrap();
+    let delayed = push(2);
+    assert!(serde_json::to_string(&delayed).unwrap().contains("u.1"));
+    db.set_account_enabled("alice", false).unwrap();
+    let fresh = push(2);
+    let fresh_gen = fresh.authorization_generation.unwrap();
+    assert!(fresh_gen > delayed.authorization_generation.unwrap());
+    assert_eq!(fresh.roster.roster_digest, status().roster_digest);
+    let reply = receipt_json(call("_sync-edge", Some(fresh), true));
+    assert_eq!(reply["outcome"], "unchanged");
+    assert_eq!(reply["applied_generation"], fresh_gen);
+    assert_eq!(fence().applied_generation, fresh_gen);
+    assert_eq!(
+        fs::metadata(&fence_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let state: EdgeState = serde_json::from_slice(&call("_edge-state", None, true).stdout).unwrap();
+    assert!(state.supports_generation_fence);
+    assert_eq!(state.applied_generation, Some(fresh_gen));
+    assert_eq!(state.revision(), 2);
+    let denied = call("_sync-edge", Some(delayed), false);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("EDGE_STALE_GENERATION"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), absent);
+    assert_eq!(fs::read(root.join("instance")).unwrap(), instance);
+    assert_eq!(status().format_version, 1);
+    assert_eq!(status().revision, 2);
+    assert!(!fs::read_to_string(&receipt).unwrap().contains("generation"));
+
+    // Unversioned push (authorization_generation: None) cannot bypass an active fence.
+    let mut unversioned = push(2);
+    unversioned.authorization_generation = None;
+    unversioned.roster.authorization_generation = None;
+    let denied_unversioned = call("_sync-edge", Some(unversioned), false);
+    assert!(String::from_utf8_lossy(&denied_unversioned.stderr).contains("EDGE_STALE_GENERATION"));
+    // Forced stale push is also rejected before mutating config.json.
+    let mut forced_stale = push(2);
+    forced_stale.force = true;
+    forced_stale.authorization_generation = Some(fresh_gen - 1);
+    forced_stale.roster.authorization_generation = None;
+    let denied_forced = call("_sync-edge", Some(forced_stale), false);
+    assert!(String::from_utf8_lossy(&denied_forced.stderr).contains("EDGE_STALE_GENERATION"));
+    // Generation 0 is rejected as invalid.
+    let mut zero_gen = push(2);
+    zero_gen.authorization_generation = Some(0);
+    zero_gen.roster.authorization_generation = None;
+    call("_sync-edge", Some(zero_gen), false);
+
+    let mut mismatch = push(2);
+    mismatch.roster.authorization_generation = Some(fresh_gen + 1);
+    call("_sync-edge", Some(mismatch), false);
+    let saved = fs::read(&fence_path).unwrap();
+    fs::write(&fence_path, "{").unwrap();
+    call("_edge-state", None, false);
+    call("_sync-edge", Some(push(2)), false);
+    fs::write(&fence_path, saved).unwrap();
+
     // After a no-op unchanged sync (revision still 2), a concurrent stale push taken at
     // revision 2 must fail CAS once a real roster change commits revision 3.
     let stale_after_noop = push(2);
@@ -946,6 +1131,7 @@ esac
     newer.nodes.get_mut("edge").unwrap().trojan_port += 100;
     let newer_cfg = newer.to_edge_runtime_config("edge").unwrap();
     let latest = |revision| Push {
+        authorization_generation: None,
         expected_revision: revision,
         force: true,
         roster: WireNodeRoster::export(&newer, "edge").unwrap(),
