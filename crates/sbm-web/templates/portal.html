@@ -20,7 +20,7 @@
     </svg>
   </button>
 </header>
-{% if let Some(message) = quota_banner %}<aside class="notice" role="status">{{ message }}</aside>{% endif %}
+{% for message in quota_banners %}<aside class="notice" role="status">{{ message }}</aside>{% endfor %}
 <main>
   <section>
     <h2>快速接入</h2>

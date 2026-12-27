@@ -319,16 +319,22 @@ fn node_usage(
     if a.privacy_mask {
         return (vec![], None, None);
     }
-    let Some((s, u)) = a.status.as_ref().and_then(|s| Some((s, s.usage.as_ref()?))) else {
+    let Some(s) = &a.status else {
         let value = a.ui.span(t("不可用", "Unavailable"), Role::Muted);
         return (vec![field(a, label, value.clone())], Some(value), None);
     };
-    let quota = u
-        .account_quota
+    let quota = s
+        .usage
         .as_ref()
+        .and_then(|u| u.account_quota.as_ref())
         .filter(|q| q.node_id == n.id && q.limit_bytes > 0);
-    let recorded = u.nodes.iter().find(|nu| nu.node_id == n.id);
-    let protection = u.quota_protected_nodes.iter().find(|p| p.node_id == n.id);
+    let recorded = s.usage.as_ref().and_then(|u| {
+        u.nodes
+            .iter()
+            .find(|nu| nu.node_id == n.id)
+            .map(|nu| (u, nu))
+    });
+    let protection = s.effective_quota_nodes().iter().find(|p| p.node_id == n.id);
     let resets = |date: &str, suffix: &str| {
         let text = format!("{} {date}{suffix}", t("重置", "Resets"));
         let indent = width
@@ -358,7 +364,7 @@ fn node_usage(
             rows.push(resets(&resume, age));
         }
         (rows, format!("{pct}{age}").into())
-    } else if let Some(nu) = recorded {
+    } else if let Some((u, nu)) = recorded {
         let age = if s.cycle_stale {
             t(" · 旧周期", " · past cycle")
         } else {
@@ -385,8 +391,14 @@ fn node_usage(
         }
         (rows, format!("{} {billed}{age}", t("已用", "Used")).into())
     } else {
-        let value =
-            a.ui.span(t("未采集用量", "Usage not collected"), Role::Muted);
+        let value = a.ui.span(
+            if s.usage.is_some() {
+                t("未采集用量", "Usage not collected")
+            } else {
+                t("不可用", "Unavailable")
+            },
+            Role::Muted,
+        );
         (vec![field(a, label, value.clone())], value)
     };
     let protection_text = protection.map(|p| crate::commands::protection_label(p, a.ui.zh));

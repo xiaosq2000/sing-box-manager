@@ -304,6 +304,7 @@ pub struct PolicyEvaluation {
     pub degraded: bool,
     pub node_degraded: bool,
     pub personal_degraded: bool,
+    pub provider_measured: bool,
     pub automatic_protection: bool,
     pub node_protected: bool,
     pub active_override: Option<OverrideMode>,
@@ -336,6 +337,7 @@ fn reset_date(timestamp: i64, timezone: &str) -> Option<NaiveDate> {
 struct NodeState {
     automatic: bool,
     degraded: bool,
+    provider_measured: bool,
     reset_unix: Option<i64>,
     resume_date: Option<NaiveDate>,
 }
@@ -365,6 +367,7 @@ fn provider_state(
         automatic: false,
         degraded: now.saturating_sub(obs.observed_at_unix) > PROVIDER_FRESHNESS_SECS
             || obs.observed_at_unix > now.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS),
+        provider_measured: true,
         reset_unix: Some(obs.next_reset_unix),
         resume_date: reset_date(obs.next_reset_unix, timezone),
     };
@@ -408,14 +411,18 @@ pub fn evaluate_node_policy(input: &NodePolicyInput) -> PolicyEvaluation {
             let active = active.filter(|o| o.is_active(None, *now_unix));
             if let Some(o) = active
                 && o.mode == OverrideMode::Protect
-                && let Some(override_date) =
-                    o.expires_at_unix.and_then(|exp| reset_date(exp, timezone))
+                && let Some(exp) = o.expires_at_unix
             {
-                state.resume_date = if state.automatic {
-                    state.resume_date.max(Some(override_date))
+                let effective_reset = if state.automatic {
+                    state.reset_unix.max(Some(exp))
                 } else {
-                    Some(override_date)
+                    Some(exp)
                 };
+                state.reset_unix = effective_reset;
+                if let Some(override_date) = effective_reset.and_then(|ts| reset_date(ts, timezone))
+                {
+                    state.resume_date = Some(override_date);
+                }
             }
             active
         }
@@ -459,6 +466,7 @@ pub fn evaluate_node_policy(input: &NodePolicyInput) -> PolicyEvaluation {
         degraded: state.degraded || personal_degraded,
         node_degraded: state.degraded,
         personal_degraded,
+        provider_measured: state.provider_measured,
         automatic_protection: state.automatic,
         node_protected,
         active_override,
@@ -683,6 +691,56 @@ mod tests {
             (expired.node_reset_unix, expired.node_resume_date),
             (None, None)
         );
+    }
+
+    #[test]
+    fn provider_override_protect_keeps_reset_unix_in_lockstep_with_resume_date() {
+        let now = jan19() - 10 * 86400;
+        let earlier = jan19() - 5 * 86400; // 2028-01-14T18:00:00Z
+        let later = jan19() + 17 * 86400; // 2028-02-05T18:00:00Z
+        let mut healthy = provider_observation();
+        healthy.observed_at_unix = now;
+        healthy.used_bytes = 0; // !automatic
+        let mut auto_obs = healthy.clone();
+        auto_obs.used_bytes = 900_000; // automatic
+
+        let eval = |obs, exp| {
+            let mut input = provider_input(obs, now);
+            input.node_override = Some(ActiveNodeOverride {
+                mode: OverrideMode::Protect,
+                cycle: fixture().cycle,
+                expires_at_unix: Some(exp),
+            });
+            evaluate_node_policy(&input)
+        };
+
+        // Manual Protect outlasting provider reset (!automatic and automatic).
+        for obs in [healthy.clone(), auto_obs.clone()] {
+            let d = eval(Some(obs), later);
+            assert!(d.provider_measured && d.node_protected);
+            assert_eq!(d.node_reset_unix, Some(later));
+            assert_eq!(d.node_resume_date.unwrap().to_string(), "2028-02-05");
+        }
+        // Manual Protect expiring earlier than provider reset: !automatic honors override,
+        // while automatic keeps max(provider_reset, override_expiry).
+        let d_manual = eval(Some(healthy), earlier);
+        assert!(d_manual.provider_measured && d_manual.node_protected);
+        assert_eq!(d_manual.node_reset_unix, Some(earlier));
+        assert_eq!(d_manual.node_resume_date.unwrap().to_string(), "2028-01-14");
+        let d_auto = eval(Some(auto_obs), earlier);
+        assert!(d_auto.provider_measured && d_auto.node_protected);
+        assert_eq!(d_auto.node_reset_unix, Some(jan19()));
+        assert_eq!(d_auto.node_resume_date.unwrap().to_string(), "2028-01-19");
+
+        // Manual Protect without an active provider observation (None or expired).
+        let mut expired = provider_observation();
+        expired.next_reset_unix = now - 1;
+        for obs in [None, Some(expired)] {
+            let d = eval(obs, later);
+            assert!(!d.provider_measured && d.node_protected);
+            assert_eq!(d.node_reset_unix, Some(later));
+            assert_eq!(d.node_resume_date.unwrap().to_string(), "2028-02-05");
+        }
     }
 
     #[test]

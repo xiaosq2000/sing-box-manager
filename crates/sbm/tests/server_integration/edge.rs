@@ -22,6 +22,340 @@ fn fixture() -> (PathBuf, ServerSettings) {
     (dir, s)
 }
 
+async fn subscriber_quota(port: u16, url: &str) -> sbm_model::QuotaStatus {
+    let (code, headers, body) = http_request(port, "GET", &format!("{url}quota"), &[]).await;
+    assert_eq!(code, 200);
+    assert_eq!(headers["cache-control"], "private, no-store");
+    let status: sbm_model::QuotaStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(status.version, ENVELOPE_VERSION);
+    assert!(chrono::DateTime::parse_from_rfc3339(&status.observed_at).is_ok());
+    status
+}
+
+#[tokio::test]
+async fn subscriber_scope_follows_selection_not_portal_meter_or_default_node() {
+    let (dir, mut s) = fixture();
+    s.nodes.get_mut("edge").unwrap().name = "Main Node".into();
+    let mut hidden = s.nodes["edge"].clone();
+    hidden.name = "Private Site".into();
+    hidden.host = "hidden.example.org".into();
+    hidden.ssh_target = Some("private-alias".into());
+    s.nodes.insert("hidden".into(), hidden);
+    let mut db = Store::open(&s.database_path).unwrap();
+    for id in ["edge", "main", "hidden"] {
+        let obs = quota_policy::provider_fixture(&mut s, id);
+        db.upsert_provider_observation(&obs).unwrap();
+    }
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let usage_url = format!("{url}usage");
+    let quota_url = format!("{url}quota");
+    for enabled in [true, false] {
+        s.traffic_stats.enabled = enabled;
+        let (port, server) = wal_server(&s).await;
+        for (mode, mixed) in [
+            (NodeSelectionMode::Manual, true),
+            (NodeSelectionMode::Auto, true),
+            (NodeSelectionMode::Pinned, true),
+            (NodeSelectionMode::Manual, false),
+        ] {
+            let mut allowed_nodes = vec!["edge".into()];
+            if mixed {
+                allowed_nodes.push("main".into());
+            }
+            db.set_account_node_policy(
+                "alice",
+                &AccountNodePolicy {
+                    mode,
+                    allowed_nodes,
+                    preferred_node: Some("edge".into()),
+                },
+            )
+            .unwrap();
+            let both = mixed && mode == NodeSelectionMode::Manual;
+            let quota = subscriber_quota(port, &url).await;
+            assert_eq!(quota.timezone, s.traffic_stats.timezone);
+            let ids: Vec<_> = quota.nodes.iter().map(|n| n.node_id.as_str()).collect();
+            assert_eq!(
+                ids,
+                if both {
+                    vec!["edge", "main"]
+                } else {
+                    vec!["edge"]
+                }
+            );
+            assert!(
+                quota
+                    .nodes
+                    .iter()
+                    .all(|n| n.node_blocked && n.reset_at_unix.is_some())
+            );
+            let (code, _, body) = http_request(port, "GET", &usage_url, &[]).await;
+            assert_eq!(code, if both && enabled { 200 } else { 404 });
+            if code == 200 {
+                let usage: Usage = serde_json::from_str(&body).unwrap();
+                assert_eq!(usage.quota_protected_nodes, quota.nodes);
+            }
+            let (code, _, html) = http_request(port, "GET", &url, &[]).await;
+            assert_eq!(code, 200);
+            assert!(!html.contains("Private Site") && !html.contains("Main Node (hidden)"));
+            assert_eq!(html.contains("本期用量"), both && enabled);
+            assert_eq!(html.matches(r#"<aside class="notice""#).count(), ids.len());
+            if both {
+                for id in ids {
+                    assert!(html.matches(&format!("Main Node ({id})")).count() >= 2);
+                }
+            } else {
+                assert!(html.contains("Main Node 流量保护执行回执未知"));
+                assert!(!html.contains("Main Node ("));
+            }
+        }
+        server.abort();
+    }
+    let (port, server) = wal_server(&s).await;
+    db.set_account_enabled("alice", false).unwrap();
+    assert_eq!(http_request(port, "GET", &quota_url, &[]).await.0, 404);
+    let (code, _, html) = http_request(port, "GET", &url, &[]).await;
+    assert_eq!(code, 404);
+    assert!(!html.contains(r#"<aside class="notice""#));
+    db.set_account_enabled("alice", true).unwrap();
+    db.reset_subscription_link("alice").unwrap();
+    assert_eq!(http_request(port, "GET", &quota_url, &[]).await.0, 404);
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn pure_edge_notice_distinguishes_valid_drifted_and_untrusted_receipts() {
+    use sbm::quota::NodeEnforcementReceipt;
+    use sbm_model::{
+        QuotaDecision,
+        QuotaEnforcement::{Pending, Unknown, Verified},
+    };
+    let (dir, mut s) = fixture();
+    s.traffic_stats.enabled = false;
+    let obs = quota_policy::provider_fixture(&mut s, "edge");
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    db.upsert_provider_observation(&obs).unwrap();
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    db.set_account_node_policy(
+        "alice",
+        &AccountNodePolicy {
+            allowed_nodes: vec!["edge".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let (port, server) = wal_server(&s).await;
+    let wire = WireNodeRoster::export(&s, "edge").unwrap();
+    let generation = wire.authorization_generation.unwrap();
+    let now = Utc::now().timestamp();
+    assert_eq!(
+        subscriber_quota(port, &url).await.nodes[0].enforcement,
+        Unknown
+    );
+    for (applied_generation, offset, drift, expected) in [
+        (0, 0, false, Unknown),
+        (generation, -2800, false, Unknown),
+        (generation, 0, true, Pending),
+        (generation, 0, false, Verified),
+        (generation, 360, false, Unknown),
+    ] {
+        assert!(
+            db.record_node_enforcement_receipt(&NodeEnforcementReceipt {
+                node_id: "edge".into(),
+                applied_generation,
+                roster_digest: if drift {
+                    "different".into()
+                } else {
+                    wire.roster_digest.clone()
+                },
+                verification_level: "verified_unchanged".into(),
+                verified_at_unix: now + offset,
+            })
+            .unwrap()
+        );
+        let n = &subscriber_quota(port, &url).await.nodes[0];
+        assert_eq!(n.enforcement, expected);
+        assert_eq!(n.decision, QuotaDecision::Suspended);
+        assert_eq!(n.reset_at_unix, Some(obs.next_reset_unix));
+        assert!(n.node_blocked && !n.personal_exceeded && !n.privileged_exempt);
+        let html = http_request(port, "GET", &url, &[]).await.2;
+        assert!(html.contains(match expected {
+            Verified => "Edge 当前处于流量保护期",
+            Pending => "Edge 流量保护策略生效中",
+            Unknown => "Edge 流量保护执行回执未知",
+        }));
+    }
+    db.set_account_privilege("alice", true).unwrap();
+    let n = &subscriber_quota(port, &url).await.nodes[0];
+    assert_eq!(n.decision, QuotaDecision::Allowed);
+    assert!(n.privileged_exempt && !n.node_blocked);
+    assert!(
+        http_request(port, "GET", &url, &[])
+            .await
+            .2
+            .contains("Edge 处于流量保护期，当前账户不受此次限制")
+    );
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn edge_quota_isolates_cross_tenant_drift_manual_unprovisioned_and_public_router() {
+    use sbm::quota::{NodeEnforcementReceipt, OverrideMode};
+    use sbm_model::{QuotaDecision, QuotaEnforcement, QuotaObservation};
+    let (dir, mut s) = fixture();
+    s.traffic_stats.enabled = false;
+    // Healthy, unprotected provider Edge + manual (non-provider) Edge + unprovisioned Edge.
+    let mut obs = quota_policy::provider_fixture(&mut s, "edge");
+    obs.used_bytes = 10; // below threshold (90)
+    let mut manual_edge = s.nodes["edge"].clone();
+    manual_edge.host = "manual.example.org".into();
+    manual_edge.ssh_target = Some("manual-alias".into());
+    manual_edge.name = "Manual Edge".into();
+    manual_edge.provider = None;
+    manual_edge.protection_source = None;
+    manual_edge.privileged_reserve = None;
+    manual_edge.plan_total_bytes = None;
+    manual_edge.tls = Default::default();
+    s.nodes.insert("manual".into(), manual_edge);
+    let mut unprov = s.nodes["edge"].clone();
+    unprov.host = "unprov.example.org".into();
+    unprov.ssh_target = Some("unprov-alias".into());
+    unprov.name = "Unprov Edge".into();
+    unprov.tls = Default::default();
+    s.nodes.insert("unprov".into(), unprov);
+    s.validate().unwrap();
+
+    let mut db = Store::open(&s.database_path).unwrap();
+    // Provision secrets for main, edge, and manual, intentionally omitting unprov.
+    let mut provisioned = s.clone();
+    provisioned.nodes.remove("unprov");
+    db.ensure_all_nodes_secrets(&provisioned).unwrap();
+    db.upsert_provider_observation(&obs).unwrap();
+    let mut unprov_obs = obs.clone();
+    unprov_obs.node_id = "unprov".into();
+    unprov_obs.used_bytes = 95;
+    db.upsert_provider_observation(&unprov_obs).unwrap();
+
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    db.set_account_node_policy(
+        "alice",
+        &AccountNodePolicy {
+            allowed_nodes: vec!["edge".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Verify Edge receipt matches current healthy roster.
+    let wire = WireNodeRoster::export(&s, "edge").unwrap();
+    let now = Utc::now().timestamp();
+    db.record_node_enforcement_receipt(&NodeEnforcementReceipt {
+        node_id: "edge".into(),
+        applied_generation: wire.authorization_generation.unwrap(),
+        roster_digest: wire.roster_digest,
+        verification_level: "verified_unchanged".into(),
+        verified_at_unix: now,
+    })
+    .unwrap();
+
+    // Mutate another tenant on the healthy unprotected Edge, drifting global roster_digest.
+    let bob = db.create_account("bob", &[Protocol::Trojan]).unwrap();
+    db.set_account_node_policy(
+        "bob",
+        &AccountNodePolicy {
+            allowed_nodes: vec!["edge".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Serve via build_public_router to verify public HTTPS route registration too.
+    let app = sbm::server::build_public_router(AppState {
+        settings: Arc::new(s.clone()),
+        readers: ReadOnlyStorePool::open(&s.database_path, 2).unwrap(),
+        telemetry: ReadOnlyTelemetryPool::open_telemetry(&s.database_path, 2).unwrap(),
+        tls: None,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Cross-tenant drift on healthy unprotected Edge must NOT emit Allowed/Pending notice for alice.
+    let alice_url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let alice_quota = subscriber_quota(port, &alice_url).await;
+    assert!(alice_quota.nodes.is_empty(), "{alice_quota:?}");
+    let (code, _, html) = http_request(port, "GET", &alice_url, &[]).await;
+    assert_eq!(code, 200);
+    assert!(!html.contains(r#"<aside class="notice""#));
+
+    // Empty effective_node_ids (Snell-only user on Snell-less Edge) returns 404 on /quota.
+    let snell_only = db.create_account("snellonly", &[Protocol::Snell]).unwrap();
+    db.set_account_node_policy(
+        "snellonly",
+        &AccountNodePolicy {
+            allowed_nodes: vec!["edge".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        http_request(
+            port,
+            "GET",
+            &format!(
+                "/sub/{}/quota",
+                snell_only.subscription_token.expose_secret()
+            ),
+            &[]
+        )
+        .await
+        .0,
+        404
+    );
+
+    // Non-provider manual Edge with Protect override + unprovisioned Edge (missing node_secrets).
+    let cycle = sbm::reconcile::current_cycle_for(&s, "manual", Utc::now()).unwrap();
+    db.set_node_quota_override(&cycle, OverrideMode::Protect)
+        .unwrap();
+    db.set_account_node_policy(
+        "bob",
+        &AccountNodePolicy {
+            allowed_nodes: vec!["manual".into(), "unprov".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bob_url = format!("/sub/{}/", bob.subscription_token.expose_secret());
+    let bob_quota = subscriber_quota(port, &bob_url).await;
+    assert_eq!(bob_quota.nodes.len(), 2);
+    let manual_notice = &bob_quota.nodes[0];
+    assert_eq!(manual_notice.node_id, "manual");
+    assert_eq!(manual_notice.decision, QuotaDecision::Suspended);
+    assert_eq!(manual_notice.enforcement, QuotaEnforcement::Unknown);
+    assert_eq!(manual_notice.observation, QuotaObservation::Disabled);
+    assert_eq!(manual_notice.reset_at_unix, None);
+    let unprov_notice = &bob_quota.nodes[1];
+    assert_eq!(unprov_notice.node_id, "unprov");
+    assert_eq!(unprov_notice.decision, QuotaDecision::Suspended);
+    assert_eq!(unprov_notice.enforcement, QuotaEnforcement::Unknown);
+    assert_eq!(unprov_notice.observation, QuotaObservation::Healthy);
+    assert_eq!(
+        unprov_notice.reset_at_unix,
+        Some(unprov_obs.next_reset_unix)
+    );
+
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn multi_node_quota_cli_and_receipts() {
     use sbm::{

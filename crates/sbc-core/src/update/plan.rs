@@ -18,6 +18,7 @@ pub fn plan(
         commit: CommitState {
             subscription: SubscriptionCommit::Preserve,
             usage: UsageCommit::Preserve,
+            quota: UsageCommit::Preserve,
             pending_upgrade: local.pending_upgrade.clone(),
         },
         warnings: Vec::new(),
@@ -128,12 +129,14 @@ impl Candidate {
         if remote.usage == UsageFetch::Failed {
             self.warnings.push(PlanWarning::UsageUnavailable);
         }
-        self.commit.usage = match remote.usage {
+        let commit = |fetch| match fetch {
             UsageFetch::Available => UsageCommit::Replace,
             UsageFetch::Disabled => UsageCommit::Clear,
             _ if new_link.is_some() => UsageCommit::Clear,
             _ => UsageCommit::Preserve,
         };
+        self.commit.usage = commit(remote.usage);
+        self.commit.quota = commit(remote.quota);
         Ok(())
     }
 
@@ -253,6 +256,7 @@ impl Candidate {
         let disk_changes = artifacts
             || self.commit.subscription != SubscriptionCommit::Preserve
             || self.commit.usage != UsageCommit::Preserve
+            || self.commit.quota != UsageCommit::Preserve
             || self.commit.pending_upgrade != local.pending_upgrade;
         if disk_changes {
             actions.push(Action::CommitState(self.commit));

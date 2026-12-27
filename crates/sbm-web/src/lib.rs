@@ -30,7 +30,7 @@ impl std::error::Error for WebRenderError {}
 struct PortalTemplate<'a> {
     model: &'a PortalViewModel,
     contact: Option<&'a str>,
-    quota_banner: Option<String>,
+    quota_banners: Vec<String>,
     full_url: &'a str,
     masked_url: String,
     commands: [(&'static str, String); 2],
@@ -61,12 +61,18 @@ struct QuotaView<'a> {
 
 fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
     use sbm_model::{QuotaDecision, QuotaEnforcement, QuotaObservation};
+    let label = match b.node_name.trim() {
+        "" => b.node.node_id.as_str(),
+        name => name,
+    };
     let n = &b.node;
     let mut parts = vec![];
     match n.enforcement {
-        QuotaEnforcement::Pending if n.recovering => parts.push("流量限制恢复处理中".into()),
+        QuotaEnforcement::Pending if n.recovering => {
+            parts.push(format!("{label} 流量限制恢复处理中"))
+        }
         _ if n.privileged_exempt && !n.recovering => {
-            parts.push("门户节点处于流量保护期，当前账户不受此次限制".into());
+            parts.push(format!("{label} 处于流量保护期，当前账户不受此次限制"));
             if b.subject_to_auto && n.enforcement == QuotaEnforcement::Unknown {
                 parts.push("个人配额执行回执未知".into());
             }
@@ -78,27 +84,31 @@ fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
                 .map(|date| format!("，预计于 {date} 恢复"))
                 .unwrap_or_default();
             if n.node_blocked {
-                parts.push(format!("门户节点当前处于流量保护期{reset}"));
+                parts.push(format!("{label} 当前处于流量保护期{reset}"));
             }
             if n.personal_exceeded {
-                parts.push(format!("当前账户本月门户节点流量配额已达上限{reset}"));
+                parts.push(format!("当前账户本月 {label} 流量配额已达上限{reset}"));
             }
         }
         QuotaEnforcement::Pending if n.decision == QuotaDecision::Suspended => {
-            parts.push("流量保护策略生效中，等待执行确认".into())
+            parts.push(format!("{label} 流量保护策略生效中，等待执行确认"))
         }
         QuotaEnforcement::Verified | QuotaEnforcement::Pending => {}
-        QuotaEnforcement::Unknown => parts.push("流量保护执行回执未知，尚无法确认当前限制".into()),
+        QuotaEnforcement::Unknown => {
+            parts.push(format!("{label} 流量保护执行回执未知，尚无法确认当前限制"))
+        }
     }
     if b.subject_to_auto && n.observation == QuotaObservation::Degraded {
-        parts.push(
-            if b.measured {
-                "流量统计降级，按最近已知计量判断"
-            } else {
-                "流量统计降级，本周期暂无可用计量"
-            }
-            .into(),
-        );
+        let degraded = if b.measured {
+            "流量统计降级，按最近已知计量判断"
+        } else {
+            "流量统计降级，本周期暂无可用计量"
+        };
+        if parts.is_empty() {
+            parts.push(format!("{label} {degraded}"));
+        } else {
+            parts.push(degraded.into());
+        }
     }
     (!parts.is_empty()).then(|| parts.join("；"))
 }
@@ -144,7 +154,11 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
     PortalTemplate {
         model,
         contact: model.contact.as_ref().map(|c| c.expose_secret().as_str()),
-        quota_banner: model.quota_banner.as_ref().and_then(quota_banner),
+        quota_banners: model
+            .quota_banners
+            .iter()
+            .filter_map(quota_banner)
+            .collect(),
         full_url,
         masked_url: mask_subscription_url(full_url),
         commands: [

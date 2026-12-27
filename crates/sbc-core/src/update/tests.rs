@@ -68,6 +68,7 @@ fn remote(subscription: SubscriptionFetch, catalog: CatalogMeta) -> RemoteObserv
         subscription,
         manifest: ManifestFetch::Available(catalog),
         usage: UsageFetch::Skipped,
+        quota: UsageFetch::Skipped,
     }
 }
 
@@ -83,6 +84,7 @@ fn commit() -> CommitState {
     CommitState {
         subscription: SubscriptionCommit::Preserve,
         usage: UsageCommit::Preserve,
+        quota: UsageCommit::Preserve,
         pending_upgrade: None,
     }
 }
@@ -430,11 +432,52 @@ fn switch_replaces_authorization_etag_and_usage_at_the_dual_credential_commit() 
                         new_link_id: "new".into(),
                     },
                     usage: expected,
+                    quota: UsageCommit::Clear,
                     pending_upgrade: None,
                 }),
                 Activate(SupervisorReload),
             ],
             &warnings,
+        );
+    }
+}
+
+#[test]
+fn quota_only_refresh_commits_on_304_without_usage_warnings() {
+    for intent in REFRESH {
+        for (quota, expected) in [
+            (UsageFetch::Available, UsageCommit::Replace),
+            (UsageFetch::Disabled, UsageCommit::Clear),
+        ] {
+            for (usage, warnings) in [
+                (UsageFetch::Skipped, vec![]),
+                (UsageFetch::Failed, vec![UsageUnavailable]),
+            ] {
+                let remote = RemoteObservation {
+                    usage,
+                    quota,
+                    ..remote(SubscriptionFetch::NotModified, catalog())
+                };
+                expect_plan(
+                    plan(&intent, &local(), &remote),
+                    &[Commit(CommitState {
+                        quota: expected,
+                        ..commit()
+                    })],
+                    &warnings,
+                );
+            }
+        }
+        let remote = RemoteObservation {
+            quota: UsageFetch::Failed,
+            ..remote(SubscriptionFetch::NotModified, catalog())
+        };
+        assert_eq!(
+            plan(&intent, &local(), &remote),
+            NoOp {
+                reason: NoOpReason::NoChanges,
+                warnings: vec![]
+            }
         );
     }
 }

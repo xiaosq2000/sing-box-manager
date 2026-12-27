@@ -587,9 +587,19 @@ async fn serve_with_archive(
                 ("200 OK", &manifest)
             } else if path.ends_with("/manifest.json.sig") {
                 ("200 OK", signature.as_bytes())
+            } else if path.ends_with("/quota") && etag == "pure-edge" {
+                ("200 OK", br#"{"version":1,"observed_at":"2026-01-01T00:00:00Z","timezone":"UTC","nodes":[{"node_id":"edge","decision":"suspended","enforcement":"verified","observation":"healthy","node_blocked":true,"resume_date":"2099-01-01","reset_at_unix":4070908800}]}"#)
+            } else if path.ends_with("/quota") && etag == "clear-quota" {
+                ("200 OK", br#"{"version":1,"observed_at":"2026-01-01T00:00:00Z","timezone":"UTC","nodes":[]}"#)
+            } else if path.ends_with("/quota") && etag == "split-quota-503" {
+                ("503 Service Unavailable", &[])
+            } else if path.ends_with("/usage")
+                && matches!(etag, "legacy-quota" | "clear-quota" | "split-quota-503")
+            {
+                ("200 OK", br#"{"version":1,"cycle_start":"start","cycle_end":"end","timezone":"UTC","upload_bytes":1,"download_bytes":2,"total_bytes":3,"updated_at":"new","quota_protected_nodes":[{"node_id":"main","decision":"suspended","enforcement":"verified","observation":"healthy","resume_date":"2099-01-01"}]}"#)
             } else if path.ends_with("/usage") && etag == "usage" {
                 ("200 OK", br#"{"version":1,"cycle_start":"start","cycle_end":"end","timezone":"UTC","upload_bytes":1,"download_bytes":2,"total_bytes":3,"updated_at":"new"}"#)
-            } else if path.ends_with("/usage") && etag == "disabled" {
+            } else if path.ends_with("/usage") && matches!(etag, "disabled" | "pure-edge") {
                 ("404 Not Found", &[])
             } else if path.ends_with("/usage") && etag == "malformed" {
                 ("200 OK", b"invalid")
@@ -1032,6 +1042,92 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         assert_eq!(state.etag.as_deref(), Some("\"second\""));
         assert!(state.usage.is_none());
         server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_status_and_refresh_handle_optional_quota_independently() {
+        for case in [
+            "pure-edge",
+            "legacy-quota",
+            "clear-quota",
+            "split-quota-503",
+        ] {
+            let f = Fixture::new(case, true).await;
+            let layout = f.storage.layout();
+            let mut state = f.storage.load_state().unwrap();
+            state.envelope_schema_revision = sbc_core::storage::ENVELOPE_CACHE_REVISION;
+            state.etag = Some(format!("\"{case}\""));
+            if case == "pure-edge" {
+                let env = state.envelope.as_mut().unwrap();
+                env.nodes.remove(0);
+                env.routing.default_node = Some("edge".into());
+            } else if case == "split-quota-503" {
+                // Stale empty cached /quota must not mask fresh /usage notices when /quota returns 503.
+                state.quota_status = Some(sbm_model::QuotaStatus {
+                    version: 1,
+                    observed_at: "2026-01-01T00:00:00Z".into(),
+                    timezone: "UTC".into(),
+                    nodes: vec![],
+                });
+                state.quota_fetched_at = Some("2026-01-01T00:00:00Z".into());
+                state.quota_fetch_started_at = Some("2026-01-01T00:00:00Z".into());
+            }
+            f.storage.save_state(&state).unwrap();
+            // Map the CLI's isolated XDG roots to the fixture, not the host profile.
+            let config = f.root.join("xdg-config");
+            let data = f.root.join("xdg-data");
+            fs::create_dir(&config).unwrap();
+            fs::create_dir(&data).unwrap();
+            fs::rename(&layout.config, config.join("sbc")).unwrap();
+            fs::rename(&layout.data, data.join("sbc")).unwrap();
+            let run = |args: &[&str]| {
+                let out = Command::new(env!("CARGO_BIN_EXE_sbc"))
+                    .args(args)
+                    .env_clear()
+                    .env("HOME", &f.root)
+                    .env("PATH", &f.root)
+                    .env("XDG_CONFIG_HOME", &config)
+                    .env("XDG_DATA_HOME", &data)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{case} {args:?}: {out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let status: serde_json::Value =
+                serde_json::from_str(&run(&["status", "--json"])).unwrap();
+            let text = run(&["status"]);
+            if case == "pure-edge" {
+                assert!(status["usage"].is_null());
+                assert_eq!(status["quota_fresh"], true);
+                assert_eq!(status["quota_nodes"][0]["node_id"], "edge");
+                assert!(
+                    text.contains("Suspended · edge")
+                        && text.contains("Fetched ")
+                        && !text.contains("Recorded usage"),
+                    "{text}"
+                );
+                assert!(run(&["refresh"]).contains("Suspended · edge"));
+                assert_eq!(f.requests.not_modified.load(Ordering::Relaxed), 1);
+            } else {
+                assert_eq!(status["usage"]["total_bytes"], 3);
+                assert_eq!(status["usage_fresh"], true);
+                assert_eq!(
+                    status["quota_fetched_at"].is_string(),
+                    matches!(case, "clear-quota" | "split-quota-503")
+                );
+                let expects_notice = matches!(case, "legacy-quota" | "split-quota-503");
+                assert_eq!(
+                    text.contains("Suspended · main"),
+                    expects_notice,
+                    "{case}: {text}"
+                );
+                assert_eq!(
+                    run(&["refresh"]).contains("Suspended · main"),
+                    expects_notice
+                );
+            }
+        }
     }
 
     #[tokio::test]

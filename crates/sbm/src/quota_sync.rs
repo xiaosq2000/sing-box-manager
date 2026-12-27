@@ -196,7 +196,24 @@ fn default_lock_path() -> std::path::PathBuf {
     ))
 }
 
-fn lock(custom: Option<&Path>) -> Result<std::fs::File, String> {
+struct QuotaSyncLock(std::fs::File);
+
+impl std::ops::Deref for QuotaSyncLock {
+    type Target = std::fs::File;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for QuotaSyncLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description so a concurrently forked
+        // child waiting for execve() cannot transiently hold the flock open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(custom: Option<&Path>) -> Result<QuotaSyncLock, String> {
     #[cfg(unix)]
     use rustix::fs::OFlags;
     use std::fs;
@@ -236,10 +253,11 @@ fn lock(custom: Option<&Path>) -> Result<std::fs::File, String> {
         ),
         fs::TryLockError::Error(e) => error(e),
     })?;
+    let lock = QuotaSyncLock(file);
     #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(error)?;
-    Ok(file)
+    Ok(lock)
 }
 
 #[derive(Serialize)]

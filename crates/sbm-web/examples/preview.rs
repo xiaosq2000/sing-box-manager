@@ -34,7 +34,7 @@ fn sample(os: PortalOs, multi: bool) -> PortalViewModel {
     PortalViewModel {
         nodes,
         contact: Some("支持邮箱：help@example.org".into()),
-        quota_banner: None,
+        quota_banners: vec![],
         username: "alice".into(),
         origin: "https://portal.example.com".into(),
         subscription_url: "https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w".into(),
@@ -80,13 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut protected = edge.clone();
     protected.detected_os = PortalOs::Windows;
     protected.contact = None;
-    protected.quota_banner = Some(PortalQuotaBanner {
+    protected.quota_banners.push(PortalQuotaBanner {
+        node_name: "lax-b".into(),
         node: QuotaProtectedNode {
             node_id: "lax-b".into(),
             decision: QuotaDecision::Suspended,
             enforcement: QuotaEnforcement::Verified,
             observation: QuotaObservation::Disabled,
             resume_date: Some("2026-12-01".into()),
+            reset_at_unix: None,
             node_protected: true,
             node_blocked: true,
             personal_exceeded: false,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::RootCertStore;
-use sbm_model::{ArtifactKind, ENVELOPE_VERSION, Envelope, Usage};
+use sbm_model::{ArtifactKind, ENVELOPE_VERSION, Envelope, QuotaStatus, Usage};
 
 mod transport;
 use transport::{Failure, RawHttpResponse};
@@ -40,6 +40,20 @@ pub struct UsageOutcome {
     pub(crate) link_id: String,
     pub(crate) started_at: chrono::DateTime<chrono::Utc>,
     pub result: Result<UsageFetchResult, String>,
+}
+
+#[derive(Debug)]
+pub enum QuotaFetchResult {
+    Available(Box<QuotaStatus>, chrono::DateTime<chrono::Utc>),
+    Unsupported,
+}
+
+/// Bind the response to the request, not to the state at commit time.
+#[derive(Debug)]
+pub struct QuotaOutcome {
+    pub(crate) link_id: String,
+    pub(crate) started_at: chrono::DateTime<chrono::Utc>,
+    pub result: Result<QuotaFetchResult, String>,
 }
 
 /// Each `Started` resets byte counts. `Completed` follows successful size and SHA-256 checks.
@@ -211,6 +225,38 @@ impl PortalClient {
         }
         link.check_cacheable(&usage)?;
         Ok(UsageFetchResult::Available(Box::new(usage), received_at))
+    }
+
+    /// Fetch subscriber protection notices (`GET /sub/<token>/quota`).
+    pub async fn fetch_quota(&self, link: &SubscriptionLink) -> QuotaOutcome {
+        QuotaOutcome {
+            link_id: link.link_id(),
+            started_at: chrono::Utc::now(),
+            result: self.request_quota(link).await,
+        }
+    }
+
+    async fn request_quota(&self, link: &SubscriptionLink) -> Result<QuotaFetchResult, String> {
+        let resp = self
+            .metadata(link, "quota", &link.quota_url(), None, MAX_ENVELOPE_BYTES)
+            .await?;
+        if resp.status == 404 {
+            return Ok(QuotaFetchResult::Unsupported);
+        }
+        if resp.status != 200 {
+            return Err(format!("quota endpoint answered HTTP {}", resp.status));
+        }
+        let received_at = chrono::Utc::now();
+        let quota: QuotaStatus = serde_json::from_slice(&resp.body)
+            .map_err(|err| link.redact(&format!("parse Quota: {err}")))?;
+        if quota.version != ENVELOPE_VERSION {
+            return Err(format!(
+                "unsupported quota version {}; upgrade sbc",
+                quota.version
+            ));
+        }
+        link.check_cacheable(&quota)?;
+        Ok(QuotaFetchResult::Available(Box::new(quota), received_at))
     }
 
     /// Only the signed bytes authorize artifact identities. A signature does not prove freshness.
@@ -586,6 +632,10 @@ mod tests {
             panic!("expected usage")
         };
         assert_eq!(usage.total_bytes, 300);
+        assert!(matches!(
+            client.fetch_quota(&link).await.result,
+            Ok(QuotaFetchResult::Unsupported)
+        ));
 
         let catalog = client
             .fetch_catalog(&link, &[pub_b64.as_str()])

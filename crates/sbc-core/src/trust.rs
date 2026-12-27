@@ -182,6 +182,10 @@ impl SubscriptionLink {
         format!("{}/usage", self.base_url())
     }
 
+    pub fn quota_url(&self) -> String {
+        format!("{}/quota", self.base_url())
+    }
+
     /// Endpoint for manifest-verified downloads (`GET /sub/<token>/files/<path>`).
     pub fn file_url(&self, rel_path: &str) -> Result<String, String> {
         if !is_safe_manifest_path(rel_path) {
@@ -457,6 +461,10 @@ mod tests {
         assert_eq!(
             link.usage_url(),
             "https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w/usage"
+        );
+        assert_eq!(
+            link.quota_url(),
+            "https://vpn.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w/quota"
         );
         assert!(!format!("{link:?}").contains("Gs7Ne0JyRFlItsrdAAky8w"));
         assert!(!format!("{link}").contains("Gs7Ne0JyRFlItsrdAAky8w"));

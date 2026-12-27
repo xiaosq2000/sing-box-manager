@@ -11,13 +11,15 @@ fn independent_quota_banner_is_escaped() {
     let mut m = base_model();
     m.usage = None;
     m.traffic_enabled = false;
-    m.quota_banner = Some(sbm_model::PortalQuotaBanner {
+    m.quota_banners.push(sbm_model::PortalQuotaBanner {
+        node_name: "  ".into(),
         node: sbm_model::QuotaProtectedNode {
             node_id: "main".into(),
             decision: sbm_model::QuotaDecision::Suspended,
             enforcement: sbm_model::QuotaEnforcement::Verified,
             observation: sbm_model::QuotaObservation::Disabled,
             resume_date: Some("保护期 <script>".into()),
+            reset_at_unix: None,
             node_protected: true,
             node_blocked: true,
             personal_exceeded: false,
@@ -27,15 +29,70 @@ fn independent_quota_banner_is_escaped() {
         subject_to_auto: false,
         measured: false,
     });
-    let html = sbm_web::render_portal_html(&m).unwrap();
-    assert!(html.contains("门户节点当前处于流量保护期"));
-    m.quota_banner.as_mut().unwrap().node.privileged_exempt = true;
+    let mut edge = m.quota_banners[0].clone();
+    edge.node_name = "Edge <img>".into();
+    edge.node.node_id = "edge".into();
+    m.quota_banners.push(edge);
+    let html = render_portal_html(&m).unwrap();
+    assert_eq!(html.matches(r#"<aside class="notice""#).count(), 2);
+    assert!(html.contains("main 当前处于流量保护期"));
+    assert!(html.contains("Edge &#60;img&#62;") || html.contains("Edge &lt;img&gt;"));
+    assert!(!html.contains("Edge <img>") && !html.contains("保护期 <script>"));
+    m.quota_banners[0].node.privileged_exempt = true;
     assert!(
         render_portal_html(&m)
             .unwrap()
-            .contains("门户节点处于流量保护期，当前账户不受此次限制")
+            .contains("main 处于流量保护期，当前账户不受此次限制")
     );
     assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
+
+    // Standalone degraded banners (Verified/Allowed or Unknown without suspension) must include node name.
+    m.quota_banners = vec![
+        sbm_model::PortalQuotaBanner {
+            node_name: "LAX-A".into(),
+            node: sbm_model::QuotaProtectedNode {
+                node_id: "main".into(),
+                decision: sbm_model::QuotaDecision::Allowed,
+                enforcement: sbm_model::QuotaEnforcement::Verified,
+                observation: sbm_model::QuotaObservation::Degraded,
+                resume_date: None,
+                reset_at_unix: None,
+                node_protected: false,
+                node_blocked: false,
+                personal_exceeded: false,
+                privileged_exempt: false,
+                recovering: false,
+            },
+            subject_to_auto: true,
+            measured: true,
+        },
+        sbm_model::PortalQuotaBanner {
+            node_name: "LAX-B <edge>".into(),
+            node: sbm_model::QuotaProtectedNode {
+                node_id: "edge".into(),
+                decision: sbm_model::QuotaDecision::Unknown,
+                enforcement: sbm_model::QuotaEnforcement::Verified,
+                observation: sbm_model::QuotaObservation::Degraded,
+                resume_date: None,
+                reset_at_unix: None,
+                node_protected: false,
+                node_blocked: false,
+                personal_exceeded: false,
+                privileged_exempt: false,
+                recovering: false,
+            },
+            subject_to_auto: true,
+            measured: false,
+        },
+    ];
+    let degraded_html = render_portal_html(&m).unwrap();
+    assert_eq!(degraded_html.matches(r#"<aside class="notice""#).count(), 2);
+    assert!(degraded_html.contains("LAX-A 流量统计降级，按最近已知计量判断"));
+    assert!(
+        degraded_html.contains("LAX-B &#60;edge&#62; 流量统计降级，本周期暂无可用计量")
+            || degraded_html.contains("LAX-B &lt;edge&gt; 流量统计降级，本周期暂无可用计量")
+    );
+    assert!(!degraded_html.contains("<edge>"));
 }
 
 #[test]
@@ -75,7 +132,7 @@ fn base_model() -> PortalViewModel {
     PortalViewModel {
         nodes: vec![],
         contact: None,
-        quota_banner: None,
+        quota_banners: vec![],
         username: "alice".to_string(),
         origin: "https://portal.example.com".to_string(),
         subscription_url: Secret::from("https://portal.example.com/sub/Gs7Ne0JyRFlItsrdAAky8w"),
