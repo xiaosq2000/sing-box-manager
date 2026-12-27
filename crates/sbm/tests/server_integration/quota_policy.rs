@@ -8,8 +8,10 @@ use sbm::{
     sync::export_roster_json,
 };
 pub(super) fn fixture() -> (PathBuf, ServerSettings) {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = env::temp_dir().join(format!(
-        "sbm-quota-{}-{}",
+        "sbm-quota-{}-{seq}-{}",
         std::process::id(),
         Utc::now().timestamp_nanos_opt().unwrap()
     ));
@@ -17,6 +19,27 @@ pub(super) fn fixture() -> (PathBuf, ServerSettings) {
     let settings = test_settings(&dir);
     (dir, settings)
 }
+
+pub(super) fn provider_fixture(
+    s: &mut ServerSettings,
+    id: &str,
+) -> sbm::quota::ProviderObservation {
+    let node = s.nodes.get_mut(id).unwrap();
+    node.protection_source = Some(sbm::config::ProtectionSource::Provider);
+    node.privileged_reserve = Some("10%".parse().unwrap());
+    node.plan_total_bytes = Some(100);
+    let now = Utc::now().timestamp();
+    sbm::quota::ProviderObservation {
+        node_id: id.into(),
+        used_bytes: 90,
+        plan_total_bytes: 100,
+        next_reset_unix: now + 86400,
+        provider_suspended: None,
+        observed_at_unix: now,
+        observation_generation: 1,
+    }
+}
+
 fn publish(s: &ServerSettings, v: EffectiveRoster) {
     ReconcileStatus {
         identity: v.identity,
@@ -283,6 +306,181 @@ fn observation_matrix_re_evaluates_current_intent_without_crossing_identity_boun
         assert!(v.decision.suspended_account_ids.is_empty());
     }
     drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn portal_provider_protection_without_local_statistics() {
+    let (dir, mut s) = fixture();
+    s.traffic_stats.enabled = false;
+    let obs = provider_fixture(&mut s, "main");
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    db.upsert_provider_observation(&obs).unwrap();
+    let roster = EffectiveRoster::load(&s, &db).unwrap();
+    assert!(roster.quota_configured && roster.decision.automatic_protection);
+    assert_eq!(roster.decision.suspended_account_ids, [alice.id]);
+    publish(&s, roster);
+    let (port, server) = wal_server(&s).await;
+    let url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let (code, _, html) = http_request(port, "GET", &url, &[]).await;
+    assert_eq!(code, 200);
+    let reset = sbm::time::local_date(
+        chrono::DateTime::from_timestamp(obs.next_reset_unix, 0).unwrap(),
+        &s.traffic_stats.timezone,
+    )
+    .unwrap();
+    assert!(html.contains(&format!("门户节点当前处于流量保护期，预计于 {reset} 恢复")));
+    server.abort();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn portal_local_personal_meter_and_provider_reserve_are_independent() {
+    let (dir, mut s) = fixture();
+    let mut obs = provider_fixture(&mut s, "main");
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let alice = db
+        .create_account_with_options(
+            "alice",
+            &[Protocol::Trojan],
+            false,
+            Some(MonthlyQuota::new(100).unwrap()),
+        )
+        .unwrap();
+    let bob = db.create_account("bob", &[Protocol::Trojan]).unwrap();
+    let now = Utc::now();
+    let cycle = current_cycle(&s, now).unwrap();
+    let mut t = TelemetryStore::open(&telemetry_db_path(&s.database_path)).unwrap();
+    t.apply_usage_deltas(
+        &[UsageRowDelta {
+            node_id: "main".into(),
+            usage_date: cycle.cycle_start,
+            account_id: alice.id,
+            protocol: "trojan".into(),
+            upload_bytes: 50,
+            download_bytes: 0,
+        }],
+        &now.to_rfc3339(),
+    )
+    .unwrap();
+    t.record_collector_health("main", now, true).unwrap();
+    let load = |db: &Store| EffectiveRoster::load(&s, db).unwrap().decision;
+    assert_eq!(load(&db).suspended_account_ids, [alice.id]);
+    // Local billed bytes = 100. Provider bytes = 89, not 89 × local multiplier.
+    obs.used_bytes = 89;
+    db.upsert_provider_observation(&obs).unwrap();
+    let d = load(&db);
+    assert!(!d.node_protected);
+    assert_eq!(d.personal_exceeded_ids, [alice.id]);
+    assert_eq!(d.suspended_account_ids, [alice.id]);
+    obs.used_bytes = 90;
+    obs.observation_generation += 1;
+    db.upsert_provider_observation(&obs).unwrap();
+    assert_eq!(load(&db).suspended_account_ids, [alice.id, bob.id]);
+    let (port, server) = wal_server(&s).await;
+    let url = format!("/sub/{}/usage", bob.subscription_token.expose_secret());
+    let status = || async {
+        let (code, _, body) = http_request(port, "GET", &url, &[]).await;
+        assert_eq!(code, 200);
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["quota_protected_nodes"][0]
+            .clone()
+    };
+    let protected = status().await;
+    assert_eq!(protected["node_blocked"], true);
+    assert_eq!(protected["node_protected"], true);
+    let reset = sbm::time::local_date(
+        chrono::DateTime::from_timestamp(obs.next_reset_unix, 0).unwrap(),
+        &s.traffic_stats.timezone,
+    )
+    .unwrap();
+    assert_eq!(protected["resume_date"], reset.to_string());
+    db.set_account_privilege("bob", true).unwrap();
+    let exempt = status().await;
+    assert_eq!(exempt["privileged_exempt"], true);
+    assert!(exempt.get("node_blocked").is_none());
+
+    // Uninitialized provider reserve reports Degraded/Unknown for non-privileged user,
+    // while a privileged user with personal quota + healthy local telemetry stays Healthy/Allowed
+    // even when provider observation is expired.
+    let (dir2, mut s2) = fixture();
+    let mut expired_obs = provider_fixture(&mut s2, "main");
+    let mut db2 = Store::open(&s2.database_path).unwrap();
+    db2.ensure_all_nodes_secrets(&s2).unwrap();
+    let regular = db2.create_account("regular", &[Protocol::Trojan]).unwrap();
+    let priv_user = db2
+        .create_account_with_options(
+            "priv",
+            &[Protocol::Trojan],
+            true,
+            Some(MonthlyQuota::new(1000).unwrap()),
+        )
+        .unwrap();
+    let now2 = Utc::now();
+    let cycle2 = current_cycle(&s2, now2).unwrap();
+    let mut t2 = TelemetryStore::open(&telemetry_db_path(&s2.database_path)).unwrap();
+    t2.apply_usage_deltas(
+        &[UsageRowDelta {
+            node_id: "main".into(),
+            usage_date: cycle2.cycle_start,
+            account_id: priv_user.id,
+            protocol: "trojan".into(),
+            upload_bytes: 10,
+            download_bytes: 0,
+        }],
+        &now2.to_rfc3339(),
+    )
+    .unwrap();
+    t2.record_collector_health("main", now2, true).unwrap();
+    publish(&s2, EffectiveRoster::load(&s2, &db2).unwrap());
+    let (port2, server2) = wal_server(&s2).await;
+    // Before any provider observation exists, non-privileged user gets Degraded/Unknown.
+    let (code, _, body) = http_request(
+        port2,
+        "GET",
+        &format!("/sub/{}/usage", regular.subscription_token.expose_secret()),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200);
+    let reg_usage: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reg_usage["quota_protected_nodes"][0]["decision"], "unknown");
+    assert_eq!(
+        reg_usage["quota_protected_nodes"][0]["observation"],
+        "degraded"
+    );
+    // Insert expired provider observation; privileged user with healthy local telemetry stays clean.
+    expired_obs.next_reset_unix = expired_obs.observed_at_unix - 1;
+    db2.upsert_provider_observation(&expired_obs).unwrap();
+    publish(&s2, EffectiveRoster::load(&s2, &db2).unwrap());
+    let (code, _, body) = http_request(
+        port2,
+        "GET",
+        &format!(
+            "/sub/{}/usage",
+            priv_user.subscription_token.expose_secret()
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200);
+    let priv_usage: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        priv_usage["quota_protected_nodes"].is_null()
+            || priv_usage["quota_protected_nodes"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "privileged user with healthy personal telemetry should not get spurious provider degradation: {priv_usage}"
+    );
+    server2.abort();
+    drop((db2, t2));
+    fs::remove_dir_all(dir2).unwrap();
+
+    server.abort();
+    drop((db, t));
     fs::remove_dir_all(dir).unwrap();
 }
 

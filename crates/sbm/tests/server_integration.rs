@@ -1,5 +1,5 @@
 //! Native Rust integration tests for `sbm`:
-//! - Split SQLite WAL credentials (`sbm.db v4`) & telemetry (`telemetry.db`) constraints
+//! - Split SQLite WAL credentials (`sbm.db v5`) & telemetry (`telemetry.db`) constraints
 //! - Strictly read-only `sbm serve` HTTP lifecycle (envelope, /usage ETag isolation, mobile, portal, files)
 //! - Real upstream `sing-box 1.14.10` `sbm sync` + live HTTP/2 gRPC `SubscribeConnections` stream test
 
@@ -2150,7 +2150,7 @@ fn cli_db_status_and_explicit_migration() {
     };
     assert_eq!(
         invoke("status"),
-        serde_json::json!({"schema_version":4,"user_version":1})
+        serde_json::json!({"schema_version":5,"user_version":1})
     );
     let report = invoke("migrate");
     assert_eq!(
@@ -2160,12 +2160,12 @@ fn cli_db_status_and_explicit_migration() {
         1
     );
     assert!(Path::new(report["telemetry_db"].as_str().unwrap()).is_file());
-    assert_eq!(invoke("status")["user_version"], 4);
+    assert_eq!(invoke("status")["user_version"], 5);
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("PRAGMA user_version=5")
+        .execute_batch("PRAGMA user_version=6")
         .unwrap();
-    assert_eq!(invoke("status")["user_version"], 5);
+    assert_eq!(invoke("status")["user_version"], 6);
     assert!(Store::open_read_only(&db).err().unwrap().contains("future"));
     assert!(Store::open(&db).is_err());
     assert!(Store::migrate_file(&db).is_err());

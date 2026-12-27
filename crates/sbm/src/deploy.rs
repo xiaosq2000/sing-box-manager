@@ -2319,7 +2319,7 @@ nodes:
                 "start sbm.service && sudo systemctl start sing-box.service && sudo systemctl start sbm-sync.path"
             )
         );
-        for (target, from) in [(3, 2), (3, 1), (4, 3)] {
+        for (target, from) in [(3, 2), (3, 1), (4, 3), (5, 4)] {
             for fail in [false, true] {
                 let (res, calls) = run((target, from), true, false, fail, false);
                 let pos = |needle: &str| {
@@ -2369,8 +2369,8 @@ nodes:
                 }
             }
         }
-        // SSH lost after the v4 commit: current still runs v3. Resume without migrating twice.
-        let mut stale = live_runner(&settings, (4, 4));
+        // SSH lost after the v5 commit: current still runs v4. Resume without migrating twice.
+        let mut stale = live_runner(&settings, (5, 5));
         stale.old_binary = Some("/current/server/sbm");
         let stale = Arc::new(stale);
         let session = SshSession::with_runner("fixture.example.com", stale.clone()).unwrap();
