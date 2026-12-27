@@ -906,7 +906,7 @@ async fn subscription(
 struct PortalAccount {
     row: AccountWithCredentials,
     database_identity: String,
-    node_override: Option<crate::store::NodeQuotaOverride>,
+    admission: crate::reconcile::NodeAdmission,
 }
 
 impl PortalAccount {
@@ -927,7 +927,7 @@ fn portal_account(
     Ok(PortalAccount {
         row,
         database_identity: store.database_identity()?,
-        node_override: store.get_node_quota_override(settings.portal_node_id())?,
+        admission: crate::reconcile::NodeAdmission::in_snapshot(store, settings.portal_node_id())?,
     })
 }
 
@@ -980,7 +980,7 @@ async fn portal_traffic(
     ids: HashSet<String>,
     page: bool,
 ) -> Result<PortalTraffic, String> {
-    use crate::quota::{AccountPolicyInput, MonthlyQuota, PolicyInput, evaluate_access_policy};
+    use crate::quota::{AccountPolicyInput, MonthlyQuota, OverrideMode, PersonalQuotaInput};
     use crate::reconcile::{Identity, ReconcileStatus, current_cycle, observe, sample};
     use sbm_model::{
         AccountQuotaUsage, QuotaDecision, QuotaEnforcement, QuotaObservation, QuotaProtectedNode,
@@ -1002,20 +1002,15 @@ async fn portal_traffic(
             p.identity.node_id == identity.node_id
                 && p.identity.database_identity == identity.database_identity
         });
-    let active_allow = account.node_override.as_ref().is_some_and(|o| {
-        o.cycle == identity.cycle_identity && o.mode == crate::quota::OverrideMode::Allow
-    });
-    let plan_and_reserve = s.resolved_plan_reserve()?;
-    let subject_to_auto = s.traffic_stats.enabled
-        && ((!active_allow && !a.privileged && plan_and_reserve.is_some())
-            || a.monthly_quota_bytes.is_some());
+    let provider = s.portal_node().is_provider_managed();
+    let reserve = s.portal_node().privileged_reserve.is_some();
     let previously_suspended = receipt
         .as_ref()
         .is_some_and(|p| p.decision.suspended_account_ids.contains(&a.id));
     // Don't scan the shared pool on ordinary subscriptions without any quota policy.
     let needs_policy = previously_suspended
-        || account.node_override.is_some()
-        || plan_and_reserve.is_some()
+        || account.admission.has_override()
+        || reserve
         || a.monthly_quota_bytes.is_some();
     let mut traffic = PortalTraffic::default();
     let reading = if s.traffic_stats.enabled {
@@ -1102,25 +1097,39 @@ async fn portal_traffic(
                 .get(&a.id)
                 .copied()
                 .unwrap_or(0),
-            resume_date: date.clone(),
+            resume_date: date,
         });
     }
-    let d = evaluate_access_policy(&PolicyInput {
-        cycle: identity.cycle_identity.clone(),
+    let d = account.admission.evaluate(
+        s,
+        now,
+        Some(PersonalQuotaInput {
+            cycle: identity.cycle_identity.clone(),
+            observation: input,
+        }),
         accounts,
-        node_override: account
-            .node_override
-            .as_ref()
-            .map(|o| (o.cycle.clone(), o.mode)),
-        observation: input,
-        plan_and_reserve,
-    });
+    )?;
+    let subject_to_node_auto = reserve
+        && !a.privileged
+        && d.active_override != Some(OverrideMode::Allow)
+        && (provider || s.traffic_stats.enabled);
+    let subject_to_personal_auto = s.traffic_stats.enabled && a.monthly_quota_bytes.is_some();
+    let subject_to_auto = subject_to_node_auto || subject_to_personal_auto;
     let access = &d.accounts[&a.id];
     let personal = access.personal_blocked;
     let suspended = access.is_suspended();
     let recovering = !suspended && previously_suspended;
-    let degraded = observation.health() == "degraded";
-    let measured = observation.last_known_node_billed_bytes.is_some();
+    // Evaluate provider and local clocks orthogonally so missing/expired provider
+    // measurements never leak onto exempt/personal-only accounts, and an uninitialized
+    // provider reserve is honestly reported as degraded/unknown.
+    let provider_degraded = provider
+        && ((subject_to_node_auto && (d.node_degraded || d.node_reset_unix.is_none()))
+            || (!subject_to_auto && reserve && d.node_degraded));
+    let local_degraded = observation.health() == "degraded"
+        && ((!provider && (subject_to_node_auto || !subject_to_auto)) || subject_to_personal_auto);
+    let degraded = provider_degraded || local_degraded;
+    let measured = (!provider_degraded || d.node_reset_unix.is_some())
+        && (!local_degraded || observation.last_known_node_billed_bytes.is_some());
     // Global roster digests include other tenants. Only compare this user's causes.
     let enforcement = match receipt.as_ref().filter(|p| p.verified_for(&identity, now)) {
         None => QuotaEnforcement::Unknown,
@@ -1152,14 +1161,17 @@ async fn portal_traffic(
             QuotaDecision::Allowed
         },
         enforcement,
-        observation: if !s.traffic_stats.enabled {
+        observation: if !s.traffic_stats.enabled && !provider {
             QuotaObservation::Disabled
         } else if degraded {
             QuotaObservation::Degraded
         } else {
             QuotaObservation::Healthy
         },
-        resume_date: Some(date),
+        resume_date: access
+            .resume_date
+            .or(d.node_resume_date)
+            .map(|d| d.to_string()),
         node_protected: d.node_protected,
         node_blocked: access.node_blocked,
         personal_exceeded: personal,

@@ -1302,8 +1302,8 @@ mod tests {
         );
 
         let old_runner = Arc::new(ScriptedRollbackRunner {
-            // A v0.9 binary cannot roll back a migrated v4 database.
-            target_schema: 3,
+            // A v4 binary cannot roll back a migrated v5 database.
+            target_schema: 4,
             db_quota: false,
             legacy: Default::default(),
             fail_binary_backup: Default::default(),

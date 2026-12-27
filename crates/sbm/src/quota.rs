@@ -227,62 +227,258 @@ impl AccountAccessDecision {
     }
 }
 
+/// Default freshness budget within an active provider cycle (3 × 15m poll).
+pub const PROVIDER_FRESHNESS_SECS: i64 = 45 * 60;
+/// Maximum positive clock skew of a provider observation.
+pub const PROVIDER_MAX_FUTURE_SKEW_SECS: i64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderObservation {
+    pub node_id: String,
+    pub used_bytes: u64,
+    pub plan_total_bytes: u64,
+    pub next_reset_unix: i64,
+    pub provider_suspended: Option<bool>,
+    pub observed_at_unix: i64,
+    pub observation_generation: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEnforcementReceipt {
+    pub node_id: String,
+    pub applied_generation: i64,
+    pub roster_digest: String,
+    pub verification_level: String,
+    pub verified_at_unix: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum NodeProtectionSourceInput {
+    Disabled,
+    LocalMeter {
+        cycle: CycleIdentity,
+        plan_and_reserve: Option<ResolvedPlanReserve>,
+        observation: UsageObservation,
+    },
+    Provider {
+        reserve: Option<PrivilegeReserve>,
+        observation: Option<ProviderObservation>,
+        timezone: String,
+        now_unix: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PersonalQuotaInput {
+    pub cycle: CycleIdentity,
+    pub observation: UsageObservation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveNodeOverride {
+    pub mode: OverrideMode,
+    pub cycle: CycleIdentity,
+    pub expires_at_unix: Option<i64>,
+}
+
+impl ActiveNodeOverride {
+    pub fn is_active(&self, local_cycle: Option<&CycleIdentity>, now_unix: i64) -> bool {
+        match self.expires_at_unix {
+            Some(exp) => now_unix < exp,
+            None => local_cycle == Some(&self.cycle),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NodePolicyInput {
+    pub protection: NodeProtectionSourceInput,
+    pub node_override: Option<ActiveNodeOverride>,
+    pub personal: Option<PersonalQuotaInput>,
+    pub accounts: Vec<AccountPolicyInput>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyEvaluation {
     pub degraded: bool,
+    pub node_degraded: bool,
+    pub personal_degraded: bool,
     pub automatic_protection: bool,
     pub node_protected: bool,
+    pub active_override: Option<OverrideMode>,
+    pub node_reset_unix: Option<i64>,
+    pub node_resume_date: Option<NaiveDate>,
     pub accounts: BTreeMap<i64, AccountAccessDecision>,
 }
 
-pub fn evaluate_access_policy(input: &PolicyInput) -> PolicyEvaluation {
-    // Reuse observations, not decisions: a changed cap or override takes effect immediately.
-    let (usage, degraded) = match &input.observation {
+fn local_usage<'a>(
+    cycle: &CycleIdentity,
+    observation: &'a UsageObservation,
+) -> (Option<&'a BilledUsage>, bool) {
+    let (usage, degraded) = match observation {
         UsageObservation::Uninitialized => (None, false),
-        UsageObservation::Healthy(current) => (Some(current), current.cycle != input.cycle),
+        UsageObservation::Healthy(current) => (Some(current), current.cycle != *cycle),
         UsageObservation::Degraded { last_known } => (last_known.as_ref(), true),
     };
-    let usage = usage.filter(|u| u.cycle == input.cycle);
-    let billed = usage.map_or(0, |u| u.node_billed_bytes);
-    let automatic_protection = input
-        .plan_and_reserve
-        .is_some_and(|plan| plan.plan_total_bytes().saturating_sub(billed) <= plan.reserve_bytes());
-    let node_protected = input
-        .node_override
+    (usage.filter(|u| u.cycle == *cycle), degraded)
+}
+
+fn at_reserve(plan: ResolvedPlanReserve, billed: u64) -> bool {
+    plan.plan_total_bytes().saturating_sub(billed) <= plan.reserve_bytes()
+}
+
+fn reset_date(timestamp: i64, timezone: &str) -> Option<NaiveDate> {
+    crate::time::local_date(chrono::DateTime::from_timestamp(timestamp, 0)?, timezone).ok()
+}
+
+#[derive(Default)]
+struct NodeState {
+    automatic: bool,
+    degraded: bool,
+    reset_unix: Option<i64>,
+    resume_date: Option<NaiveDate>,
+}
+
+fn provider_state(
+    obs: &ProviderObservation,
+    reserve: Option<PrivilegeReserve>,
+    timezone: &str,
+    now: i64,
+) -> NodeState {
+    if now >= obs.next_reset_unix {
+        return NodeState {
+            degraded: true,
+            ..Default::default()
+        };
+    }
+    let mut state = NodeState {
+        automatic: false,
+        degraded: now.saturating_sub(obs.observed_at_unix) > PROVIDER_FRESHNESS_SECS
+            || obs.observed_at_unix > now.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS),
+        reset_unix: Some(obs.next_reset_unix),
+        resume_date: reset_date(obs.next_reset_unix, timezone),
+    };
+    // Provider bytes are already billed. Vendor suspension is not a quota decision.
+    if let Some(reserve) = reserve {
+        match ResolvedPlanReserve::new(obs.plan_total_bytes, reserve) {
+            Ok(plan) => state.automatic = at_reserve(plan, obs.used_bytes),
+            Err(_) => state.degraded = true,
+        }
+    }
+    state
+}
+
+pub fn evaluate_node_policy(input: &NodePolicyInput) -> PolicyEvaluation {
+    let mut state = NodeState::default();
+    let active = input.node_override.as_ref();
+    let active = match &input.protection {
+        NodeProtectionSourceInput::Disabled => None,
+        NodeProtectionSourceInput::LocalMeter {
+            cycle,
+            plan_and_reserve,
+            observation,
+        } => {
+            let (usage, degraded) = local_usage(cycle, observation);
+            state.degraded = degraded;
+            state.automatic = plan_and_reserve
+                .is_some_and(|plan| at_reserve(plan, usage.map_or(0, |u| u.node_billed_bytes)));
+            state.resume_date = Some(resume_date_after(cycle.cycle_end));
+            // A provider override must not carry over to a local-meter configuration.
+            active.filter(|o| o.expires_at_unix.is_none() && o.is_active(Some(cycle), 0))
+        }
+        NodeProtectionSourceInput::Provider {
+            reserve,
+            observation,
+            timezone,
+            now_unix,
+        } => {
+            if let Some(obs) = observation {
+                state = provider_state(obs, *reserve, timezone, *now_unix);
+            }
+            let active = active.filter(|o| o.is_active(None, *now_unix));
+            if let Some(o) = active
+                && o.mode == OverrideMode::Protect
+                && let Some(override_date) =
+                    o.expires_at_unix.and_then(|exp| reset_date(exp, timezone))
+            {
+                state.resume_date = if state.automatic {
+                    state.resume_date.max(Some(override_date))
+                } else {
+                    Some(override_date)
+                };
+            }
+            active
+        }
+    };
+    let active_override = active.map(|o| o.mode);
+    let node_protected =
+        active_override.map_or(state.automatic, |mode| mode == OverrideMode::Protect);
+    let (usage, personal_degraded) = input
+        .personal
         .as_ref()
-        .filter(|(cycle, _)| *cycle == input.cycle)
-        .map_or(automatic_protection, |(_, mode)| {
-            *mode == OverrideMode::Protect
-        });
-    let resume_date = resume_date_after(input.cycle.cycle_end);
+        .map_or((None, false), |p| local_usage(&p.cycle, &p.observation));
     let accounts = input
         .accounts
         .iter()
         .map(|account| {
-            let personal = usage
+            let billed = usage
                 .and_then(|u| u.account_billed_bytes.get(&account.account_id))
                 .copied()
                 .unwrap_or(0);
             let node_blocked = node_protected && !account.privileged;
             let personal_blocked = account
                 .monthly_quota
-                .is_some_and(|cap| personal >= cap.bytes());
+                .is_some_and(|cap| billed >= cap.bytes());
+            let personal_resume = input
+                .personal
+                .as_ref()
+                .filter(|_| personal_blocked)
+                .map(|p| resume_date_after(p.cycle.cycle_end));
+            let node_resume = node_blocked.then_some(state.resume_date).flatten();
             (
                 account.account_id,
                 AccountAccessDecision {
                     node_blocked,
                     personal_blocked,
-                    resume_date: (node_blocked || personal_blocked).then_some(resume_date),
+                    resume_date: node_resume.max(personal_resume),
                 },
             )
         })
         .collect();
     PolicyEvaluation {
-        degraded,
-        automatic_protection,
+        degraded: state.degraded || personal_degraded,
+        node_degraded: state.degraded,
+        personal_degraded,
+        automatic_protection: state.automatic,
         node_protected,
+        active_override,
+        node_reset_unix: state.reset_unix,
+        node_resume_date: state.resume_date,
         accounts,
     }
+}
+
+pub fn evaluate_access_policy(input: &PolicyInput) -> PolicyEvaluation {
+    evaluate_node_policy(&NodePolicyInput {
+        protection: NodeProtectionSourceInput::LocalMeter {
+            cycle: input.cycle.clone(),
+            plan_and_reserve: input.plan_and_reserve,
+            observation: input.observation.clone(),
+        },
+        node_override: input
+            .node_override
+            .as_ref()
+            .map(|(cycle, mode)| ActiveNodeOverride {
+                cycle: cycle.clone(),
+                mode: *mode,
+                expires_at_unix: None,
+            }),
+        personal: Some(PersonalQuotaInput {
+            cycle: input.cycle.clone(),
+            observation: input.observation.clone(),
+        }),
+        accounts: input.accounts.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -411,6 +607,264 @@ mod tests {
                 },
             ],
         }
+    }
+
+    fn jan19() -> i64 {
+        "2028-01-19T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp()
+    }
+
+    fn provider_observation() -> ProviderObservation {
+        ProviderObservation {
+            node_id: "main".into(),
+            used_bytes: 900_000,
+            plan_total_bytes: 1_000_000,
+            next_reset_unix: jan19(),
+            provider_suspended: Some(true),
+            observed_at_unix: jan19() - 3600,
+            observation_generation: 1,
+        }
+    }
+
+    fn provider_input(observation: Option<ProviderObservation>, now_unix: i64) -> NodePolicyInput {
+        NodePolicyInput {
+            protection: NodeProtectionSourceInput::Provider {
+                reserve: Some("100000B".parse().unwrap()),
+                observation,
+                timezone: "UTC".into(),
+                now_unix,
+            },
+            node_override: None,
+            personal: None,
+            accounts: fixture().accounts,
+        }
+    }
+
+    #[test]
+    fn provider_uses_billed_bytes_not_vendor_suspension_or_rounded_percentages() {
+        let mut obs = provider_observation();
+        let now = obs.observed_at_unix;
+        let evaluate = |o| evaluate_node_policy(&provider_input(Some(o), now));
+        let d = evaluate(obs.clone());
+        assert!(d.automatic_protection && d.accounts[&1].node_blocked);
+        assert!(!d.accounts[&2].is_suspended() && !d.degraded);
+        assert_eq!(d.node_reset_unix, Some(jan19()));
+        obs.used_bytes -= 1;
+        assert!(!evaluate(obs.clone()).node_protected);
+        obs.plan_total_bytes = 100_000;
+        let shrunk = evaluate(obs);
+        assert!(shrunk.node_degraded && !shrunk.node_protected);
+    }
+
+    #[test]
+    fn provider_retains_stale_measurement_only_until_reset() {
+        let obs = provider_observation();
+        let now = obs.observed_at_unix;
+        for (offset, stale) in [(-301, true), (-300, false), (2700, false), (2701, true)] {
+            let d = evaluate_node_policy(&provider_input(Some(obs.clone()), now + offset));
+            assert_eq!(d.node_degraded, stale);
+            assert!(d.node_protected);
+        }
+        let expired = evaluate_node_policy(&provider_input(Some(obs), jan19()));
+        assert!(expired.node_degraded && !expired.node_protected);
+        assert_eq!(
+            (expired.node_reset_unix, expired.node_resume_date),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn provider_override_has_fixed_expiry_despite_reset_jitter() {
+        for mode in [OverrideMode::Protect, OverrideMode::Allow] {
+            for jitter in [-60, 60] {
+                let mut obs = provider_observation();
+                obs.next_reset_unix += jitter;
+                if mode == OverrideMode::Protect {
+                    obs.used_bytes = 0;
+                }
+                let evaluate = |now| {
+                    let mut input = provider_input(Some(obs.clone()), now);
+                    input.node_override = Some(ActiveNodeOverride {
+                        mode,
+                        cycle: fixture().cycle,
+                        expires_at_unix: Some(jan19()),
+                    });
+                    evaluate_node_policy(&input)
+                };
+                let active = evaluate(jan19() - 1);
+                assert_eq!(active.active_override, Some(mode));
+                assert_eq!(active.node_protected, mode == OverrideMode::Protect);
+                if mode == OverrideMode::Protect && jitter < 0 {
+                    assert_eq!(
+                        active.accounts[&1].resume_date.unwrap().to_string(),
+                        "2028-01-19"
+                    );
+                }
+                let expired = evaluate(jan19());
+                assert_eq!(expired.active_override, None);
+                assert_eq!(expired.node_protected, expired.automatic_protection);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_clocks_resume_only_after_both_blocks_clear() {
+        let cycle = CycleIdentity::new(
+            "main",
+            "UTC",
+            1,
+            &billing_cycle_for_month("2028-01", 1).unwrap(),
+        );
+        for obs in [None, Some(provider_observation())] {
+            let initialized = obs.is_some();
+            let mut input = provider_input(obs, jan19() - 3600);
+            input.personal = Some(PersonalQuotaInput {
+                cycle: cycle.clone(),
+                observation: UsageObservation::Healthy(BilledUsage {
+                    cycle: cycle.clone(),
+                    node_billed_bytes: u64::MAX,
+                    account_billed_bytes: BTreeMap::from([(1, 20)]),
+                }),
+            });
+            let d = evaluate_node_policy(&input);
+            let a = &d.accounts[&1];
+            assert!(!d.degraded && a.personal_blocked);
+            assert_eq!(a.node_blocked, initialized);
+            assert_eq!(a.resume_date.unwrap().to_string(), "2028-02-01");
+            if initialized {
+                assert_eq!(d.node_resume_date.unwrap().to_string(), "2028-01-19");
+                input.personal.as_mut().unwrap().observation =
+                    UsageObservation::Degraded { last_known: None };
+                let d = evaluate_node_policy(&input);
+                assert!(d.node_protected && !d.node_degraded && d.personal_degraded);
+            }
+        }
+
+        // Non-UTC timezone conversion (18:00Z = next day 02:00 CST) & manual Protect override expiry
+        // overriding/extending provider resume_date + node_resume > personal_resume max().
+        let reset_utc = 1_831_917_600; // 2028-01-19T18:00:00Z
+        let now_before = reset_utc - 600;
+        let obs = ProviderObservation {
+            node_id: "main".into(),
+            used_bytes: 50,
+            plan_total_bytes: 1000,
+            next_reset_unix: reset_utc,
+            provider_suspended: None,
+            observed_at_unix: now_before,
+            observation_generation: 1,
+        };
+        let tz_input = |tz: &str, ov: Option<ActiveNodeOverride>, used: u64| NodePolicyInput {
+            protection: NodeProtectionSourceInput::Provider {
+                reserve: Some("100B".parse().unwrap()),
+                observation: Some(ProviderObservation {
+                    used_bytes: used,
+                    ..obs.clone()
+                }),
+                timezone: tz.into(),
+                now_unix: now_before,
+            },
+            node_override: ov,
+            personal: Some(PersonalQuotaInput {
+                cycle: CycleIdentity::new(
+                    "main",
+                    tz,
+                    1,
+                    &billing_cycle_for_month("2028-01", 1).unwrap(),
+                ),
+                observation: UsageObservation::Healthy(BilledUsage {
+                    cycle: CycleIdentity::new(
+                        "main",
+                        tz,
+                        1,
+                        &billing_cycle_for_month("2028-01", 1).unwrap(),
+                    ),
+                    node_billed_bytes: 20,
+                    account_billed_bytes: BTreeMap::from([(1, 20)]),
+                }),
+            }),
+            accounts: vec![AccountPolicyInput {
+                account_id: 1,
+                privileged: false,
+                monthly_quota: Some(MonthlyQuota::new(20).unwrap()),
+            }],
+        };
+        assert_eq!(
+            evaluate_node_policy(&tz_input("UTC", None, 950))
+                .node_resume_date
+                .unwrap()
+                .to_string(),
+            "2028-01-19"
+        );
+        assert_eq!(
+            evaluate_node_policy(&tz_input("Asia/Shanghai", None, 950))
+                .node_resume_date
+                .unwrap()
+                .to_string(),
+            "2028-01-20"
+        );
+        // Manual Protect with expires_at_unix on 2028-02-05 overrides non-automatic obs date
+        // AND exceeds personal cycle resume (2028-02-01), so combined resume_date = 2028-02-05.
+        let later_exp = 1_833_321_600; // 2028-02-05T00:00:00Z
+        let protect_later = ActiveNodeOverride {
+            mode: OverrideMode::Protect,
+            cycle: CycleIdentity::new(
+                "main",
+                "UTC",
+                1,
+                &billing_cycle_for_month("2028-01", 1).unwrap(),
+            ),
+            expires_at_unix: Some(later_exp),
+        };
+        let manual_only = evaluate_node_policy(&tz_input("UTC", Some(protect_later.clone()), 50));
+        assert!(manual_only.node_protected && !manual_only.automatic_protection);
+        assert_eq!(
+            manual_only.node_resume_date.unwrap().to_string(),
+            "2028-02-05"
+        );
+        assert_eq!(
+            manual_only.accounts[&1].resume_date.unwrap().to_string(),
+            "2028-02-05"
+        );
+        // When automatic is ALSO true, manual Protect takes max(obs_date, override_date).
+        let earlier_exp = reset_utc - 86_400; // 2028-01-18T18:00:00Z
+        let both_auto_and_manual = evaluate_node_policy(&tz_input(
+            "UTC",
+            Some(ActiveNodeOverride {
+                expires_at_unix: Some(earlier_exp),
+                ..protect_later.clone()
+            }),
+            950,
+        ));
+        assert_eq!(
+            both_auto_and_manual.node_resume_date.unwrap().to_string(),
+            "2028-01-19"
+        );
+        // Old v4 override (expires_at_unix: None) is ignored on Provider.
+        let v4_ov = ActiveNodeOverride {
+            expires_at_unix: None,
+            ..protect_later.clone()
+        };
+        assert!(!evaluate_node_policy(&tz_input("UTC", Some(v4_ov), 50)).node_protected);
+        // Provider override (expires_at_unix: Some) is ignored on LocalMeter.
+        let local_cycle = CycleIdentity::new(
+            "main",
+            "UTC",
+            1,
+            &billing_cycle_for_month("2028-01", 1).unwrap(),
+        );
+        let local_eval = evaluate_node_policy(&NodePolicyInput {
+            protection: NodeProtectionSourceInput::LocalMeter {
+                cycle: local_cycle,
+                plan_and_reserve: None,
+                observation: UsageObservation::Uninitialized,
+            },
+            node_override: Some(protect_later),
+            personal: None,
+            accounts: vec![],
+        });
+        assert!(!local_eval.node_protected && local_eval.active_override.is_none());
     }
 
     #[test]

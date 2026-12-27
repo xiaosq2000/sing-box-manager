@@ -2,10 +2,11 @@
 use crate::{
     config::ServerSettings,
     quota::{
-        AccountPolicyInput, BilledUsage, CycleIdentity, MonthlyQuota, OverrideMode, PolicyInput,
-        UsageObservation, evaluate_access_policy,
+        AccountPolicyInput, ActiveNodeOverride, BilledUsage, CycleIdentity, MonthlyQuota,
+        NodePolicyInput, NodeProtectionSourceInput, OverrideMode, PersonalQuotaInput,
+        PolicyEvaluation, ProviderObservation, UsageObservation, evaluate_node_policy,
     },
-    store::{NodeSecretSet, Store},
+    store::{AccountWithCredentials, NodeSecretSet, Store},
     telemetry::{TelemetryStore, telemetry_db_path},
     time::{billing_cycle_for_date, local_date},
 };
@@ -313,16 +314,27 @@ pub fn execution_digest(rendered_json: &str, cert_pem_sha256: Option<&str>) -> S
     format!("{:x}", hash.finalize())
 }
 
-pub fn current_cycle(s: &ServerSettings, now: DateTime<Utc>) -> Result<CycleIdentity, String> {
+pub fn current_cycle_for(
+    s: &ServerSettings,
+    node_id: &str,
+    now: DateTime<Utc>,
+) -> Result<CycleIdentity, String> {
+    let node = s
+        .node(node_id)
+        .ok_or_else(|| format!("unknown node {node_id}"))?;
     let stats = &s.traffic_stats;
-    let billing_day = s.portal_node().effective_billing_day();
+    let billing_day = node.effective_billing_day();
     let cycle = billing_cycle_for_date(local_date(now, &stats.timezone)?, billing_day);
     Ok(CycleIdentity::new(
-        s.portal_node_id(),
+        node_id,
         &stats.timezone,
         billing_day,
         &cycle,
     ))
+}
+
+pub fn current_cycle(s: &ServerSettings, now: DateTime<Utc>) -> Result<CycleIdentity, String> {
+    current_cycle_for(s, s.portal_node_id(), now)
 }
 
 // A missing heartbeat is tolerated only on the first empty snapshot of a cycle.
@@ -444,6 +456,97 @@ pub(crate) fn observe(
     (input, observation)
 }
 
+fn policy_accounts(rows: &[AccountWithCredentials]) -> Result<Vec<AccountPolicyInput>, String> {
+    rows.iter()
+        .map(|r| {
+            Ok(AccountPolicyInput {
+                account_id: r.account.id,
+                privileged: r.account.privileged,
+                monthly_quota: r
+                    .account
+                    .monthly_quota_bytes
+                    .map(MonthlyQuota::new)
+                    .transpose()?,
+            })
+        })
+        .collect()
+}
+
+/// Capture node intent alongside credentials, before any separate telemetry read.
+pub(crate) struct NodeAdmission {
+    node_id: String,
+    node_override: Option<ActiveNodeOverride>,
+    provider: Option<ProviderObservation>,
+}
+
+impl NodeAdmission {
+    pub(crate) fn in_snapshot(db: &Store, node_id: &str) -> Result<Self, String> {
+        Ok(Self {
+            node_id: node_id.into(),
+            node_override: db
+                .get_node_quota_override(node_id)?
+                .map(|o| ActiveNodeOverride {
+                    mode: o.mode,
+                    cycle: o.cycle,
+                    expires_at_unix: o.expires_at_unix,
+                }),
+            provider: db.get_provider_observation(node_id)?,
+        })
+    }
+
+    pub(crate) fn has_override(&self) -> bool {
+        self.node_override.is_some()
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        s: &ServerSettings,
+        now: DateTime<Utc>,
+        personal: Option<PersonalQuotaInput>,
+        accounts: Vec<AccountPolicyInput>,
+    ) -> Result<PolicyEvaluation, String> {
+        let node = s
+            .node(&self.node_id)
+            .ok_or_else(|| format!("unknown node {}", self.node_id))?;
+        let protection = if node.is_provider_managed() {
+            NodeProtectionSourceInput::Provider {
+                reserve: node.privileged_reserve,
+                observation: self.provider.clone(),
+                timezone: s.traffic_stats.timezone.clone(),
+                now_unix: now.timestamp(),
+            }
+        } else if let Some(local) = &personal {
+            NodeProtectionSourceInput::LocalMeter {
+                cycle: local.cycle.clone(),
+                plan_and_reserve: s.resolved_local_plan_reserve_for(&self.node_id)?,
+                observation: local.observation.clone(),
+            }
+        } else {
+            NodeProtectionSourceInput::LocalMeter {
+                cycle: current_cycle_for(s, &self.node_id, now)?,
+                plan_and_reserve: None,
+                observation: UsageObservation::Uninitialized,
+            }
+        };
+        Ok(evaluate_node_policy(&NodePolicyInput {
+            protection,
+            node_override: self.node_override.clone(),
+            personal,
+            accounts,
+        }))
+    }
+}
+
+pub(crate) fn evaluate_edge_admission(
+    s: &ServerSettings,
+    db: &Store,
+    node_id: &str,
+    now: DateTime<Utc>,
+    accounts: &[AccountWithCredentials],
+) -> Result<PolicyEvaluation, String> {
+    NodeAdmission::in_snapshot(db, node_id)?.evaluate(s, now, None, policy_accounts(accounts)?)
+}
+
 /// Policy and its exact projection onto the portal protocol credentials.
 pub struct EffectiveRoster {
     pub quota_configured: bool,
@@ -495,24 +598,8 @@ impl EffectiveRoster {
         rows.retain(|r| s.account_allows_node(&r.account.node_policy, node));
         // Store returns rows ordered by account ID; preserve that order for
         // the last-known lookup and the deterministic decision digest.
-        let accounts = rows
-            .iter()
-            .map(|r| {
-                Ok(AccountPolicyInput {
-                    account_id: r.account.id,
-                    privileged: r.account.privileged,
-                    monthly_quota: r
-                        .account
-                        .monthly_quota_bytes
-                        .map(MonthlyQuota::new)
-                        .transpose()?,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let override_mode = db
-            .get_node_quota_override(node)?
-            .filter(|o| o.cycle == cycle)
-            .map(|o| o.mode);
+        let accounts = policy_accounts(&rows)?;
+        let admission = NodeAdmission::in_snapshot(db, node)?;
         let reading = if s.traffic_stats.enabled {
             let initialized = identity.initialized(receipt.as_ref());
             TelemetryStore::open_read_only(&telemetry_db_path(&s.database_path)).and_then(|db| {
@@ -524,18 +611,20 @@ impl EffectiveRoster {
             Ok(None)
         };
         let (input, observation) = observe(s, reading, &identity, receipt.as_ref(), &accounts, now);
-        let policy = evaluate_access_policy(&PolicyInput {
-            node_override: override_mode.map(|m| (cycle.clone(), m)),
-            cycle,
+        let policy = admission.evaluate(
+            s,
+            now,
+            Some(PersonalQuotaInput {
+                cycle,
+                observation: input,
+            }),
             accounts,
-            observation: input,
-            plan_and_reserve: s.resolved_plan_reserve()?,
-        });
+        )?;
         let mut decision = Decision {
             decision_digest: String::new(),
             automatic_protection: policy.automatic_protection,
             node_protected: policy.node_protected,
-            override_mode,
+            override_mode: policy.active_override,
             personal_exceeded_ids: vec![],
             suspended_account_ids: vec![],
             zero_privileged_warning: false,
@@ -579,7 +668,7 @@ impl EffectiveRoster {
         Ok(Self {
             quota_configured: capped
                 || s.any_node_has_privileged_reserve()
-                || override_mode.is_some(),
+                || db.has_node_quota_state()?,
             roster,
             secrets: db.get_node_secrets(node)?,
             identity,

@@ -144,12 +144,24 @@ impl WireNodeRoster {
                 )
             })?;
             let snell = edge.node.snell_port.is_some();
-            let r = Store::project_roster(
-                db.accounts_with_credentials()?,
+            let mut accounts = db.accounts_with_credentials()?;
+            let evaluation = crate::reconcile::evaluate_edge_admission(
+                s,
+                db,
                 id,
-                s.nodes[id].effective_access(),
-                snell,
-            );
+                chrono::Utc::now(),
+                &accounts,
+            )?;
+            for row in &mut accounts {
+                if evaluation
+                    .accounts
+                    .get(&row.account.id)
+                    .is_some_and(crate::quota::AccountAccessDecision::is_suspended)
+                {
+                    row.account.enabled = false;
+                }
+            }
+            let r = Store::project_roster(accounts, id, s.nodes[id].effective_access(), snell);
             let mut roster = Vec::new();
             for (protocol, entries) in [
                 (Protocol::Trojan, r.trojan),

@@ -23,6 +23,81 @@ fn fixture() -> (PathBuf, ServerSettings) {
 }
 
 #[test]
+fn provider_admission_filters_wire_grants_and_restores_them() {
+    use sbm::quota::OverrideMode;
+    let (dir, mut s) = fixture();
+    let mut obs = quota_policy::provider_fixture(&mut s, "edge");
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.ensure_all_nodes_secrets(&s).unwrap();
+    let create = |db: &mut Store, name, privileged| {
+        let policy = AccountNodePolicy {
+            allowed_nodes: vec!["edge".into()],
+            ..Default::default()
+        };
+        db.create_account_with_policy(
+            name,
+            &[Protocol::Trojan],
+            privileged,
+            None,
+            Some((&s, policy)),
+        )
+        .unwrap()
+        .id
+    };
+    let alice = create(&mut db, "alice", false);
+    let bob = create(&mut db, "bob", true);
+    let grants = |s: &ServerSettings| {
+        let wire = WireNodeRoster::export(s, "edge").unwrap();
+        assert_eq!(wire.format_version, 1);
+        serde_json::to_value(wire).unwrap()["roster"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["account_id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(grants(&s), [alice, bob]);
+    db.upsert_provider_observation(&obs).unwrap();
+    assert_eq!(grants(&s), [bob]);
+    let portal = sbm::reconcile::EffectiveRoster::load(&s, &db).unwrap();
+    assert!(portal.quota_configured);
+    assert!(!portal.decision.node_protected);
+    assert!(portal.decision.suspended_account_ids.is_empty());
+    let mut cycle = sbm::reconcile::current_cycle(&s, Utc::now()).unwrap();
+    cycle.node_id = "edge".into();
+    let expires = Some(obs.next_reset_unix);
+    db.set_node_quota_override_with_expiry(&cycle, OverrideMode::Allow, expires)
+        .unwrap();
+    assert_eq!(grants(&s), [alice, bob]);
+    db.clear_node_quota_override("edge", None).unwrap();
+    obs.next_reset_unix = obs.observed_at_unix;
+    obs.observation_generation += 1;
+    db.upsert_provider_observation(&obs).unwrap();
+    assert_eq!(grants(&s), [alice, bob]);
+    db.set_node_quota_override_with_expiry(&cycle, OverrideMode::Protect, expires)
+        .unwrap();
+    assert_eq!(grants(&s), [bob]);
+
+    // Non-provider Edge node must honor manual cycle-scoped OverrideMode::Protect
+    // while ignoring stale provider (expires_at_unix: Some(_)) overrides.
+    let edge = s.nodes.get_mut("edge").unwrap();
+    edge.protection_source = None;
+    edge.privileged_reserve = None;
+    // The stale provider Protect override (expires_at_unix: Some) must NOT protect non-provider Edge.
+    assert_eq!(grants(&s), [alice, bob]);
+    let edge_cycle = sbm::reconcile::current_cycle_for(&s, "edge", Utc::now()).unwrap();
+    db.set_node_quota_override(&edge_cycle, OverrideMode::Protect)
+        .unwrap();
+    assert_eq!(grants(&s), [bob]);
+    db.set_node_quota_override(&edge_cycle, OverrideMode::Allow)
+        .unwrap();
+    assert_eq!(grants(&s), [alice, bob]);
+
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gc_uses_edge_runtime_and_generation_retention() {
     let (dir, s) = fixture();
     let runtime = dir.join("runtime.yaml");
