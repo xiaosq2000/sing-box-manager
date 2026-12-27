@@ -1971,25 +1971,29 @@ nodes:
                 assert!(write.is_some() && probe < write);
             }
         }
-        settings.portal.contact = Some("private".into());
-        let runner = Arc::new(live_runner(&settings, (2, 2)));
-        let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
-        assert!(
-            deploy_remote(&session, &settings, &opts)
-                .unwrap_err()
-                .contains("portal.contact")
-        );
-        let calls = runner.calls.lock().unwrap();
-        assert!(
-            calls
-                .iter()
-                .any(|c| c.contains("_runtime-capabilities") && c.contains(&release))
-        );
-        assert!(
-            !calls
-                .iter()
-                .any(|c| c.contains("check --help") || c.contains(".runtime.yaml."))
-        );
+        for field in ["portal.contact", "nodes.quota"] {
+            settings.portal.contact = (field == "portal.contact").then(|| "private".into());
+            settings.nodes.get_mut("main").unwrap().billing_day =
+                (field == "nodes.quota").then_some(7);
+            let runner = Arc::new(live_runner(&settings, (2, 2)));
+            let session = SshSession::with_runner("fixture.example.com", runner.clone()).unwrap();
+            assert!(
+                deploy_remote(&session, &settings, &opts)
+                    .unwrap_err()
+                    .contains(field)
+            );
+            let calls = runner.calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.contains("_runtime-capabilities") && c.contains(&release))
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("check --help") || c.contains(".runtime.yaml."))
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

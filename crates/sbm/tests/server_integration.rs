@@ -58,6 +58,10 @@ fn test_settings(dir: &Path) -> ServerSettings {
             ip: "127.0.0.1".to_string(),
             ssh_target: None,
             provider: None,
+            billing_day: None,
+            plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
+            privileged_reserve: None,
+            protection_source: None,
             billing_multiplier: 2.0,
             trojan_port: 18443,
             hysteria2_port: 18444,
@@ -98,15 +102,13 @@ fn test_settings(dir: &Path) -> ServerSettings {
         routing: RoutingSettings {
             direct_domain_suffixes: vec!["portal.example.net".to_string()],
         },
-        traffic_stats: TrafficStatsSettings {
-            enabled: true,
-            timezone: "Asia/Shanghai".to_string(),
-            billing_day: 1,
-            plan_total_bytes: Some(100 * 1024 * 1024 * 1024),
-            privileged_reserve: None,
-            record_domains: true,
-            show_user_domains: true,
-            domain_top_n: 20,
+        traffic_stats: {
+            let mut stats = TrafficStatsSettings::default();
+            stats.enabled = true;
+            stats.record_domains = true;
+            stats.show_user_domains = true;
+            stats.domain_top_n = 20;
+            stats
         },
         nodes,
         database_path: dir.join("sbm.db"),
@@ -1796,7 +1798,7 @@ fn cli_summary_separates_portal_and_legacy_scopes() {
     fs::create_dir(&dir).unwrap();
     let mut settings = test_settings(&dir);
     settings.nodes.get_mut("main").unwrap().billing_multiplier = 0.5;
-    settings.traffic_stats.plan_total_bytes = Some(10);
+    settings.nodes.get_mut("main").unwrap().plan_total_bytes = Some(10);
     let config = dir.join("runtime.yaml");
     fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
     let mut store = Store::open(&settings.database_path).unwrap();
@@ -2290,6 +2292,10 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
         ip: ip.to_string(),
         ssh_target: None,
         provider: None,
+        billing_day: None,
+        plan_total_bytes: None,
+        privileged_reserve: None,
+        protection_source: None,
         billing_multiplier: mult,
         trojan_port: 8443,
         hysteria2_port: 443,
@@ -2598,10 +2604,10 @@ portal:
 traffic_stats:
   enabled: true
   timezone: Asia/Shanghai
-  billing_day: 3
-  plan_total_bytes: 1181116006400
 nodes:
   main:
+    billing_day: 3
+    plan_total_bytes: 1181116006400
     host: vpn.example.com
     ip: 198.51.100.1
     billing_multiplier: 2
@@ -3175,7 +3181,7 @@ fn runtime_capabilities_need_no_configuration() {
     assert!(out.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-        serde_json::json!({"schema_version": 1, "runtime_fields": ["nodes.note", "portal.contact"]})
+        serde_json::json!({"schema_version": 1, "runtime_fields": ["nodes.note", "portal.contact", "nodes.quota"]})
     );
 }
 
@@ -3195,7 +3201,7 @@ fn sbm_check_validates_zero_secret_inventory_and_rejects_untrusted_signing_keys(
     fs::write(
         &valid_cfg,
         r#"sing_box_version: 1.14.3
-traffic_stats: {enabled: true, plan_total: 1000, privileged_reserve: '12.5%'}
+traffic_stats: {enabled: true}
 default_protocol: snell
 default_node: n1
 portal:
@@ -3207,6 +3213,8 @@ portal:
     challenge: alpn
 nodes:
   n1:
+    plan_total: 1000
+    privileged_reserve: '12.5%'
     name: Main
     note: "  Private line  "
     ssh_target: my-vps
@@ -3254,8 +3262,12 @@ nodes:
     assert!(!stdout.contains("n1.example.com"));
     assert!(!stdout.contains("198.51.100.10"));
 
-    assert_eq!(parsed["traffic_stats"]["privileged_reserve_bytes"], 125);
-    assert_eq!(parsed["traffic_stats"]["protection_trigger_bytes"], 875);
+    assert_eq!(parsed["traffic_stats"].as_object().unwrap().len(), 3);
+    assert_eq!(parsed["nodes"][0]["billing_day"], 1);
+    assert_eq!(parsed["nodes"][0]["plan_total_bytes"], 1000);
+    assert_eq!(parsed["nodes"][0]["protection_source"], "local_meter");
+    assert_eq!(parsed["nodes"][0]["privileged_reserve_bytes"], 125);
+    assert_eq!(parsed["nodes"][0]["protection_trigger_bytes"], 875);
 
     let revealed = Command::new(sbm_bin)
         .env("XDG_CONFIG_HOME", &xdg_dir)

@@ -1181,7 +1181,7 @@ impl TelemetryStore {
     /// Build a valid zero `Usage` response for confirmed-absent telemetry.
     pub fn empty_usage(settings: &ServerSettings, now_utc: DateTime<Utc>) -> Result<Usage, String> {
         let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
-        let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
+        let cycle = billing_cycle_for_date(today, settings.portal_node().effective_billing_day());
         Ok(Usage {
             version: ENVELOPE_VERSION,
             cycle_start: cycle.start.to_string(),
@@ -1193,7 +1193,7 @@ impl TelemetryStore {
             billed_bytes: 0,
             relay_multiplier: settings.portal_node().billing_multiplier,
             nodes: Vec::new(),
-            plan_total_bytes: settings.traffic_stats.plan_total_bytes,
+            plan_total_bytes: settings.portal_node().plan_total_bytes,
             account_quota: None,
             quota_protected_nodes: vec![],
             updated_at: now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1232,7 +1232,7 @@ impl TelemetryStore {
     ) -> Result<Usage, String> {
         let account_id = account_id.into();
         let today = local_date(now_utc, &settings.traffic_stats.timezone)?;
-        let cycle = billing_cycle_for_date(today, settings.traffic_stats.billing_day);
+        let cycle = billing_cycle_for_date(today, settings.portal_node().effective_billing_day());
 
         let mut stmt = self
             .conn
@@ -1311,7 +1311,7 @@ impl TelemetryStore {
             billed_bytes,
             relay_multiplier: effective_multiplier,
             nodes,
-            plan_total_bytes: settings.traffic_stats.plan_total_bytes,
+            plan_total_bytes: settings.portal_node().plan_total_bytes,
             account_quota: None,
             quota_protected_nodes: vec![],
             updated_at: latest_updated
@@ -1521,7 +1521,12 @@ impl TelemetryStore {
         let multiplier = settings.portal_node().billing_multiplier;
         let bill = |usage: CycleUsage| billed_bytes_for_raw(usage.raw(), multiplier);
         Ok(BilledUsage {
-            cycle: CycleIdentity::new(node_id, &stats.timezone, stats.billing_day, cycle),
+            cycle: CycleIdentity::new(
+                node_id,
+                &stats.timezone,
+                settings.portal_node().effective_billing_day(),
+                cycle,
+            ),
             node_billed_bytes: bill(total),
             account_billed_bytes: accounts
                 .into_iter()
@@ -1602,7 +1607,7 @@ impl TelemetryStore {
         let active_raw_bytes = active_raw.min(u128::from(u64::MAX)) as u64;
         let billed_bytes = bill(total.raw());
         let plan_total_bytes = settings
-            .traffic_stats
+            .portal_node()
             .plan_total_bytes
             .filter(|&cap| cap > 0);
         Ok(PortalCycleSummary {
@@ -2147,7 +2152,7 @@ mod tests {
             CycleIdentity::new(
                 "main",
                 &settings.traffic_stats.timezone,
-                settings.traffic_stats.billing_day,
+                settings.portal_node().effective_billing_day(),
                 &cycle
             )
         );
@@ -2226,7 +2231,7 @@ mod tests {
     #[test]
     fn portal_summary_sanitizes_invalid_billing_settings() {
         let mut settings = portal_settings();
-        settings.traffic_stats.plan_total_bytes = Some(0);
+        settings.nodes.get_mut("main").unwrap().plan_total_bytes = Some(0);
         let store = TelemetryStore::open_in_memory().unwrap();
         store
             .conn()

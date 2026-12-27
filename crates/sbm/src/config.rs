@@ -329,17 +329,19 @@ pub struct TrafficStatsSettings {
     pub enabled: bool,
     #[serde(default = "default_timezone")]
     pub timezone: String,
-    #[serde(default = "default_billing_day")]
-    pub billing_day: u32,
+    // Read only for historical remote snapshots; new runtimes serialize node fields.
+    #[serde(rename = "billing_day", default, skip_serializing)]
+    legacy_billing_day: Option<u32>,
     #[serde(
-        default,
+        rename = "plan_total_bytes",
         alias = "plan_total",
-        deserialize_with = "deserialize_opt_byte_size",
-        skip_serializing_if = "Option::is_none"
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_optional_byte_size"
     )]
-    pub plan_total_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub privileged_reserve: Option<PrivilegeReserve>,
+    legacy_plan_total_bytes: Option<u64>,
+    #[serde(rename = "privileged_reserve", default, skip_serializing)]
+    legacy_privileged_reserve: Option<PrivilegeReserve>,
     #[serde(default)]
     pub record_domains: bool,
     #[serde(default)]
@@ -353,9 +355,9 @@ impl Default for TrafficStatsSettings {
         Self {
             enabled: false,
             timezone: default_timezone(),
-            billing_day: default_billing_day(),
-            plan_total_bytes: None,
-            privileged_reserve: None,
+            legacy_billing_day: None,
+            legacy_plan_total_bytes: None,
+            legacy_privileged_reserve: None,
             record_domains: false,
             show_user_domains: false,
             domain_top_n: default_domain_top_n(),
@@ -365,10 +367,6 @@ impl Default for TrafficStatsSettings {
 
 fn default_timezone() -> String {
     "Asia/Shanghai".to_string()
-}
-
-const fn default_billing_day() -> u32 {
-    1
 }
 
 const fn default_domain_top_n() -> usize {
@@ -435,7 +433,7 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
     Ok(scaled as u64)
 }
 
-fn deserialize_opt_byte_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+fn deserialize_optional_byte_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -530,7 +528,33 @@ pub enum NodeAccessMode {
     Default,
     Explicit,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionSource {
+    Provider,
+    LocalMeter,
+}
+
 impl NodeSettings {
+    pub fn effective_billing_day(&self) -> u32 {
+        self.billing_day.unwrap_or(1)
+    }
+
+    pub fn is_provider_managed(&self) -> bool {
+        self.provider.is_some() || self.protection_source == Some(ProtectionSource::Provider)
+    }
+
+    pub fn effective_protection_source(&self) -> Option<ProtectionSource> {
+        if self.is_provider_managed() {
+            Some(ProtectionSource::Provider)
+        } else {
+            self.protection_source.or(self
+                .privileged_reserve
+                .map(|_| ProtectionSource::LocalMeter))
+        }
+    }
+
     pub fn effective_access(&self) -> NodeAccessMode {
         self.access.unwrap_or(NodeAccessMode::Default)
     }
@@ -575,6 +599,19 @@ pub struct NodeSettings {
     /// Optional local workstation read-only billing provider (stripped from remote `runtime.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_day: Option<u32>,
+    #[serde(
+        default,
+        alias = "plan_total",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_byte_size"
+    )]
+    pub plan_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileged_reserve: Option<PrivilegeReserve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_source: Option<ProtectionSource>,
     pub host: String,
     pub ip: String,
     #[serde(default = "default_billing_multiplier")]
@@ -798,20 +835,107 @@ pub fn generate_hex_secret(n_bytes: usize) -> Result<String, String> {
 }
 
 impl ServerSettings {
+    pub fn any_node_has_privileged_reserve(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|node| node.privileged_reserve.is_some())
+    }
+
+    pub fn has_node_quota_fields(&self) -> bool {
+        // A provider alone also emits protection_source on deployment.
+        self.nodes.values().any(|node| {
+            node.billing_day.is_some()
+                || node.plan_total_bytes.is_some()
+                || node.effective_protection_source().is_some()
+        })
+    }
+
     pub fn resolved_plan_reserve(&self) -> Result<Option<ResolvedPlanReserve>, String> {
-        let stats = &self.traffic_stats;
-        let Some(reserve) = stats.privileged_reserve else {
+        self.resolved_local_plan_reserve_for(self.portal_node_id())
+    }
+
+    pub fn resolved_local_plan_reserve_for(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<ResolvedPlanReserve>, String> {
+        let node = self
+            .node(node_id)
+            .ok_or_else(|| format!("unknown node {node_id}"))?;
+        let Some(reserve) = node.privileged_reserve else {
             return Ok(None);
         };
-        if !stats.enabled {
-            return Err("traffic_stats.privileged_reserve requires traffic_stats.enabled".into());
+        if node.is_provider_managed() {
+            return Ok(None);
         }
-        let total = stats
+        let field = format!("nodes.{node_id}.privileged_reserve");
+        if node_id != self.portal_node_id() {
+            return Err(format!(
+                "{field} on non-portal nodes requires a billing provider"
+            ));
+        }
+        if !self.traffic_stats.enabled {
+            return Err(format!("{field} requires traffic_stats.enabled"));
+        }
+        let total = node
             .plan_total_bytes
-            .ok_or("traffic_stats.privileged_reserve requires plan_total")?;
+            .ok_or_else(|| format!("{field} requires plan_total"))?;
         ResolvedPlanReserve::new(total, reserve)
             .map(Some)
-            .map_err(|e| format!("traffic_stats.privileged_reserve: {e}"))
+            .map_err(|e| format!("{field}: {e}"))
+    }
+
+    fn migrate_legacy_quota(&mut self, source: InventorySource) -> Result<(), String> {
+        let has_legacy = self.traffic_stats.legacy_billing_day.is_some()
+            || self.traffic_stats.legacy_plan_total_bytes.is_some()
+            || self.traffic_stats.legacy_privileged_reserve.is_some();
+        if has_legacy {
+            if source != InventorySource::RemoteRuntime {
+                let (field, dest) = if self.traffic_stats.legacy_billing_day.is_some() {
+                    ("billing_day", "billing_day")
+                } else if self.traffic_stats.legacy_plan_total_bytes.is_some() {
+                    ("plan_total_bytes", "plan_total")
+                } else {
+                    ("privileged_reserve", "privileged_reserve")
+                };
+                return Err(format!(
+                    "traffic_stats.{field} moved to nodes.<id>.{dest}; move node-level quota settings under nodes.<id>"
+                ));
+            }
+            if self.has_node_quota_fields() {
+                return Err(
+                    "ambiguous quota: cannot mix legacy traffic_stats quota fields with nodes.<id> quota fields"
+                        .into(),
+                );
+            }
+        }
+        let id = &self.portal.node;
+        let portal = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown portal node {id}"))?;
+        let stats = &mut self.traffic_stats;
+        portal.billing_day = stats.legacy_billing_day.take().or(portal.billing_day);
+        portal.plan_total_bytes = stats
+            .legacy_plan_total_bytes
+            .take()
+            .or(portal.plan_total_bytes);
+        portal.privileged_reserve = stats
+            .legacy_privileged_reserve
+            .take()
+            .or(portal.privileged_reserve);
+        Ok(())
+    }
+
+    pub fn validate_operator(&self) -> Result<(), String> {
+        for (id, node) in &self.nodes {
+            if node.protection_source == Some(ProtectionSource::Provider) && node.provider.is_none()
+            {
+                return Err(format!(
+                    "nodes.{id}.protection_source provider requires nodes.{id}.provider in operator inventory"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the runtime/inventory config path from `--config`, `SBM_CONFIG`,
@@ -881,7 +1005,9 @@ impl ServerSettings {
         dotenv: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
         let resolved = Self::resolve_operator_config_path(path, project_root, dotenv)?;
-        Self::load_file_with_dotenv(&resolved, dotenv)
+        let settings = Self::load_file_with_dotenv(&resolved, dotenv)?;
+        settings.validate_operator()?;
+        Ok(settings)
     }
 
     /// Load settings from a specific file, automatically running `sops --decrypt` for `.sops.yaml`/`.sops.yml`.
@@ -968,6 +1094,59 @@ impl ServerSettings {
                 "Invalid YAML in {source_name}: top-level document must be a mapping"
             ));
         };
+
+        const LEGACY_TRAFFIC_QUOTA_KEYS: [&str; 4] = [
+            "billing_day",
+            "plan_total",
+            "plan_total_bytes",
+            "privileged_reserve",
+        ];
+        const NODE_QUOTA_KEYS: [&str; 5] = [
+            "billing_day",
+            "plan_total",
+            "plan_total_bytes",
+            "privileged_reserve",
+            "protection_source",
+        ];
+        if let Some(ts_map) = root_map
+            .get(Value::String("traffic_stats".into()))
+            .and_then(Value::as_mapping)
+            && let Some(key) = LEGACY_TRAFFIC_QUOTA_KEYS
+                .iter()
+                .copied()
+                .find(|k| ts_map.contains_key(Value::String((*k).into())))
+        {
+            if source != InventorySource::RemoteRuntime {
+                let dest = if key == "plan_total_bytes" {
+                    "plan_total"
+                } else {
+                    key
+                };
+                return Err(format!(
+                    "traffic_stats.{key} moved to nodes.<id>.{dest}; move node-level quota settings under nodes.<id>"
+                ));
+            }
+            if let Some(nodes_map) = root_map
+                .get(Value::String("nodes".into()))
+                .and_then(Value::as_mapping)
+            {
+                for (node_key, node_val) in nodes_map {
+                    let Some(node_map) = node_val.as_mapping() else {
+                        continue;
+                    };
+                    if let Some(conflict) = NODE_QUOTA_KEYS
+                        .iter()
+                        .copied()
+                        .find(|k| node_map.contains_key(Value::String((*k).into())))
+                    {
+                        let node_id = node_key.as_str().unwrap_or("<node>");
+                        return Err(format!(
+                            "ambiguous quota: cannot mix legacy traffic_stats.{key} with nodes.{node_id}.{conflict}"
+                        ));
+                    }
+                }
+            }
+        }
 
         let default_protocol_explicit =
             root_map.contains_key(Value::String("default_protocol".into()));
@@ -1220,14 +1399,35 @@ impl ServerSettings {
         }
 
         // Validate traffic_stats.
-        if !(1..=31).contains(&self.traffic_stats.billing_day) {
-            return Err("traffic_stats.billing_day must be between 1 and 31".to_string());
+        self.migrate_legacy_quota(source)?;
+        if source == InventorySource::SopsDecrypted {
+            self.validate_operator()?;
         }
-        self.resolved_plan_reserve()?;
-        if let Some(cap) = self.traffic_stats.plan_total_bytes
-            && cap == 0
-        {
-            return Err("traffic_stats.plan_total_bytes must be >= 1".to_string());
+        for (id, node) in &self.nodes {
+            if !(1..=31).contains(&node.effective_billing_day()) {
+                return Err(format!("nodes.{id}.billing_day must be between 1 and 31"));
+            }
+            if node.plan_total_bytes == Some(0) {
+                return Err(format!("nodes.{id}.plan_total_bytes must be >= 1"));
+            }
+            if node.protection_source == Some(ProtectionSource::LocalMeter) {
+                if node.provider.is_some() {
+                    return Err(format!(
+                        "nodes.{id}.protection_source local_meter conflicts with provider"
+                    ));
+                }
+                if id != &self.portal.node {
+                    return Err(format!(
+                        "nodes.{id}.protection_source local_meter is only supported on the portal node"
+                    ));
+                }
+                if node.privileged_reserve.is_none() {
+                    return Err(format!(
+                        "nodes.{id}.protection_source local_meter requires nodes.{id}.privileged_reserve"
+                    ));
+                }
+            }
+            self.resolved_local_plan_reserve_for(id)?;
         }
         if self.traffic_stats.domain_top_n == 0 {
             return Err("traffic_stats.domain_top_n must be >= 1".to_string());
@@ -1295,12 +1495,43 @@ impl ServerSettings {
                 ));
             }
 
-            let (_api_host, api_port) = split_host_port(&node.connection_api_listen)?;
-            if api_port == 0 {
-                return Err(format!(
-                    "nodes.{node_id}.connection_api_listen port must be 1..=65535"
-                ));
-            }
+            let api_port = if source == InventorySource::RemoteRuntime {
+                let (_api_host, api_port) = split_host_port(&node.connection_api_listen)?;
+                if api_port == 0 {
+                    return Err(format!(
+                        "nodes.{node_id}.connection_api_listen port must be 1..=65535"
+                    ));
+                }
+                api_port
+            } else {
+                let addr: std::net::SocketAddr =
+                    node.connection_api_listen.trim().parse().map_err(|_| {
+                        format!(
+                            "nodes.{node_id}.connection_api_listen requires a literal loopback socket address (e.g. 127.0.0.1:19090 or [::1]:19090)"
+                        )
+                    })?;
+                if addr.port() == 0 {
+                    return Err(format!(
+                        "nodes.{node_id}.connection_api_listen port must be 1..=65535"
+                    ));
+                }
+                if !addr.ip().is_loopback() {
+                    return Err(format!(
+                        "nodes.{node_id}.connection_api_listen requires a literal loopback IP"
+                    ));
+                }
+                node.connection_api_listen = addr.to_string();
+                let api_port = addr.port();
+                if api_port == node.trojan_port
+                    || api_port == node.naive_port
+                    || Some(api_port) == node.snell_port
+                {
+                    return Err(format!(
+                        "nodes.{node_id}.connection_api_listen port {api_port} conflicts with a TCP proxy port"
+                    ));
+                }
+                api_port
+            };
 
             // Resolve TLS paths when enabled (auto-deriving managed ACME/manual cert paths when omitted).
             if node.tls.enabled {
@@ -1385,7 +1616,9 @@ impl ServerSettings {
                             "portal.health_port ({portal_health_port}) conflicts with nodes.{node_id} trojan_port or naive_port"
                         ));
                     }
-                    if traffic_enabled && portal_health_port == api_port {
+                    if (source != InventorySource::RemoteRuntime || traffic_enabled)
+                        && portal_health_port == api_port
+                    {
                         return Err(format!(
                             "portal.health_port ({portal_health_port}) conflicts with nodes.{node_id}.connection_api_listen port"
                         ));
@@ -1400,6 +1633,11 @@ impl ServerSettings {
                         if node.trojan_port == p || node.naive_port == p {
                             return Err(format!(
                                 "nodes.{node_id} TCP protocol port ({p}) conflicts with portal.https port"
+                            ));
+                        }
+                        if source != InventorySource::RemoteRuntime && api_port == p {
+                            return Err(format!(
+                                "nodes.{node_id}.connection_api_listen port ({p}) conflicts with portal.https port"
                             ));
                         }
                     }
@@ -1429,9 +1667,6 @@ impl ServerSettings {
                             forbidden.push(portal_https.https_port);
                         }
                     }
-                }
-                if traffic_enabled {
-                    forbidden.push(api_port);
                 }
                 if forbidden.contains(&snell_port) {
                     return Err(format!(
@@ -1543,7 +1778,7 @@ impl ServerSettings {
     }
 
     pub fn requires_runtime_capability(&self) -> bool {
-        self.has_node_notes() || self.has_portal_contact()
+        self.has_node_notes() || self.has_portal_contact() || self.has_node_quota_fields()
     }
 
     pub fn has_node_notes(&self) -> bool {
@@ -1643,6 +1878,7 @@ impl ServerSettings {
 
     /// Same as [`Self::to_remote_runtime_yaml`], resolving any relative `database_path` under `remote_root`.
     pub fn to_remote_runtime_yaml_for_root(&self, remote_root: &str) -> Result<String, String> {
+        self.validate_operator()?;
         let mut remote = self.clone();
         remote.config_path = None;
         remote.upstream_cache_root = default_upstream_cache_root();
@@ -1688,7 +1924,10 @@ impl ServerSettings {
 
         for node in remote.nodes.values_mut() {
             node.ssh_target = None;
-            node.provider = None;
+            if node.provider.is_some() {
+                node.protection_source = Some(ProtectionSource::Provider);
+                node.provider = None;
+            }
         }
 
         serde_yaml_ng::to_string(&remote)
@@ -1814,6 +2053,309 @@ pub fn split_host_port(addr: &str) -> Result<(String, u16), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quota_fixture(stats: &str, main: &str, edge: &str) -> String {
+        format!(
+            "sing_box_version: 1.14.10
+portal: {{node: main}}
+traffic_stats: {{{stats}}}
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls: {{enabled: false}}
+    {main}
+  edge:
+    host: edge.example.com
+    ip: 198.51.100.2
+    tls: {{enabled: false}}
+    {edge}
+"
+        )
+    }
+
+    #[test]
+    fn legacy_quota_is_remote_only_and_unambiguous() {
+        for (field, value, current) in [
+            ("billing_day", "7", "billing_day"),
+            ("plan_total", "1KiB", "plan_total_bytes"),
+            ("plan_total_bytes", "1024", "plan_total"),
+            ("privileged_reserve", "10%", "privileged_reserve"),
+        ] {
+            for raw_val in [value, "null"] {
+                let legacy = format!("{field}: {raw_val}");
+                let raw = quota_fixture(&legacy, "", "");
+                for result in [
+                    ServerSettings::load_from_yaml_str(&raw, "fixture", None),
+                    ServerSettings::load_decrypted_sops_yaml_str(&raw, "fixture", None),
+                ] {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.contains(&format!("traffic_stats.{field} moved to"))
+                            && err.contains("nodes.<id>"),
+                        "{err}"
+                    );
+                }
+            }
+            let legacy = format!("{field}: {value}");
+            for (main_extra, edge_extra) in [
+                (format!("{current}: {value}"), String::new()),
+                ("plan_total_bytes: 2048".into(), String::new()),
+                ("protection_source: provider".into(), String::new()),
+                ("billing_day: null".into(), String::new()),
+                (String::new(), "billing_day: 3".into()),
+            ] {
+                let mixed = quota_fixture(&legacy, &main_extra, &edge_extra);
+                let err =
+                    ServerSettings::load_existing_remote_yaml_str(&mixed, "fixture").unwrap_err();
+                assert!(err.contains("ambiguous"), "{err}");
+            }
+        }
+        assert!(
+            ServerSettings::load_from_yaml_str(
+                &quota_fixture("plan_total: ''", "", ""),
+                "fixture",
+                None,
+            )
+            .unwrap_err()
+            .contains("traffic_stats.plan_total moved to")
+        );
+
+        for key in ["plan_total", "plan_total_bytes"] {
+            let raw = quota_fixture(
+                &format!("enabled: true, billing_day: 7, {key}: 1KiB, privileged_reserve: 25%"),
+                "",
+                "",
+            );
+            let mut s = ServerSettings::load_existing_remote_yaml_str(&raw, "fixture").unwrap();
+            assert_eq!(s.portal_node().billing_day, Some(7));
+            assert_eq!(s.portal_node().plan_total_bytes, Some(1024));
+            assert_eq!(
+                s.resolved_plan_reserve().unwrap().unwrap().reserve_bytes(),
+                256
+            );
+            let edge = &s.nodes["edge"];
+            assert_eq!(edge.billing_day, None);
+            assert_eq!(edge.plan_total_bytes, None);
+            assert_eq!(edge.privileged_reserve, None);
+            s.validate().unwrap();
+            let runtime = s.to_remote_runtime_yaml().unwrap();
+            ServerSettings::load_from_yaml_str(&runtime, "runtime.yaml", None).unwrap();
+        }
+    }
+
+    #[test]
+    fn provider_projection_prevents_local_protection() {
+        let provider = "provider: {type: kiwivm, veid: 123456, api_key_env: TEST_KEY}";
+        let raw = quota_fixture("enabled: false", provider, "");
+        let s = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap();
+        assert!(s.requires_runtime_capability());
+        for extra in ["", "\n    plan_total: 1GiB"] {
+            let main = format!("{provider}\n    privileged_reserve: 10%{extra}");
+            let raw = quota_fixture(
+                if extra.is_empty() {
+                    "enabled: false"
+                } else {
+                    "enabled: true"
+                },
+                &main,
+                "",
+            );
+            let s = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap();
+            assert!(s.resolved_plan_reserve().unwrap().is_none());
+            let runtime = s.to_remote_runtime_yaml_for_root("/opt/sbm").unwrap();
+            assert!(runtime.contains("protection_source: provider"));
+            assert!(!runtime.contains("provider:") && !runtime.contains("TEST_KEY"));
+            let remote =
+                ServerSettings::load_from_yaml_str(&runtime, "runtime.yaml", None).unwrap();
+            assert!(remote.portal_node().provider.is_none());
+            assert!(remote.portal_node().is_provider_managed());
+            assert!(remote.resolved_plan_reserve().unwrap().is_none());
+            // Orphaned protection_source: provider without provider must not pass operator export.
+            assert!(
+                remote
+                    .to_remote_runtime_yaml_for_root("/opt/sbm")
+                    .unwrap_err()
+                    .contains("requires nodes.main.provider")
+            );
+        }
+        // SOPS operator inventory rejects orphaned protection_source: provider.
+        let orphan_raw = quota_fixture(
+            "",
+            "protection_source: provider\n    privileged_reserve: 10%",
+            "",
+        );
+        assert!(
+            ServerSettings::load_decrypted_sops_yaml_str(&orphan_raw, "inv.sops.yaml", None)
+                .unwrap_err()
+                .contains("requires nodes.main.provider")
+        );
+        // Plaintext load_operator also rejects orphaned protection_source: provider.
+        let tmp_dir = std::env::temp_dir().join(format!("sbm-orphan-prov-{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let inv_path = tmp_dir.join("inventory.yaml");
+        fs::write(&inv_path, &orphan_raw).unwrap();
+        assert!(
+            ServerSettings::load_operator(Some(&inv_path), &tmp_dir, &BTreeMap::new())
+                .unwrap_err()
+                .contains("requires nodes.main.provider")
+        );
+        fs::remove_dir_all(&tmp_dir).unwrap();
+
+        let raw = quota_fixture(
+            "",
+            &format!("{provider}\n    protection_source: local_meter"),
+            "",
+        );
+        assert!(
+            ServerSettings::load_from_yaml_str(&raw, "fixture", None)
+                .unwrap_err()
+                .contains("conflicts with provider")
+        );
+        // local_meter on portal without privileged_reserve is rejected.
+        assert!(
+            ServerSettings::load_from_yaml_str(
+                &quota_fixture("enabled: true", "protection_source: local_meter", ""),
+                "fixture",
+                None,
+            )
+            .unwrap_err()
+            .contains("requires nodes.main.privileged_reserve")
+        );
+        // Edge quota fields never leak into EdgeRuntimeConfig or alter node_spec_digest.
+        let base_edge =
+            ServerSettings::load_from_yaml_str(&quota_fixture("", "", ""), "base", None)
+                .unwrap()
+                .to_edge_runtime_config("edge")
+                .unwrap();
+        let rich_edge = ServerSettings::load_from_yaml_str(
+            &quota_fixture(
+                "enabled: true",
+                "",
+                &format!("billing_day: 25\n    plan_total: 2TiB\n    privileged_reserve: 10%\n    {provider}"),
+            ),
+            "rich",
+            None,
+        )
+        .unwrap()
+        .to_edge_runtime_config("edge")
+        .unwrap();
+        assert_eq!(base_edge.node_spec_digest(), rich_edge.node_spec_digest());
+        let edge_yaml = serde_yaml_ng::to_string(&rich_edge).unwrap();
+        for forbidden in [
+            "billing_day",
+            "plan_total",
+            "privileged_reserve",
+            "protection_source",
+            "provider",
+        ] {
+            assert!(
+                !edge_yaml.contains(forbidden),
+                "{forbidden} leaked into EdgeRuntimeConfig"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_validation_covers_non_portal_nodes() {
+        for (input, message) in [
+            ("billing_day: 0", "billing_day"),
+            ("billing_day: 32", "billing_day"),
+            ("plan_total: 0", "plan_total_bytes"),
+            (
+                "privileged_reserve: 10%",
+                "on non-portal nodes requires a billing provider",
+            ),
+            (
+                "protection_source: local_meter",
+                "only supported on the portal node",
+            ),
+        ] {
+            let raw = quota_fixture("enabled: true", "", input);
+            let err = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap_err();
+            assert!(
+                err.contains("nodes.edge.") && err.contains(message),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_api_requires_literal_loopback_and_distinct_tcp_port() {
+        for (addr, valid) in [
+            ("0.0.0.0:19090", false),
+            ("192.0.2.1:19090", false),
+            ("192.168.1.1:19090", false),
+            ("localhost:19090", false),
+            ("::1:19090", false),
+            ("[127.0.0.1]:19090", false),
+            ("127.0.0.1:0", false),
+            ("127.0.0.1:8443", false),
+            ("127.0.0.1:8444", false),
+            ("127.0.0.1:8445", false),
+            ("127.0.0.1:47071", false),
+            ("127.0.0.1:19090", true),
+            (" 127.0.0.1:19090 ", true),
+            ("[::1]:19090", true),
+        ] {
+            let raw = quota_fixture(
+                "enabled: false",
+                &format!(
+                    "trojan_port: 8443\n    naive_port: 8444\n    snell_port: 8445\n    connection_api_listen: '{addr}'"
+                ),
+                "",
+            );
+            let result = ServerSettings::load_from_yaml_str(&raw, "fixture", None);
+            if valid {
+                let s = result.unwrap();
+                assert_eq!(s.portal_node().connection_api_listen, addr.trim());
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.contains("nodes.main.connection_api_listen")
+                        || err.contains("portal.health_port"),
+                    "{addr}: {err}"
+                );
+            }
+        }
+        // Conflicts with portal.https http_port/https_port when HTTPS is active.
+        for port in [80, 443] {
+            let raw = format!(
+                r#"
+sing_box_version: 1.14.10
+portal:
+  host: vpn.example.com
+  https:
+    mode: acme
+    email: admin@example.com
+    http_port: 80
+    https_port: 443
+  health_host: 127.0.0.1
+  health_port: 47071
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    connection_api_listen: 127.0.0.1:{port}
+    tls:
+      enabled: false
+"#
+            );
+            let err = ServerSettings::load_from_yaml_str(&raw, "fixture", None).unwrap_err();
+            assert!(
+                err.contains("connection_api_listen") && err.contains("portal.https"),
+                "{port}: {err}"
+            );
+        }
+        // Historical RemoteRuntime still tolerates legacy localhost:19090 for upgrade/rollback.
+        let legacy_remote = quota_fixture(
+            "enabled: false",
+            "connection_api_listen: localhost:19090",
+            "",
+        );
+        ServerSettings::load_existing_remote_yaml_str(&legacy_remote, "legacy-runtime.yaml")
+            .unwrap();
+    }
 
     #[test]
     fn loads_public_example_inventory_yaml() {
@@ -2220,10 +2762,10 @@ nodes:
                 "sing_box_version: 1.14.10
 traffic_stats:
   enabled: {enabled}
-  plan_total: {total}
-  privileged_reserve: '{reserve}'
 nodes:
   main:
+    plan_total: {total}
+    privileged_reserve: '{reserve}'
     host: vpn.example.com
     ip: 198.51.100.1
     tls: {{enabled: false}}"
@@ -2238,8 +2780,8 @@ nodes:
             let remote =
                 ServerSettings::load_existing_remote_yaml_str(&runtime, "runtime.yaml").unwrap();
             assert_eq!(
-                settings.traffic_stats.privileged_reserve,
-                remote.traffic_stats.privileged_reserve
+                settings.portal_node().privileged_reserve,
+                remote.portal_node().privileged_reserve
             );
             assert_eq!(
                 remote
@@ -2278,9 +2820,9 @@ nodes:
 sing_box_version: 1.14.3
 traffic_stats:
   enabled: true
-  {field}: {raw}
 nodes:
   main:
+    {field}: {raw}
     host: vpn.example.com
     ip: 198.51.100.1
     tls:
@@ -2288,14 +2830,14 @@ nodes:
 "#
             );
             let parsed = ServerSettings::load_from_yaml_str(&yaml, "test.yaml", None).unwrap();
-            assert_eq!(parsed.traffic_stats.plan_total_bytes, Some(expected));
+            assert_eq!(parsed.portal_node().plan_total_bytes, Some(expected));
 
             // Derived remote runtime.yaml always serializes canonical integer bytes.
             let derived = parsed.to_remote_runtime_yaml().unwrap();
             assert!(derived.contains(&format!("plan_total_bytes: {expected}")));
             let reloaded =
                 ServerSettings::load_from_yaml_str(&derived, "runtime.yaml", None).unwrap();
-            assert_eq!(reloaded.traffic_stats.plan_total_bytes, Some(expected));
+            assert_eq!(reloaded.portal_node().plan_total_bytes, Some(expected));
         }
 
         // `plan_total: 0GiB` is rejected by `validate()`.
@@ -2303,9 +2845,9 @@ nodes:
 sing_box_version: 1.14.3
 traffic_stats:
   enabled: true
-  plan_total: 0GiB
 nodes:
   main:
+    plan_total: 0GiB
     host: vpn.example.com
     ip: 198.51.100.1
     tls:
@@ -2498,7 +3040,7 @@ nodes:
 
         // 3. Remote runtime.yaml and EdgeRuntimeConfig strictly strip `provider`.
         let remote_yaml = loaded.to_remote_runtime_yaml().unwrap();
-        assert!(!remote_yaml.contains("provider"));
+        assert!(!remote_yaml.contains("provider:"));
         assert!(!remote_yaml.contains("kiwivm"));
         assert!(!remote_yaml.contains("123456"));
         assert!(!remote_yaml.contains("654321"));

@@ -81,10 +81,6 @@ pub(super) fn run_check_command(
         ));
     }
 
-    let reserve = settings.resolved_plan_reserve()?.map(|plan| {
-        let bytes = plan.reserve_bytes();
-        (bytes, plan.plan_total_bytes() - bytes)
-    });
     let portal_origin = display_portal_origin(settings, reveal);
     let portal_host = if reveal {
         settings.portal.host.as_str()
@@ -123,8 +119,12 @@ pub(super) fn run_check_command(
                         "auth_status": prov.auth_status_with(|k| std::env::var(k)),
                     })
                 });
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "id": id,
+                    "billing_day": node.effective_billing_day(),
+                    "plan_total_bytes": node.plan_total_bytes,
+                    "privileged_reserve": node.privileged_reserve,
+                    "protection_source": node.effective_protection_source(),
                     "name": name,
                     "host": host,
                     "ip": ip,
@@ -144,10 +144,15 @@ pub(super) fn run_check_command(
                         "naive": node.naive_port,
                         "snell": node.snell_port,
                     },
-                })
+                });
+                if let Some(plan) = settings.resolved_local_plan_reserve_for(id)? {
+                    entry["privileged_reserve_bytes"] = plan.reserve_bytes().into();
+                    entry["protection_trigger_bytes"] = (plan.plan_total_bytes() - plan.reserve_bytes()).into();
+                }
+                Ok(entry)
             })
-            .collect();
-        let mut payload = serde_json::json!({
+            .collect::<Result<_, String>>()?;
+        let payload = serde_json::json!({
             "ok": true,
             "redacted": !reveal,
             "config_path": config_path,
@@ -174,16 +179,11 @@ pub(super) fn run_check_command(
             "traffic_stats": {
                 "enabled": settings.traffic_stats.enabled,
                 "timezone": settings.traffic_stats.timezone,
-                "billing_day": settings.traffic_stats.billing_day,
-                "plan_total_bytes": settings.traffic_stats.plan_total_bytes,
                 "record_domains": settings.traffic_stats.record_domains,
             },
             "nodes": nodes_json,
         });
-        if let Some((bytes, trigger)) = reserve {
-            payload["traffic_stats"]["privileged_reserve_bytes"] = bytes.into();
-            payload["traffic_stats"]["protection_trigger_bytes"] = trigger.into();
-        }
+
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
@@ -209,16 +209,7 @@ pub(super) fn run_check_command(
             16
         )
     );
-    if let Some((bytes, trigger)) = reserve {
-        println!(
-            "{}",
-            ui.kv(
-                "Protection",
-                &format!("reserve {bytes} bytes, trigger at {trigger} billed bytes"),
-                16
-            )
-        );
-    }
+
     let https_desc = match settings.portal.https.mode {
         HttpsMode::Acme => format!(
             "acme ({}{}, :{} / :{})",
@@ -270,19 +261,35 @@ pub(super) fn run_check_command(
             16
         )
     );
-    if let Some(cap) = settings.traffic_stats.plan_total_bytes {
-        println!(
-            "{}",
-            ui.kv(
-                "Plan Cap",
-                &format!(
-                    "{} ({cap} B, resets day {})",
-                    format_bytes(cap),
-                    settings.traffic_stats.billing_day
-                ),
-                16
-            )
-        );
+    for (id, node) in &settings.nodes {
+        let mut quota = format!("billing day {}", node.effective_billing_day());
+        if let Some(cap) = node.plan_total_bytes {
+            quota.push_str(&format!(", plan {} ({cap} B)", format_bytes(cap)));
+        }
+        if let Some(source) = node.effective_protection_source() {
+            quota.push_str(&format!(
+                ", protection {}",
+                match source {
+                    sbm::config::ProtectionSource::Provider => "provider",
+                    sbm::config::ProtectionSource::LocalMeter => "local_meter",
+                }
+            ));
+        }
+        if let Some(reserve) = node.privileged_reserve {
+            let configured = match serde_json::json!(reserve) {
+                serde_json::Value::String(percent) => percent,
+                bytes => format!("{bytes} B"),
+            };
+            quota.push_str(&format!(", privileged reserve {configured}"));
+        }
+        if let Some(plan) = settings.resolved_local_plan_reserve_for(id)? {
+            let bytes = plan.reserve_bytes();
+            let trigger = plan.plan_total_bytes() - bytes;
+            quota.push_str(&format!(
+                ", reserve {bytes} bytes, trigger at {trigger} billed bytes"
+            ));
+        }
+        println!("{}", ui.kv(&format!("Quota ({id})"), &quota, 16));
     }
 
     let any_provider = settings.nodes.values().any(|node| node.provider.is_some());

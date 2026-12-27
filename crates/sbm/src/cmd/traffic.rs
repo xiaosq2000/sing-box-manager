@@ -56,14 +56,15 @@ pub(super) fn run_traffic_command(
     let store = Store::open_read_only(&settings.database_path)?;
     let telemetry = TelemetryStore::open_read_only(&telemetry_db_path(&settings.database_path))?;
     let now = Utc::now();
+    let billing_day = settings.portal_node().effective_billing_day();
     let today = local_date(now, &settings.traffic_stats.timezone)?;
 
     match action {
         TrafficAction::Summary { cycle, json } => {
             let stats = &settings.traffic_stats;
-            let current_bounds = billing_cycle_for_date(today, stats.billing_day);
+            let current_bounds = billing_cycle_for_date(today, billing_day);
             let bounds = match cycle {
-                Some(m) => billing_cycle_for_month(&m, stats.billing_day)?,
+                Some(m) => billing_cycle_for_month(&m, billing_day)?,
                 None => current_bounds.clone(),
             };
             let is_current_cycle = bounds == current_bounds;
@@ -253,8 +254,8 @@ pub(super) fn run_traffic_command(
             json,
         } => {
             let bounds = match cycle {
-                Some(ref m) => billing_cycle_for_month(m, settings.traffic_stats.billing_day)?,
-                None => billing_cycle_for_date(today, settings.traffic_stats.billing_day),
+                Some(ref m) => billing_cycle_for_month(m, billing_day)?,
+                None => billing_cycle_for_date(today, billing_day),
             };
             let capped_limit = clamp_query_limit(limit);
             let target_account_id = match user.as_deref() {

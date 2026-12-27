@@ -531,6 +531,10 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
             ip: "127.0.0.1".to_string(),
             ssh_target: None,
             provider: None,
+            billing_day: None,
+            plan_total_bytes: None,
+            privileged_reserve: None,
+            protection_source: None,
             billing_multiplier: 1.0,
             trojan_port: 18443,
             hysteria2_port: 443,
@@ -575,10 +579,7 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
             health_port: 0,
         },
         routing: RoutingSettings::default(),
-        traffic_stats: TrafficStatsSettings {
-            enabled: false,
-            ..TrafficStatsSettings::default()
-        },
+        traffic_stats: TrafficStatsSettings::default(),
         nodes,
         database_path: dir.join("sbm.db"),
         sync_trigger_path: dir.join("node-sync.trigger"),

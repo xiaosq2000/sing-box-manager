@@ -30,10 +30,6 @@ portal:
 traffic_stats:
   enabled: true
   timezone: Asia/Shanghai
-  billing_day: 1
-  # Optional monthly plan cap for subscriber portal quota bar
-  # (supports human sizes like 500GB, 1000GiB, 1TiB, 1.5TB, or raw bytes).
-  # plan_total: 1TiB
   record_domains: false
   domain_top_n: 50
   show_user_domains: false
@@ -44,6 +40,10 @@ routing:
 nodes:
   main:
     name: Main
+    billing_day: 1
+    # Optional monthly plan cap for the portal quota bar (human size or raw bytes).
+    # plan_total: 1TiB
+    # privileged_reserve: '10%'
     # Local workstation SSH target alias (never shipped to VPS runtime.yaml).
     # ssh_target: vps-main
     # Optional local workstation read-only VPS provider billing query (`sbm billing`).
