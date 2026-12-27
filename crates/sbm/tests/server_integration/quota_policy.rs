@@ -804,6 +804,58 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn single_provider_portal_defaults_to_observed_cycle_without_local_statistics() {
+    let (dir, mut s) = fixture();
+    s.traffic_stats.enabled = false;
+    let obs = provider_fixture(&mut s, "main");
+    let mut db = Store::open(&s.database_path).unwrap();
+    db.upsert_provider_observation(&obs).unwrap();
+    fs::write(
+        dir.join("fixture.yaml"),
+        serde_yaml_ng::to_string(&s).unwrap(),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .current_dir(&dir)
+            .env_clear()
+            .env("HOME", &dir)
+            .args(["--local", "--config", "fixture.yaml", "quota"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let saved: serde_json::Value = serde_json::from_str(&cli(&["allow", "--json"])).unwrap();
+    assert_eq!(saved["node_id"], "main");
+    assert_eq!(saved["sync_requested"], true);
+    assert_eq!(saved["expires_at_unix"], obs.next_reset_unix);
+    assert!(s.sync_trigger_path.exists());
+    let report: serde_json::Value = serde_json::from_str(&cli(&["status", "--json"])).unwrap();
+    assert_eq!(report["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(report["observation"], "disabled");
+    assert_eq!(report["observation_health"], "healthy");
+    assert_eq!(report["desired"]["automatic_protection"], true);
+    assert_eq!(report["desired"]["node_protected"], false);
+    assert_eq!(
+        report["desired"]["override_expires_at"],
+        saved["expires_at"]
+    );
+    let detail = cli(&["status"]);
+    assert!(
+        detail.contains("90 B / 100 B") && detail.contains("next_reset"),
+        "{detail}"
+    );
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
     let (dir, mut s) = fixture();

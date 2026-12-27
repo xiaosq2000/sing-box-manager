@@ -2319,7 +2319,7 @@ impl Store {
     }
 
     /// rusqlite's default transaction is BEGIN DEFERRED. An early return rolls it back.
-    pub(crate) fn read_snapshot<T>(
+    pub fn read_snapshot<T>(
         &self,
         read: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {

@@ -59,6 +59,50 @@ fn privilege_fans_out_but_personal_quota_is_portal_only() {
     );
 }
 
+pub(super) fn quota_targets(action: &quota::Action) -> Targets<'_> {
+    use quota::Action::*;
+    match action {
+        Protect { node: Some(id), .. }
+        | Allow { node: Some(id), .. }
+        | Auto { node: Some(id), .. }
+            if !id.trim().is_empty() =>
+        {
+            Targets::One(id.trim())
+        }
+        _ => Targets::None,
+    }
+}
+
+#[test]
+fn quota_targets_only_explicit_mutations() {
+    use quota::Action::*;
+    let node = Some(" edge ".into());
+    assert_eq!(
+        quota_targets(&Protect {
+            node: node.clone(),
+            until: None,
+            json: false
+        }),
+        Targets::One("edge")
+    );
+    assert_eq!(
+        quota_targets(&Allow {
+            node: Some("main".into()),
+            until: None,
+            json: false
+        }),
+        Targets::One("main")
+    );
+    assert_eq!(
+        quota_targets(&Auto {
+            node: None,
+            json: false
+        }),
+        Targets::None
+    );
+    assert_eq!(quota_targets(&Status { node, json: false }), Targets::None);
+}
+
 enum PortalCommitState {
     Committed { trigger_ok: bool },
     NotCommitted(String),
@@ -164,26 +208,30 @@ pub(super) fn forward(
     forward_and_fanout(
         || classify(forwarding_ssh(host, &args).output()),
         || {
-            let retry = only.map_or_else(|| "--all-edges".into(), |id| format!("--node {id}"));
             if cli.no_edge_sync {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "skipped edge sync (--no-edge-sync); run 'sbm sync {retry}'"
-                );
+                let msg = match only {
+                    Some(id) => format!(
+                        "skipped edge sync (--no-edge-sync); if '{id}' is an Edge node, run 'sbm sync --node {id}'"
+                    ),
+                    None => "skipped edge sync (--no-edge-sync); run 'sbm sync --all-edges'".into(),
+                };
+                let _ = writeln!(std::io::stderr(), "{msg}");
                 return Ok(());
             }
             let Some(s) = settings else {
-                if mismatch {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "WARNING: --remote {host} does not match the workstation inventory Portal; skipped edge sync. Run sbm --config <path> sync {retry} with the matching inventory."
-                    );
-                } else {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "--remote: no workstation inventory; cannot discover edges. Run sbm sync {retry} with an inventory."
-                    );
-                }
+                let msg = match (mismatch, only) {
+                    (true, Some(id)) => format!(
+                        "WARNING: --remote {host} does not match the workstation inventory Portal; skipped edge sync. If '{id}' is an Edge node, run sbm --config <path> sync --node {id} with the matching inventory."
+                    ),
+                    (true, None) => format!(
+                        "WARNING: --remote {host} does not match the workstation inventory Portal; skipped edge sync. Run sbm --config <path> sync --all-edges with the matching inventory."
+                    ),
+                    (false, Some(id)) => format!(
+                        "--remote: no workstation inventory; cannot discover edges. If '{id}' is an Edge node, run sbm sync --node {id} with an inventory."
+                    ),
+                    (false, None) => "--remote: no workstation inventory; cannot discover edges. Run sbm sync --all-edges with an inventory.".into(),
+                };
+                let _ = writeln!(std::io::stderr(), "{msg}");
                 return Ok(());
             };
             remote::fanout(s, Some(host), only, DEFAULT_REMOTE_ROOT, false, false)
