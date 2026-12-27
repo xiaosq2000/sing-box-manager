@@ -1642,6 +1642,17 @@ impl Store {
         &mut self,
         obs: &ProviderObservation,
     ) -> Result<bool, String> {
+        self.upsert_provider_observation_with(obs, |_| true)
+    }
+
+    pub fn upsert_provider_observation_with<F>(
+        &mut self,
+        obs: &ProviderObservation,
+        should_bump_auth_generation: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce(Option<&ProviderObservation>) -> bool,
+    {
         validate_node_id(&obs.node_id)?;
         if obs.plan_total_bytes == 0
             || obs.next_reset_unix <= 0
@@ -1656,7 +1667,8 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        if let Some(old) = provider_for(&tx, &obs.node_id)? {
+        let old = provider_for(&tx, &obs.node_id)?;
+        if let Some(old) = &old {
             if old.observation_generation > obs.observation_generation {
                 return Ok(false);
             }
@@ -1690,7 +1702,9 @@ impl Store {
             ],
         )
         .map_err(|e| e.to_string())?;
-        bump_authorization_generation(&tx)?;
+        if should_bump_auth_generation(old.as_ref()) {
+            bump_authorization_generation(&tx)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(true)
     }

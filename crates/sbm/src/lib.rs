@@ -15,6 +15,7 @@ pub mod proto;
 pub mod provider;
 pub mod provision;
 pub mod quota;
+pub mod quota_sync;
 pub mod reconcile;
 pub mod release;
 pub mod rollback;

@@ -76,71 +76,97 @@ impl CmdRunner for RealCmdRunner {
         args: &[String],
         stdin_data: Option<&[u8]>,
     ) -> Result<CmdOutput, String> {
-        let mut cmd = Command::new(program);
-        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if stdin_data.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("spawn {program}: {err}"))?;
-        // Drain both pipes concurrently, but never buffer unbounded output from a secret channel.
-        if args.iter().any(|s| s == "BatchMode=yes") {
-            use std::io::Read;
-            let read = |stream: &mut dyn Read| -> std::io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                stream
-                    .take(crate::edge::MAX_WIRE as u64 + 1)
-                    .read_to_end(&mut buf)?;
-                std::io::copy(stream, &mut std::io::sink())?;
-                Ok(buf)
-            };
-            let mut stdout = child.stdout.take().ok_or("missing stdout")?;
-            let mut stderr = child.stderr.take().ok_or("missing stderr")?;
-            let (out, err) = std::thread::scope(|scope| {
-                let out = scope.spawn(|| read(&mut stdout));
-                let err = scope.spawn(|| read(&mut stderr));
-                if let (Some(data), Some(mut input)) = (stdin_data, child.stdin.take()) {
-                    let _ = input.write_all(data);
-                }
-                (out.join(), err.join())
-            });
-            let status = child.wait().map_err(|_| "SSH wait failed")?;
-            let decode = |r: std::thread::Result<std::io::Result<Vec<u8>>>| {
-                String::from_utf8(
-                    r.map_err(|_| "SSH stream failed")?
-                        .map_err(|_| "SSH read failed")?,
-                )
-                .map_err(|_| "invalid SSH response")
-            };
-            return Ok(CmdOutput {
-                exit_code: status.code().unwrap_or(-1),
-                stdout: decode(out)?,
-                stderr: String::from_utf8_lossy(
-                    &err.map_err(|_| "SSH stream failed")?
-                        .map_err(|_| "SSH read failed")?,
-                )
-                .into_owned(),
-            });
-        }
-        if let Some(data) = stdin_data
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            stdin
-                .write_all(data)
-                .map_err(|err| format!("write stdin to {program}: {err}"))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|err| format!("wait for {program}: {err}"))?;
-        Ok(CmdOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        run_process(program, args, stdin_data, &[])
     }
+}
+
+struct SanitizedCmdRunner {
+    env_remove: Vec<String>,
+}
+impl CmdRunner for SanitizedCmdRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_data: Option<&[u8]>,
+    ) -> Result<CmdOutput, String> {
+        run_process(program, args, stdin_data, &self.env_remove)
+    }
+}
+
+fn run_process(
+    program: &str,
+    args: &[String],
+    stdin_data: Option<&[u8]>,
+    env_remove: &[String],
+) -> Result<CmdOutput, String> {
+    let mut cmd = Command::new(program);
+    for var in env_remove {
+        cmd.env_remove(var);
+    }
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("spawn {program}: {err}"))?;
+    // Drain both pipes concurrently, but never buffer unbounded output from a secret channel.
+    if args.iter().any(|s| s == "BatchMode=yes") {
+        use std::io::Read;
+        let read = |stream: &mut dyn Read| -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            stream
+                .take(crate::edge::MAX_WIRE as u64 + 1)
+                .read_to_end(&mut buf)?;
+            std::io::copy(stream, &mut std::io::sink())?;
+            Ok(buf)
+        };
+        let mut stdout = child.stdout.take().ok_or("missing stdout")?;
+        let mut stderr = child.stderr.take().ok_or("missing stderr")?;
+        let (out, err) = std::thread::scope(|scope| {
+            let out = scope.spawn(|| read(&mut stdout));
+            let err = scope.spawn(|| read(&mut stderr));
+            if let (Some(data), Some(mut input)) = (stdin_data, child.stdin.take()) {
+                let _ = input.write_all(data);
+            }
+            (out.join(), err.join())
+        });
+        let status = child.wait().map_err(|_| "SSH wait failed")?;
+        let decode = |r: std::thread::Result<std::io::Result<Vec<u8>>>| {
+            String::from_utf8(
+                r.map_err(|_| "SSH stream failed")?
+                    .map_err(|_| "SSH read failed")?,
+            )
+            .map_err(|_| "invalid SSH response")
+        };
+        return Ok(CmdOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: decode(out)?,
+            stderr: String::from_utf8_lossy(
+                &err.map_err(|_| "SSH stream failed")?
+                    .map_err(|_| "SSH read failed")?,
+            )
+            .into_owned(),
+        });
+    }
+    if let Some(data) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(data)
+            .map_err(|err| format!("write stdin to {program}: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("wait for {program}: {err}"))?;
+    Ok(CmdOutput {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 /// Return true if `stderr` proves a pre-shell SSH connection failure safe to retry.
@@ -163,6 +189,7 @@ pub struct SshSession {
     runner: Arc<dyn CmdRunner>,
     backoff: Vec<Duration>,
     echo_stderr: bool,
+    unattended: bool,
 }
 
 impl SshSession {
@@ -180,6 +207,7 @@ impl SshSession {
                 .map(|&s| Duration::from_secs(s))
                 .collect(),
             echo_stderr: true,
+            unattended: false,
         })
     }
 
@@ -193,7 +221,27 @@ impl SshSession {
             runner,
             backoff: vec![Duration::ZERO; 4],
             echo_stderr: false,
+            unattended: false,
         })
+    }
+
+    pub fn connect_unattended(hostname: &str, scrubbed_envs: Vec<String>) -> Result<Self, String> {
+        let mut session = Self::connect(hostname)?;
+        session.runner = Arc::new(SanitizedCmdRunner {
+            env_remove: scrubbed_envs,
+        });
+        session.echo_stderr = false;
+        session.unattended = true;
+        Ok(session)
+    }
+
+    pub fn with_unattended_runner(
+        hostname: &str,
+        runner: Arc<dyn CmdRunner>,
+    ) -> Result<Self, String> {
+        let mut session = Self::with_runner(hostname, runner)?;
+        session.unattended = true;
+        Ok(session)
     }
 
     pub fn hostname(&self) -> &str {
@@ -212,6 +260,9 @@ impl SshSession {
             "-o".to_string(),
             "ServerAliveCountMax=4".to_string(),
         ];
+        if self.unattended {
+            opts.extend(["-o", "BatchMode=yes", "-o", "RequestTTY=no"].map(str::to_owned));
+        }
         if let Some(ref sock) = self.control_path {
             opts.push("-o".to_string());
             opts.push("ControlMaster=auto".to_string());
@@ -245,7 +296,11 @@ impl SshSession {
             return Err("edge input exceeds 8 MiB".into());
         }
         let mut args = self.ssh_options();
-        args.extend(["-T", "-o", "BatchMode=yes", "--", &self.hostname, cmd].map(str::to_owned));
+        args.push("-T".into());
+        if !self.unattended {
+            args.extend(["-o", "BatchMode=yes"].map(str::to_owned));
+        }
+        args.extend(["--", &self.hostname, cmd].map(str::to_owned));
         let out = self
             .runner
             .run("ssh", &args, input)
@@ -390,14 +445,29 @@ impl SshSession {
 impl Drop for SshSession {
     fn drop(&mut self) {
         if let Some(ref sock) = self.control_path {
-            let args = vec![
-                "-o".to_string(),
-                format!("ControlPath={}", sock.display()),
+            let mut args = Vec::new();
+            if self.unattended {
+                args.extend(
+                    [
+                        "-o",
+                        "ForwardAgent=no",
+                        "-o",
+                        "ConnectTimeout=15",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "RequestTTY=no",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+            args.extend(["-o".into(), format!("ControlPath={}", sock.display())]);
+            args.extend([
                 "-O".to_string(),
                 "exit".to_string(),
                 "--".to_string(),
                 self.hostname.clone(),
-            ];
+            ]);
             let _ = self.runner.run("ssh", &args, None);
         }
         if let Some(ref dir) = self.control_dir {
@@ -467,6 +537,86 @@ mod tests {
                 Ok(list.remove(0))
             }
         }
+    }
+
+    #[test]
+    fn unattended_channels_and_cleanup_are_noninteractive() {
+        let runner = Arc::new(ScriptedRunner {
+            responses: Mutex::default(),
+            calls: Mutex::default(),
+        });
+        let mut session = SshSession::with_unattended_runner("fixture", runner.clone()).unwrap();
+        session.control_path = Some("fixture.sock".into());
+        session.run_remote("test", None).unwrap();
+        session.run_remote_raw("test", None).unwrap();
+        session.run_remote_secret("test", None).unwrap();
+        drop(session);
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[3].1,
+            [
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "RequestTTY=no",
+                "-o",
+                "ControlPath=fixture.sock",
+                "-O",
+                "exit",
+                "--",
+                "fixture",
+            ]
+        );
+        for (_, args) in &calls[..3] {
+            for option in [
+                "BatchMode=yes",
+                "RequestTTY=no",
+                "ForwardAgent=no",
+                "ControlMaster=auto",
+                "ConnectTimeout=15",
+                "ServerAliveInterval=15",
+                "ServerAliveCountMax=4",
+            ] {
+                assert_eq!(
+                    args.windows(2)
+                        .filter(|pair| *pair == ["-o", option])
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitized_child_environment() {
+        // Populate a separate test process without changing the shared test environment.
+        if std::env::var_os("SBM_SCRUB_FIXTURE").is_none() {
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "ssh::tests::sanitized_child_environment"])
+                    .env("SBM_SCRUB_FIXTURE", "1")
+                    .env("FIXTURE_API_KEY", "fixture")
+                    .env("SBM_CLIENT_SIGNING_KEY", "fixture")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let runner = SanitizedCmdRunner {
+            env_remove: vec!["FIXTURE_API_KEY".into(), "SBM_CLIENT_SIGNING_KEY".into()],
+        };
+        let check = r#"test "$SBM_SCRUB_FIXTURE" = 1 && test -z "${FIXTURE_API_KEY+x}${SBM_CLIENT_SIGNING_KEY+x}""#;
+        let out = runner
+            .run("sh", &["-c".into(), check.into()], None)
+            .unwrap();
+        assert!(out.success());
     }
 
     #[test]

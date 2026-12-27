@@ -340,6 +340,15 @@ struct NodeState {
     resume_date: Option<NaiveDate>,
 }
 
+pub(crate) fn provider_observation_protects(
+    obs: &ProviderObservation,
+    reserve: Option<PrivilegeReserve>,
+    now_unix: i64,
+) -> bool {
+    // Timezone only affects the displayed resume date.
+    provider_state(obs, reserve, "UTC", now_unix).automatic
+}
+
 fn provider_state(
     obs: &ProviderObservation,
     reserve: Option<PrivilegeReserve>,

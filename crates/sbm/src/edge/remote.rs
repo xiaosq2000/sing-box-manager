@@ -113,6 +113,32 @@ pub(crate) fn push_inner(
     force: bool,
     rollback: Option<&super::EdgeRuntimeConfig>,
 ) -> Result<EdgeSyncOutcome, String> {
+    let (outcome, writeback) = push_with_receipt(portal, edge, id, root, package, force, rollback)?;
+    if let ReceiptWriteback::Failed(err) = writeback {
+        let _ = writeln!(
+            std::io::stderr(),
+            "WARNING: Edge {id} synced, but Portal receipt writeback failed ({err})"
+        );
+    }
+    Ok(outcome)
+}
+
+pub(crate) enum ReceiptWriteback {
+    NotApplicable,
+    Recorded,
+    StaleRejected,
+    Failed(String),
+}
+
+pub(crate) fn push_with_receipt(
+    portal: &SshSession,
+    edge: &SshSession,
+    id: &str,
+    root: &str,
+    package: Option<&str>,
+    force: bool,
+    rollback: Option<&super::EdgeRuntimeConfig>,
+) -> Result<(EdgeSyncOutcome, ReceiptWriteback), String> {
     #[derive(serde::Deserialize)]
     struct Receipt {
         outcome: EdgeSyncOutcome,
@@ -195,7 +221,7 @@ pub(crate) fn push_inner(
         {
             return Err("edge receipt roster_digest mismatch".into());
         }
-        if let Some(applied_generation) = exported_gen {
+        let writeback = if let Some(applied_generation) = exported_gen {
             let receipt = NodeEnforcementReceipt {
                 node_id: id.into(),
                 applied_generation,
@@ -207,14 +233,15 @@ pub(crate) fn push_inner(
                 .into(),
                 verified_at_unix: Utc::now().timestamp(),
             };
-            if let Err(err) = record_edge_receipt(portal, &db_identity, &receipt) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "WARNING: Edge {id} synced, but Portal receipt writeback failed ({err})"
-                );
+            match record_edge_receipt(portal, &db_identity, &receipt) {
+                Ok(true) => ReceiptWriteback::Recorded,
+                Ok(false) => ReceiptWriteback::StaleRejected,
+                Err(err) => ReceiptWriteback::Failed(err),
             }
-        }
-        return Ok(reply.outcome);
+        } else {
+            ReceiptWriteback::NotApplicable
+        };
+        return Ok((reply.outcome, writeback));
     }
     Err(format!("{conflict}; retry sbm sync --node {id}"))
 }

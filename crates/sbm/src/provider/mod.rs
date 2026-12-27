@@ -177,6 +177,21 @@ pub fn query_billing(
     settings: &ServerSettings,
     node_filter: Option<&str>,
 ) -> Result<BillingReport, String> {
+    query_billing_with_options(settings, node_filter, true)
+}
+
+pub fn query_billing_for_sync(
+    settings: &ServerSettings,
+    node_filter: Option<&str>,
+) -> Result<BillingReport, String> {
+    query_billing_with_options(settings, node_filter, false)
+}
+
+fn query_billing_with_options(
+    settings: &ServerSettings,
+    node_filter: Option<&str>,
+    require_provider_on_filter: bool,
+) -> Result<BillingReport, String> {
     let http = ReleaseHttpClient {
         timeout: Duration::from_secs(10),
         overall_timeout: Some(Duration::from_secs(15)),
@@ -192,6 +207,7 @@ pub fn query_billing(
         settings,
         node_filter,
         &http,
+        require_provider_on_filter,
         KIWIVM_API_BASE,
         |k| env::var(k),
         None,
@@ -202,6 +218,7 @@ async fn query_billing_with<F>(
     settings: &ServerSettings,
     node_filter: Option<&str>,
     http: &ReleaseHttpClient,
+    require_provider_on_filter: bool,
     kiwivm_api_base: &str,
     mut getenv: F,
     fixed_observed_at: Option<DateTime<Utc>>,
@@ -216,7 +233,7 @@ where
                 .nodes
                 .get(id)
                 .ok_or_else(|| format!("unknown node {id:?}"))?;
-            if node.provider.is_none() {
+            if require_provider_on_filter && node.provider.is_none() {
                 return Err(format!(
                     "node {id:?} has no provider configured in inventory"
                 ));
@@ -755,6 +772,7 @@ nodes:
             &settings,
             None,
             &http,
+            true,
             &base,
             |k| {
                 if k == "KEY_A" {
@@ -838,6 +856,7 @@ nodes:
             &settings,
             Some("a_ok"),
             &http,
+            true,
             &base,
             |k| {
                 if k == "KEY_A" {
@@ -859,6 +878,7 @@ nodes:
                 &settings,
                 Some("missing"),
                 &http,
+                true,
                 &base,
                 |_| Err(env::VarError::NotPresent),
                 Some(now),
@@ -872,6 +892,7 @@ nodes:
                 &settings,
                 Some("g_unconf"),
                 &http,
+                true,
                 &base,
                 |_| Err(env::VarError::NotPresent),
                 Some(now),

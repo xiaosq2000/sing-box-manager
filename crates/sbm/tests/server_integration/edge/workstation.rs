@@ -140,6 +140,15 @@ fn workstation_commit_states_and_sequential_fanout() {
         }
         (calls, err, stdout)
     };
+    for local in [false, true] {
+        let mut args = vec!["quota", "sync", "--node", "missing", "--dry-run"];
+        if local {
+            args.push("--local");
+        }
+        let (calls, err, _) = run(&args, "env", false);
+        assert!(calls.is_empty(), "{calls}");
+        assert!(err.contains("unknown node"), "{err}");
+    }
     let all = "mutation\nidentity-main\nidentity-edge\npush-edge\nidentity-second\npush-second\n";
     for args in [
         "add alice --show-link --json",
