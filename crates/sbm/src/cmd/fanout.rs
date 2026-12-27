@@ -16,7 +16,12 @@ pub(super) enum Targets<'a> {
 pub(super) fn account_targets(action: &AccountAction) -> Targets<'static> {
     use AccountAction::*;
     match action {
-        Add { .. } | Enable { .. } | Disable { .. } | Delete { .. } | Rotate { .. } => Targets::All,
+        Add { .. }
+        | Enable { .. }
+        | Disable { .. }
+        | Delete { .. }
+        | Rotate { .. }
+        | Privilege { .. } => Targets::All,
         Policy {
             mode,
             nodes,
@@ -32,6 +37,26 @@ pub(super) fn account_targets(action: &AccountAction) -> Targets<'static> {
         }
         _ => Targets::None,
     }
+}
+
+#[test]
+fn privilege_fans_out_but_personal_quota_is_portal_only() {
+    assert_eq!(
+        account_targets(&AccountAction::Privilege {
+            username: "alice".into(),
+            state: account::Privilege::On,
+            json: false,
+        }),
+        Targets::All
+    );
+    assert_eq!(
+        account_targets(&AccountAction::Quota {
+            username: "alice".into(),
+            limit: "unlimited".into(),
+            json: false,
+        }),
+        Targets::None
+    );
 }
 
 enum PortalCommitState {

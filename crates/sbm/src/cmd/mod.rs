@@ -147,6 +147,8 @@ enum Commands {
         #[arg(long)]
         digest_only: bool,
     },
+    #[command(name = "_record-edge-receipt", hide = true)]
+    RecordEdgeReceipt,
     #[command(name = "_edge-state", hide = true)]
     EdgeState {
         #[arg(long)]
@@ -446,6 +448,52 @@ fn forward_or_load(
     Ok(Some(settings))
 }
 
+fn record_edge_receipt(settings: &ServerSettings) -> Result<(), String> {
+    use std::io::Read;
+    const MAX_RECEIPT_BYTES: usize = 4096;
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_RECEIPT_BYTES as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() > MAX_RECEIPT_BYTES {
+        return Err("edge receipt exceeds 4 KiB".into());
+    }
+    let payload: sbm::edge::EdgeReceiptWrite =
+        serde_json::from_slice(&input).map_err(|_| "invalid edge receipt")?;
+    let id = &payload.receipt.node_id;
+    if settings.node(id).is_none() || id == settings.portal_node_id() {
+        return Err("receipt requires a configured Edge node".into());
+    }
+    if !matches!(
+        payload.receipt.verification_level.as_str(),
+        "verified_restarted" | "verified_unchanged"
+    ) {
+        return Err("invalid edge receipt verification_level".into());
+    }
+    if payload.receipt.verified_at_unix
+        > chrono::Utc::now()
+            .timestamp()
+            .saturating_add(sbm::quota::PROVIDER_MAX_FUTURE_SKEW_SECS)
+    {
+        return Err("edge receipt timestamp is too far in the future".into());
+    }
+    let mut db = Store::open_existing_rw(&settings.database_path)?;
+    if payload.database_identity != db.database_identity()? {
+        return Err("edge receipt database_identity mismatch".into());
+    }
+    let current_generation = db.authorization_generation()?;
+    if payload.receipt.applied_generation < 1
+        || payload.receipt.applied_generation > current_generation
+    {
+        return Err("edge receipt applied_generation out of bounds".into());
+    }
+    let recorded = db.record_node_enforcement_receipt(&payload.receipt)?;
+    println!("{}", serde_json::json!({"recorded": recorded}));
+    Ok(())
+}
+
 pub(super) fn run() -> Result<(), String> {
     let mut cli = Cli::parse();
     let ui = Ui::detect();
@@ -489,6 +537,12 @@ pub(super) fn run() -> Result<(), String> {
             let s = ServerSettings::load(Some(&path))?;
             println!("{}", sbm::edge::remote::portal_report(&s, &path)?);
             Ok(())
+        }
+        Commands::RecordEdgeReceipt => {
+            if cli.remote.is_some() {
+                return Err("_record-edge-receipt is local only".into());
+            }
+            record_edge_receipt(&ServerSettings::load(cli.config.as_deref())?)
         }
         Commands::ExportNode { node, digest_only } => {
             let s = ServerSettings::load(cli.config.as_deref())?;

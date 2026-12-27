@@ -49,6 +49,8 @@ impl EdgeRuntimeConfig {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeRosterDigest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_generation: Option<i64>,
     pub format_version: u32,
     pub node_id: String,
     pub database_identity: String,
@@ -72,6 +74,8 @@ fn optional_secret<S: Serializer>(v: &Option<Secret<String>>, s: S) -> Result<S:
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireNodeRoster {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_generation: Option<i64>,
     pub format_version: u32,
     pub node_id: String,
     pub database_identity: String,
@@ -98,15 +102,25 @@ impl fmt::Debug for WireNodeRoster {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Push {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_generation: Option<i64>,
     pub expected_revision: u64,
     pub force: bool,
     pub roster: WireNodeRoster,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeReceiptWrite {
+    pub database_identity: String,
+    pub receipt: crate::quota::NodeEnforcementReceipt,
 }
 
 impl WireNodeRoster {
     pub fn summary(&self) -> NodeRosterDigest {
         NodeRosterDigest {
             format_version: self.format_version,
+            authorization_generation: self.authorization_generation,
             node_id: self.node_id.clone(),
             database_identity: self.database_identity.clone(),
             node_spec_digest: self.node_spec_digest.clone(),
@@ -180,6 +194,7 @@ impl WireNodeRoster {
                 format_version: 1,
                 node_id: id.into(),
                 database_identity: db.database_identity()?,
+                authorization_generation: Some(db.authorization_generation()?),
                 node_spec_digest: edge.node_spec_digest(),
                 roster_digest: String::new(),
                 hysteria2_obfs: secrets.hysteria2_obfs,

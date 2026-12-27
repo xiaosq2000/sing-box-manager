@@ -18,11 +18,36 @@ case "$*" in
  *_export-node*)
  case "$*" in *second*) id=second;; *) id=edge;; esac
  case "$*" in *--digest-only*) exec "$SBM" --local --config fixture.yaml _export-node --node "$id" --digest-only;; esac
+ if test "$FAULT-$id" = stale-second && ! test -f delayed.push; then /bin/cat delayed.roster; exit 0; fi
  exec "$SBM" --local --config fixture.yaml _export-node --node "$id";;
+ *_record-edge-receipt*)
+ test "$id" = main
+ if test "$FAULT" = no-writeback; then /bin/cat >/dev/null; exit 1; fi
+ exec "$SBM" --local --config fixture.yaml _record-edge-receipt;;
  *_sync-edge*)
- /bin/cat >/dev/null
  echo push-$id >>calls
- if test "$id" = edge; then echo '{"outcome":"restarted"}'; else echo '{"outcome":"unchanged"}'; fi;;
+ if test "$FAULT-$id" = stale-second; then
+   if ! test -f delayed.push; then
+     /bin/cat > delayed.push
+     echo EDGE_STALE_GENERATION >&2
+     exit 1
+   fi
+   /bin/cat > second.push
+   /bin/cat second.reply
+   exit 0
+ fi
+ if test "$FAULT-$id" = bad-digest-second; then
+   /bin/cat > second.push
+   echo '{"outcome":"unchanged","applied_generation":1,"roster_digest":"forged"}'
+   exit 0
+ fi
+ if test "$FAULT-$id" = bad-gen-second; then
+   /bin/cat > second.push
+   echo '{"outcome":"unchanged","applied_generation":999999,"roster_digest":"forged"}'
+   exit 0
+ fi
+ /bin/cat > "$id.push"
+ if test "$id" = edge; then echo '{"outcome":"restarted"}'; else /bin/cat second.reply; fi;;
  *)
  case "$*" in *'-o ForwardAgent=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 '*) ;; *) exit 72;; esac
  echo mutation >>calls
@@ -57,11 +82,29 @@ fn workstation_commit_states_and_sequential_fanout() {
         .unwrap();
     for id in ["edge", "second"] {
         let cfg = s.to_edge_runtime_config(id).unwrap();
-        let state = serde_json::json!({"role":"edge","node_id":id,"wire_version":1,"current_generation":"dep-000001","generation_matches_runtime":true,"runtime_node_spec_digest":cfg.node_spec_digest(),"sing_box_active":true,"tls_status":"valid"});
+        let mut state = serde_json::json!({"role":"edge","node_id":id,"wire_version":1,"current_generation":"dep-000001","generation_matches_runtime":true,"runtime_node_spec_digest":cfg.node_spec_digest(),"sing_box_active":true,"tls_status":"valid"});
+        if id == "second" {
+            state["supports_generation_fence"] = serde_json::json!(true);
+        }
         fs::write(dir.join(format!("{id}.state")), state.to_string()).unwrap();
     }
     fs::write(dir.join("ssh"), SSH).unwrap();
     fs::set_permissions(dir.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let update_second_reply = |s: &ServerSettings| {
+        let live = WireNodeRoster::export(s, "second").unwrap();
+        fs::write(
+            dir.join("second.reply"),
+            serde_json::json!({
+                "outcome": "unchanged",
+                "applied_generation": live.authorization_generation.unwrap(),
+                "roster_digest": live.roster_digest,
+                "verified_at_unix": 123,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    update_second_reply(&s);
     let run = |args: &[&str], fault: &str, ok: bool| {
         fs::write(dir.join("calls"), "").unwrap();
         let exe = env!("CARGO_BIN_EXE_sbm");
@@ -101,6 +144,8 @@ fn workstation_commit_states_and_sequential_fanout() {
     for args in [
         "add alice --show-link --json",
         "enable alice",
+        "privilege alice on",
+        "privilege alice off",
         "disable alice",
         "rotate alice",
         "delete alice",
@@ -124,7 +169,6 @@ fn workstation_commit_states_and_sequential_fanout() {
         "show alice",
         "link alice",
         "reset-link alice",
-        "privilege alice on",
         "quota alice unlimited",
         "policy alice --json",
     ] {
@@ -260,6 +304,63 @@ fn workstation_commit_states_and_sequential_fanout() {
             }
         );
     }
+    let (_, warning, _) = run(&["sync", "--all-edges"], "no-writeback", true);
+    assert!(warning.contains("WARNING: Edge edge synced, but Portal receipt writeback failed"));
+    let stale = WireNodeRoster::export(&s, "second").unwrap();
+    fs::write(
+        dir.join("delayed.roster"),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+    let mut db = Store::open_existing_rw(&s.database_path).unwrap();
+    db.rotate_node_secrets("second", &[sbm::store::NodeSecretKind::Hysteria2Obfs])
+        .unwrap();
+    let generation = db.authorization_generation().unwrap();
+    assert!(generation > stale.authorization_generation.unwrap());
+    update_second_reply(&s);
+    let (calls, err, _) = run(&["sync", "--all-edges"], "stale", true);
+    assert!(!err.contains("writeback failed"));
+    assert_eq!(calls.matches("identity-second").count(), 2);
+    assert_eq!(calls.matches("push-second").count(), 2);
+    assert!(
+        !fs::read_to_string(dir.join("edge.push"))
+            .unwrap()
+            .contains("authorization_generation")
+    );
+    for (file, expected) in [
+        ("delayed.push", stale.authorization_generation.unwrap()),
+        ("second.push", generation),
+    ] {
+        let push: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap();
+        assert_eq!(push["authorization_generation"], expected);
+        assert!(push["roster"].get("authorization_generation").is_none());
+    }
+    let legacy = db.get_node_enforcement_receipt("edge").unwrap().unwrap();
+    assert_eq!(legacy.applied_generation, generation);
+    assert_eq!(legacy.verification_level, "verified_restarted");
+    assert_eq!(
+        legacy.roster_digest,
+        WireNodeRoster::export(&s, "edge").unwrap().roster_digest
+    );
+    let modern = db.get_node_enforcement_receipt("second").unwrap().unwrap();
+    assert_eq!(modern.applied_generation, generation);
+    assert_eq!(modern.verification_level, "verified_unchanged");
+    assert_eq!(
+        modern.roster_digest,
+        WireNodeRoster::export(&s, "second").unwrap().roster_digest
+    );
+    // Trusted workstation clock is written (not untrusted Edge's hardcoded 123).
+    assert!(modern.verified_at_unix > 1_700_000_000);
+    // Mismatched Edge reply digest or forged applied_generation fails closed.
+    let (_, bad_digest_err, _) = run(&["sync", "--node", "second"], "bad-digest", false);
+    assert!(bad_digest_err.contains("mismatch"), "{bad_digest_err}");
+    let (_, bad_gen_err, _) = run(&["sync", "--node", "second"], "bad-gen", false);
+    assert!(
+        bad_gen_err.contains("applied_generation mismatch"),
+        "{bad_gen_err}"
+    );
+    drop(db);
     let edge_host = s.nodes["edge"].host.clone();
     s.nodes.get_mut("main").unwrap().name = "LAX-A".into();
     s.nodes.get_mut("edge").unwrap().name = format!("Edge ({edge_host})");
