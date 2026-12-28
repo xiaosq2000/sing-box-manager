@@ -1069,6 +1069,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
                     observed_at: "2026-01-01T00:00:00Z".into(),
                     timezone: "UTC".into(),
                     nodes: vec![],
+                    shared_usage: vec![],
                 });
                 state.quota_fetched_at = Some("2026-01-01T00:00:00Z".into());
                 state.quota_fetch_started_at = Some("2026-01-01T00:00:00Z".into());

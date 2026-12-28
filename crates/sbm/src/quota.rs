@@ -351,6 +351,56 @@ pub(crate) fn provider_observation_protects(
     provider_state(obs, reserve, "UTC", now_unix).automatic
 }
 
+/// Compute `(used_bytes, limit_bytes)` for one node's shared allowance (Scheme A).
+///
+/// Ordinary accounts see `plan_total - privileged_reserve` clamped to that cap so
+/// 100% aligns with protection without revealing privileged reserve usage.
+pub fn resolve_shared_allowance(
+    node_used_bytes: u64,
+    plan_total_bytes: u64,
+    reserve: Option<PrivilegeReserve>,
+    privileged: bool,
+) -> Option<(u64, u64)> {
+    if plan_total_bytes == 0 {
+        return None;
+    }
+    if privileged {
+        return Some((node_used_bytes, plan_total_bytes));
+    }
+    let limit = match reserve {
+        Some(r) => plan_total_bytes
+            .checked_sub(r.resolve_bytes(plan_total_bytes).ok()?)
+            .filter(|&v| v > 0)?,
+        None => plan_total_bytes,
+    };
+    Some((node_used_bytes.min(limit), limit))
+}
+
+/// Project shared bandwidth allowance from an active-cycle provider observation.
+pub fn project_provider_shared_usage(
+    obs: &ProviderObservation,
+    reserve: Option<PrivilegeReserve>,
+    privileged: bool,
+    timezone: &str,
+    now_unix: i64,
+) -> Option<sbm_model::NodeSharedUsage> {
+    if now_unix >= obs.next_reset_unix {
+        return None;
+    }
+    let (used_bytes, limit_bytes) =
+        resolve_shared_allowance(obs.used_bytes, obs.plan_total_bytes, reserve, privileged)?;
+    let stale = now_unix.saturating_sub(obs.observed_at_unix) > PROVIDER_FRESHNESS_SECS
+        || obs.observed_at_unix > now_unix.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS);
+    Some(sbm_model::NodeSharedUsage {
+        node_id: obs.node_id.clone(),
+        used_bytes,
+        limit_bytes,
+        reset_date: reset_date(obs.next_reset_unix, timezone).map(|d| d.to_string()),
+        reset_at_unix: Some(obs.next_reset_unix),
+        stale,
+    })
+}
+
 fn provider_state(
     obs: &ProviderObservation,
     reserve: Option<PrivilegeReserve>,
@@ -1018,5 +1068,69 @@ mod tests {
             assert!(!result.automatic_protection && result.accounts[&1].node_blocked);
             assert!(!result.accounts[&2].is_suspended());
         }
+    }
+
+    #[test]
+    fn shared_usage_projection_enforces_scheme_a_clamping_and_freshness() {
+        let reserve: PrivilegeReserve = "10%".parse().unwrap();
+        let (total, cap) = (1000u64 << 30, 900u64 << 30);
+        // Ordinary under cap, clamped inside reserve, privileged un-clamped, fail-closed invalid.
+        assert_eq!(
+            resolve_shared_allowance(420 << 30, total, Some(reserve), false),
+            Some((420 << 30, cap))
+        );
+        assert_eq!(
+            resolve_shared_allowance(950 << 30, total, Some(reserve), false),
+            Some((cap, cap))
+        );
+        assert_eq!(
+            resolve_shared_allowance(950 << 30, total, Some(reserve), true),
+            Some((950 << 30, total))
+        );
+        assert_eq!(resolve_shared_allowance(10, 0, Some(reserve), false), None);
+        assert_eq!(
+            resolve_shared_allowance(10, total, Some("2000GiB".parse().unwrap()), false),
+            None
+        );
+
+        let obs = ProviderObservation {
+            node_id: "edge".into(),
+            used_bytes: 720 << 30,
+            plan_total_bytes: total,
+            next_reset_unix: 1_800_000_000,
+            provider_suspended: None,
+            observed_at_unix: 1_799_000_000,
+            observation_generation: 1,
+        };
+        let fresh = project_provider_shared_usage(
+            &obs,
+            Some(reserve),
+            false,
+            "Asia/Shanghai",
+            obs.observed_at_unix + 60,
+        )
+        .unwrap();
+        assert!(!fresh.stale && (fresh.used_bytes, fresh.limit_bytes) == (720 << 30, cap));
+        assert!(
+            project_provider_shared_usage(
+                &obs,
+                Some(reserve),
+                false,
+                "Asia/Shanghai",
+                obs.observed_at_unix + PROVIDER_FRESHNESS_SECS + 1,
+            )
+            .unwrap()
+            .stale
+        );
+        assert!(
+            project_provider_shared_usage(
+                &obs,
+                Some(reserve),
+                false,
+                "Asia/Shanghai",
+                obs.next_reset_unix,
+            )
+            .is_none()
+        );
     }
 }

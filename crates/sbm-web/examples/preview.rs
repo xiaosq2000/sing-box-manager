@@ -1,8 +1,8 @@
 //! Deterministic, fixture-only subscriber pages for local browser review.
 use sbm_model::{
-    AccountQuotaUsage, DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, PortalNodeSummary,
-    PortalOs, PortalQuotaBanner, PortalViewModel, Protocol, QuotaDecision, QuotaEnforcement,
-    QuotaObservation, QuotaProtectedNode, RouteStrategy, Usage,
+    AccountQuotaUsage, DailyTrafficPoint, DomainTrafficRow, ENVELOPE_VERSION, NodeSharedUsage,
+    PortalNodeSummary, PortalOs, PortalQuotaBanner, PortalViewModel, Protocol, QuotaDecision,
+    QuotaEnforcement, QuotaObservation, QuotaProtectedNode, RouteStrategy, Usage,
 };
 use sbm_web::render_portal_html;
 use std::{fmt::Write, fs, path::Path};
@@ -14,12 +14,28 @@ fn sample(os: PortalOs, multi: bool) -> PortalViewModel {
             name: "lax-a".into(),
             is_default: true,
             note: Some("适合日常浏览和视频通话".into()),
+            shared_usage: Some(NodeSharedUsage {
+                node_id: "lax-a".into(),
+                used_bytes: 420 << 30,
+                limit_bytes: 900 << 30,
+                reset_date: Some("2026-12-01".into()),
+                reset_at_unix: None,
+                stale: false,
+            }),
         });
     }
     nodes.push(PortalNodeSummary {
         name: "lax-b".into(),
         is_default: !multi,
         note: Some("晚间高峰备用".into()),
+        shared_usage: Some(NodeSharedUsage {
+            node_id: "lax-b".into(),
+            used_bytes: 720 << 30,
+            limit_bytes: 900 << 30,
+            reset_date: Some("2026-12-15".into()),
+            reset_at_unix: None,
+            stale: false,
+        }),
     });
     let daily_series = (1..=30)
         .map(|day| {
@@ -80,6 +96,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut protected = edge.clone();
     protected.detected_os = PortalOs::Windows;
     protected.contact = None;
+    protected.nodes[0].shared_usage = Some(NodeSharedUsage {
+        node_id: "lax-b".into(),
+        used_bytes: 900 << 30,
+        limit_bytes: 900 << 30,
+        reset_date: Some("2026-12-01".into()),
+        reset_at_unix: None,
+        stale: false,
+    });
     protected.quota_banners.push(PortalQuotaBanner {
         node_name: "lax-b".into(),
         node: QuotaProtectedNode {

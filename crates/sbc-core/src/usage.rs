@@ -1,7 +1,7 @@
 //! Link-scoped usage and protection caches. Server accounting time and client request time are independent.
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use chrono_tz::Tz;
-use sbm_model::{QuotaProtectedNode, QuotaStatus, Usage};
+use sbm_model::{QuotaStatus, Usage};
 
 use crate::portal::{QuotaFetchResult, QuotaOutcome, UsageFetchResult, UsageOutcome};
 use crate::storage::ClientState;
@@ -88,7 +88,7 @@ impl ClientState {
         self.quota_status.is_some()
     }
 
-    pub fn display_quota(&self, fresh: bool) -> Option<Vec<QuotaProtectedNode>> {
+    pub fn display_quota(&self, fresh: bool) -> Option<QuotaStatus> {
         Some(project_quota_for_display(
             self.quota_status.as_ref()?,
             fresh,
@@ -119,36 +119,47 @@ pub fn usage_today(usage: &Usage, now: DateTime<Utc>) -> Option<NaiveDate> {
     )
 }
 
-fn node_notice_current(
-    n: &QuotaProtectedNode,
+fn reset_is_current(
+    reset_at_unix: Option<i64>,
+    reset_date: Option<&str>,
     today: Option<NaiveDate>,
     now: DateTime<Utc>,
+    allow_unset: bool,
 ) -> bool {
-    if let Some(ts) = n.reset_at_unix {
+    if let Some(ts) = reset_at_unix {
         return now.timestamp() < ts;
     }
-    n.resume_date
-        .as_deref()
-        .and_then(|date| date.parse::<NaiveDate>().ok())
-        .zip(today)
-        .is_some_and(|(reset, today)| reset > today)
+    match reset_date {
+        Some(date) => date
+            .parse::<NaiveDate>()
+            .ok()
+            .zip(today)
+            .is_some_and(|(reset, today)| reset > today),
+        None => allow_unset,
+    }
 }
 
 pub fn project_quota_for_display(
     quota: &QuotaStatus,
     fresh: bool,
     now: DateTime<Utc>,
-) -> Vec<QuotaProtectedNode> {
-    let mut nodes = quota.nodes.clone();
+) -> QuotaStatus {
+    let mut out = quota.clone();
+    out.shared_usage.retain(|u| u.limit_bytes > 0);
     if !fresh {
         let today = quota
             .timezone
             .parse::<Tz>()
             .ok()
             .map(|tz| now.with_timezone(&tz).date_naive());
-        nodes.retain(|n| node_notice_current(n, today, now));
+        out.nodes.retain(|n| {
+            reset_is_current(n.reset_at_unix, n.resume_date.as_deref(), today, now, false)
+        });
+        out.shared_usage.retain(|u| {
+            reset_is_current(u.reset_at_unix, u.reset_date.as_deref(), today, now, true)
+        });
     }
-    nodes
+    out
 }
 
 /// Never mutate the cache or use the client's local calendar to age a server decision.
@@ -166,7 +177,7 @@ pub fn project_usage_for_display(usage: &Usage, fresh: bool, now: DateTime<Utc>)
         |date: &str| today.is_some_and(|d| date.parse::<NaiveDate>().is_ok_and(|reset| reset > d));
     usage
         .quota_protected_nodes
-        .retain(|n| node_notice_current(n, today, now));
+        .retain(|n| reset_is_current(n.reset_at_unix, n.resume_date.as_deref(), today, now, false));
     let quota_stale = usage
         .account_quota
         .as_ref()
@@ -267,6 +278,7 @@ mod tests {
                             observed_at: started_at.to_rfc3339(),
                             timezone: "UTC".into(),
                             nodes: vec![],
+                            shared_usage: vec![],
                         }),
                         started_at,
                     )
@@ -276,7 +288,7 @@ mod tests {
             }
         };
         assert!(state.apply_quota_commit(result(2, true)));
-        assert_eq!(state.display_quota(false), Some(vec![]));
+        assert_eq!(state.display_quota(false).unwrap().nodes, vec![]);
         assert!(!state.apply_quota_commit(result(1, false)));
         assert!(state.quota_status.is_some());
         assert!(!state.apply_quota_commit(result(4, false)));
@@ -305,18 +317,30 @@ mod tests {
                 observed_at: usage.updated_at.clone(),
                 timezone: usage.timezone.clone(),
                 nodes: usage.quota_protected_nodes.clone(),
+                shared_usage: vec![sbm_model::NodeSharedUsage {
+                    node_id: "main".into(),
+                    used_bytes: 500,
+                    limit_bytes: 1000,
+                    reset_date: Some("2026-02-01".into()),
+                    reset_at_unix: precise.then_some(reset.timestamp()),
+                    stale: false,
+                }],
             };
             for seconds in [-1, 0, 1] {
                 let now = reset + chrono::Duration::seconds(seconds);
-                let nodes = project_quota_for_display(&status, false, now);
-                assert_eq!(nodes.len(), usize::from(precise && seconds < 0));
+                let projected = project_quota_for_display(&status, false, now);
+                let expected = usize::from(precise && seconds < 0);
                 assert_eq!(
-                    nodes,
+                    (projected.nodes.len(), projected.shared_usage.len()),
+                    (expected, expected)
+                );
+                assert_eq!(
+                    projected.nodes,
                     project_usage_for_display(&usage, false, now)
                         .usage
                         .quota_protected_nodes
                 );
-                assert_eq!(project_quota_for_display(&status, true, now), status.nodes);
+                assert_eq!(project_quota_for_display(&status, true, now), status);
             }
         }
         // Invalid timezone still honors an explicit positive reset_at_unix, while <= 0 expires.
@@ -325,15 +349,24 @@ mod tests {
             observed_at: usage.updated_at.clone(),
             timezone: "bad".into(),
             nodes: usage.quota_protected_nodes.clone(),
+            shared_usage: vec![sbm_model::NodeSharedUsage {
+                node_id: "main".into(),
+                used_bytes: 500,
+                limit_bytes: 1000,
+                reset_date: Some("2026-02-01".into()),
+                reset_at_unix: Some(reset.timestamp()),
+                stale: false,
+            }],
         };
         status.nodes[0].reset_at_unix = Some(reset.timestamp());
-        assert_eq!(
-            project_quota_for_display(&status, false, reset - chrono::Duration::seconds(1)).len(),
-            1
-        );
+        let before =
+            project_quota_for_display(&status, false, reset - chrono::Duration::seconds(1));
+        assert_eq!((before.nodes.len(), before.shared_usage.len()), (1, 1));
         for non_positive in [0, -1] {
             status.nodes[0].reset_at_unix = Some(non_positive);
-            assert!(project_quota_for_display(&status, false, reset).is_empty());
+            status.shared_usage[0].reset_at_unix = Some(non_positive);
+            let expired = project_quota_for_display(&status, false, reset);
+            assert!(expired.nodes.is_empty() && expired.shared_usage.is_empty());
         }
     }
 
