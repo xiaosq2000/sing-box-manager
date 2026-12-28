@@ -209,24 +209,42 @@ fn status_reports_only_account_specific_suspension_causes() {
 }
 
 #[test]
-fn pending_receipt_does_not_imply_suspension() {
-    for (decision, zh, en) in [
-        ("allowed", "已允许 · 待确认", "Allowed · pending"),
-        ("unknown", "限制未知", "Decision unknown"),
-    ] {
+fn non_blocking_sync_lag_notices_are_suppressed_while_active_pending_stays_clear() {
+    for decision in ["allowed", "unknown"] {
         let mut status = populated_state().status.unwrap();
         status.usage.as_mut().unwrap().quota_protected_nodes.push(
             serde_json::from_value(serde_json::json!({
-                "node_id": "main", "decision": decision, "enforcement": "pending",
+                "node_id": "main", "decision": decision, "enforcement": "unknown",
                 "observation": "degraded", "recovering": false
             }))
             .unwrap(),
         );
-        for (lang, label, pending) in [(true, zh, "等待生效"), (false, en, "Pending")] {
+        for lang in [true, false] {
             let text = status.usage_lines(lang, false).join("\n");
-            assert!(text.contains(label) && !text.contains(pending), "{text}");
+            assert!(
+                !text.contains("保护")
+                    && !text.contains("Protection")
+                    && !text.contains("状态同步中")
+                    && !text.contains("Syncing")
+                    && !text.contains("统计降级")
+                    && !text.contains("degraded"),
+                "{text}"
+            );
         }
     }
+    let active_allowed = serde_json::from_value(serde_json::json!({
+        "node_id": "main", "decision": "allowed", "enforcement": "pending",
+        "observation": "degraded", "node_protected": true, "recovering": false
+    }))
+    .unwrap();
+    assert_eq!(
+        crate::commands::protection_label(&active_allowed, true),
+        "已允许 · 同步中 · 可能有延迟"
+    );
+    assert_eq!(
+        crate::commands::protection_label(&active_allowed, false),
+        "Allowed · syncing · delayed"
+    );
 }
 
 #[test]
@@ -283,8 +301,8 @@ fn subscription_quota_is_bilingual_and_fits_compact_dialog() {
         .unwrap(),
     );
     for (zh, cached, personal, suspended, degraded) in [
-        (true, "缓存", "个人月配额", "已暂停", "统计降级"),
-        (false, "cached", "Personal", "Suspended", "degraded"),
+        (true, "缓存", "个人月配额", "已暂停", "可能有延迟"),
+        (false, "cached", "Personal", "Suspended", "delayed"),
     ] {
         app.ui.zh = zh;
         let cli = app
@@ -331,8 +349,8 @@ fn subscription_quota_is_bilingual_and_fits_compact_dialog() {
         (
             sbm_model::QuotaEnforcement::Unknown,
             false,
-            "执行回执未知",
-            "Receipt unknown",
+            "状态同步中",
+            "Syncing",
         ),
     ] {
         let node = &mut status.usage.as_mut().unwrap().quota_protected_nodes[0];
@@ -2225,13 +2243,17 @@ fn shared_usage_renders_bilingual_tiers_single_node_and_respects_privacy_mask() 
             "edge card with shared usage should omit redundant uncollected notice: {text}"
         );
         if used_gib == 720 {
-            assert!(text.contains("旧数据"), "{text}");
+            assert!(text.contains("流量统计数据可能有延迟"), "{text}");
+            assert!(!text.contains("旧数据") && !text.contains("保护"), "{text}");
         }
         // English layout uses Shared Usage / Personal Usage and Resets YYYY/MM/DD.
         a.ui.zh = false;
         let en = screen(&mut a, 100, 24);
         assert!(en.contains("Shared Usage"), "{en}");
         assert!(en.contains("Resets 2027/01/15"), "{en}");
+        if used_gib == 720 {
+            assert!(en.contains("Usage data may be delayed"), "{en}");
+        }
         // Narrow layout fits cleanly without panicking.
         let narrow = screen(&mut a, 40, 14);
         assert!(
@@ -2247,20 +2269,56 @@ fn shared_usage_renders_bilingual_tiers_single_node_and_respects_privacy_mask() 
         );
     }
 
-    // Single-node protocol view keeps shared usage on one compact header line.
+    // Single-node protocol view keeps shared usage on one compact header line
+    // and renders delayed-data notice muted (never yellow) while suppressing non-blocking sync lag.
     let mut single = populated_state();
     single.ui.zh = true;
+    single.ui.color = true;
     single.status.as_mut().unwrap().shared_usage = vec![sbm_model::NodeSharedUsage {
         node_id: "main".into(),
         used_bytes: 420 << 30,
         limit_bytes: 900 << 30,
         reset_date: Some("2027-01-15".into()),
         reset_at_unix: None,
-        stale: false,
+        stale: true,
     }];
+    single.status.as_mut().unwrap().quota_nodes = vec![
+        serde_json::from_value(serde_json::json!({
+            "node_id": "main",
+            "decision": "allowed",
+            "enforcement": "unknown",
+            "observation": "degraded"
+        }))
+        .unwrap(),
+    ];
+    single.status.as_mut().unwrap().quota_fresh = true;
+    single.status.as_mut().unwrap().quota_fetched_at = Some("2027-01-01T00:00:00Z".into());
     let view = screen(&mut single, 90, 24);
     assert!(view.contains("剩余 480 GiB (46.7%)"), "{view}");
+    assert!(view.contains("流量统计数据可能有延迟"), "{view}");
+    assert!(
+        !view.contains("执行回执未知")
+            && !view.contains("统计降级")
+            && !view.contains("状态同步中"),
+        "{view}"
+    );
+    let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| render::draw(f, &mut single)).unwrap();
+    let delayed_is_yellow = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .any(|c| c.symbol() == "延" && c.fg == Color::Yellow);
+    assert!(
+        !delayed_is_yellow,
+        "delayed notice should be muted, not yellow"
+    );
     single.privacy_mask = true;
     let masked = screen(&mut single, 90, 24);
-    assert!(!masked.contains("480 GiB") && !masked.contains("46.7%"));
+    assert!(
+        !masked.contains("480 GiB")
+            && !masked.contains("46.7%")
+            && !masked.contains("流量统计数据可能有延迟")
+    );
 }

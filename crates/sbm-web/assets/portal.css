@@ -368,8 +368,9 @@ a:hover {
 }
 .shared-usage .usage-nums {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 10px;
+  gap: 4px 10px;
   color: var(--ink);
 }
 .shared-usage .usage-nums small {

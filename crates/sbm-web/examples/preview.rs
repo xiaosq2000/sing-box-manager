@@ -120,7 +120,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             recovering: false,
         },
         subject_to_auto: false,
-        measured: false,
     });
     let mut capped = sample(PortalOs::Linux, true);
     capped.usage.as_mut().unwrap().account_quota = Some(AccountQuotaUsage {

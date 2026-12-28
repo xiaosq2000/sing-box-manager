@@ -27,7 +27,6 @@ fn independent_quota_banner_is_escaped() {
             recovering: false,
         },
         subject_to_auto: false,
-        measured: false,
     });
     let mut edge = m.quota_banners[0].clone();
     edge.node_name = "Edge <img>".into();
@@ -46,7 +45,7 @@ fn independent_quota_banner_is_escaped() {
     );
     assert!(html.contains("保护期 &#60;script&#62;") || html.contains("保护期 &lt;script&gt;"));
 
-    // Standalone degraded banners (Verified/Allowed or Unknown without suspension) must include node name.
+    // Non-blocking sync-lag entries (Allowed/Unknown without active restriction) must not emit top banners.
     m.quota_banners = vec![
         sbm_model::PortalQuotaBanner {
             node_name: "LAX-A".into(),
@@ -64,14 +63,13 @@ fn independent_quota_banner_is_escaped() {
                 recovering: false,
             },
             subject_to_auto: true,
-            measured: true,
         },
         sbm_model::PortalQuotaBanner {
             node_name: "LAX-B <edge>".into(),
             node: sbm_model::QuotaProtectedNode {
                 node_id: "edge".into(),
                 decision: sbm_model::QuotaDecision::Unknown,
-                enforcement: sbm_model::QuotaEnforcement::Verified,
+                enforcement: sbm_model::QuotaEnforcement::Unknown,
                 observation: sbm_model::QuotaObservation::Degraded,
                 resume_date: None,
                 reset_at_unix: None,
@@ -82,17 +80,64 @@ fn independent_quota_banner_is_escaped() {
                 recovering: false,
             },
             subject_to_auto: true,
-            measured: false,
+        },
+    ];
+    let suppressed_html = render_portal_html(&m).unwrap();
+    assert_eq!(
+        suppressed_html.matches(r#"<aside class="notice""#).count(),
+        0
+    );
+
+    // Active restrictions use plain-language syncing / delayed-data wording and escape node names.
+    m.quota_banners = vec![
+        sbm_model::PortalQuotaBanner {
+            node_name: "LAX-A".into(),
+            node: sbm_model::QuotaProtectedNode {
+                node_id: "main".into(),
+                decision: sbm_model::QuotaDecision::Suspended,
+                enforcement: sbm_model::QuotaEnforcement::Verified,
+                observation: sbm_model::QuotaObservation::Degraded,
+                resume_date: None,
+                reset_at_unix: None,
+                node_protected: true,
+                node_blocked: true,
+                personal_exceeded: false,
+                privileged_exempt: false,
+                recovering: false,
+            },
+            subject_to_auto: true,
+        },
+        sbm_model::PortalQuotaBanner {
+            node_name: "LAX-B <edge>".into(),
+            node: sbm_model::QuotaProtectedNode {
+                node_id: "edge".into(),
+                decision: sbm_model::QuotaDecision::Suspended,
+                enforcement: sbm_model::QuotaEnforcement::Unknown,
+                observation: sbm_model::QuotaObservation::Degraded,
+                resume_date: None,
+                reset_at_unix: None,
+                node_protected: true,
+                node_blocked: true,
+                personal_exceeded: false,
+                privileged_exempt: false,
+                recovering: false,
+            },
+            subject_to_auto: true,
         },
     ];
     let degraded_html = render_portal_html(&m).unwrap();
     assert_eq!(degraded_html.matches(r#"<aside class="notice""#).count(), 2);
-    assert!(degraded_html.contains("LAX-A 流量统计降级，按最近已知计量判断"));
+    assert!(degraded_html.contains("LAX-A 当前处于流量保护期；流量统计数据可能有延迟"));
     assert!(
-        degraded_html.contains("LAX-B &#60;edge&#62; 流量统计降级，本周期暂无可用计量")
-            || degraded_html.contains("LAX-B &lt;edge&gt; 流量统计降级，本周期暂无可用计量")
+        degraded_html.contains("LAX-B &#60;edge&#62; 流量限制状态同步中；流量统计数据可能有延迟")
+            || degraded_html
+                .contains("LAX-B &lt;edge&gt; 流量限制状态同步中；流量统计数据可能有延迟")
     );
-    assert!(!degraded_html.contains("<edge>"));
+    assert!(
+        !degraded_html.contains("<edge>")
+            && !degraded_html.contains("流量统计降级")
+            && !degraded_html.contains("执行回执未知")
+    );
 }
 
 #[test]
@@ -413,9 +458,10 @@ fn shared_usage_renders_color_tiers_expands_nodes_and_escapes_reset_date() {
     assert!(html.contains("<span>剩余 480 GiB</span><small>已用 46.7%</small>"));
     assert!(html.contains("重置日 2027/01/15"));
     assert!(html.contains(r#"fill="var(--success)""#));
-    assert!(
-        html.contains("<span>剩余 180 GiB</span><small>已用 80.0%</small><small>旧数据</small>")
-    );
+    assert!(html.contains(
+        "<span>剩余 180 GiB</span><small>已用 80.0%</small><small>流量统计数据可能有延迟</small>"
+    ));
+    assert!(!html.contains(r#"<aside class="notice""#) && !html.contains("旧数据"));
     assert!(html.contains(r#"fill="var(--warn)""#));
     assert!(html.contains("<span>剩余 0 B</span><small>已用 100.0%</small>"));
     assert!(html.contains(r#"fill="var(--danger)""#));

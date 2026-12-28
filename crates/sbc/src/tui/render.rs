@@ -332,7 +332,7 @@ fn shared_usage_block(
     a: &AppState,
     su: &sbm_model::NodeSharedUsage,
     width: usize,
-) -> Option<(Vec<Row>, Line<'static>)> {
+) -> Option<(Vec<Row>, Line<'static>, bool)> {
     let pct = su.used_percent()?;
     let t = |z, e| a.t(z, e);
     let col = label_width(a);
@@ -361,28 +361,25 @@ fn shared_usage_block(
         ])
     };
     let mut rows = vec![first];
-    let reset = su
+    if let Some(date) = su
         .reset_date_slash()
         .map(|d| clean(&d))
-        .filter(|d| !d.is_empty());
-    let sub = match (reset, su.stale) {
-        (Some(date), true) => Some(format!(
-            "{} {date}{}",
-            t("重置", "Resets"),
-            t("  旧数据", "  stale")
-        )),
-        (Some(date), false) => Some(format!("{} {date}", t("重置", "Resets"))),
-        (None, true) => Some(t("旧数据", "stale").into()),
-        (None, false) => None,
-    };
-    if let Some(text) = sub {
-        rows.push(muted_subline(a, &text, width));
+        .filter(|d| !d.is_empty())
+    {
+        rows.push(muted_subline(
+            a,
+            &format!("{} {date}", t("重置", "Resets")),
+            width,
+        ));
     }
-    let mut summary = vec![Span::raw(lead), pct_span];
     if su.stale {
-        summary.push(a.ui.span(t(" 旧数据", " stale"), Role::Muted));
+        rows.push(muted_subline(
+            a,
+            t("流量统计数据可能有延迟", "Usage data may be delayed"),
+            width,
+        ));
     }
-    Some((rows, Line::from(summary)))
+    Some((rows, Line::from(vec![Span::raw(lead), pct_span]), su.stale))
 }
 
 // Return both layouts from the same ID join; compact quota must retain its age.
@@ -390,19 +387,20 @@ fn node_usage(
     a: &AppState,
     n: &Node,
     width: usize,
-) -> (Vec<Row>, Option<Line<'static>>, Option<String>) {
+) -> (Vec<Row>, Option<Line<'static>>, bool, Option<String>) {
     let t = |z, e| a.t(z, e);
     let label = t("个人用量", "Personal Usage");
     let col = label_width(a);
     let value_width = width.saturating_sub(col).max(8);
     if a.privacy_mask {
-        return (vec![], None, None);
+        return (vec![], None, false, None);
     }
     let Some(s) = &a.status else {
         let value = a.ui.span(t("不可用", "Unavailable"), Role::Muted);
         return (
             vec![field(a, label, value.clone())],
             Some(value.into()),
+            false,
             None,
         );
     };
@@ -420,15 +418,20 @@ fn node_usage(
             .find(|nu| nu.node_id == n.id)
             .map(|nu| (u, nu))
     });
-    let protection = s.effective_quota_nodes().iter().find(|p| p.node_id == n.id);
+    let protection = s
+        .effective_quota_nodes()
+        .iter()
+        .find(|p| p.node_id == n.id && crate::commands::is_active_protection(p));
     let resets = |date: &str, suffix: &str| {
         muted_subline(a, &format!("{} {date}{suffix}", t("重置", "Resets")), width)
     };
     let mut rows = Vec::new();
     let mut summary = None;
-    if let Some((shared_rows, shared_summary)) = shared {
+    let mut shared_stale = false;
+    if let Some((shared_rows, shared_summary, stale)) = shared {
         rows.extend(shared_rows);
         summary = Some(shared_summary);
+        shared_stale = stale;
     }
     if let Some(q) = quota {
         let age = if s.quota_stale {
@@ -496,7 +499,7 @@ fn node_usage(
             truncate_display(text, value_width).into(),
         ));
     }
-    (rows, summary, protection_text)
+    (rows, summary, shared_stale, protection_text)
 }
 
 fn note_lines(ui: &Ui, note: &str, width: usize) -> Vec<Row> {
@@ -577,7 +580,7 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
     if let Some(p) = p {
         let [transport, summary, first, second] = guide(&a.ui, p, n.tls);
         if a.nodes.len() == 1 {
-            let (_, summary, protection) = node_usage(a, n, width);
+            let (_, summary, shared_stale, protection) = node_usage(a, n, width);
             let budget = summary
                 .as_ref()
                 .map_or(width, |s| width.saturating_sub(s.width() + 2));
@@ -587,6 +590,15 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
                 header.spans.extend(value.spans);
             }
             full.push(header);
+            if shared_stale {
+                full.push(Line::from(a.ui.span(
+                    truncate_display(
+                        t("流量统计数据可能有延迟", "Usage data may be delayed"),
+                        width,
+                    ),
+                    Role::Muted,
+                )));
+            }
             if let Some(text) = protection {
                 full.push(Line::from(
                     a.ui.span(truncate_display(&text, width), Role::Warn),
@@ -637,8 +649,17 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
     } else {
         full.push(field(a, t("协议", "Protocols"), protocols.into()));
     }
-    let (usage, summary, _) = node_usage(a, n, width);
-    let second = summary.unwrap_or(latency);
+    let (usage, summary, shared_stale, _) = node_usage(a, n, width);
+    let second = match summary {
+        Some(mut line) => {
+            if shared_stale {
+                line.spans
+                    .push(a.ui.span(t(" · 可能有延迟", " · may be delayed"), Role::Muted));
+            }
+            line
+        }
+        None => latency,
+    };
     full.extend(usage);
     (full, [title, second])
 }

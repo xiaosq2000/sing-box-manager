@@ -110,7 +110,7 @@ async fn subscriber_scope_follows_selection_not_portal_meter_or_default_node() {
                     assert!(html.matches(&format!("Main Node ({id})")).count() >= 2);
                 }
             } else {
-                assert!(html.contains("Main Node 流量保护执行回执未知"));
+                assert!(html.contains("Main Node 流量限制状态同步中"));
                 assert!(!html.contains("Main Node ("));
             }
         }
@@ -191,7 +191,7 @@ async fn pure_edge_notice_distinguishes_valid_drifted_and_untrusted_receipts() {
         assert!(html.contains(match expected {
             Verified => "Edge 当前处于流量保护期",
             Pending => "Edge 流量保护策略生效中",
-            Unknown => "Edge 流量保护执行回执未知",
+            Unknown => "Edge 流量限制状态同步中",
         }));
     }
     db.set_account_privilege("alice", true).unwrap();
@@ -297,6 +297,22 @@ async fn edge_quota_isolates_cross_tenant_drift_manual_unprovisioned_and_public_
     let (code, _, html) = http_request(port, "GET", &alice_url, &[]).await;
     assert_eq!(code, 200);
     assert!(!html.contains(r#"<aside class="notice""#));
+
+    // Delayed quota sync on a healthy unprotected Edge keeps shared_usage.stale=true
+    // with a calm inline note and emits neither /quota protection nodes nor a top banner.
+    let mut stale_obs = obs.clone();
+    stale_obs.observed_at_unix = now - 3600;
+    stale_obs.observation_generation += 1;
+    db.upsert_provider_observation(&stale_obs).unwrap();
+    let stale_quota = subscriber_quota(port, &alice_url).await;
+    assert!(stale_quota.nodes.is_empty(), "{stale_quota:?}");
+    assert_eq!(stale_quota.shared_usage.len(), 1);
+    assert!(stale_quota.shared_usage[0].stale);
+    let (code, _, stale_html) = http_request(port, "GET", &alice_url, &[]).await;
+    assert_eq!(code, 200);
+    assert!(!stale_html.contains(r#"<aside class="notice""#));
+    assert!(stale_html.contains("<small>流量统计数据可能有延迟</small>"));
+    db.upsert_provider_observation(&obs).unwrap();
 
     // Empty effective_node_ids (Snell-only user on Snell-less Edge) returns 404 on /quota.
     let snell_only = db.create_account("snellonly", &[Protocol::Snell]).unwrap();

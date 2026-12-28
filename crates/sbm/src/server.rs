@@ -1098,6 +1098,9 @@ fn edge_banner(
     use sbm_model::{QuotaDecision, QuotaEnforcement, QuotaObservation, QuotaProtectedNode};
     let d = &view.policy;
     let access = d.accounts.get(&a.id)?;
+    if !d.node_protected {
+        return None;
+    }
     let provider = node.is_provider_managed();
     let reserve = node.privileged_reserve.is_some();
     let subject_to_auto =
@@ -1105,29 +1108,18 @@ fn edge_banner(
     let degraded = provider
         && ((subject_to_auto && (d.node_degraded || !d.provider_measured))
             || (!subject_to_auto && reserve && d.node_degraded));
-    let measured = !degraded || d.provider_measured;
     let enforcement = match view.enforcement {
         "verified" => QuotaEnforcement::Verified,
         "pending" => QuotaEnforcement::Pending,
         _ => QuotaEnforcement::Unknown,
     };
-    // Global Edge roster_digest includes other tenants: an unprotected healthy Edge
-    // awaiting a peer-tenant push must not emit a false Allowed/Pending notice.
-    if !(d.node_protected
-        || (subject_to_auto && (degraded || enforcement == QuotaEnforcement::Unknown)))
-    {
-        return None;
-    }
     Some(PortalQuotaBanner {
         node_name,
         subject_to_auto,
-        measured,
         node: QuotaProtectedNode {
             node_id: id.into(),
             decision: if access.is_suspended() {
                 QuotaDecision::Suspended
-            } else if subject_to_auto && degraded && !measured {
-                QuotaDecision::Unknown
             } else {
                 QuotaDecision::Allowed
             },
@@ -1422,8 +1414,6 @@ async fn portal_meter(
     let local_degraded = observation.health() == "degraded"
         && ((!provider && (subject_to_node_auto || !subject_to_auto)) || subject_to_personal_auto);
     let degraded = provider_degraded || local_degraded;
-    let measured = (!provider_degraded || d.provider_measured)
-        && (!local_degraded || observation.last_known_node_billed_bytes.is_some());
     // Global roster digests include other tenants. Only compare this user's causes.
     let enforcement = match receipt.as_ref().filter(|p| p.verified_for(&identity, now)) {
         None => QuotaEnforcement::Unknown,
@@ -1438,19 +1428,13 @@ async fn portal_meter(
         Some(_) => QuotaEnforcement::Pending,
     };
     let exempt = d.node_protected && a.privileged && !personal;
-    if !(d.node_protected
-        || personal
-        || recovering
-        || (subject_to_auto && (degraded || enforcement != QuotaEnforcement::Verified)))
-    {
+    if !(d.node_protected || personal || recovering) {
         return Ok(shared_usage);
     }
     let status = QuotaProtectedNode {
         node_id: identity.node_id,
         decision: if suspended {
             QuotaDecision::Suspended
-        } else if subject_to_auto && degraded && !measured {
-            QuotaDecision::Unknown
         } else {
             QuotaDecision::Allowed
         },
@@ -1484,7 +1468,6 @@ async fn portal_meter(
         node_name,
         node: status,
         subject_to_auto,
-        measured,
     });
     Ok(shared_usage)
 }

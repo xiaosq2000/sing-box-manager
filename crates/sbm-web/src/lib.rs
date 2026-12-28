@@ -81,21 +81,27 @@ struct QuotaView<'a> {
 
 fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
     use sbm_model::{QuotaDecision, QuotaEnforcement, QuotaObservation};
+    let n = &b.node;
+    if !(n.decision == QuotaDecision::Suspended
+        || n.node_protected
+        || n.node_blocked
+        || n.personal_exceeded
+        || n.privileged_exempt
+        || n.recovering)
+    {
+        return None;
+    }
     let label = match b.node_name.trim() {
-        "" => b.node.node_id.as_str(),
+        "" => n.node_id.as_str(),
         name => name,
     };
-    let n = &b.node;
     let mut parts = vec![];
     match n.enforcement {
         QuotaEnforcement::Pending if n.recovering => {
             parts.push(format!("{label} 流量限制恢复处理中"))
         }
         _ if n.privileged_exempt && !n.recovering => {
-            parts.push(format!("{label} 处于流量保护期，当前账户不受此次限制"));
-            if b.subject_to_auto && n.enforcement == QuotaEnforcement::Unknown {
-                parts.push("个人配额执行回执未知".into());
-            }
+            parts.push(format!("{label} 处于流量保护期，当前账户不受此次限制"))
         }
         QuotaEnforcement::Verified if n.decision == QuotaDecision::Suspended => {
             let reset = n
@@ -111,24 +117,13 @@ fn quota_banner(b: &sbm_model::PortalQuotaBanner) -> Option<String> {
             }
         }
         QuotaEnforcement::Pending if n.decision == QuotaDecision::Suspended => {
-            parts.push(format!("{label} 流量保护策略生效中，等待执行确认"))
+            parts.push(format!("{label} 流量保护策略生效中"))
         }
         QuotaEnforcement::Verified | QuotaEnforcement::Pending => {}
-        QuotaEnforcement::Unknown => {
-            parts.push(format!("{label} 流量保护执行回执未知，尚无法确认当前限制"))
-        }
+        QuotaEnforcement::Unknown => parts.push(format!("{label} 流量限制状态同步中")),
     }
-    if b.subject_to_auto && n.observation == QuotaObservation::Degraded {
-        let degraded = if b.measured {
-            "流量统计降级，按最近已知计量判断"
-        } else {
-            "流量统计降级，本周期暂无可用计量"
-        };
-        if parts.is_empty() {
-            parts.push(format!("{label} {degraded}"));
-        } else {
-            parts.push(degraded.into());
-        }
+    if !parts.is_empty() && b.subject_to_auto && n.observation == QuotaObservation::Degraded {
+        parts.push("流量统计数据可能有延迟".into());
     }
     (!parts.is_empty()).then(|| parts.join("；"))
 }
