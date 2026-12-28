@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run_macos: ${{ steps.macos-scope.outputs.run_macos }}
+      run_rust: ${{ steps.macos-scope.outputs.run_rust }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -68,6 +69,8 @@ jobs:
           cache-write: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
       - name: Check public-file policy
         run: python3 scripts/dev/check-public-tree.py --history
+      - name: Check local Markdown links
+        run: python3 scripts/dev/check-markdown-links.py
       - name: Scan Git history for secrets
         run: bash scripts/dev/check-secrets.sh
       - name: Check formatting
@@ -83,10 +86,8 @@ jobs:
         shell: pixi run -e style bash -e {0}
 
   rust-check:
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'ci:macos'
+    needs: scope
+    if: needs.scope.result == 'success' && needs.scope.outputs.run_rust != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -117,10 +118,8 @@ jobs:
           SBM_REQUIRE_SING_BOX: "1"
 
   build-linux:
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'ci:macos'
+    needs: scope
+    if: needs.scope.result == 'success' && needs.scope.outputs.run_rust != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -256,10 +255,8 @@ jobs:
           done
 
   build-windows:
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'ci:macos'
+    needs: scope
+    if: needs.scope.result == 'success' && needs.scope.outputs.run_rust != 'false'
     runs-on: windows-latest
     timeout-minutes: 35
     steps:

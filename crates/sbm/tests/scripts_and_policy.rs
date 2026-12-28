@@ -1013,7 +1013,7 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
     let run_scope = |event: &str,
                      has_label: bool,
                      paths: &[&str]|
-     -> (String, String, String, String) {
+     -> (String, String, String, String, String) {
         let out_file = std::env::temp_dir().join(format!(
             "sbm-macos-scope-{}-{}.out",
             std::process::id(),
@@ -1057,59 +1057,88 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
             .find_map(|line| line.strip_prefix("run_e2e="))
             .expect("missing run_e2e= output")
             .to_string();
+        let run_rust = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("run_rust="))
+            .expect("missing run_rust= output")
+            .to_string();
         assert_eq!(
             raw.lines().count(),
-            3,
-            "GITHUB_OUTPUT must emit only fixed run_macos/run_macos_e2e/run_e2e booleans: {raw:?}"
+            4,
+            "GITHUB_OUTPUT must emit only fixed run_macos/run_macos_e2e/run_e2e/run_rust booleans: {raw:?}"
         );
-        (run_macos, run_macos_e2e, run_e2e, stdout)
+        (run_macos, run_macos_e2e, run_e2e, run_rust, stdout)
     };
 
-    // 1. Manual workflow_dispatch always runs all three scopes; push events are path-scoped.
-    let (m, me, e, _) = run_scope("workflow_dispatch", false, &["README.md"]);
+    // 1. Manual workflow_dispatch always runs all scopes; push events are path-scoped.
+    let (m, me, e, r, _) = run_scope("workflow_dispatch", false, &["README.md"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("true", "true", "true")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("true", "true", "true", "true")
     );
-    let (m, me, e, _) = run_scope("push", false, &["README.md"]);
+    let (m, me, e, r, _) = run_scope("push", false, &["README.md"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("false", "false", "false")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("false", "false", "false", "false")
     );
-    let (m, me, e, _) = run_scope("push", false, &["crates/sbc-platform/src/macos/desktop.rs"]);
+    let (m, me, e, r, _) = run_scope("push", false, &["crates/sbc-platform/src/macos/desktop.rs"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("true", "true", "true")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("true", "true", "true", "true")
     );
 
-    // 2. Unrelated PRs (and pixi-only PRs, since macOS jobs do not use pixi) skip macOS; ci:macos forces it.
-    let (m, me, e, _) = run_scope("pull_request", false, &["README.md", "docs/roadmap.md"]);
-    assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("false", "false", "false")
+    // 2. Docs-only PRs skip Rust builds/tests, macOS, and E2E; non-doc changes keep run_rust=true.
+    let (m, me, e, r, _) = run_scope(
+        "pull_request",
+        false,
+        &[
+            "README.md",
+            "AGENTS.md",
+            "SECURITY.md",
+            "LICENSE",
+            "docs/roadmap.md",
+        ],
     );
-    let (m, me, e, _) = run_scope("pull_request", false, &["pixi.toml", "pixi.lock"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("false", "false", "false")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("false", "false", "false", "false")
     );
-    let (m, me, e, _) = run_scope("pull_request", true, &["README.md"]);
+    let (m, me, e, r, _) = run_scope(
+        "pull_request",
+        false,
+        &["docs/roadmap.md", "crates/sbm/src/lib.rs"],
+    );
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("true", "true", "false")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("false", "false", "false", "true")
+    );
+    // Unknown markdown paths and non-markdown files under docs/ fail closed to run_rust=true.
+    for fail_closed in ["CHANGELOG.md", "docs/script.sh", "docs/../Cargo.toml"] {
+        let (_, _, _, r, _) = run_scope("pull_request", false, &[fail_closed]);
+        assert_eq!(r, "true", "expected run_rust=true for {fail_closed}");
+    }
+    let (m, me, e, r, _) = run_scope("pull_request", false, &["pixi.toml", "pixi.lock"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("false", "false", "false", "true")
+    );
+    let (m, me, e, r, _) = run_scope("pull_request", true, &["README.md"]);
+    assert_eq!(
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("true", "true", "false", "false")
     );
 
     // 3. Non-macOS sbc PRs run Linux/Windows E2E without queuing macOS unless labeled;
     //    macOS build-only paths run CI/build-macos without queuing the heavy 11-min e2e-macos job.
-    let (m, me, e, _) = run_scope("pull_request", false, &["crates/sbc/src/tui/app.rs"]);
+    let (m, me, e, r, _) = run_scope("pull_request", false, &["crates/sbc/src/tui/app.rs"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("false", "false", "true")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("false", "false", "true", "true")
     );
-    let (m, me, e, _) = run_scope("pull_request", true, &["crates/sbc/src/tui/app.rs"]);
+    let (m, me, e, r, _) = run_scope("pull_request", true, &["crates/sbc/src/tui/app.rs"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("true", "true", "true")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("true", "true", "true", "true")
     );
 
     for build_only_path in [
@@ -1121,18 +1150,18 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
     ] {
-        let (m, me, _, _) = run_scope("pull_request", false, &[build_only_path]);
+        let (m, me, _, r, _) = run_scope("pull_request", false, &[build_only_path]);
         assert_eq!(
-            (m.as_str(), me.as_str()),
-            ("true", "false"),
+            (m.as_str(), me.as_str(), r.as_str()),
+            ("true", "false", "true"),
             "expected macOS build-only match for {build_only_path}"
         );
     }
 
-    let (m, me, e, _) = run_scope("pull_request", false, &["crates/sbc-platform/src/host.rs"]);
+    let (m, me, e, r, _) = run_scope("pull_request", false, &["crates/sbc-platform/src/host.rs"]);
     assert_eq!(
-        (m.as_str(), me.as_str(), e.as_str()),
-        ("true", "true", "true")
+        (m.as_str(), me.as_str(), e.as_str(), r.as_str()),
+        ("true", "true", "true", "true")
     );
 
     // 4. macOS runtime, installer, dependency, and workflow files trigger both macOS build and E2E.
@@ -1155,10 +1184,10 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
         ".cargo/config.toml",
         ".github/workflows/sbc.yml",
     ] {
-        let (m, me, _, _) = run_scope("pull_request", false, &[path]);
+        let (m, me, _, r, _) = run_scope("pull_request", false, &[path]);
         assert_eq!(
-            (m.as_str(), me.as_str()),
-            ("true", "true"),
+            (m.as_str(), me.as_str(), r.as_str()),
+            ("true", "true", "true"),
             "expected full macOS scope match for {path}"
         );
     }
@@ -1168,17 +1197,17 @@ fn ci_macos_scope_and_workflow_matrices_match_policy() {
         "crates/sbm-model/Cargo.toml",
         "crates/sbm-ui/Cargo.toml",
     ] {
-        let (m, me, _, _) = run_scope("pull_request", false, &[dep_manifest]);
+        let (m, me, _, r, _) = run_scope("pull_request", false, &[dep_manifest]);
         assert_eq!(
-            (m.as_str(), me.as_str()),
-            ("true", "false"),
+            (m.as_str(), me.as_str(), r.as_str()),
+            ("true", "false", "true"),
             "expected macOS build-only match for {dep_manifest}"
         );
     }
 
     // 5. Untrusted PR filenames containing legacy runner commands must never echo to stdout.
-    let (m, _, _, stdout) = run_scope("pull_request", false, &["xtask/##[add-mask]true"]);
-    assert_eq!(m, "true");
+    let (m, _, _, r, stdout) = run_scope("pull_request", false, &["xtask/##[add-mask]true"]);
+    assert_eq!((m.as_str(), r.as_str()), ("true", "true"));
     assert!(
         !stdout.contains("##["),
         "scope helper must never echo untrusted filenames to stdout: {stdout:?}"
@@ -1313,7 +1342,41 @@ with tempfile.TemporaryDirectory(prefix="sbm-ci-scope-") as td:
         cwd=td,
         text=True,
     )
-    assert "run_macos=false" in out_rc and "run_macos_e2e=false" in out_rc and "run_e2e=false" in out_rc, out_rc
+    assert "run_macos=false" in out_rc and "run_macos_e2e=false" in out_rc and "run_e2e=false" in out_rc and "run_rust=true" in out_rc, out_rc
+
+    # Release version bump alongside docs/roadmap.md still qualifies as version_bump_only
+    # (runs Rust builds/tests, skips redundant macOS & sbc E2E).
+    Path(td, "docs").mkdir(exist_ok=True)
+    Path(td, "docs/roadmap.md").write_text("# roadmap\n", encoding="utf-8")
+    git("add", "docs/roadmap.md")
+    git("-c", "commit.gpgsign=false", "commit", "-qm", "chore(release): update roadmap baseline")
+    rc_docs_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+    out_rc_docs = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", bump_sha, "--push-after", rc_docs_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert (
+        "run_macos=false" in out_rc_docs
+        and "run_macos_e2e=false" in out_rc_docs
+        and "run_e2e=false" in out_rc_docs
+        and "run_rust=true" in out_rc_docs
+        and "reason=version_bump_only" in out_rc_docs
+    ), out_rc_docs
+
+    # Docs-only commit on main skips Rust builds/tests as well as macOS & E2E.
+    out_docs_only = subprocess.check_output(
+        ["python3", str(script), "--event", "push", "--push-before", rc_sha, "--push-after", rc_docs_sha, "--github-output", ""],
+        cwd=td,
+        text=True,
+    )
+    assert (
+        "run_macos=false" in out_docs_only
+        and "run_macos_e2e=false" in out_docs_only
+        and "run_e2e=false" in out_docs_only
+        and "run_rust=false" in out_docs_only
+        and "rust_reason=docs_only" in out_docs_only
+    ), out_docs_only
 
     # Mode change (100644 -> 100755) alongside a bump must NOT qualify as version-only.
     Path(td, "Cargo.toml").chmod(0o755)
@@ -1380,6 +1443,8 @@ with tempfile.TemporaryDirectory(prefix="sbm-ci-scope-") as td:
     assert mod.decide_macos("pull_request", False, None)[0] is True
     assert mod.decide_macos_e2e("pull_request", False, None)[0] is True
     assert mod.decide_sbc_e2e("pull_request", None)[0] is True
+    assert mod.decide_rust("pull_request", None)[0] is True
+    assert mod.decide_rust("pull_request", [])[0] is True
     mod.subprocess.run = orig_run
 "##,
         ])
@@ -1659,6 +1724,21 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
     let mac = &jobs["build-macos"];
     assert_eq!(mac["needs"], "scope");
     assert_eq!(mac["if"], "needs.scope.outputs.run_macos != 'false'");
+    for rust_job in ["rust-check", "build-linux", "build-windows"] {
+        assert_eq!(
+            jobs[rust_job]["needs"], "scope",
+            "ci.yml:{rust_job} must depend on scope"
+        );
+        assert_eq!(
+            jobs[rust_job]["if"],
+            "needs.scope.result == 'success' && needs.scope.outputs.run_rust != 'false'",
+            "ci.yml:{rust_job} must gate on run_rust"
+        );
+    }
+    assert!(
+        scripts(&jobs["lint"]).contains("scripts/dev/check-markdown-links.py"),
+        "ci.yml:lint must verify local Markdown links for docs-only PRs"
+    );
     // Workflow-level concurrency cancels only pull_request runs; push runs keep unique
     // run groups (with no job-level push cancellation) so out-of-order pushes can never
     // cancel verification of a newer commit.
@@ -1682,6 +1762,10 @@ assert not uncovered, f"macOS/Darwin runtime files missing from ci-macos-scope.p
     assert_eq!(
         ci["jobs"]["scope"]["outputs"]["run_macos"],
         "${{ steps.macos-scope.outputs.run_macos }}"
+    );
+    assert_eq!(
+        ci["jobs"]["scope"]["outputs"]["run_rust"],
+        "${{ steps.macos-scope.outputs.run_rust }}"
     );
     assert_eq!(
         sbc_doc["jobs"]["scope"]["outputs"]["run_macos_e2e"],

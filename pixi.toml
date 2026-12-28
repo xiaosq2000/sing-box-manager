@@ -36,6 +36,7 @@ lint = [
   { task = "lint-shell" },
   { task = "lint-rust" },
   { task = "lint-public-tree" },
+  { task = "lint-markdown-links" },
 ]
 
 format-prettier = { cmd = "prettier --write --ignore-unknown --log-level warn .", default-environment = "style" }
@@ -43,6 +44,7 @@ format-rust = { cmd = "cargo fmt --all", default-environment = "style" }
 format-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shfmt -w", default-environment = "style" }
 format-toml = { cmd = "git ls-files -z '*.toml' | xargs -0 taplo fmt", default-environment = "style", env = { RUST_LOG = "WARN" } }
 lint-codespell = { cmd = "git ls-files | grep -v '^third_party/' | xargs codespell --config .codespellrc", default-environment = "style" }
+lint-markdown-links = { cmd = "python3 scripts/dev/check-markdown-links.py", default-environment = "style" }
 lint-public-tree = { cmd = "python3 scripts/dev/check-public-tree.py --history", default-environment = "style" }
 lint-rust = { cmd = "cargo clippy --workspace --all-targets --locked -- -D warnings", default-environment = "style" }
 lint-shell = { cmd = "bash scripts/dev/run-on-tracked-shell-files.sh shellcheck", default-environment = "style" }
