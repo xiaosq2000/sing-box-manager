@@ -14,13 +14,17 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::generate_hex_secret;
 use crate::operator::validate_remote_host;
 
 pub const MAX_ATTEMPTS: usize = 5;
+pub const UNATTENDED_MAX_ATTEMPTS: usize = 2;
 pub const DEFAULT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 8];
+pub const UNATTENDED_BACKOFF_SECS: [u64; 1] = [2];
+pub const UNATTENDED_CMD_TIMEOUT: Duration = Duration::from_secs(45);
+pub const UNATTENDED_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Substrings proving SSH failed before the remote shell started (safe to retry).
 pub const CONNECTION_FAILURE_MARKERS: &[&str] = &[
@@ -76,12 +80,13 @@ impl CmdRunner for RealCmdRunner {
         args: &[String],
         stdin_data: Option<&[u8]>,
     ) -> Result<CmdOutput, String> {
-        run_process(program, args, stdin_data, &[])
+        run_process(program, args, stdin_data, &[], None)
     }
 }
 
 struct SanitizedCmdRunner {
     env_remove: Vec<String>,
+    timeout: Option<Duration>,
 }
 impl CmdRunner for SanitizedCmdRunner {
     fn run(
@@ -90,7 +95,76 @@ impl CmdRunner for SanitizedCmdRunner {
         args: &[String],
         stdin_data: Option<&[u8]>,
     ) -> Result<CmdOutput, String> {
-        run_process(program, args, stdin_data, &self.env_remove)
+        let effective_timeout = if args.windows(2).any(|w| w == ["-O", "exit"]) {
+            self.timeout
+                .map(|t| t.min(UNATTENDED_CLEANUP_TIMEOUT))
+                .or(Some(UNATTENDED_CLEANUP_TIMEOUT))
+        } else {
+            self.timeout
+        };
+        run_process(
+            program,
+            args,
+            stdin_data,
+            &self.env_remove,
+            effective_timeout,
+        )
+    }
+}
+
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    deadline: Option<Instant>,
+    limit: Option<Duration>,
+) -> Result<std::process::ExitStatus, String> {
+    let Some(deadline) = deadline else {
+        return child.wait().map_err(|_| "SSH wait failed".to_string());
+    };
+    let timeout_secs = limit.map_or(0, |d| d.as_secs());
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("SSH command timed out after {timeout_secs}s"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("SSH wait failed".to_string());
+            }
+        }
+    }
+}
+
+fn recv_pipe_bounded(
+    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    deadline: Option<Instant>,
+    limit: Option<Duration>,
+) -> Result<Vec<u8>, String> {
+    let timeout_secs = limit.map_or(0, |d| d.as_secs());
+    match deadline {
+        None => rx
+            .recv()
+            .map_err(|_| "SSH stream failed".to_string())?
+            .map_err(|_| "SSH read failed".to_string()),
+        Some(end) => {
+            let remaining = end.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remaining)
+                .map_err(|err| match err {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        format!("SSH command timed out after {timeout_secs}s")
+                    }
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                        "SSH stream failed".to_string()
+                    }
+                })?
+                .map_err(|_| "SSH read failed".to_string())
+        }
     }
 }
 
@@ -99,6 +173,7 @@ fn run_process(
     args: &[String],
     stdin_data: Option<&[u8]>,
     env_remove: &[String],
+    timeout: Option<Duration>,
 ) -> Result<CmdOutput, String> {
     let mut cmd = Command::new(program);
     for var in env_remove {
@@ -113,43 +188,57 @@ fn run_process(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("spawn {program}: {err}"))?;
+    let deadline = timeout.map(|d| Instant::now() + d);
     // Drain both pipes concurrently, but never buffer unbounded output from a secret channel.
-    if args.iter().any(|s| s == "BatchMode=yes") {
+    if args.iter().any(|s| s == "BatchMode=yes") || timeout.is_some() {
         use std::io::Read;
-        let read = |stream: &mut dyn Read| -> std::io::Result<Vec<u8>> {
+        let read_bounded = |mut stream: Box<dyn Read + Send>| -> std::io::Result<Vec<u8>> {
             let mut buf = Vec::new();
-            stream
+            (&mut stream)
                 .take(crate::edge::MAX_WIRE as u64 + 1)
                 .read_to_end(&mut buf)?;
-            std::io::copy(stream, &mut std::io::sink())?;
+            std::io::copy(&mut stream, &mut std::io::sink())?;
             Ok(buf)
         };
-        let mut stdout = child.stdout.take().ok_or("missing stdout")?;
-        let mut stderr = child.stderr.take().ok_or("missing stderr")?;
-        let (out, err) = std::thread::scope(|scope| {
-            let out = scope.spawn(|| read(&mut stdout));
-            let err = scope.spawn(|| read(&mut stderr));
-            if let (Some(data), Some(mut input)) = (stdin_data, child.stdin.take()) {
-                let _ = input.write_all(data);
-            }
-            (out.join(), err.join())
+        let stdout = child.stdout.take().ok_or("missing stdout")?;
+        let stderr = child.stderr.take().ok_or("missing stderr")?;
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = out_tx.send(read_bounded(Box::new(stdout)));
         });
-        let status = child.wait().map_err(|_| "SSH wait failed")?;
-        let decode = |r: std::thread::Result<std::io::Result<Vec<u8>>>| {
-            String::from_utf8(
-                r.map_err(|_| "SSH stream failed")?
-                    .map_err(|_| "SSH read failed")?,
-            )
-            .map_err(|_| "invalid SSH response")
+        std::thread::spawn(move || {
+            let _ = err_tx.send(read_bounded(Box::new(stderr)));
+        });
+        let stdin_rx = if let (Some(data), Some(mut input)) = (stdin_data, child.stdin.take()) {
+            let owned = data.to_vec();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = input.write_all(&owned);
+                drop(input);
+                let _ = tx.send(());
+            });
+            Some(rx)
+        } else {
+            None
         };
+        // Enforce a single shared deadline across child execution AND pipe draining so neither
+        // a hung child nor a descendant holding inherited pipe FDs can stall unattended sync.
+        let status = wait_child_bounded(&mut child, deadline, timeout)?;
+        if let Some(rx) = stdin_rx {
+            if let Some(end) = deadline {
+                let _ = rx.recv_timeout(end.saturating_duration_since(Instant::now()));
+            } else {
+                let _ = rx.recv();
+            }
+        }
+        let stdout_bytes = recv_pipe_bounded(out_rx, deadline, timeout)?;
+        let stderr_bytes = recv_pipe_bounded(err_rx, deadline, timeout)?;
+        let stdout_text = String::from_utf8(stdout_bytes).map_err(|_| "invalid SSH response")?;
         return Ok(CmdOutput {
             exit_code: status.code().unwrap_or(-1),
-            stdout: decode(out)?,
-            stderr: String::from_utf8_lossy(
-                &err.map_err(|_| "SSH stream failed")?
-                    .map_err(|_| "SSH read failed")?,
-            )
-            .into_owned(),
+            stdout: stdout_text,
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         });
     }
     if let Some(data) = stdin_data
@@ -188,6 +277,7 @@ pub struct SshSession {
     control_path: Option<PathBuf>,
     runner: Arc<dyn CmdRunner>,
     backoff: Vec<Duration>,
+    max_attempts: usize,
     echo_stderr: bool,
     unattended: bool,
 }
@@ -206,6 +296,7 @@ impl SshSession {
                 .iter()
                 .map(|&s| Duration::from_secs(s))
                 .collect(),
+            max_attempts: MAX_ATTEMPTS,
             echo_stderr: true,
             unattended: false,
         })
@@ -220,6 +311,7 @@ impl SshSession {
             control_path: None,
             runner,
             backoff: vec![Duration::ZERO; 4],
+            max_attempts: MAX_ATTEMPTS,
             echo_stderr: false,
             unattended: false,
         })
@@ -229,7 +321,13 @@ impl SshSession {
         let mut session = Self::connect(hostname)?;
         session.runner = Arc::new(SanitizedCmdRunner {
             env_remove: scrubbed_envs,
+            timeout: Some(UNATTENDED_CMD_TIMEOUT),
         });
+        session.backoff = UNATTENDED_BACKOFF_SECS
+            .iter()
+            .map(|&s| Duration::from_secs(s))
+            .collect();
+        session.max_attempts = UNATTENDED_MAX_ATTEMPTS;
         session.echo_stderr = false;
         session.unattended = true;
         Ok(session)
@@ -240,6 +338,8 @@ impl SshSession {
         runner: Arc<dyn CmdRunner>,
     ) -> Result<Self, String> {
         let mut session = Self::with_runner(hostname, runner)?;
+        session.backoff = vec![Duration::ZERO];
+        session.max_attempts = UNATTENDED_MAX_ATTEMPTS;
         session.unattended = true;
         Ok(session)
     }
@@ -250,18 +350,33 @@ impl SshSession {
 
     /// Base SSH options shared across `ssh` and `rsync -e`.
     pub fn ssh_options(&self) -> Vec<String> {
+        let connect_timeout = if self.unattended {
+            "ConnectTimeout=10"
+        } else {
+            "ConnectTimeout=15"
+        };
         let mut opts = vec![
             "-o".into(),
             "ForwardAgent=no".into(),
             "-o".to_string(),
-            "ConnectTimeout=15".to_string(),
+            connect_timeout.to_string(),
             "-o".to_string(),
             "ServerAliveInterval=15".to_string(),
             "-o".to_string(),
             "ServerAliveCountMax=4".to_string(),
         ];
         if self.unattended {
-            opts.extend(["-o", "BatchMode=yes", "-o", "RequestTTY=no"].map(str::to_owned));
+            opts.extend(
+                [
+                    "-o",
+                    "ConnectionAttempts=1",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "RequestTTY=no",
+                ]
+                .map(str::to_owned),
+            );
         }
         if let Some(ref sock) = self.control_path {
             opts.push("-o".to_string());
@@ -412,7 +527,8 @@ impl SshSession {
         args: &[String],
         stdin_data: Option<&[u8]>,
     ) -> Result<CmdOutput, String> {
-        for attempt in 0..MAX_ATTEMPTS {
+        let attempts = self.max_attempts.max(1);
+        for attempt in 0..attempts {
             let out = self.runner.run(program, args, stdin_data)?;
             let retryable_exit = match program {
                 "ssh" => out.exit_code == 255,
@@ -420,7 +536,7 @@ impl SshSession {
                 _ => false,
             };
             if retryable_exit
-                && attempt + 1 < MAX_ATTEMPTS
+                && attempt + 1 < attempts
                 && is_retryable_connection_error(&out.stderr)
             {
                 let delay = self
@@ -452,7 +568,7 @@ impl Drop for SshSession {
                         "-o",
                         "ForwardAgent=no",
                         "-o",
-                        "ConnectTimeout=15",
+                        "ConnectTimeout=10",
                         "-o",
                         "BatchMode=yes",
                         "-o",
@@ -559,7 +675,7 @@ mod tests {
                 "-o",
                 "ForwardAgent=no",
                 "-o",
-                "ConnectTimeout=15",
+                "ConnectTimeout=10",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -578,7 +694,7 @@ mod tests {
                 "RequestTTY=no",
                 "ForwardAgent=no",
                 "ControlMaster=auto",
-                "ConnectTimeout=15",
+                "ConnectTimeout=10",
                 "ServerAliveInterval=15",
                 "ServerAliveCountMax=4",
             ] {
@@ -611,6 +727,7 @@ mod tests {
         }
         let runner = SanitizedCmdRunner {
             env_remove: vec!["FIXTURE_API_KEY".into(), "SBM_CLIENT_SIGNING_KEY".into()],
+            timeout: Some(UNATTENDED_CMD_TIMEOUT),
         };
         let check = r#"test "$SBM_SCRUB_FIXTURE" = 1 && test -z "${FIXTURE_API_KEY+x}${SBM_CLIENT_SIGNING_KEY+x}""#;
         let out = runner
@@ -707,5 +824,76 @@ mod tests {
         let transport = session.rsync_transport();
         assert!(transport.starts_with("ssh -T -o RequestTTY=no "));
         assert!(transport.contains("ConnectTimeout=15"));
+    }
+
+    #[test]
+    fn unattended_session_caps_retries_and_uses_shorter_connect_timeout() {
+        let runner = Arc::new(ScriptedRunner {
+            responses: Mutex::new(vec![
+                CmdOutput {
+                    exit_code: 255,
+                    stdout: String::new(),
+                    stderr: "ssh: connect to host vps port 22: Connection timed out\n".to_string(),
+                },
+                CmdOutput {
+                    exit_code: 255,
+                    stdout: String::new(),
+                    stderr: "ssh: connect to host vps port 22: Connection timed out\n".to_string(),
+                },
+                CmdOutput {
+                    exit_code: 0,
+                    stdout: "should never reach attempt 3\n".to_string(),
+                    stderr: String::new(),
+                },
+            ]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let session =
+            SshSession::with_unattended_runner("vps.example.com", runner.clone()).unwrap();
+        assert!(session.run_remote("echo ok", None).is_err());
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), UNATTENDED_MAX_ATTEMPTS);
+        for (_, args) in calls.iter() {
+            assert!(
+                args.windows(2).any(|p| p == ["-o", "ConnectTimeout=10"]),
+                "expected ConnectTimeout=10 in {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|p| p == ["-o", "ConnectionAttempts=1"]),
+                "expected ConnectionAttempts=1 in {args:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unattended_runner_kills_and_reaps_timed_out_subprocess() {
+        let runner = SanitizedCmdRunner {
+            env_remove: Vec::new(),
+            timeout: Some(Duration::from_millis(150)),
+        };
+        let started = Instant::now();
+        let err = runner
+            .run("sh", &["-c".into(), "sleep 10".into()], None)
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded timeout took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Even if the direct child exits immediately while a descendant retains stdout/stderr
+        // pipe descriptors, bounded pipe draining must still return within the deadline.
+        let started2 = Instant::now();
+        let err2 = runner
+            .run("sh", &["-c".into(), "sleep 5 & exit 0".into()], None)
+            .unwrap_err();
+        assert!(err2.contains("timed out"), "unexpected err2: {err2}");
+        assert!(
+            started2.elapsed() < Duration::from_secs(2),
+            "pipe drain exceeded deadline: {:?}",
+            started2.elapsed()
+        );
     }
 }

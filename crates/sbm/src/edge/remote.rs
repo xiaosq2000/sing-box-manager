@@ -245,11 +245,20 @@ pub(crate) fn push_with_receipt(
     }
     Err(format!("{conflict}; retry sbm sync --node {id}"))
 }
-pub fn verified_portal(s: &ServerSettings, portal: &SshSession) -> Result<(), String> {
-    if !HostIdentity::new(DeploymentRole::Portal, s.portal_node_id()).verify(portal)? {
-        return Err("missing Portal identity; deploy Portal first".into());
+pub fn verify_portal_classified(
+    s: &ServerSettings,
+    portal: &SshSession,
+) -> Result<(), crate::identity::IdentityVerifyError> {
+    if !HostIdentity::new(DeploymentRole::Portal, s.portal_node_id()).verify_classified(portal)? {
+        return Err(crate::identity::IdentityVerifyError::Mismatch(
+            "missing Portal identity; deploy Portal first".into(),
+        ));
     }
     Ok(())
+}
+
+pub fn verified_portal(s: &ServerSettings, portal: &SshSession) -> Result<(), String> {
+    verify_portal_classified(s, portal).map_err(crate::identity::IdentityVerifyError::into_message)
 }
 
 pub fn sync(s: &ServerSettings, id: &str, root: &str, force: bool) -> Result<(), String> {

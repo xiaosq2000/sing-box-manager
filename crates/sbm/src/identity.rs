@@ -6,6 +6,22 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "/var/lib/sbm-reconcile/identity.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityVerifyError {
+    Transport(String),
+    Command(String),
+    Mismatch(String),
+}
+
+impl IdentityVerifyError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Transport(m) | Self::Command(m) | Self::Mismatch(m) => m,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HostIdentity {
@@ -32,20 +48,38 @@ impl HostIdentity {
         }
         Ok(())
     }
-    pub fn verify(&self, ssh: &SshSession) -> Result<bool, String> {
+    pub fn verify_classified(&self, ssh: &SshSession) -> Result<bool, IdentityVerifyError> {
         let script = format!(
             "if test -e {FILE} || test -L {FILE}; then test ! -L {FILE}; test -f {FILE}; test -s {FILE}; test \"$(stat -c %U:%G:%a {FILE})\" = root:sbm:640; cat {FILE}; elif test -e /etc/systemd/system/sbm.service || test -e /var/lib/sing-box-manager/sbm.db; then echo LEGACY_PORTAL; fi"
         );
-        let out = ssh.run_remote(&format!("sudo -n sh -eu -c {}", shell_quote(&script)), None)?;
+        let out = ssh
+            .run_remote_raw(&format!("sudo -n sh -eu -c {}", shell_quote(&script)), None)
+            .map_err(IdentityVerifyError::Transport)?;
+        if !out.success() {
+            if out.exit_code == 255 {
+                return Err(IdentityVerifyError::Transport(
+                    "SSH transport unavailable while verifying host identity".into(),
+                ));
+            }
+            return Err(IdentityVerifyError::Command(
+                "remote identity verification command failed".into(),
+            ));
+        }
         match out.stdout.trim() {
             "" => Ok(false),
             "LEGACY_PORTAL" if self.role == DeploymentRole::Portal => Ok(false),
-            "LEGACY_PORTAL" => Err("refusing edge operation on legacy Portal".into()),
+            "LEGACY_PORTAL" => Err(IdentityVerifyError::Mismatch(
+                "refusing edge operation on legacy Portal".into(),
+            )),
             raw => {
-                self.check(raw)?;
+                self.check(raw).map_err(IdentityVerifyError::Mismatch)?;
                 Ok(true)
             }
         }
+    }
+    pub fn verify(&self, ssh: &SshSession) -> Result<bool, String> {
+        self.verify_classified(ssh)
+            .map_err(IdentityVerifyError::into_message)
     }
     pub fn claim(&self, ssh: &SshSession) -> Result<(), String> {
         let script = format!(

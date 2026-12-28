@@ -3625,3 +3625,95 @@ nodes:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_notify_and_quota_sync_notify_workstation_guards() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-notify-guards-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let xdg_dir = dir.join("xdg-config");
+    fs::create_dir_all(&xdg_dir).unwrap();
+    let cfg = dir.join("inventory.yaml");
+    fs::write(
+        &cfg,
+        r#"sing_box_version: 1.14.3
+nodes:
+  main:
+    host: main.example.com
+    ip: 198.51.100.10
+    ssh_target: root@main.example.com
+"#,
+    )
+    .unwrap();
+    // Place a `.env` in cwd pointing SBM_CONFIG to the fixture so we can prove
+    // `sbm quota sync --notify` completely skips `.env`.
+    fs::write(dir.join(".env"), format!("SBM_CONFIG={}\n", cfg.display())).unwrap();
+
+    let sbm_bin = env!("CARGO_BIN_EXE_sbm");
+    let run = |args: &[&str]| {
+        Command::new(sbm_bin)
+            .current_dir(&dir)
+            .env_remove("SBM_CONFIG")
+            .env_remove("SBM_REMOTE")
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .args(args)
+            .output()
+            .expect("run sbm")
+    };
+
+    // 1. `sbm notify test --remote` is rejected immediately.
+    let remote = run(&["notify", "test", "--remote", "vps"]);
+    assert!(!remote.status.success());
+    assert!(String::from_utf8_lossy(&remote.stderr).contains("omit --remote"));
+
+    // 2. `sbm notify test` without notifications.email gives a clear actionable error.
+    let missing_email = run(&["notify", "test", "--config", cfg.to_str().unwrap()]);
+    assert!(!missing_email.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_email.stderr)
+            .contains("notifications.email is not configured")
+    );
+
+    // 3. `sbm quota sync --notify` forbids `--node` and `--dry-run`.
+    let with_node = run(&[
+        "quota",
+        "sync",
+        "--notify",
+        "--node",
+        "main",
+        "--config",
+        cfg.to_str().unwrap(),
+    ]);
+    assert!(!with_node.status.success());
+    assert!(
+        String::from_utf8_lossy(&with_node.stderr).contains("cannot combine --notify with --node")
+    );
+
+    let with_dry_run = run(&[
+        "quota",
+        "sync",
+        "--notify",
+        "--dry-run",
+        "--config",
+        cfg.to_str().unwrap(),
+    ]);
+    assert!(!with_dry_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&with_dry_run.stderr)
+            .contains("cannot combine --notify with --dry-run")
+    );
+
+    // 4. `sbm quota sync --notify` does NOT read `.env` (`SBM_CONFIG` inside `.env` is ignored).
+    let no_dotenv = run(&["quota", "sync", "--notify"]);
+    assert!(!no_dotenv.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_dotenv.stderr).contains("missing inventory config"),
+        "expected missing inventory config when .env is ignored, got: {}",
+        String::from_utf8_lossy(&no_dotenv.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
