@@ -517,6 +517,7 @@ impl NodeAdmission {
                 observation: self.provider.clone(),
                 timezone: s.traffic_stats.timezone.clone(),
                 now_unix: now.timestamp(),
+                freshness_secs: s.provider_freshness_secs(),
             }
         } else if let Some(local) = &personal {
             NodeProtectionSourceInput::LocalMeter {
@@ -625,8 +626,6 @@ pub(crate) fn edge_projection(
     })
 }
 
-pub const EDGE_RECEIPT_FRESHNESS_SECS: i64 = crate::quota::PROVIDER_FRESHNESS_SECS;
-
 pub struct EdgeQuotaView {
     pub policy: PolicyEvaluation,
     pub decision: Decision,
@@ -663,12 +662,13 @@ pub fn load_edge_quota_view(
     let receipt = db.get_node_enforcement_receipt(node_id)?;
     let generation = db.authorization_generation()?;
     let now = now.timestamp();
+    let freshness_secs = s.provider_freshness_secs();
     let valid = receipt.as_ref().filter(|r| {
         matches!(
             r.verification_level.as_str(),
             "verified_restarted" | "verified_unchanged"
         ) && (1..=generation).contains(&r.applied_generation)
-            && now.saturating_sub(r.verified_at_unix) <= EDGE_RECEIPT_FRESHNESS_SECS
+            && now.saturating_sub(r.verified_at_unix) <= freshness_secs
             && r.verified_at_unix <= now.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS)
     });
     // A Portal-only change can advance the global generation without changing grants.

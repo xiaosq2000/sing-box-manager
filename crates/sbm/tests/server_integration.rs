@@ -102,6 +102,8 @@ fn test_settings(dir: &Path) -> ServerSettings {
         routing: RoutingSettings {
             direct_domain_suffixes: vec!["portal.example.net".to_string()],
         },
+        notifications: Default::default(),
+        quota_sync: Default::default(),
         traffic_stats: {
             let mut stats = TrafficStatsSettings::default();
             stats.enabled = true;
@@ -3181,8 +3183,73 @@ fn runtime_capabilities_need_no_configuration() {
     assert!(out.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-        serde_json::json!({"schema_version": 1, "runtime_fields": ["nodes.note", "portal.contact", "nodes.quota"]})
+        serde_json::json!({"schema_version": 1, "runtime_fields": ["nodes.note", "portal.contact", "nodes.quota", "quota_sync.interval"]})
     );
+}
+
+#[test]
+fn forwarded_vps_mutations_reject_workstation_only_keys_before_db_or_trigger_writes() {
+    let dir = env::temp_dir().join(format!(
+        "sbm-forwarded-runtime-guard-{}",
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state/sbm.db");
+    let trigger_path = dir.join("state/node-sync.trigger");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    drop(store);
+
+    let bad_runtime = dir.join("runtime.yaml");
+    fs::write(
+        &bad_runtime,
+        format!(
+            "sing_box_version: 1.14.10\ndatabase_path: {}\nsync_trigger_path: {}\nquota_sync:\n  alerts:\n    enabled: false\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n",
+            db_path.display(),
+            trigger_path.display()
+        ),
+    )
+    .unwrap();
+
+    for args in [
+        vec!["account", "disable", "alice"],
+        vec!["quota", "protect"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .env("SBM_LOCAL", "1")
+            .env("SBM_FORWARDED", "1")
+            .arg("--config")
+            .arg(&bad_runtime)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected forwarded {args:?} to fail on workstation-only key"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("quota_sync.alerts"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    let alice = store.get_account("alice").unwrap().unwrap();
+    assert!(
+        alice.enabled,
+        "DB must remain untouched on rejected runtime"
+    );
+    assert!(
+        store.get_node_quota_override("main").unwrap().is_none(),
+        "quota override must remain untouched on rejected runtime"
+    );
+    assert!(
+        !trigger_path.exists(),
+        "sync trigger must not be written on rejected runtime"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

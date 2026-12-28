@@ -35,8 +35,23 @@ pub struct PortalInfo {
     pub portal_node_id: String,
     pub authorization_generation: i64,
     pub portal_enforcement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_secs: Option<i64>,
     pub observations: BTreeMap<String, ProviderObservation>,
     pub receipts: BTreeMap<String, NodeEnforcementReceipt>,
+}
+
+impl PortalInfo {
+    /// Effective Portal freshness budget in seconds.
+    ///
+    /// Legacy v0.16–v0.17 Portals omit `freshness_secs` and enforce the historical 45m budget.
+    pub fn effective_freshness_secs(&self) -> Result<i64, String> {
+        match self.freshness_secs {
+            None => Ok(crate::quota::PROVIDER_FRESHNESS_SECS),
+            Some(secs) if secs > 0 => Ok(secs),
+            Some(_) => Err("Portal returned invalid freshness_secs".into()),
+        }
+    }
 }
 
 pub fn portal_info(s: &ServerSettings) -> Result<PortalInfo, String> {
@@ -48,6 +63,7 @@ pub fn portal_info(s: &ServerSettings) -> Result<PortalInfo, String> {
             database_identity: view.identity.database_identity,
             portal_node_id: s.portal_node_id().into(),
             authorization_generation: db.authorization_generation()?,
+            freshness_secs: Some(s.provider_freshness_secs()),
             observations: db.list_provider_observations()?,
             receipts: db.list_node_enforcement_receipts()?,
         })
@@ -371,6 +387,7 @@ fn run_with(
     if info.portal_node_id != s.portal_node_id() {
         return Err("Portal node mismatch".into());
     }
+    info.effective_freshness_secs()?;
     let mut nodes = Vec::new();
     for billing_row in billing.nodes {
         let mut row = process_observation(&portal, &info, billing_row, opts.dry_run);

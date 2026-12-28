@@ -1180,6 +1180,7 @@ async fn portal_traffic(
                         account.row.account.privileged,
                         &s.traffic_stats.timezone,
                         account.now.timestamp(),
+                        s.provider_freshness_secs(),
                     );
                 }
                 if let Some(banner) =
@@ -1338,6 +1339,7 @@ async fn portal_meter(
                 a.privileged,
                 &s.traffic_stats.timezone,
                 now.timestamp(),
+                s.provider_freshness_secs(),
             )
         })
     } else {

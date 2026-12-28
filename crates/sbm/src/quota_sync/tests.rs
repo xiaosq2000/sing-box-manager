@@ -814,3 +814,62 @@ fn lock_excludes_writers_but_not_dry_run() {
     );
     assert!(portal_info(&f.s).unwrap().observations.is_empty());
 }
+
+#[test]
+fn portal_info_and_edge_receipt_follow_configured_freshness_budget() {
+    let mut f = Fixture::new();
+    let default_info = portal_info(&f.s).unwrap();
+    assert_eq!(default_info.freshness_secs, Some(2700));
+    assert_eq!(default_info.effective_freshness_secs().unwrap(), 2700);
+
+    // Legacy PortalInfo JSON without freshness_secs deserializes cleanly and falls back to 2700s.
+    let legacy_json = json!({
+        "format_version": 1,
+        "database_identity": default_info.database_identity,
+        "portal_node_id": default_info.portal_node_id,
+        "authorization_generation": default_info.authorization_generation,
+        "portal_enforcement": default_info.portal_enforcement,
+        "observations": {},
+        "receipts": {},
+    })
+    .to_string();
+    let mut legacy: PortalInfo = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(legacy.freshness_secs, None);
+    assert_eq!(legacy.effective_freshness_secs().unwrap(), 2700);
+    legacy.freshness_secs = Some(0);
+    assert!(legacy.effective_freshness_secs().is_err());
+    legacy.freshness_secs = Some(-10);
+    assert!(legacy.effective_freshness_secs().is_err());
+
+    // Switching quota_sync.interval to 30m extends PortalInfo and Edge receipt freshness to 90m
+    // without mutating roster_digest or authorization_generation.
+    let wire_before = WireNodeRoster::export(&f.s, EDGE).unwrap();
+    f.s.quota_sync.interval = crate::config::QuotaSyncInterval::parse("30m").unwrap();
+    let wire_after = WireNodeRoster::export(&f.s, EDGE).unwrap();
+    assert_eq!(wire_before.roster_digest, wire_after.roster_digest);
+    assert_eq!(
+        wire_before.authorization_generation,
+        wire_after.authorization_generation
+    );
+    let info_30m = portal_info(&f.s).unwrap();
+    assert_eq!(info_30m.freshness_secs, Some(5400));
+    assert_eq!(info_30m.effective_freshness_secs().unwrap(), 5400);
+
+    let now = Utc::now();
+    let mut db = Store::open(&f.s.database_path).unwrap();
+    db.record_node_enforcement_receipt(&NodeEnforcementReceipt {
+        node_id: EDGE.into(),
+        applied_generation: wire_after.authorization_generation.unwrap(),
+        roster_digest: wire_after.roster_digest,
+        verification_level: "verified_unchanged".into(),
+        verified_at_unix: now.timestamp() - 3600, // 60m old: stale under 45m, fresh under 90m
+    })
+    .unwrap();
+    let fresh_view = reconcile::load_edge_quota_view(&f.s, &db, EDGE, now).unwrap();
+    assert_eq!(fresh_view.enforcement, "verified");
+
+    let stale_view =
+        reconcile::load_edge_quota_view(&f.s, &db, EDGE, now + chrono::Duration::seconds(1801))
+            .unwrap();
+    assert_eq!(stale_view.enforcement, "unknown");
+}

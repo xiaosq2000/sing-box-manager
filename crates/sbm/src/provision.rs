@@ -590,7 +590,7 @@ mod tests {
                 "absent".into()
             } else if joined.contains("_runtime-capabilities") {
                 if self.capability == "supported" {
-                    r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota"]}"#
+                    r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota","quota_sync.interval"]}"#
                         .into()
                 } else if self.capability == "v0.15" {
                     r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}"#
