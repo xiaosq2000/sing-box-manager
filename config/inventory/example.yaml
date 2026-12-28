@@ -37,6 +37,31 @@ traffic_stats:
 routing:
   direct_domain_suffixes: []
 
+# Optional workstation-only notification transport (strictly stripped from VPS runtime.yaml).
+# Inline `password` is permitted only in SOPS-encrypted `.sops.yaml`/`.sops.yml`.
+# notifications:
+#   email:
+#     host: smtp.gmail.com
+#     # port: 465              # default 465 (implicit TLS); 587 defaults to starttls
+#     # tls: implicit          # implicit | starttls (plaintext SMTP rejected)
+#     username: operator@gmail.com
+#     password: "xxxx xxxx xxxx xxxx"
+#     # from: operator@gmail.com # defaults to username
+#     to: admin@example.com    # single email or list; defaults to from
+
+# Optional unattended quota sync cadence & workstation failure alerts.
+# `interval` (allowed: 5m, 6m, 10m, 12m, 15m, 20m, 30m, 60m; default 15m) drives both
+# `sbm quota timer` and the Portal freshness budget (3 * interval); omitted from VPS
+# runtime.yaml when default 15m. `alerts` is workstation-only and auto-enabled when
+# `notifications.email` is configured.
+# quota_sync:
+#   interval: 30m
+#   alerts:
+#     enabled: true
+#     failure_threshold: 2
+#     cooldown: 6h
+#     notify_recovery: true
+
 nodes:
   main:
     name: Main

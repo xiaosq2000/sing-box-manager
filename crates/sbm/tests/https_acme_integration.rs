@@ -579,6 +579,8 @@ fn test_https_settings(dir: &Path, static_dir: Option<std::path::PathBuf>) -> Se
             health_port: 0,
         },
         routing: RoutingSettings::default(),
+        notifications: Default::default(),
+        quota_sync: Default::default(),
         traffic_stats: TrafficStatsSettings::default(),
         nodes,
         database_path: dir.join("sbm.db"),

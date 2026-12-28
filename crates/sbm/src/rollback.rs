@@ -434,15 +434,20 @@ pub(crate) fn verify_portal_runtime_compatibility(
     let mut notes = settings.has_node_notes();
     let mut contact = settings.has_portal_contact();
     // When raw_runtime_yaml is supplied (deploy derived YAML or rollback historical snapshot),
-    // derive node-quota capability strictly from keys written under `nodes.<id>` so rolling back
-    // to a historical v0.7..v0.15 snapshot (whose legacy `traffic_stats.billing_day` was projected
-    // onto `settings.portal_node()` in memory) does not falsely require `nodes.quota`.
+    // derive node-quota and quota_sync capabilities strictly from keys actually written in YAML so
+    // rolling back to a historical snapshot never falsely requires newer capabilities, while a
+    // snapshot containing an explicit `quota_sync` block (even with `interval: 15m`) still fails
+    // closed against binaries with `deny_unknown_fields`.
     let mut quota = raw_runtime_yaml.is_none() && settings.has_node_quota_fields();
+    let mut quota_sync_interval =
+        raw_runtime_yaml.is_none() && settings.has_custom_quota_sync_interval();
     // Rollback preserves the original keys, even those normalized away by validation.
     if let Some(raw) = raw_runtime_yaml {
         let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)
             .map_err(|_| "cannot inspect runtime.yaml for required capabilities")?;
+        crate::config::reject_tagged_yaml_keys(&yaml, "runtime.yaml")?;
         contact |= yaml["portal"].get("contact").is_some();
+        quota_sync_interval |= yaml.get("quota_sync").is_some();
         if let Some(nodes) = yaml["nodes"].as_mapping() {
             for node in nodes.values() {
                 notes |= node.get("note").is_some();
@@ -458,7 +463,7 @@ pub(crate) fn verify_portal_runtime_compatibility(
             }
         }
     }
-    if !notes && !contact && !quota {
+    if !notes && !contact && !quota && !quota_sync_interval {
         return Ok(());
     }
 
@@ -471,12 +476,16 @@ pub(crate) fn verify_portal_runtime_compatibility(
         "sudo -n -u sbm {} _runtime-capabilities",
         shell_quote(binary)
     );
+    let quota_sync_error = "target sbm lacks confirmed support for quota_sync.interval; upgrade sbm or use default 15m interval";
     let quota_error = "target sbm lacks confirmed support for nodes.quota; upgrade sbm or select a snapshot without node quota fields";
     let note_error = "target sbm cannot read nodes.<id>.note in runtime.yaml";
     let contact_error = "target sbm lacks confirmed support for portal.contact; upgrade sbm or remove portal.contact";
     let out = session.run_remote_raw(&command, None)?;
     if !out.success() {
         if out.exit_code == 2 {
+            if quota_sync_interval {
+                return Err(quota_sync_error.into());
+            }
             if quota {
                 return Err(quota_error.into());
             }
@@ -509,6 +518,14 @@ pub(crate) fn verify_portal_runtime_compatibility(
         .map_err(|_| "invalid sbm _runtime-capabilities response")?;
     if caps.schema_version != 1 {
         return Err("unsupported sbm _runtime-capabilities schema".into());
+    }
+    if quota_sync_interval
+        && !caps
+            .runtime_fields
+            .iter()
+            .any(|field| field == "quota_sync.interval")
+    {
+        return Err(quota_sync_error.into());
     }
     if quota
         && !caps
@@ -1148,6 +1165,7 @@ mod tests {
 
         verify("legacy-notes", "nodes: {main: {note: null}}").unwrap();
         let quota = r#"{"schema_version":1,"runtime_fields":["nodes.quota"]}"#;
+        let quota_sync = r#"{"schema_version":1,"runtime_fields":["quota_sync.interval"]}"#;
         for key in [
             "billing_day",
             "plan_total",
@@ -1161,6 +1179,58 @@ mod tests {
             }
             verify(quota, &raw).unwrap();
         }
+        // Any raw snapshot containing top-level `quota_sync` (even with default 15m or null)
+        // must fail closed on older binaries whose ServerSettings uses deny_unknown_fields.
+        for raw in [
+            "quota_sync: {interval: 30m}",
+            "quota_sync: {interval: 15m}",
+            "quota_sync: {}",
+        ] {
+            for reply in ["", both, quota] {
+                assert!(
+                    verify(reply, raw)
+                        .unwrap_err()
+                        .contains("quota_sync.interval")
+                );
+            }
+            verify(quota_sync, raw).unwrap();
+        }
+        let mut custom_sync = settings.clone();
+        custom_sync.quota_sync.interval = crate::config::QuotaSyncInterval::parse("30m").unwrap();
+        for reply in ["", both, quota, quota_sync] {
+            let session =
+                SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
+            let result =
+                verify_portal_runtime_compatibility(&session, "/bin/sbm", None, &custom_sync);
+            assert_eq!(result.is_ok(), reply == quota_sync);
+        }
+        // Default 15m without raw `quota_sync` key requires no capability probe at all.
+        let default_sync = settings.clone();
+        let session = SshSession::with_runner("fixture.example.com", Arc::new(Probe(""))).unwrap();
+        verify_portal_runtime_compatibility(&session, "/bin/sbm", None, &default_sync).unwrap();
+
+        // Tagged YAML mapping keys (`? !custom quota_sync`) must be rejected so they can never
+        // bypass raw-key capability checks.
+        let tagged = "? !custom quota_sync\n: {interval: 30m}\n";
+        assert!(
+            verify(quota_sync, tagged)
+                .unwrap_err()
+                .contains("tagged mapping keys")
+        );
+        let patched = patch_database_path(
+            &format!(
+                "{}\nquota_sync:\n  interval: 30m\n",
+                sample_runtime_yaml(47071)
+            ),
+            "/var/lib/sing-box-manager/sbm.db",
+        )
+        .unwrap();
+        assert!(
+            verify(quota, &patched)
+                .unwrap_err()
+                .contains("quota_sync.interval")
+        );
+        verify(quota_sync, &patched).unwrap();
         let mut normalized = settings.clone();
         normalized.nodes.get_mut("main").unwrap().billing_day = Some(1);
         for reply in ["", both, quota] {

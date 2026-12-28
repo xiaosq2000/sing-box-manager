@@ -10,7 +10,7 @@ use std::process::Command;
 
 use crate::quota::{PrivilegeReserve, ResolvedPlanReserve};
 use sbm_config::ServerTlsConfig;
-use sbm_model::{Protocol, parse_version, validate_node_id};
+use sbm_model::{Protocol, Secret, parse_version, validate_node_id};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -187,6 +187,403 @@ const fn default_health_port() -> u16 {
     47071
 }
 
+pub const DEFAULT_QUOTA_SYNC_INTERVAL_MINUTES: u16 = 15;
+pub const ALLOWED_QUOTA_SYNC_INTERVAL_MINUTES: [u16; 8] = [5, 6, 10, 12, 15, 20, 30, 60];
+pub const DEFAULT_QUOTA_ALERT_FAILURE_THRESHOLD: u32 = 2;
+pub const MAX_QUOTA_ALERT_FAILURE_THRESHOLD: u32 = 20;
+pub const DEFAULT_QUOTA_ALERT_COOLDOWN_SECS: u64 = 6 * 3600;
+pub const MIN_QUOTA_ALERT_COOLDOWN_SECS: u64 = 15 * 60;
+pub const MAX_QUOTA_ALERT_COOLDOWN_SECS: u64 = 7 * 86400;
+const MAX_EMAIL_RECIPIENTS: usize = 16;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailNotificationSettings>,
+}
+
+impl NotificationsSettings {
+    pub fn is_empty(&self) -> bool {
+        self.email.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    Implicit,
+    Starttls,
+}
+
+impl SmtpTlsMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implicit => "implicit",
+            Self::Starttls => "starttls",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailNotificationSettings {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<SmtpTlsMode>,
+    pub username: String,
+    #[serde(deserialize_with = "deserialize_required_secret")]
+    pub password: Secret<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub to: Vec<String>,
+}
+
+impl std::fmt::Debug for EmailNotificationSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailNotificationSettings")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .finish()
+    }
+}
+
+impl EmailNotificationSettings {
+    pub fn effective_tls(&self) -> SmtpTlsMode {
+        match (self.port, self.tls) {
+            (_, Some(mode)) => mode,
+            (Some(587), None) => SmtpTlsMode::Starttls,
+            _ => SmtpTlsMode::Implicit,
+        }
+    }
+
+    pub fn effective_port(&self) -> u16 {
+        match (self.port, self.tls) {
+            (Some(port), _) => port,
+            (None, Some(SmtpTlsMode::Starttls)) => 587,
+            (None, Some(SmtpTlsMode::Implicit) | None) => 465,
+        }
+    }
+
+    pub fn effective_from(&self) -> &str {
+        self.from.as_deref().unwrap_or(self.username.as_str())
+    }
+
+    pub fn effective_to(&self) -> Vec<&str> {
+        if self.to.is_empty() {
+            vec![self.effective_from()]
+        } else {
+            self.to.iter().map(String::as_str).collect()
+        }
+    }
+
+    fn validate(&mut self, allow_inline_secret: bool) -> Result<(), String> {
+        if !allow_inline_secret {
+            return Err(
+                "notifications.email.password is only permitted in SOPS-encrypted inventories (.sops.yaml/.sops.yml); encrypt the inventory with SOPS"
+                    .to_string(),
+            );
+        }
+        self.host =
+            normalize_host(&self.host).map_err(|e| format!("notifications.email.host: {e}"))?;
+        if let Some(port) = self.port
+            && port == 0
+        {
+            return Err("notifications.email.port must be 1..=65535".to_string());
+        }
+        match (self.port, self.tls) {
+            (Some(465), Some(SmtpTlsMode::Starttls)) => {
+                return Err(
+                    "notifications.email: port 465 uses implicit TLS, not starttls (use port 587 for starttls or tls: implicit for 465)"
+                        .to_string(),
+                );
+            }
+            (Some(587), Some(SmtpTlsMode::Implicit)) => {
+                return Err(
+                    "notifications.email: port 587 uses starttls, not implicit TLS (use port 465 for implicit TLS or tls: starttls for 587)"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        self.username = self.username.trim().to_string();
+        if self.username.is_empty() || self.username.chars().any(char::is_control) {
+            return Err(
+                "notifications.email.username must be a non-empty single-line string".to_string(),
+            );
+        }
+        let password = self.password.expose_secret();
+        if password.is_empty()
+            || password.chars().all(char::is_whitespace)
+            || password.chars().any(char::is_control)
+            || password != password.trim()
+        {
+            return Err(
+                "notifications.email.password must be a non-empty single-line secret without leading/trailing whitespace"
+                    .to_string(),
+            );
+        }
+
+        if let Some(ref from) = self.from {
+            let trimmed = from.trim();
+            if trimmed.is_empty() {
+                self.from = None;
+            } else {
+                self.from = Some(validate_email_address(trimmed, "notifications.email.from")?);
+            }
+        }
+        if self.from.is_none() {
+            let normalized = validate_email_address(&self.username, "notifications.email.username")
+                .map_err(|_| {
+                    "notifications.email.from is required when notifications.email.username is not an email address"
+                        .to_string()
+                })?;
+            self.from = Some(normalized);
+        }
+
+        let mut recipients = Vec::with_capacity(self.to.len());
+        let mut seen = BTreeSet::new();
+        for raw in &self.to {
+            let email = validate_email_address(raw, "notifications.email.to")?;
+            let key = email.to_ascii_lowercase();
+            if seen.insert(key) {
+                recipients.push(email);
+            }
+        }
+        if recipients.len() > MAX_EMAIL_RECIPIENTS {
+            return Err(format!(
+                "notifications.email.to supports at most {MAX_EMAIL_RECIPIENTS} recipients"
+            ));
+        }
+        self.to = recipients;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaSyncInterval(u16);
+
+impl QuotaSyncInterval {
+    pub const DEFAULT: Self = Self(DEFAULT_QUOTA_SYNC_INTERVAL_MINUTES);
+
+    pub fn from_minutes(minutes: u16) -> Result<Self, String> {
+        if ALLOWED_QUOTA_SYNC_INTERVAL_MINUTES.contains(&minutes) {
+            Ok(Self(minutes))
+        } else {
+            Err(
+                "quota_sync.interval must be one of 5m, 6m, 10m, 12m, 15m, 20m, 30m, 60m (or 1h)"
+                    .to_string(),
+            )
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let err = || {
+            "quota_sync.interval must be one of 5m, 6m, 10m, 12m, 15m, 20m, 30m, 60m (or 1h)"
+                .to_string()
+        };
+        let minutes = if trimmed == "1h" {
+            60
+        } else if let Some(num) = trimmed.strip_suffix('m') {
+            if num.is_empty() || num.starts_with('0') || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(err());
+            }
+            num.parse::<u16>().map_err(|_| err())?
+        } else {
+            return Err(err());
+        };
+        Self::from_minutes(minutes)
+    }
+
+    pub const fn minutes(self) -> u16 {
+        self.0
+    }
+
+    pub const fn secs(self) -> i64 {
+        (self.0 as i64) * 60
+    }
+
+    pub const fn freshness_secs(self) -> i64 {
+        self.secs() * 3
+    }
+
+    pub const fn is_default(&self) -> bool {
+        self.0 == DEFAULT_QUOTA_SYNC_INTERVAL_MINUTES
+    }
+}
+
+impl Default for QuotaSyncInterval {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl std::fmt::Display for QuotaSyncInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}m", self.0)
+    }
+}
+
+impl Serialize for QuotaSyncInterval {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for QuotaSyncInterval {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertCooldown(u64);
+
+impl AlertCooldown {
+    pub const DEFAULT: Self = Self(DEFAULT_QUOTA_ALERT_COOLDOWN_SECS);
+
+    pub fn from_secs(secs: u64) -> Result<Self, String> {
+        if secs.is_multiple_of(60)
+            && (MIN_QUOTA_ALERT_COOLDOWN_SECS..=MAX_QUOTA_ALERT_COOLDOWN_SECS).contains(&secs)
+        {
+            Ok(Self(secs))
+        } else {
+            Err(
+                "quota_sync.alerts.cooldown must be a whole number of minutes between 15m and 7d"
+                    .to_string(),
+            )
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let err = || {
+            "quota_sync.alerts.cooldown must be a duration between 15m and 7d (e.g. 30m, 6h, 1d)"
+                .to_string()
+        };
+        let (num, mult) = if let Some(n) = trimmed.strip_suffix('m') {
+            (n, 60u64)
+        } else if let Some(n) = trimmed.strip_suffix('h') {
+            (n, 3600u64)
+        } else if let Some(n) = trimmed.strip_suffix('d') {
+            (n, 86400u64)
+        } else {
+            return Err(err());
+        };
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err());
+        }
+        let value = num.parse::<u64>().map_err(|_| err())?;
+        let secs = value.checked_mul(mult).ok_or_else(err)?;
+        Self::from_secs(secs)
+    }
+
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for AlertCooldown {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl std::fmt::Display for AlertCooldown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_multiple_of(86400) {
+            write!(f, "{}d", self.0 / 86400)
+        } else if self.0.is_multiple_of(3600) {
+            write!(f, "{}h", self.0 / 3600)
+        } else {
+            write!(f, "{}m", self.0 / 60)
+        }
+    }
+}
+
+impl Serialize for AlertCooldown {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for AlertCooldown {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaSyncAlertSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_failure_threshold")]
+    pub failure_threshold: u32,
+    #[serde(default)]
+    pub cooldown: AlertCooldown,
+    #[serde(default = "default_true")]
+    pub notify_recovery: bool,
+}
+
+impl Default for QuotaSyncAlertSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            failure_threshold: DEFAULT_QUOTA_ALERT_FAILURE_THRESHOLD,
+            cooldown: AlertCooldown::DEFAULT,
+            notify_recovery: true,
+        }
+    }
+}
+
+impl QuotaSyncAlertSettings {
+    fn validate(&self) -> Result<(), String> {
+        if self.failure_threshold == 0 || self.failure_threshold > MAX_QUOTA_ALERT_FAILURE_THRESHOLD
+        {
+            return Err(format!(
+                "quota_sync.alerts.failure_threshold must be between 1 and {MAX_QUOTA_ALERT_FAILURE_THRESHOLD}"
+            ));
+        }
+        AlertCooldown::from_secs(self.cooldown.secs())?;
+        Ok(())
+    }
+}
+
+const fn default_failure_threshold() -> u32 {
+    DEFAULT_QUOTA_ALERT_FAILURE_THRESHOLD
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaSyncSettings {
+    #[serde(default, skip_serializing_if = "QuotaSyncInterval::is_default")]
+    pub interval: QuotaSyncInterval,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<QuotaSyncAlertSettings>,
+}
+
+impl QuotaSyncSettings {
+    pub fn is_default(&self) -> bool {
+        self.interval.is_default() && self.alerts.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingSettings {
@@ -220,6 +617,10 @@ pub struct ServerSettings {
     pub traffic_stats: TrafficStatsSettings,
     #[serde(default)]
     pub routing: RoutingSettings,
+    #[serde(default, skip_serializing_if = "NotificationsSettings::is_empty")]
+    pub notifications: NotificationsSettings,
+    #[serde(default, skip_serializing_if = "QuotaSyncSettings::is_default")]
+    pub quota_sync: QuotaSyncSettings,
     pub nodes: BTreeMap<String, NodeSettings>,
     #[serde(default = "default_db_path")]
     pub database_path: PathBuf,
@@ -781,6 +1182,140 @@ pub fn is_sops_path(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".sops.yaml") || name.ends_with(".sops.yml"))
 }
 
+/// Verify that an encrypted SOPS YAML inventory actually encrypts sensitive inline secrets
+/// (catching selective-encryption `.sops.yaml` rules that accidentally leave secrets plaintext).
+pub(crate) fn verify_sops_inventory_ciphertext(raw: &str, source_name: &str) -> Result<(), String> {
+    let value: Value = serde_yaml_ng::from_str(raw).map_err(|err| {
+        let loc = err
+            .location()
+            .map(|l| format!(" (line {}, column {})", l.line(), l.column()))
+            .unwrap_or_default();
+        format!("Invalid SOPS YAML syntax in {source_name}{loc}")
+    })?;
+    reject_tagged_yaml_keys(&value, source_name)?;
+    let Some(root) = value.as_mapping() else {
+        return Err(format!(
+            "Invalid SOPS YAML in {source_name}: top-level document must be a mapping"
+        ));
+    };
+    if !root
+        .get(Value::String("sops".into()))
+        .is_some_and(Value::is_mapping)
+    {
+        return Err(format!(
+            "{source_name} is missing SOPS metadata (top-level `sops:` mapping); encrypt the inventory with `sops --encrypt`"
+        ));
+    }
+    let is_enc = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s.starts_with("ENC[") && s.ends_with(']'))
+    };
+    if let Some(password) = root
+        .get(Value::String("notifications".into()))
+        .and_then(Value::as_mapping)
+        .and_then(|n| n.get(Value::String("email".into())))
+        .and_then(Value::as_mapping)
+        .and_then(|e| e.get(Value::String("password".into())))
+        && !is_enc(password)
+    {
+        return Err(
+            "notifications.email.password in SOPS inventory is not encrypted (missing ENC[...] ciphertext; check your .sops.yaml encryption rules)"
+                .to_string(),
+        );
+    }
+    if let Some(nodes) = root
+        .get(Value::String("nodes".into()))
+        .and_then(Value::as_mapping)
+    {
+        for (node_key, node_val) in nodes {
+            if let Some(api_key) = node_val
+                .as_mapping()
+                .and_then(|n| n.get(Value::String("provider".into())))
+                .and_then(Value::as_mapping)
+                .and_then(|p| p.get(Value::String("api_key".into())))
+                && !is_enc(api_key)
+            {
+                let node_id = node_key.as_str().unwrap_or("<node>");
+                return Err(format!(
+                    "nodes.{node_id}.provider.api_key in SOPS inventory is not encrypted (missing ENC[...] ciphertext; check your .sops.yaml encryption rules)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Decrypt a SOPS-encrypted YAML inventory without TOCTOU between ciphertext checks and decryption.
+fn decrypt_sops_inventory(
+    path: &Path,
+    dotenv: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    let ciphertext = fs::read_to_string(path)
+        .map_err(|err| format!("read SOPS inventory {}: {err}", path.display()))?;
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("inventory.sops.yaml");
+    verify_sops_inventory_ciphertext(&ciphertext, display_name)?;
+    let suffix = generate_hex_secret(12)?;
+    let tmp_path = env::temp_dir().join(format!(
+        "sbm-sops-{}-{suffix}.sops.yaml",
+        std::process::id()
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| format!("create temporary SOPS buffer: {err}"))?;
+    let _guard = TempFileGuard(tmp_path.clone());
+    file.write_all(ciphertext.as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|err| format!("write temporary SOPS buffer: {err}"))?;
+    drop(file);
+    decrypt_sops_file(&tmp_path, dotenv)
+}
+
+/// Reject YAML tagged mapping keys (`? !tag key: value`) anywhere in a parsed document so
+/// raw-key capability and trust-boundary checks match serde deserialization semantics.
+pub(crate) fn reject_tagged_yaml_keys(value: &Value, source_name: &str) -> Result<(), String> {
+    match value {
+        Value::Mapping(map) => {
+            for (k, v) in map {
+                if matches!(k, Value::Tagged(_)) {
+                    return Err(format!(
+                        "Invalid YAML in {source_name}: tagged mapping keys are not supported"
+                    ));
+                }
+                reject_tagged_yaml_keys(v, source_name)?;
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq {
+                reject_tagged_yaml_keys(item, source_name)?;
+            }
+        }
+        Value::Tagged(tagged) => {
+            reject_tagged_yaml_keys(&tagged.value, source_name)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Decrypt a SOPS-encrypted YAML inventory using the `sops` CLI on `PATH`.
 pub fn decrypt_sops_file(path: &Path, dotenv: &BTreeMap<String, String>) -> Result<String, String> {
     let mut cmd = Command::new("sops");
@@ -998,6 +1533,16 @@ impl ServerSettings {
         Self::load_file_with_dotenv(&resolved, &dotenv)
     }
 
+    /// Load VPS runtime settings for server-side commands (`serve`, `_portal-state`,
+    /// `_quota-sync-portal-info`, `_ingest-provider-observation`, `_export-*`, `_apply-node`),
+    /// rejecting workstation-only keys (`notifications`, `quota_sync.alerts`) even when empty or null.
+    pub fn load_vps_runtime(path: Option<&Path>) -> Result<Self, String> {
+        let project_root = resolve_project_root();
+        let dotenv = load_local_env(&project_root);
+        let resolved = Self::resolve_config_path(path)?;
+        Self::load_file_with_dotenv_and_policy(&resolved, &dotenv, true)
+    }
+
     /// Load settings for local operator commands (`release`, `gc`, `provision`, `deploy`).
     pub fn load_operator(
         path: Option<&Path>,
@@ -1015,9 +1560,17 @@ impl ServerSettings {
         resolved: &Path,
         dotenv: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
+        Self::load_file_with_dotenv_and_policy(resolved, dotenv, false)
+    }
+
+    fn load_file_with_dotenv_and_policy(
+        resolved: &Path,
+        dotenv: &BTreeMap<String, String>,
+        reject_workstation_only: bool,
+    ) -> Result<Self, String> {
         let (raw, source) = if is_sops_path(resolved) {
             (
-                decrypt_sops_file(resolved, dotenv)?,
+                decrypt_sops_inventory(resolved, dotenv)?,
                 InventorySource::SopsDecrypted,
             )
         } else {
@@ -1031,11 +1584,12 @@ impl ServerSettings {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.yaml");
-        Self::load_from_yaml_str_with_source(
+        Self::load_from_yaml_str_with_policy(
             &raw,
             display_name,
             Some(resolved.to_path_buf()),
             source,
+            reject_workstation_only,
         )
     }
 
@@ -1082,6 +1636,22 @@ impl ServerSettings {
         source_path: Option<PathBuf>,
         source: InventorySource,
     ) -> Result<Self, String> {
+        Self::load_from_yaml_str_with_policy(
+            raw,
+            source_name,
+            source_path,
+            source,
+            source == InventorySource::RemoteRuntime,
+        )
+    }
+
+    fn load_from_yaml_str_with_policy(
+        raw: &str,
+        source_name: &str,
+        source_path: Option<PathBuf>,
+        source: InventorySource,
+        reject_workstation_only: bool,
+    ) -> Result<Self, String> {
         let value: Value = serde_yaml_ng::from_str(raw).map_err(|err| {
             let loc = err
                 .location()
@@ -1089,6 +1659,7 @@ impl ServerSettings {
                 .unwrap_or_default();
             format!("Invalid YAML syntax in {source_name}{loc}")
         })?;
+        reject_tagged_yaml_keys(&value, source_name)?;
         let Some(root_map) = value.as_mapping() else {
             return Err(format!(
                 "Invalid YAML in {source_name}: top-level document must be a mapping"
@@ -1145,6 +1716,25 @@ impl ServerSettings {
                         ));
                     }
                 }
+            }
+        }
+
+        if reject_workstation_only {
+            if root_map.contains_key(Value::String("notifications".into())) {
+                return Err(
+                    "notifications is workstation-only and must not appear in remote runtime.yaml"
+                        .to_string(),
+                );
+            }
+            if root_map
+                .get(Value::String("quota_sync".into()))
+                .and_then(Value::as_mapping)
+                .is_some_and(|m| m.contains_key(Value::String("alerts".into())))
+            {
+                return Err(
+                    "quota_sync.alerts is workstation-only and must not appear in remote runtime.yaml"
+                        .to_string(),
+                );
             }
         }
 
@@ -1205,6 +1795,32 @@ impl ServerSettings {
         }
         let enforce_sbc_floor = source != InventorySource::RemoteRuntime;
         let allow_inline_provider_secret = source == InventorySource::SopsDecrypted;
+        if source == InventorySource::RemoteRuntime {
+            if !self.notifications.is_empty() {
+                return Err(
+                    "notifications is workstation-only and must not appear in remote runtime.yaml"
+                        .to_string(),
+                );
+            }
+            if self.quota_sync.alerts.is_some() {
+                return Err(
+                    "quota_sync.alerts is workstation-only and must not appear in remote runtime.yaml"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(ref mut email) = self.notifications.email {
+            email.validate(allow_inline_provider_secret)?;
+        }
+        if let Some(ref alerts) = self.quota_sync.alerts {
+            alerts.validate()?;
+            if alerts.enabled && self.notifications.email.is_none() {
+                return Err(
+                    "quota_sync.alerts is enabled but notifications.email is not configured; configure notifications.email in a SOPS-encrypted inventory or set quota_sync.alerts.enabled: false"
+                        .to_string(),
+                );
+            }
+        }
         self.sing_box_version = self.sing_box_version.trim().to_string();
         if self.sing_box_version.is_empty() {
             return Err("sing_box_version must not be empty".to_string());
@@ -1777,8 +2393,24 @@ impl ServerSettings {
         self.portal.contact.is_some()
     }
 
+    pub fn has_custom_quota_sync_interval(&self) -> bool {
+        !self.quota_sync.interval.is_default()
+    }
+
+    pub fn provider_freshness_secs(&self) -> i64 {
+        self.quota_sync.interval.freshness_secs()
+    }
+
+    pub fn effective_quota_sync_alerts(&self) -> Option<QuotaSyncAlertSettings> {
+        let alerts = self.quota_sync.alerts.clone().unwrap_or_default();
+        (alerts.enabled && self.notifications.email.is_some()).then_some(alerts)
+    }
+
     pub fn requires_runtime_capability(&self) -> bool {
-        self.has_node_notes() || self.has_portal_contact() || self.has_node_quota_fields()
+        self.has_node_notes()
+            || self.has_portal_contact()
+            || self.has_node_quota_fields()
+            || self.has_custom_quota_sync_interval()
     }
 
     pub fn has_node_notes(&self) -> bool {
@@ -1922,6 +2554,9 @@ impl ServerSettings {
         }
         remote.portal.allowed_hosts = allowed_hosts;
 
+        remote.notifications = NotificationsSettings::default();
+        remote.quota_sync.alerts = None;
+
         for node in remote.nodes.values_mut() {
             node.ssh_target = None;
             if node.provider.is_some() {
@@ -1930,16 +2565,107 @@ impl ServerSettings {
             }
         }
 
-        serde_yaml_ng::to_string(&remote)
-            .map_err(|err| format!("serialize remote runtime.yaml: {err}"))
+        let yaml = serde_yaml_ng::to_string(&remote)
+            .map_err(|err| format!("serialize remote runtime.yaml: {err}"))?;
+        let verified =
+            Self::load_existing_remote_yaml_str(&yaml, "runtime.yaml").map_err(|err| {
+                format!("internal error: generated runtime.yaml failed validation: {err}")
+            })?;
+        debug_assert!(verified.notifications.is_empty() && verified.quota_sync.alerts.is_none());
+        Ok(yaml)
     }
+}
+
+fn deserialize_required_secret<'de, D>(deserializer: D) -> Result<Secret<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("expected a string secret"))?;
+    Ok(Secret::new(raw))
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(s)) => Ok(vec![s]),
+        Some(OneOrMany::Many(v)) => Ok(v),
+    }
+}
+
+fn validate_email_address(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 254 || !trimmed.is_ascii() {
+        return Err(format!("{field} must be a valid email address"));
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err(format!("{field} must be a valid email address"));
+    };
+    let is_atext = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'/'
+                    | b'='
+                    | b'?'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+            )
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.bytes().all(is_atext)
+    {
+        return Err(format!("{field} must be a valid email address"));
+    }
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || domain.contains('@')
+        || !domain.contains('.')
+    {
+        return Err(format!("{field} must be a valid email address"));
+    }
+    let norm_domain = normalize_domain_only(domain)
+        .map_err(|_| format!("{field} must be a valid email address"))?;
+    Ok(format!("{local}@{norm_domain}"))
 }
 
 /// Strip scalar values echoed by serde deserialization errors (both backtick-delimited `` `12345` ``
 /// and double-quoted `"bad-string"`) while preserving field names and unknown-field identifiers.
 fn redact_serde_error_values(msg: &str) -> String {
-    // Only redact values inside `invalid type:` / `invalid value:` diagnostics where serde prints raw input.
-    if !msg.contains("invalid type:") && !msg.contains("invalid value:") {
+    // Redact raw scalar inputs echoed by serde `invalid type:` / `invalid value:` / `unknown variant`.
+    if !msg.contains("invalid type:")
+        && !msg.contains("invalid value:")
+        && !msg.contains("unknown variant")
+    {
         return msg.to_string();
     }
     fn redact_delimited(input: &str, quote: char) -> String {
@@ -3076,5 +3802,264 @@ nodes:
                 "expected failure for {bad_block}"
             );
         }
+    }
+
+    #[test]
+    fn notifications_and_quota_sync_enforce_sops_stripping_and_intervals() {
+        let secret_sentinel = "SENTINEL-GMAIL-APP-PASSWORD-1234";
+        let sops_yaml = format!(
+            r#"
+sing_box_version: 1.14.10
+portal:
+  node: main
+notifications:
+  email:
+    host: smtp.gmail.com
+    username: operator@gmail.com
+    password: "{secret_sentinel}"
+    to:
+      - admin@um.edu.mo
+      - ADMIN@UM.EDU.MO
+quota_sync:
+  interval: 30m
+  alerts:
+    failure_threshold: 3
+    cooldown: 4h
+nodes:
+  main:
+    host: vpn.example.com
+    ip: 198.51.100.1
+    tls:
+      enabled: false
+  edge1:
+    host: edge.example.com
+    ip: 198.51.100.2
+    access: explicit
+    tls:
+      enabled: false
+"#
+        );
+
+        // 1. Plaintext and RemoteRuntime reject notifications.email.
+        assert!(
+            ServerSettings::load_from_yaml_str(&sops_yaml, "inventory.yaml", None)
+                .unwrap_err()
+                .contains("SOPS-encrypted")
+        );
+        assert!(
+            ServerSettings::load_existing_remote_yaml_str(&sops_yaml, "runtime.yaml")
+                .unwrap_err()
+                .contains("workstation-only")
+        );
+        assert!(
+            ServerSettings::load_existing_remote_yaml_str(
+                "sing_box_version: 1.14.10\nnotifications: {}\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n",
+                "runtime.yaml"
+            )
+            .unwrap_err()
+            .contains("notifications")
+        );
+        assert!(
+            ServerSettings::load_existing_remote_yaml_str(
+                "sing_box_version: 1.14.10\nquota_sync:\n  alerts: null\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n",
+                "runtime.yaml"
+            )
+            .unwrap_err()
+            .contains("quota_sync.alerts")
+        );
+
+        // 2. SOPS-decrypted inventory loads cleanly, redacts Debug, deduplicates recipients,
+        //    computes 3x interval freshness, and strictly strips secrets from Portal & Edge YAML.
+        let loaded = ServerSettings::load_decrypted_sops_yaml_str(
+            &sops_yaml,
+            "inventory.sops.yaml",
+            Some(PathBuf::from("/tmp/inventory.sops.yaml")),
+        )
+        .unwrap();
+        let email = loaded.notifications.email.as_ref().unwrap();
+        assert_eq!(email.effective_port(), 465);
+        assert_eq!(email.effective_tls(), SmtpTlsMode::Implicit);
+        assert_eq!(email.effective_from(), "operator@gmail.com");
+        assert_eq!(email.effective_to(), vec!["admin@um.edu.mo"]);
+        assert!(!format!("{loaded:?}").contains(secret_sentinel));
+        assert_eq!(loaded.quota_sync.interval.minutes(), 30);
+        assert_eq!(loaded.provider_freshness_secs(), 5400);
+        assert!(loaded.has_custom_quota_sync_interval());
+        assert!(loaded.requires_runtime_capability());
+        let alerts = loaded.effective_quota_sync_alerts().unwrap();
+        assert_eq!(alerts.failure_threshold, 3);
+        assert_eq!(alerts.cooldown.secs(), 4 * 3600);
+        assert!(alerts.notify_recovery);
+
+        let remote_30m = loaded.to_remote_runtime_yaml().unwrap();
+        assert!(remote_30m.contains("quota_sync:"));
+        assert!(remote_30m.contains("interval: 30m"));
+        assert!(!remote_30m.contains("notifications"));
+        assert!(!remote_30m.contains("alerts"));
+        assert!(!remote_30m.contains(secret_sentinel));
+        assert!(!remote_30m.contains("smtp.gmail.com"));
+
+        let edge_30m = loaded.to_edge_runtime_config("edge1").unwrap();
+        let edge_yaml = serde_yaml_ng::to_string(&edge_30m).unwrap();
+        assert!(!edge_yaml.contains("notifications"));
+        assert!(!edge_yaml.contains("quota_sync"));
+        assert!(!edge_yaml.contains(secret_sentinel));
+
+        // 3. Default 15m interval omits top-level `quota_sync` completely from remote runtime.yaml,
+        //    and changing interval does not mutate Edge node_spec_digest.
+        let mut default_interval = loaded.clone();
+        default_interval.quota_sync.interval = QuotaSyncInterval::DEFAULT;
+        assert!(!default_interval.has_custom_quota_sync_interval());
+        assert!(!default_interval.requires_runtime_capability());
+        let remote_15m = default_interval.to_remote_runtime_yaml().unwrap();
+        assert!(!remote_15m.contains("quota_sync"));
+        let edge_15m = default_interval.to_edge_runtime_config("edge1").unwrap();
+        assert_eq!(edge_30m.node_spec_digest(), edge_15m.node_spec_digest());
+
+        // 4. Configuring notifications.email without quota_sync.alerts auto-enables default alerts;
+        //    configuring enabled quota_sync.alerts without notifications.email fails validation.
+        let auto_enabled = ServerSettings::load_decrypted_sops_yaml_str(
+            &format!(
+                "sing_box_version: 1.14.10\nnotifications:\n  email:\n    host: smtp.gmail.com\n    port: 587\n    username: op@gmail.com\n    password: \"{secret_sentinel}\"\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+            ),
+            "inventory.sops.yaml",
+            None,
+        )
+        .unwrap();
+        let email_587 = auto_enabled.notifications.email.as_ref().unwrap();
+        assert_eq!(email_587.effective_port(), 587);
+        assert_eq!(email_587.effective_tls(), SmtpTlsMode::Starttls);
+        assert_eq!(email_587.effective_to(), vec!["op@gmail.com"]);
+        assert_eq!(
+            auto_enabled.effective_quota_sync_alerts(),
+            Some(QuotaSyncAlertSettings::default())
+        );
+
+        let orphan_alerts = "sing_box_version: 1.14.10\nquota_sync:\n  alerts:\n    failure_threshold: 2\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n";
+        assert!(
+            ServerSettings::load_from_yaml_str(orphan_alerts, "inventory.yaml", None)
+                .unwrap_err()
+                .contains("notifications.email")
+        );
+        let silenced_alerts = "sing_box_version: 1.14.10\nquota_sync:\n  alerts:\n    enabled: false\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n";
+        let silenced =
+            ServerSettings::load_from_yaml_str(silenced_alerts, "inventory.yaml", None).unwrap();
+        assert!(silenced.effective_quota_sync_alerts().is_none());
+
+        // 5. Interval allowlist, 1h -> 60m normalization, and rejected invalid intervals / port-tls mismatches / password_env.
+        for (raw, mins) in [
+            ("5m", 5),
+            ("6m", 6),
+            ("10m", 10),
+            ("12m", 12),
+            ("15m", 15),
+            ("20m", 20),
+            ("30m", 30),
+            ("60m", 60),
+            ("1h", 60),
+        ] {
+            let parsed = QuotaSyncInterval::parse(raw).unwrap();
+            assert_eq!(parsed.minutes(), mins);
+            assert_eq!(parsed.freshness_secs(), i64::from(mins) * 60 * 3);
+        }
+        for bad in [
+            "0m", "1m", "7m", "17m", "45m", "90m", "2h", "", "+15m", "015m",
+        ] {
+            assert!(
+                QuotaSyncInterval::parse(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+        assert!(AlertCooldown::from_secs(901).is_err());
+        assert_eq!(AlertCooldown::from_secs(900).unwrap().to_string(), "15m");
+        for bad_email in [
+            "host: smtp.gmail.com\n    port: 465\n    tls: starttls\n    username: op@gmail.com\n    password: x",
+            "host: smtp.gmail.com\n    port: 587\n    tls: implicit\n    username: op@gmail.com\n    password: x",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password_env: SMTP_PASS",
+            "host: smtp.gmail.com\n    username: plainuser\n    password: x",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: \" leading\"",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: \"trailing\\n\"",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: x\n    to: not-an-email",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: x\n    to: .alice@example.com",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: x\n    to: alice..bob@example.com",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: x\n    to: alice.@example.com",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: x\n    to: alice@.example.com",
+            "host: smtp.gmail.com\n    username: op@gmail.com\n    password: x\n    to: alice@localhost.",
+        ] {
+            let bad_yaml = format!(
+                "sing_box_version: 1.14.10\nnotifications:\n  email:\n    {bad_email}\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+            );
+            assert!(
+                ServerSettings::load_decrypted_sops_yaml_str(&bad_yaml, "inv.sops.yaml", None)
+                    .is_err(),
+                "expected email error for {bad_email}"
+            );
+        }
+
+        // 6. Malformed enum variant error must redact pasted secret values.
+        let leaked_variant = format!(
+            "sing_box_version: 1.14.10\nnotifications:\n  email:\n    host: smtp.gmail.com\n    tls: \"{secret_sentinel}\"\n    username: op@gmail.com\n    password: x\nnodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+        );
+        let err =
+            ServerSettings::load_decrypted_sops_yaml_str(&leaked_variant, "inv.sops.yaml", None)
+                .unwrap_err();
+        assert!(
+            !err.contains(secret_sentinel),
+            "leaked secret in error: {err}"
+        );
+
+        // 7. SOPS ciphertext validator rejects selective encryption leaving password/api_key plaintext
+        //    and accepts properly ENC[...]-wrapped secrets.
+        let unencrypted_sops = "notifications:\n  email:\n    password: plaintext-secret\nsops:\n  version: \"3.9.0\"\n";
+        assert!(
+            verify_sops_inventory_ciphertext(unencrypted_sops, "inv.sops.yaml")
+                .unwrap_err()
+                .contains("not encrypted")
+        );
+        let encrypted_sops = "notifications:\n  email:\n    password: ENC[AES256_GCM,data:abc]\nnodes:\n  main:\n    provider:\n      api_key: ENC[AES256_GCM,data:def]\nsops:\n  version: \"3.9.0\"\n";
+        verify_sops_inventory_ciphertext(encrypted_sops, "inv.sops.yaml").unwrap();
+        assert!(
+            verify_sops_inventory_ciphertext(
+                "notifications:\n  email:\n    password: ENC[AES256_GCM,data:abc]\n",
+                "inv.sops.yaml"
+            )
+            .unwrap_err()
+            .contains("missing SOPS metadata")
+        );
+
+        // 8. VPS runtime loader (`load_vps_runtime`) rejects workstation-only keys even if empty/null,
+        //    and rejects tagged YAML mapping keys.
+        let tmp_dir = env::temp_dir().join(format!(
+            "sbm-vps-runtime-{}",
+            generate_hex_secret(8).unwrap()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        for (name, extra) in [
+            ("empty-notif.yaml", "notifications: {}\n"),
+            ("null-notif.yaml", "notifications: null\n"),
+            ("null-alerts.yaml", "quota_sync:\n  alerts: null\n"),
+            (
+                "disabled-alerts.yaml",
+                "quota_sync:\n  alerts:\n    enabled: false\n",
+            ),
+            (
+                "tagged-key.yaml",
+                "? !custom quota_sync\n: {interval: 30m}\n",
+            ),
+        ] {
+            let p = tmp_dir.join(name);
+            fs::write(
+                &p,
+                format!(
+                    "sing_box_version: 1.14.10\n{extra}nodes:\n  main:\n    host: vpn.example.com\n    ip: 198.51.100.1\n    tls:\n      enabled: false\n"
+                ),
+            )
+            .unwrap();
+            assert!(
+                ServerSettings::load_vps_runtime(Some(&p)).is_err(),
+                "expected load_vps_runtime to reject {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

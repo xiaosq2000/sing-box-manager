@@ -434,6 +434,11 @@ fn forward_or_load(
     if cli.local && cli.remote.is_some() {
         return Err("cannot combine --local and --remote".to_string());
     }
+    if env::var_os("SBM_FORWARDED").is_some() {
+        return Ok(Some(ServerSettings::load_vps_runtime(
+            cli.config.as_deref(),
+        )?));
+    }
     if let Some((host, _)) =
         resolve_command_remote_with(cli.remote.as_deref(), cli.local, None, |k| env::var(k).ok())?
     {
@@ -449,7 +454,11 @@ fn forward_or_load(
         fanout::forward(cli, &host, Some(&settings), targets)?;
         return Ok(None);
     }
-    Ok(Some(settings))
+    // Executing locally against sbm.db (VPS local path): enforce the same runtime-only
+    // key policy as `serve`, `sync`, and `_export-roster` so mutations never diverge.
+    Ok(Some(ServerSettings::load_vps_runtime(
+        cli.config.as_deref(),
+    )?))
 }
 
 fn record_edge_receipt(settings: &ServerSettings) -> Result<(), String> {
@@ -514,7 +523,7 @@ pub(super) fn run() -> Result<(), String> {
     match cli.command.take().unwrap() {
         Commands::RuntimeCapabilities => {
             println!(
-                r#"{{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota"]}}"#
+                r#"{{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota","quota_sync.interval"]}}"#
             );
             Ok(())
         }
@@ -542,7 +551,7 @@ pub(super) fn run() -> Result<(), String> {
         }
         Commands::PortalState => {
             let path = ServerSettings::resolve_config_path(cli.config.as_deref())?;
-            let s = ServerSettings::load(Some(&path))?;
+            let s = ServerSettings::load_vps_runtime(Some(&path))?;
             println!("{}", sbm::edge::remote::portal_report(&s, &path)?);
             Ok(())
         }
@@ -550,7 +559,7 @@ pub(super) fn run() -> Result<(), String> {
             if cli.remote.is_some() {
                 return Err("_quota-sync-portal-info is local only".into());
             }
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let settings = ServerSettings::load_vps_runtime(cli.config.as_deref())?;
             let info = sbm::quota_sync::portal_info(&settings)?;
             println!(
                 "{}",
@@ -562,7 +571,7 @@ pub(super) fn run() -> Result<(), String> {
             if cli.remote.is_some() {
                 return Err("_ingest-provider-observation is local only".into());
             }
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let settings = ServerSettings::load_vps_runtime(cli.config.as_deref())?;
             let response = sbm::quota_sync::ingest(&settings, std::io::stdin().lock())?;
             println!(
                 "{}",
@@ -574,10 +583,10 @@ pub(super) fn run() -> Result<(), String> {
             if cli.remote.is_some() {
                 return Err("_record-edge-receipt is local only".into());
             }
-            record_edge_receipt(&ServerSettings::load(cli.config.as_deref())?)
+            record_edge_receipt(&ServerSettings::load_vps_runtime(cli.config.as_deref())?)
         }
         Commands::ExportNode { node, digest_only } => {
-            let s = ServerSettings::load(cli.config.as_deref())?;
+            let s = ServerSettings::load_vps_runtime(cli.config.as_deref())?;
             let roster = sbm::edge::WireNodeRoster::export(&s, &node)?;
             let data = if digest_only {
                 serde_json::to_string(&roster.summary())
@@ -616,7 +625,7 @@ pub(super) fn run() -> Result<(), String> {
             sbm::edge::Operation::Renew,
         ),
         Commands::ExportRoster { dry_run, reconcile } => {
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let settings = ServerSettings::load_vps_runtime(cli.config.as_deref())?;
             let json = export_roster_json(&settings, dry_run, reconcile)?;
             println!("{json}");
             Ok(())
@@ -627,7 +636,7 @@ pub(super) fn run() -> Result<(), String> {
             sysroot,
         } => {
             let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
-            let settings = ServerSettings::load(Some(&resolved_cfg))?;
+            let settings = ServerSettings::load_vps_runtime(Some(&resolved_cfg))?;
             apply_node(
                 &settings,
                 &ApplyNodeOptions {
@@ -648,7 +657,7 @@ pub(super) fn run() -> Result<(), String> {
             port,
             no_collector,
         } => {
-            let settings = ServerSettings::load(cli.config.as_deref())?;
+            let settings = ServerSettings::load_vps_runtime(cli.config.as_deref())?;
             serve::run_serve(settings, host, port, no_collector)
         }
         Commands::Config { action } => operator::config(&cli, action, &ui),
@@ -724,11 +733,11 @@ pub(super) fn run() -> Result<(), String> {
                 );
             }
             let resolved_cfg = ServerSettings::resolve_config_path(cli.config.as_deref())?;
-            let settings = ServerSettings::load(Some(&resolved_cfg))?;
             if json && !(status || all_edges) {
                 return Err("--json requires --status or --all-edges".into());
             }
             if node.is_some() || status || all_edges {
+                let settings = ServerSettings::load(Some(&resolved_cfg))?;
                 let root = sbm::provision::validate_remote_root(&remote_root)?;
                 if all_edges {
                     return sbm::edge::remote::fanout(&settings, None, None, &root, force, json);
@@ -738,6 +747,7 @@ pub(super) fn run() -> Result<(), String> {
                 }
                 return sbm::edge::remote::status(&settings, &root, json);
             }
+            let settings = ServerSettings::load_vps_runtime(Some(&resolved_cfg))?;
             let out_path = output.unwrap_or_else(|| settings.server_config_path.clone());
             let sb_bin = sing_box.unwrap_or_else(|| settings.sing_box_binary.clone());
             let rendered = sync_node_from_settings(

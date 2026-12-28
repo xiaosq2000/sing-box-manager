@@ -243,6 +243,15 @@ pub struct ProviderObservation {
     pub observation_generation: i64,
 }
 
+impl ProviderObservation {
+    /// Whether this observation is stale relative to `now_unix` under `freshness_secs`,
+    /// preserving the fixed `PROVIDER_MAX_FUTURE_SKEW_SECS` future-clock guard.
+    pub fn is_stale_at(&self, now_unix: i64, freshness_secs: i64) -> bool {
+        now_unix.saturating_sub(self.observed_at_unix) > freshness_secs
+            || self.observed_at_unix > now_unix.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeEnforcementReceipt {
@@ -266,6 +275,7 @@ pub enum NodeProtectionSourceInput {
         observation: Option<ProviderObservation>,
         timezone: String,
         now_unix: i64,
+        freshness_secs: i64,
     },
 }
 
@@ -347,8 +357,12 @@ pub(crate) fn provider_observation_protects(
     reserve: Option<PrivilegeReserve>,
     now_unix: i64,
 ) -> bool {
-    // Timezone only affects the displayed resume date.
-    provider_state(obs, reserve, "UTC", now_unix).automatic
+    if now_unix >= obs.next_reset_unix {
+        return false;
+    }
+    reserve
+        .and_then(|r| ResolvedPlanReserve::new(obs.plan_total_bytes, r).ok())
+        .is_some_and(|plan| at_reserve(plan, obs.used_bytes))
 }
 
 /// Compute `(used_bytes, limit_bytes)` for one node's shared allowance (Scheme A).
@@ -383,14 +397,14 @@ pub fn project_provider_shared_usage(
     privileged: bool,
     timezone: &str,
     now_unix: i64,
+    freshness_secs: i64,
 ) -> Option<sbm_model::NodeSharedUsage> {
     if now_unix >= obs.next_reset_unix {
         return None;
     }
     let (used_bytes, limit_bytes) =
         resolve_shared_allowance(obs.used_bytes, obs.plan_total_bytes, reserve, privileged)?;
-    let stale = now_unix.saturating_sub(obs.observed_at_unix) > PROVIDER_FRESHNESS_SECS
-        || obs.observed_at_unix > now_unix.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS);
+    let stale = obs.is_stale_at(now_unix, freshness_secs);
     Some(sbm_model::NodeSharedUsage {
         node_id: obs.node_id.clone(),
         used_bytes,
@@ -406,6 +420,7 @@ fn provider_state(
     reserve: Option<PrivilegeReserve>,
     timezone: &str,
     now: i64,
+    freshness_secs: i64,
 ) -> NodeState {
     if now >= obs.next_reset_unix {
         return NodeState {
@@ -415,8 +430,7 @@ fn provider_state(
     }
     let mut state = NodeState {
         automatic: false,
-        degraded: now.saturating_sub(obs.observed_at_unix) > PROVIDER_FRESHNESS_SECS
-            || obs.observed_at_unix > now.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS),
+        degraded: obs.is_stale_at(now, freshness_secs),
         provider_measured: true,
         reset_unix: Some(obs.next_reset_unix),
         resume_date: reset_date(obs.next_reset_unix, timezone),
@@ -454,9 +468,10 @@ pub fn evaluate_node_policy(input: &NodePolicyInput) -> PolicyEvaluation {
             observation,
             timezone,
             now_unix,
+            freshness_secs,
         } => {
             if let Some(obs) = observation {
-                state = provider_state(obs, *reserve, timezone, *now_unix);
+                state = provider_state(obs, *reserve, timezone, *now_unix, *freshness_secs);
             }
             let active = active.filter(|o| o.is_active(None, *now_unix));
             if let Some(o) = active
@@ -703,6 +718,7 @@ mod tests {
                 observation,
                 timezone: "UTC".into(),
                 now_unix,
+                freshness_secs: PROVIDER_FRESHNESS_SECS,
             },
             node_override: None,
             personal: None,
@@ -882,6 +898,7 @@ mod tests {
                 }),
                 timezone: tz.into(),
                 now_unix: now_before,
+                freshness_secs: PROVIDER_FRESHNESS_SECS,
             },
             node_override: ov,
             personal: Some(PersonalQuotaInput {
@@ -1108,6 +1125,7 @@ mod tests {
             false,
             "Asia/Shanghai",
             obs.observed_at_unix + 60,
+            PROVIDER_FRESHNESS_SECS,
         )
         .unwrap();
         assert!(!fresh.stale && (fresh.used_bytes, fresh.limit_bytes) == (720 << 30, cap));
@@ -1118,6 +1136,7 @@ mod tests {
                 false,
                 "Asia/Shanghai",
                 obs.observed_at_unix + PROVIDER_FRESHNESS_SECS + 1,
+                PROVIDER_FRESHNESS_SECS,
             )
             .unwrap()
             .stale
@@ -1129,8 +1148,73 @@ mod tests {
                 false,
                 "Asia/Shanghai",
                 obs.next_reset_unix,
+                PROVIDER_FRESHNESS_SECS,
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn dynamic_freshness_boundaries_respect_future_skew_and_cycle_reset() {
+        let obs = ProviderObservation {
+            node_id: "edge".into(),
+            used_bytes: 900_000,
+            plan_total_bytes: 1_000_000,
+            next_reset_unix: jan19(),
+            provider_suspended: None,
+            observed_at_unix: jan19() - 12_000,
+            observation_generation: 1,
+        };
+        let base = obs.observed_at_unix;
+        for (minutes, freshness) in [(5i64, 900i64), (15, 2700), (30, 5400), (60, 10_800)] {
+            assert_eq!(minutes * 60 * 3, freshness);
+            assert!(!obs.is_stale_at(base + freshness, freshness));
+            assert!(obs.is_stale_at(base + freshness + 1, freshness));
+            // Future-skew ceiling remains fixed at 300s regardless of polling interval.
+            assert!(!obs.is_stale_at(base - 300, freshness));
+            assert!(obs.is_stale_at(base - 301, freshness));
+            let eval = evaluate_node_policy(&NodePolicyInput {
+                protection: NodeProtectionSourceInput::Provider {
+                    reserve: Some("100000B".parse().unwrap()),
+                    observation: Some(obs.clone()),
+                    timezone: "UTC".into(),
+                    now_unix: base + freshness,
+                    freshness_secs: freshness,
+                },
+                node_override: None,
+                personal: None,
+                accounts: fixture().accounts,
+            });
+            assert!(!eval.node_degraded && eval.node_protected);
+        }
+        // Longer freshness (180m) must never extend an expired billing cycle past next_reset_unix.
+        let near_reset = ProviderObservation {
+            observed_at_unix: jan19() - 300,
+            ..obs
+        };
+        assert!(
+            project_provider_shared_usage(
+                &near_reset,
+                Some("100000B".parse().unwrap()),
+                false,
+                "UTC",
+                jan19(),
+                10_800,
+            )
+            .is_none()
+        );
+        let expired = evaluate_node_policy(&NodePolicyInput {
+            protection: NodeProtectionSourceInput::Provider {
+                reserve: Some("100000B".parse().unwrap()),
+                observation: Some(near_reset),
+                timezone: "UTC".into(),
+                now_unix: jan19(),
+                freshness_secs: 10_800,
+            },
+            node_override: None,
+            personal: None,
+            accounts: fixture().accounts,
+        });
+        assert!(expired.node_degraded && !expired.node_protected);
     }
 }

@@ -1403,7 +1403,7 @@ nodes:
         let fake_sops = fake_bin.join("sops");
         fs::write(
             &fake_sops,
-            "#!/bin/sh\n[ \"$1\" = \"--decrypt\" ] || exit 2\ncat \"$2\"\n",
+            "#!/bin/sh\n[ \"$1\" = \"--decrypt\" ] || exit 2\nsed -e 's/ENC\\[AES256_GCM,data:mock-api-key\\]/plaintext-not-allowed/' -e '/^sops:/,$d' \"$2\"\n",
         )
         .unwrap();
         fs::set_permissions(&fake_sops, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1417,9 +1417,13 @@ nodes:
             None => fake_bin.as_os_str().to_os_string(),
         };
 
+        let encrypted_sops_yaml = format!(
+            "{}\nsops:\n  version: \"3.9.0\"\n",
+            inline_yaml.replace("plaintext-not-allowed", "ENC[AES256_GCM,data:mock-api-key]")
+        );
         for suffix in ["inventory.sops.yaml", "inventory.sops.yml"] {
             let sops_inv = work_dir.join(suffix);
-            fs::write(&sops_inv, inline_yaml).unwrap();
+            fs::write(&sops_inv, &encrypted_sops_yaml).unwrap();
             let chk_sops = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
                 .env("PATH", &test_path)
                 .args(["--config", sops_inv.to_str().unwrap(), "check", "--json"])
@@ -1436,6 +1440,30 @@ nodes:
             assert_eq!(sops_val["nodes"][0]["provider"]["inline_api_key"], true);
             assert_eq!(sops_val["nodes"][0]["provider"]["auth_status"], "sops");
         }
+
+        // Selective-encryption SOPS file leaving api_key plaintext must be rejected before decrypt.
+        let partial_sops = work_dir.join("partial.sops.yaml");
+        fs::write(
+            &partial_sops,
+            format!("{inline_yaml}\nsops:\n  version: \"3.9.0\"\n"),
+        )
+        .unwrap();
+        let chk_partial = isolated_sbm_cmd(sbm_bin, &work_dir, &home_dir)
+            .env("PATH", &test_path)
+            .args([
+                "--config",
+                partial_sops.to_str().unwrap(),
+                "check",
+                "--json",
+            ])
+            .output()
+            .expect("run sbm check on partially encrypted SOPS fixture");
+        assert!(!chk_partial.status.success());
+        assert!(
+            String::from_utf8_lossy(&chk_partial.stderr).contains("not encrypted"),
+            "{}",
+            String::from_utf8_lossy(&chk_partial.stderr)
+        );
     }
 
     let _ = fs::remove_dir_all(&root);

@@ -34,19 +34,20 @@
 
 ---
 
-## 3. v0.18.0 · 内置 `sbm quota timer` 自动同步与邮件失败告警（草案）
+## 3. v0.18.0 · 内置 `sbm quota timer` 自动同步与邮件失败告警
 
-**TL;DR：** 在 24×7 Linux 运维机提供内置 `sbm quota timer`（`install`/`status`/`uninstall`）托管 `systemd --user` 定时同步，支持自定义轮询间隔（如 `30m`）并与服务端鲜度预算联动、安装前无交互体检及带防抖与恢复通知的邮件失败告警。
+**TL;DR：** 在 24×7 Linux 运维机提供内置 `sbm quota timer`（`install`/`status`/`run`/`uninstall`）托管 `systemd --user` 定时同步与独立 `sbm notify test`，支持自定义轮询间隔（`{5,6,10,12,15,20,30,60}m`）并与服务端 `3 × interval` 鲜度预算联动、安装前无交互体检及基于 `lettre` 的防抖/恢复邮件失败告警（一并包含 PR #173 订阅端同步延迟文案优化）。
 
+- **正交配置与服务端鲜度预算联动（零 `sbm.db` 迁移）**：
+  - 顶层 `notifications.email`（纯工作站传输层，仅允许 SOPS 加密内联 `password`，严格剥离出 VPS `runtime.yaml` 与 `EdgeRuntimeConfig`）与 `quota_sync.{interval,alerts}` 解耦；配置了 `notifications.email` 即默认启用 `quota_sync` 失败告警。
+  - `quota_sync.interval` 为唯一事实来源（允许 `{5,6,10,12,15,20,30,60}m`，默认 `15m`），解除原 [quota.rs](../crates/sbm/src/quota.rs) 硬编码 `45m` 鲜度窗口限制，使门户/Edge 观测与回执鲜度预算自动对齐为 `3 × interval`（默认 `15m` 时完全省略 `runtime.yaml` 顶层 `quota_sync` 键，非默认走 `_runtime-capabilities` `"quota_sync.interval"` 门禁；`PortalInfo` 增式暴露 `freshness_secs`）。
 - **托管 `systemd --user` 调度器（替代手工维护 [quota-sync-systemd.md](quota-sync-systemd.md)）**：
-  - `sbm quota timer install [--interval 30m]` 自动解析并写入当前 `sbm` / `sops` / `ssh` 绝对路径、已绑定 `inventory.sops.yaml` 与 `SOPS_AGE_KEY_FILE`，生成并启用 `sbm-quota-sync.{service,timer}`（`Persistent=true` + 随机抖动）。
-  - 安装前强制体检（Preflight）：校验 `inventory` 为 SOPS 加密且 provider 节点含内联 `api_key`（拒绝 `api_key_env` 静默失效）、Age 私钥 `0600`、洁净环境试跑 `sbm quota sync --dry-run` 验证无交互 SSH（`BatchMode=yes`）与远端 `sudo -n`、并检查 `loginctl` `Linger` 状态。
-  - `sbm quota timer status` / `uninstall` 呈现定时器激活态、`Linger` 状态、最近一次执行结果、下次触发时间与失败日志尾；`sbm check` / `sbm quota status` 同步提示本机 timer 异常。
-- **自定义间隔与服务端鲜度预算联动**：
-  - 解除原 [quota.rs](../crates/sbm/src/quota.rs) 硬编码 `PROVIDER_FRESHNESS_SECS = 45m` 对较长轮询间隔（如 `30m`）的误报限制，使门户/Edge 观测鲜度窗口与轮询周期对齐（如 `3 × interval`，`30m` 对应 `90m`），同时设最小间隔保护云厂商 API 限频。
-- **邮件失败通知与防刷屏状态机**：
-  - 在运维机本机持久化最小失败计数与冷却状态：连续失败达阈值（如 2 次）再触发告警以过滤偶发网络抖动，持续失败期间按冷却间隔退避不刷屏，恢复成功时补发恢复通知。
-  - 发信实现采用成熟第三方库 `lettre`（配置 `tokio1-rustls-tls` + `ring` + `webpki-roots`，严守零 OpenSSL / 零 `aws-lc-rs` 依赖策略），通过标准 SMTPS（`465`）/ STARTTLS（`587`）发信（支持 Gmail 应用专用密码等标准邮箱向任意收件人如 Outlook 投递）；凭据作为 workstation-only 配置托管在 SOPS 加密 `inventory.sops.yaml`（支持 `password_env`，严格剥离出 VPS `runtime.yaml`），并配套测试发信子命令以便上线验收。
+  - `sbm quota timer install` 读取 `quota_sync.interval` 并生成启用 `sbm-quota-sync.{service,timer}`（统一 `OnCalendar`、`60m` 渲染为 `*:00`、`Persistent=true` + `AccuracySec` + 随机抖动；`ExecStart` 显式绑定绝对路径并调用 `quota sync --notify`）；手工 `sbm quota sync` 保持完全纯净，`sbm quota timer run` 负责在真实 systemd 洁净环境下即时验收修复。
+  - 安装前强制体检（Preflight）：校验 Linux 与 `systemctl --user`、`inventory` 为 SOPS 加密、Age 私钥 `0600`、凡配置了 `provider` 的节点必含内联 `api_key`（不强求集群必配 `provider` 以兼容 `v0.19.0`）、若启用告警则必含内联 `password` 并通过 `lettre` `test_connection()` 校验 TLS+AUTH、剥离 `SSH_AUTH_SOCK` 的洁净环境 `dry-run`（含门户鲜度预算对齐）、检查 `loginctl` `Linger` 状态（非阻断强警告），并拒绝静默覆盖已有非受管同名 unit。
+  - `sbm quota timer status` / `uninstall [--purge-state]` 结合 `systemctl --user show` 与本地状态文件呈现健康度与配置漂移（默认不吐原始 journal 文本）；`sbm check` 保持纯静态检查并纳入邮箱凭据与本机 timer 摘要，`sbm quota status` 与 `sbm deploy` 在本机 timer 异常或周期滞后时输出提醒。
+- **基于 `lettre` 的邮件失败告警与顺序双锁状态机**：
+  - 独立纯工作站模块 `notify.rs`、`quota_alert.rs`、`quota_timer.rs`；采用 `lettre`（`default-features = false`、`smtp-transport`、`builder`、`tokio1-rustls`、`ring`、`webpki-roots`，严守零 OpenSSL / 零 `aws-lc-rs` / 零 `security-framework-sys`），强制 SMTPS（`465`）或 STARTTLS（`587`），配置 `sbm notify test` 一键验收投递。
+  - 引入类型化 `SyncOutcome`（覆盖 Portal 不可达等全局故障、单节点故障与锁忙 `Busy`），采用不嵌套的顺序双锁（`quota-sync.lock` → `quota-sync-alert.lock`），收敛 unattended SSH 预连接重试预算以防触发 systemd 强杀；单文件 `quota-sync-alert.json`（`schema_version: 1`）实现连续失败阈值（默认 `2`）、冷却期（默认 `6h`）、连续 `Busy` 锁饥饿告警、恢复通知与 `pending_recovery` 补发以及 SMTP 投递失败独立退避。
 
 ---
 
