@@ -46,7 +46,7 @@
   - 解除原 [quota.rs](../crates/sbm/src/quota.rs) 硬编码 `PROVIDER_FRESHNESS_SECS = 45m` 对较长轮询间隔（如 `30m`）的误报限制，使门户/Edge 观测鲜度窗口与轮询周期对齐（如 `3 × interval`，`30m` 对应 `90m`），同时设最小间隔保护云厂商 API 限频。
 - **邮件失败通知与防刷屏状态机**：
   - 在运维机本机持久化最小失败计数与冷却状态：连续失败达阈值（如 2 次）再触发告警以过滤偶发网络抖动，持续失败期间按冷却间隔退避不刷屏，恢复成功时补发恢复通知。
-  - 具体发信实现（内置 SMTP 客户端 vs 本机 `msmtp`/`sendmail`）与凭据托管细节在 `v0.18.0` 开工前敲定，并配套测试发信子命令以便上线验收。
+  - 发信实现采用成熟第三方库 `lettre`（配置 `tokio1-rustls-tls` + `ring` + `webpki-roots`，严守零 OpenSSL / 零 `aws-lc-rs` 依赖策略），通过标准 SMTPS（`465`）/ STARTTLS（`587`）发信（支持 Gmail 应用专用密码等标准邮箱向任意收件人如 Outlook 投递）；凭据作为 workstation-only 配置托管在 SOPS 加密 `inventory.sops.yaml`（支持 `password_env`，严格剥离出 VPS `runtime.yaml`），并配套测试发信子命令以便上线验收。
 
 ---
 
@@ -103,7 +103,7 @@
 ## 7. 延后与后续议题
 
 - **`sbm` 运维端与 `sbmd` 受管服务端双入口拆分（独立架构专题）**：当前 `sbm` 单一制品同时承载工作站运维 CLI（`config`/`key`/`release`/`deploy`/`rollback`）与 VPS 受管运行时（`serve`/`reconcile`/`_apply-*`），导致安装生命周期与部署代次生命周期耦合（也是 `v0.12.0` 主动放弃二进制原位自替换的根因）。后续如确需原位自升级或更彻底的职责隔离，优先按同 crate 双 `[[bin]]` 入口共享领域库的方向单独立项，并一并设计旧版 VPS、SSH 转发、systemd 单元与历史 `dep-*` 回滚的平滑迁移方案。
-- **HTTP 传输层收敛（已完成 B2：两端各自在 crate 内复用）**：`sbm` 的发布下载与 ACME 只共享单跳 HTTP/1 I/O，代理、重定向、鉴权与重试策略各自维护；`sbc-core` 的门户与诊断共享 TLS 根证书缓存，诊断 CONNECT 与 Clash WebSocket 共享有界响应头读取（Clash 仅使用明文回环连接，不走 TLS）；根 `Cargo.toml` 将 `hyper` 服务端与 HTTP/2 功能限定在 `sbm`，`sbc` 与 `sbc-core` 已不含 `h2`。仅当跨 crate 重复实现继续增长时再考虑独立的 `sbm-http`。
+- **HTTP 客户端与 ACMEv2 第三方库精简重构**：当前 `sbm` 内自研了较重的 HTTP/1 客户端（[http_client.rs](../crates/sbm/src/http_client.rs)）与 ACMEv2 客户端（[acme.rs](../crates/sbm/src/acme.rs)），`sbc-core` 与 `sbm` 目前仅各自在 crate 内复用 TLS 根证书缓存与单跳 I/O（根 `Cargo.toml` 已将 `h2` 限定在 `sbm`）。后续规划在满足 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 零 OpenSSL / 零 `aws-lc-rs` 护栏（纯 `rustls + ring + webpki-roots`）的前提下，将自研 HTTP 客户端替换为 `reqwest` 并评估用成熟纯 Rust ACME 库替代自研实现，大幅压缩传输层维护面。
 - **`sbm` 共享运维层与交互式运维 TUI**：原型归档于 [tui-preview.md](tui-preview.md) 与 [operator.rs](../crates/sbm-ui/examples/tui-preview/operator.rs)。现有 CLI 已充分覆盖日常运维；待多节点与账户规模确实超出 CLI 舒适区时再评估重启（届时可直接复用 `v0.13.0` 共享 `sbm-ui`）。
 - **macOS `.app` bundle、原生通知中心、轻量系统托盘与商业签名扩展**：在需要 macOS 原生桌面通知（`UNUserNotificationCenter`）、菜单栏/系统托盘或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时再另立专题，并按需扩展 `windows-arm64` 原生构建。
 - **客户端不可变对象安全 GC**：为 `store/<sha256>/sing-box` 与 `rules/<sha256>.srs` 设计不误删已提交状态、运行实例或 Linux TUN 特权快照引用对象的安全回收策略。

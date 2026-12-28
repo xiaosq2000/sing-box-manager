@@ -1101,7 +1101,6 @@ pub struct PortalQuotaBanner {
     pub node_name: String,
     pub node: QuotaProtectedNode,
     pub subject_to_auto: bool,
-    pub measured: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]

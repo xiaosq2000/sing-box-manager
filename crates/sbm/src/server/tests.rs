@@ -164,6 +164,7 @@ async fn assert_edge_only(state: &AppState, account_id: i64, token: &str) {
         "近 30 天流量趋势",
         "热门访问域名",
         "generation-123.example.org",
+        "流量限制状态同步中",
         "执行回执未知",
     ] {
         assert!(!html.contains(forbidden), "{forbidden}");
@@ -188,7 +189,7 @@ async fn disabled_stats_hide_usage_but_not_manual_protection() {
         StatusCode::NOT_FOUND
     );
     let html = portal_html(&state, token).await;
-    assert!(html.contains("执行回执未知"));
+    assert!(html.contains("流量限制状态同步中"));
     assert!(html.contains(r#"<aside class="notice" role="status">"#));
     assert!(
         !html.contains("<summary>个人用量</summary>")
@@ -305,7 +306,7 @@ async fn subscriber_usage_follows_selectable_nodes_consistently() {
             assert!(html.contains("generation-123.example.org"));
             assert!(html.contains("generation-456.example.org"));
             assert!(!html.contains("generation-789.example.org"));
-            assert!(html.contains("执行回执未知"));
+            assert!(html.contains("流量限制状态同步中"));
             check_generation(get(&state, token.clone(), "usage").await, "usage", 579).await;
         } else {
             assert_edge_only(&state, account.id, &token).await;

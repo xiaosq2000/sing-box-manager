@@ -94,7 +94,7 @@
   <details id="nodes"{% if expand_nodes %} open{% endif %}><summary>可用节点</summary>
     {% if expand_nodes %}<p class="nodes-caption">共享用量</p>{% endif %}
     <ul class="node-list">{% for node in nodes %}
-      <li><strong>{{ node.name }}</strong>{% if node.is_default %}<small>默认</small>{% endif %}{% if let Some(note) = node.note %}<span class="muted">{{ note }}</span>{% endif %}{% if let Some(su) = node.shared_usage %}<div class="shared-usage"><div class="dates"><span class="usage-nums"><span>剩余 {{ su.remaining }}</span><small>已用 {{ su.percent }}</small>{% if su.stale %}<small>旧数据</small>{% endif %}</span>{% if let Some(reset) = su.reset %}<small>重置日 {{ reset }}</small>{% endif %}</div>{{ su.bar|safe }}</div>{% endif %}</li>
+      <li><strong>{{ node.name }}</strong>{% if node.is_default %}<small>默认</small>{% endif %}{% if let Some(note) = node.note %}<span class="muted">{{ note }}</span>{% endif %}{% if let Some(su) = node.shared_usage %}<div class="shared-usage"><div class="dates"><span class="usage-nums"><span>剩余 {{ su.remaining }}</span><small>已用 {{ su.percent }}</small>{% if su.stale %}<small>流量统计数据可能有延迟</small>{% endif %}</span>{% if let Some(reset) = su.reset %}<small>重置日 {{ reset }}</small>{% endif %}</div>{{ su.bar|safe }}</div>{% endif %}</li>
     {% endfor %}</ul>
   </details>
   {% endif %}

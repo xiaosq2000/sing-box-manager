@@ -423,27 +423,35 @@ pub(crate) async fn status_for(
     })
 }
 
+pub(crate) fn is_active_protection(n: &sbm_model::QuotaProtectedNode) -> bool {
+    n.decision == sbm_model::QuotaDecision::Suspended
+        || n.node_protected
+        || n.node_blocked
+        || n.personal_exceeded
+        || n.privileged_exempt
+        || n.recovering
+}
+
 pub(crate) fn protection_label(n: &sbm_model::QuotaProtectedNode, zh: bool) -> String {
     use sbm_model::{QuotaDecision as D, QuotaEnforcement as E, QuotaObservation as O};
     let t = |z: &'static str, e: &'static str| if zh { z } else { e };
+    let exempt = n.privileged_exempt && !n.recovering;
     let status = match (n.decision, n.enforcement) {
-        (D::Unknown, _) => t("限制未知", "Decision unknown"),
-        (_, E::Unknown) if n.privileged_exempt && !n.recovering => {
-            t("节点保护豁免 · 回执未知", "Exempt · unconfirmed")
-        }
-        (_, E::Unknown) => t("执行回执未知", "Receipt unknown"),
+        _ if exempt => t("节点保护豁免", "Exempt"),
         (_, E::Pending) if n.recovering => t("恢复处理中", "Recovering"),
-        (_, E::Pending) if n.privileged_exempt && !n.recovering => t("节点保护豁免", "Exempt"),
-        (D::Suspended, E::Pending) => t("等待生效", "Pending"),
-        (D::Allowed, E::Pending) => t("已允许 · 待确认", "Allowed · pending"),
         (D::Suspended, E::Verified) => t("已暂停", "Suspended"),
-        (D::Allowed, _) if n.privileged_exempt => t("节点保护豁免", "Exempt"),
+        (D::Suspended, E::Pending) => t("等待生效", "Pending"),
+        (D::Allowed, E::Pending) => t("已允许 · 同步中", "Allowed · syncing"),
+        (D::Unknown, _) | (_, E::Unknown) => t("状态同步中", "Syncing"),
         (D::Allowed, _) => t("已允许", "Allowed"),
     };
-    let health = match n.observation {
-        O::Healthy => "",
-        O::Degraded => t(" · 统计降级", " · degraded"),
-        O::Disabled => t(" · 统计关闭", " · stats off"),
+    let health = if exempt {
+        ""
+    } else {
+        match n.observation {
+            O::Healthy | O::Disabled => "",
+            O::Degraded => t(" · 可能有延迟", " · delayed"),
+        }
     };
     format!("{status}{health}")
 }
@@ -456,7 +464,7 @@ fn protection_lines(
     use sbm_model::{QuotaDecision as D, QuotaEnforcement as E};
     let t = |z: &'static str, e: &'static str| if zh { z } else { e };
     let mut lines = vec![];
-    for n in nodes {
+    for n in nodes.iter().filter(|n| is_active_protection(n)) {
         let protection = protection_label(n, zh);
         lines.push(format!("{protection} · {}", n.node_id));
         if !compact && n.decision == D::Suspended {
@@ -571,11 +579,6 @@ impl StatusSnapshot {
                     continue;
                 };
                 let rem = format_bytes(su.remaining_bytes());
-                let stale = if su.stale {
-                    t(" 旧数据", " stale")
-                } else {
-                    ""
-                };
                 let reset = su
                     .reset_date_slash()
                     .map(|d| format!("  {} {d}", t("重置日", "Resets")))
@@ -585,10 +588,19 @@ impl StatusSnapshot {
                 } else {
                     format!("{rem} left ({pct:.1}%)")
                 };
-                lines.push(format!("{}: {body}{stale}{reset}", su.node_id));
+                if su.stale && !compact {
+                    let note = t("流量统计数据可能有延迟", "usage data may be delayed");
+                    lines.push(format!("{}: {body}{reset} · {note}", su.node_id));
+                } else {
+                    lines.push(format!("{}: {body}{reset}", su.node_id));
+                    if su.stale {
+                        lines.push(t("流量统计数据可能有延迟", "Usage data may be delayed").into());
+                    }
+                }
             }
         }
-        if self.use_quota_endpoint() && !nodes.is_empty() {
+        let has_active_protection = nodes.iter().any(is_active_protection);
+        if self.use_quota_endpoint() && has_active_protection {
             lines.push(format!(
                 "{} ({})",
                 t("保护", "Protection"),
@@ -606,7 +618,7 @@ impl StatusSnapshot {
                 format_bytes(q.billed_bytes),
                 format_bytes(q.limit_bytes)
             ));
-            if nodes.is_empty() {
+            if !has_active_protection {
                 lines.push(format!(
                     "{} {} · {}",
                     t("重置", "Reset"),
@@ -616,7 +628,7 @@ impl StatusSnapshot {
             }
         }
         if let Some(at) = self.usage_fetched_at.as_deref().or_else(|| {
-            (!nodes.is_empty() || !self.shared_usage.is_empty())
+            (has_active_protection || !self.shared_usage.is_empty())
                 .then_some(self.quota_fetched_at.as_deref())
                 .flatten()
         }) {

@@ -464,7 +464,8 @@ async fn portal_local_personal_meter_and_provider_reserve_are_independent() {
     t2.record_collector_health("main", now2, true).unwrap();
     publish(&s2, EffectiveRoster::load(&s2, &db2).unwrap());
     let (port2, server2) = wal_server(&s2).await;
-    // Before any provider observation exists, non-privileged user gets Degraded/Unknown.
+    // Before any provider observation exists, an unprotected node does not emit scary
+    // subscriber notices for regular or privileged users.
     let (code, _, body) = http_request(
         port2,
         "GET",
@@ -474,11 +475,22 @@ async fn portal_local_personal_meter_and_provider_reserve_are_independent() {
     .await;
     assert_eq!(code, 200);
     let reg_usage: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(reg_usage["quota_protected_nodes"][0]["decision"], "unknown");
-    assert_eq!(
-        reg_usage["quota_protected_nodes"][0]["observation"],
-        "degraded"
+    assert!(
+        reg_usage["quota_protected_nodes"].is_null()
+            || reg_usage["quota_protected_nodes"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "unprotected node without provider observation should not emit a subscriber protection notice: {reg_usage}"
     );
+    let (code, _, reg_html) = http_request(
+        port2,
+        "GET",
+        &format!("/sub/{}/", regular.subscription_token.expose_secret()),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(!reg_html.contains(r#"<aside class="notice""#));
     // Insert expired provider observation; privileged user with healthy local telemetry stays clean.
     expired_obs.next_reset_unix = expired_obs.observed_at_unix - 1;
     db2.upsert_provider_observation(&expired_obs).unwrap();
@@ -724,7 +736,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     assert!(
         both.contains("Main Node 当前处于流量保护期")
             && both.contains("当前账户本月 Main Node 流量配额已达上限")
-            && both.contains("按最近已知计量判断")
+            && both.contains("流量统计数据可能有延迟")
     );
     db.set_account_privilege("alice", true).unwrap();
     publish(&s, EffectiveRoster::load(&s, &db).unwrap());
@@ -733,7 +745,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
     db.set_node_quota_override(&cycle, OverrideMode::Allow)
         .unwrap();
     let personal = html().await;
-    assert!(personal.contains("已达上限") && !personal.contains("等待执行确认"));
+    assert!(personal.contains("已达上限") && !personal.contains("流量保护策略生效中"));
     db.set_node_quota_override(&cycle, OverrideMode::Protect)
         .unwrap();
     db.set_account_quota("alice", None).unwrap();
@@ -756,7 +768,7 @@ async fn portal_preserves_both_causes_privilege_and_scope_during_telemetry_loss(
         .unwrap();
     let excluded = html().await;
     assert!(!excluded.contains("当前账户本月 Main Node 流量配额已达上限"));
-    assert!(!excluded.contains("流量保护期") && !excluded.contains("流量统计降级"));
+    assert!(!excluded.contains("流量保护期") && !excluded.contains("流量统计数据可能有延迟"));
     server.abort();
     drop(db);
     fs::remove_dir_all(dir).unwrap();
@@ -783,9 +795,8 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
         current_cycle(&s, Utc::now() - chrono::Duration::days(32)).unwrap();
     publish(&s, previous);
     let rollover = html().await;
-    assert!(rollover.contains("流量统计降级，本周期暂无可用计量"));
-    assert!(!rollover.contains("执行回执未知"));
-    assert!(!rollover.contains("等待执行确认"));
+    assert!(!rollover.contains(r#"<aside class="notice""#));
+    assert!(!rollover.contains("流量统计降级") && !rollover.contains("执行回执未知"));
     publish(&s, EffectiveRoster::load(&s, &db).unwrap());
     db.set_account_enabled("bob", false).unwrap();
     assert_eq!(
@@ -793,19 +804,19 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
         "pending"
     );
     let unaffected = html().await;
-    assert!(!unaffected.contains("等待执行确认") && !unaffected.contains("执行回执未知"));
+    assert!(!unaffected.contains(r#"<aside class="notice""#));
     db.set_account_privilege("alice", true).unwrap();
     fs::remove_file(&s.reconcile_status_path).unwrap();
     let exempt = html().await;
-    assert!(!exempt.contains("执行回执未知") && !exempt.contains("流量统计降级"));
+    assert!(!exempt.contains(r#"<aside class="notice""#));
     publish(&s, EffectiveRoster::load(&s, &db).unwrap());
     db.set_node_quota_override(&cycle, OverrideMode::Protect)
         .unwrap();
     let pending = html().await;
     assert!(pending.contains("Main Node 处于流量保护期，当前账户不受此次限制"));
-    assert!(!pending.contains("等待执行确认") && !pending.contains("流量统计降级"));
+    assert!(!pending.contains("流量保护策略生效中") && !pending.contains("流量统计数据可能有延迟"));
     db.set_account_privilege("alice", false).unwrap();
-    assert!(html().await.contains("等待执行确认"));
+    assert!(html().await.contains("Main Node 流量保护策略生效中"));
     publish(&s, EffectiveRoster::load(&s, &db).unwrap());
     db.set_account_enabled("bob", true).unwrap();
     db.set_account_privilege("bob", true).unwrap();
@@ -816,12 +827,12 @@ async fn portal_receipts_are_scoped_to_this_accounts_causes() {
     let suspended = html().await;
     let date = cycle.cycle_end.succ_opt().unwrap();
     assert!(suspended.contains(&format!("Main Node 当前处于流量保护期，预计于 {date} 恢复")));
-    assert!(!suspended.contains("等待执行确认"));
+    assert!(!suspended.contains("流量保护策略生效中"));
     db.set_node_quota_override(&cycle, OverrideMode::Allow)
         .unwrap();
     let allowed = html().await;
     assert!(allowed.contains("流量限制恢复处理中"));
-    assert!(!allowed.contains("流量统计降级"));
+    assert!(!allowed.contains("流量统计数据可能有延迟"));
     let (code, _, body) = http_request(port, "GET", &format!("{url}usage"), &[]).await;
     assert_eq!(code, 200);
     let usage: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -919,7 +930,7 @@ async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
         .unwrap();
     let (code, _, body) = http_request(port, "GET", &url, &[]).await;
     assert_eq!(code, 200);
-    assert!(!body.contains("执行回执未知") && !body.contains("等待执行确认"));
+    assert!(!body.contains("流量限制状态同步中") && !body.contains("流量保护策略生效中"));
     assert_eq!(run("protect")["saved"], true);
     assert!(s.sync_trigger_path.is_file());
     assert_eq!(run("status")["enforcement"], "unknown");
@@ -927,7 +938,7 @@ async fn manual_quota_cli_and_portal_when_statistics_are_disabled() {
         http_request(port, "GET", &url, &[])
             .await
             .2
-            .contains("执行回执未知")
+            .contains("流量限制状态同步中")
     );
     let confirm = || publish(&s, EffectiveRoster::load(&s, &db).unwrap());
     confirm();
