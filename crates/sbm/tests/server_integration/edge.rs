@@ -100,7 +100,10 @@ async fn subscriber_scope_follows_selection_not_portal_meter_or_default_node() {
             let (code, _, html) = http_request(port, "GET", &url, &[]).await;
             assert_eq!(code, 200);
             assert!(!html.contains("Private Site") && !html.contains("Main Node (hidden)"));
-            assert_eq!(html.contains("本期用量"), both && enabled);
+            assert_eq!(
+                html.contains("<summary>个人用量</summary>"),
+                both && enabled
+            );
             assert_eq!(html.matches(r#"<aside class="notice""#).count(), ids.len());
             if both {
                 for id in ids {
@@ -1817,6 +1820,158 @@ esac
     ] {
         assert!(!root.join(path).exists())
     }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn shared_usage_enforces_scheme_a_authorization_provider_and_local_portal_meter() {
+    let (dir, mut s) = fixture();
+    let mut hidden = s.nodes["edge"].clone();
+    hidden.name = "Hidden Node".into();
+    hidden.host = "hidden.example.org".into();
+    hidden.ssh_target = Some("hidden-alias".into());
+    s.nodes.insert("hidden".into(), hidden);
+
+    let now = Utc::now().timestamp();
+    let total = 1000u64 << 30;
+    let shared_cap = 900u64 << 30;
+    let mut db = Store::open(&s.database_path).unwrap();
+    for (id, used, observed_at, next_reset) in [
+        // Portal: inside privileged reserve (950 / 1000 GiB) -> clamped to 900 / 900 for ordinary.
+        ("main", 950 << 30, now - 60, now + 86_400 * 10),
+        // Edge: healthy green tier (450 / 900 GiB = 50.0% for ordinary).
+        ("edge", 450 << 30, now - 60, now + 86_400 * 15),
+        // Hidden: unauthorized node must never appear.
+        ("hidden", 100 << 30, now - 60, now + 86_400 * 20),
+    ] {
+        let mut obs = quota_policy::provider_fixture(&mut s, id);
+        obs.used_bytes = used;
+        obs.plan_total_bytes = total;
+        obs.observed_at_unix = observed_at;
+        obs.next_reset_unix = next_reset;
+        db.upsert_provider_observation(&obs).unwrap();
+    }
+    db.ensure_all_nodes_secrets(&s).unwrap();
+
+    let alice = db.create_account("alice", &[Protocol::Trojan]).unwrap();
+    let bob = db.create_account("bob", &[Protocol::Trojan]).unwrap();
+    db.set_account_privilege("bob", true).unwrap();
+    for user in ["alice", "bob"] {
+        db.set_account_node_policy(
+            user,
+            &AccountNodePolicy {
+                mode: NodeSelectionMode::Manual,
+                allowed_nodes: vec!["main".into(), "edge".into()],
+                preferred_node: Some("main".into()),
+            },
+        )
+        .unwrap();
+    }
+
+    let (port, server) = wal_server(&s).await;
+    let alice_url = format!("/sub/{}/", alice.subscription_token.expose_secret());
+    let bob_url = format!("/sub/{}/", bob.subscription_token.expose_secret());
+
+    let alice_quota = subscriber_quota(port, &alice_url).await;
+    let alice_ids: Vec<_> = alice_quota
+        .shared_usage
+        .iter()
+        .map(|u| u.node_id.as_str())
+        .collect();
+    assert_eq!(alice_ids, vec!["edge", "main"]);
+    let alice_edge = &alice_quota.shared_usage[0];
+    let alice_main = &alice_quota.shared_usage[1];
+    assert_eq!(
+        (alice_edge.used_bytes, alice_edge.limit_bytes),
+        (450 << 30, shared_cap)
+    );
+    assert_eq!(
+        (alice_main.used_bytes, alice_main.limit_bytes),
+        (shared_cap, shared_cap)
+    );
+
+    let bob_quota = subscriber_quota(port, &bob_url).await;
+    let bob_main = bob_quota
+        .shared_usage
+        .iter()
+        .find(|u| u.node_id == "main")
+        .unwrap();
+    assert_eq!(
+        (bob_main.used_bytes, bob_main.limit_bytes),
+        (950 << 30, total)
+    );
+
+    let (code, _, html) = http_request(port, "GET", &alice_url, &[]).await;
+    assert_eq!(code, 200);
+    assert!(html.contains(r#"<details id="nodes" open><summary>可用节点</summary>"#));
+    assert!(html.contains(r#"<p class="nodes-caption">共享用量</p>"#));
+    assert!(html.contains("<span>剩余 450 GiB</span><small>已用 50.0%</small>"));
+    assert!(html.contains("<span>剩余 0 B</span><small>已用 100.0%</small>"));
+    assert!(html.contains("重置日 "));
+    assert!(html.contains(r#"fill="var(--success)""#));
+    assert!(html.contains(r#"fill="var(--danger)""#));
+    assert!(!html.contains("Hidden Node"));
+
+    // Expired provider cycle is omitted instead of displaying stale past-cycle percentages.
+    let mut expired = quota_policy::provider_fixture(&mut s, "edge");
+    expired.used_bytes = 890 << 30;
+    expired.plan_total_bytes = total;
+    expired.observed_at_unix = now - 7200;
+    expired.next_reset_unix = now - 60;
+    expired.observation_generation += 1;
+    db.upsert_provider_observation(&expired).unwrap();
+    let after_expiry = subscriber_quota(port, &alice_url).await;
+    assert_eq!(
+        after_expiry
+            .shared_usage
+            .iter()
+            .map(|u| u.node_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["main"]
+    );
+    server.abort();
+
+    // Non-provider Portal node with plan_total (even without privileged_reserve) serves local-meter shared usage.
+    s.nodes.get_mut("main").unwrap().provider = None;
+    s.nodes.get_mut("main").unwrap().protection_source = None;
+    s.nodes.get_mut("main").unwrap().privileged_reserve = None;
+    s.nodes.get_mut("main").unwrap().billing_multiplier = 1.0;
+    s.nodes.get_mut("main").unwrap().plan_total_bytes = Some(100 << 30);
+    s.traffic_stats.enabled = true;
+    let now_dt = Utc::now();
+    let mut tdb =
+        TelemetryStore::open(&sbm::telemetry::telemetry_db_path(&s.database_path)).unwrap();
+    let today = sbm::time::local_date(now_dt, &s.traffic_stats.timezone).unwrap();
+    tdb.apply_usage_deltas(
+        &[UsageRowDelta {
+            node_id: "main".into(),
+            usage_date: today,
+            account_id: alice.id,
+            protocol: "trojan".into(),
+            upload_bytes: 20 << 30,
+            download_bytes: 55 << 30,
+        }],
+        &now_dt.to_rfc3339(),
+    )
+    .unwrap();
+    tdb.record_collector_health("main", now_dt, true).unwrap();
+    drop(tdb);
+    let (port, server) = wal_server(&s).await;
+    let local_quota = subscriber_quota(port, &alice_url).await;
+    let local_main = local_quota
+        .shared_usage
+        .iter()
+        .find(|u| u.node_id == "main")
+        .unwrap();
+    assert_eq!(local_main.used_bytes, 75 << 30);
+    assert_eq!(local_main.limit_bytes, 100 << 30);
+    assert!(!local_main.stale);
+    let (code, _, html) = http_request(port, "GET", &alice_url, &[]).await;
+    assert_eq!(code, 200);
+    assert!(html.contains("<span>剩余 25.0 GiB</span><small>已用 75.0%</small>"));
+    assert!(html.contains(r#"fill="var(--warn)""#));
+    server.abort();
     drop(db);
     fs::remove_dir_all(dir).unwrap();
 }

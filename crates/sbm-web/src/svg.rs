@@ -72,6 +72,20 @@ pub fn render_quota_bar_svg(usage: &Usage) -> String {
     )
 }
 
+pub fn render_shared_usage_bar_svg(pct: f64, remaining_text: &str) -> String {
+    let ink = if pct >= 90.0 {
+        "var(--danger)"
+    } else if pct >= 70.0 {
+        "var(--warn)"
+    } else {
+        "var(--success)"
+    };
+    let fill = pct.clamp(0.0, 100.0) * 6.0;
+    format!(
+        r#"<svg class="quota-svg" viewBox="0 0 600 4" preserveAspectRatio="none" role="img" aria-label="共享用量已用 {pct:.1}%，剩余 {remaining_text}"><rect width="600" height="4" rx="2" fill="var(--border)"/><rect width="{fill:.2}" height="4" rx="2" fill="{ink}"/></svg>"#
+    )
+}
+
 #[derive(Template)]
 #[template(
     ext = "html",

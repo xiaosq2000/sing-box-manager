@@ -215,7 +215,7 @@ fn rendered_html_has_zero_external_assets_and_small_js_budget() {
     let footer = html.split_once("<footer>").unwrap().1;
     let i_guide = footer.find("<summary>使用说明</summary>").unwrap();
     let i_faq = footer.find("<summary>常见问题</summary>").unwrap();
-    let i_usage = footer.find("<summary>本期用量</summary>").unwrap();
+    let i_usage = footer.find("<summary>个人用量</summary>").unwrap();
     assert!(i_guide < i_faq && i_faq < i_usage);
     assert!(html.find("订阅链接").unwrap() < html.find("ipcheck.ing").unwrap());
     assert!(!html.contains("浏览器等桌面应用也会走代理吗"));
@@ -323,6 +323,7 @@ fn nodes_and_contact_are_escaped_plain_text() {
         name: "<name>".into(),
         is_default: true,
         note: Some("<note>".into()),
+        shared_usage: None,
     });
     m.contact = Some("https://example.org/<contact>".into());
     m.daily_series[1].date = "2026-<date>".into();
@@ -344,7 +345,7 @@ fn nodes_and_contact_are_escaped_plain_text() {
         "<summary>使用说明</summary>",
         "<summary>常见问题</summary>",
         "<summary>可用节点</summary>",
-        "<summary>本期用量</summary>",
+        "<summary>个人用量</summary>",
         "<summary>联系管理员</summary>",
     ]
     .map(|marker| footer.find(marker).unwrap());
@@ -354,10 +355,75 @@ fn nodes_and_contact_are_escaped_plain_text() {
         name: "other".into(),
         is_default: false,
         note: None,
+        shared_usage: None,
     });
     let html = render_portal_html(&m).unwrap();
     assert!(
         html.contains("先选节点、再选线路") && !html.contains("建议在配置详情中开启自动更新。")
+    );
+}
+
+#[test]
+fn shared_usage_renders_color_tiers_expands_nodes_and_escapes_reset_date() {
+    let mut m = base_model();
+    m.nodes = vec![
+        sbm_model::PortalNodeSummary {
+            name: "Tokyo".into(),
+            is_default: true,
+            note: Some("CN2".into()),
+            shared_usage: Some(sbm_model::NodeSharedUsage {
+                node_id: "tokyo".into(),
+                used_bytes: 420 << 30,
+                limit_bytes: 900 << 30,
+                reset_date: Some("2027-01-15".into()),
+                reset_at_unix: None,
+                stale: false,
+            }),
+        },
+        sbm_model::PortalNodeSummary {
+            name: "Singapore".into(),
+            is_default: false,
+            note: None,
+            shared_usage: Some(sbm_model::NodeSharedUsage {
+                node_id: "sg".into(),
+                used_bytes: 720 << 30,
+                limit_bytes: 900 << 30,
+                reset_date: Some("2027-01-20".into()),
+                reset_at_unix: None,
+                stale: true,
+            }),
+        },
+        sbm_model::PortalNodeSummary {
+            name: "Los Angeles".into(),
+            is_default: false,
+            note: None,
+            shared_usage: Some(sbm_model::NodeSharedUsage {
+                node_id: "lax".into(),
+                used_bytes: 900 << 30,
+                limit_bytes: 900 << 30,
+                reset_date: Some("2027-02-<script>".into()),
+                reset_at_unix: None,
+                stale: false,
+            }),
+        },
+    ];
+    let html = render_portal_html(&m).unwrap();
+    assert!(html.contains(r#"<details id="nodes" open><summary>可用节点</summary>"#));
+    assert!(html.contains(r#"<p class="nodes-caption">共享用量</p>"#));
+    assert!(html.contains("<span>剩余 480 GiB</span><small>已用 46.7%</small>"));
+    assert!(html.contains("重置日 2027/01/15"));
+    assert!(html.contains(r#"fill="var(--success)""#));
+    assert!(
+        html.contains("<span>剩余 180 GiB</span><small>已用 80.0%</small><small>旧数据</small>")
+    );
+    assert!(html.contains(r#"fill="var(--warn)""#));
+    assert!(html.contains("<span>剩余 0 B</span><small>已用 100.0%</small>"));
+    assert!(html.contains(r#"fill="var(--danger)""#));
+    assert!(!html.contains("共享用量 ·"));
+    assert!(!html.contains("2027/02/<script>"));
+    assert!(
+        html.contains("重置日 2027/02/&#60;script&#62;")
+            || html.contains("重置日 2027/02/&lt;script&gt;")
     );
 }
 
@@ -367,5 +433,5 @@ fn usage_and_domains_are_absent_without_telemetry() {
     m.show_user_domains = true;
     m.usage = None;
     let html = render_portal_html(&m).unwrap();
-    assert!(!html.contains("本期用量") && !html.contains("secret-domain.example"));
+    assert!(!html.contains("个人用量") && !html.contains("secret-domain.example"));
 }

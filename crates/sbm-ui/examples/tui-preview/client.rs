@@ -12,11 +12,24 @@ use crate::{
 struct Node {
     name: &'static str,
     ms: u16,
+    shared_pct: f64,
+    remaining: &'static str,
+    reset: &'static str,
 }
 
 impl Node {
     fn latency(&self, protocol: usize) -> u16 {
         self.ms + 9 * protocol as u16
+    }
+
+    fn shared_pct_role(&self) -> Option<Role> {
+        if self.shared_pct >= 90.0 {
+            Some(Role::Error)
+        } else if self.shared_pct >= 70.0 {
+            Some(Role::Warn)
+        } else {
+            None
+        }
     }
 }
 
@@ -24,18 +37,30 @@ const NODES: [Node; 4] = [
     Node {
         name: "Singapore",
         ms: 34,
+        shared_pct: 46.7,
+        remaining: "480 GiB",
+        reset: "2027/01/15",
     },
     Node {
         name: "Tokyo",
         ms: 48,
+        shared_pct: 78.5,
+        remaining: "194 GiB",
+        reset: "2027/01/20",
     },
     Node {
         name: "Los Angeles",
         ms: 126,
+        shared_pct: 94.2,
+        remaining: "52.2 GiB",
+        reset: "2027/01/05",
     },
     Node {
         name: "Frankfurt",
         ms: 182,
+        shared_pct: 21.0,
+        remaining: "711 GiB",
+        reset: "2027/01/28",
     },
 ];
 
@@ -565,14 +590,44 @@ impl Client {
             title.spans.push(ui.span(format!("   {label}"), role));
         }
 
+        let node = &self.nodes[self.node];
+        let pct_text = format!("({:.1}%)", node.shared_pct);
+        let pct_span = match node.shared_pct_role() {
+            Some(role) => ui.span(pct_text, role),
+            None => Span::raw(pct_text),
+        };
+        let lead = if ui.zh {
+            format!("剩余 {} ", node.remaining)
+        } else {
+            format!("{} left ", node.remaining)
+        };
+        let col = if ui.zh { 11 } else { 15 };
+        let shared_row = Line::from(vec![
+            ui.span(
+                pad_right_display(ui.t("共享用量", "Shared Usage"), col),
+                Role::Muted,
+            ),
+            Span::raw(lead.clone()),
+            pct_span.clone(),
+        ]);
+        let reset_row = Line::from(ui.span(
+            format!(
+                "{}{} {}",
+                " ".repeat(col),
+                ui.t("重置", "Resets"),
+                node.reset
+            ),
+            Role::Muted,
+        ));
+
         if let Some(p) = self.protocol {
             let protocol = &PROTOCOLS[p];
             let guide = protocol.guide(ui);
-            let mut full = vec![
-                title,
-                Line::from(protocol.transport).dim(),
-                guide.summary.into(),
-            ];
+            let mut full = vec![title];
+            if self.protocols_only() {
+                full.push(shared_row);
+            }
+            full.extend([Line::from(protocol.transport).dim(), guide.summary.into()]);
             full.extend(guide.detail.map(Line::from));
             full.push(Line::from(ui.t("d 诊断当前连接", "d Check live connection")).dim());
             let mut compact = protocol.heading();
@@ -581,7 +636,7 @@ impl Client {
                 .push(Span::raw(ui.t("  d 当前连接", "  d Live")).dim());
             (full, [compact, guide.summary.into()])
         } else {
-            let mut full = vec![title];
+            let mut full = vec![title, shared_row, reset_row, Line::default()];
             for protocol in &PROTOCOLS {
                 full.push(protocol.heading());
                 full.push(Line::from(protocol.guide(ui).summary).dim());

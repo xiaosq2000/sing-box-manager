@@ -224,6 +224,8 @@ pub struct StatusSnapshot {
     pub usage_fetched_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_nodes: Vec<sbm_model::QuotaProtectedNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_usage: Vec<sbm_model::NodeSharedUsage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quota_fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +370,7 @@ pub(crate) async fn status_for(
         && fetched.quota_fetched_at == state.quota_fetched_at
         && state.quota_status.is_some();
     let projected = state.display_usage(usage_fresh);
+    let projected_quota = state.display_quota_status(quota_fresh).unwrap_or_default();
 
     let shell_scope_active = if Layout::current_os() == ClientOs::Windows {
         cfg.capture_mode == CaptureMode::Proxy && cfg.proxy_scopes.shell
@@ -411,7 +414,8 @@ pub(crate) async fn status_for(
         usage_fresh,
         usage_fetched_at: state.usage_fetched_at.clone(),
         quota_fresh,
-        quota_nodes: state.display_quota(quota_fresh).unwrap_or_default(),
+        quota_nodes: projected_quota.nodes,
+        shared_usage: projected_quota.shared_usage,
         quota_fetched_at: state.quota_fetched_at.clone(),
         last_refresh_at: state.last_refresh_at.clone(),
     })
@@ -504,6 +508,12 @@ impl StatusSnapshot {
         }
     }
 
+    pub(crate) fn shared_usage_for(&self, node_id: &str) -> Option<&sbm_model::NodeSharedUsage> {
+        self.shared_usage
+            .iter()
+            .find(|u| u.node_id == node_id && u.limit_bytes > 0)
+    }
+
     /// Shared wording for status and the subscription popup. Receipt and telemetry
     /// describe different things: a verified restriction can use degraded data.
     pub(crate) fn usage_lines(&self, zh: bool, compact: bool) -> Vec<String> {
@@ -548,6 +558,39 @@ impl StatusSnapshot {
                 ));
             }
         }
+        if !self.shared_usage.is_empty() {
+            lines.push(format!(
+                "{} ({})",
+                t("共享用量", "Shared Usage"),
+                freshness(self.quota_fresh)
+            ));
+            for su in &self.shared_usage {
+                let Some(pct) = su.used_percent() else {
+                    continue;
+                };
+                let remaining = format_bytes(su.remaining_bytes());
+                let stale = if su.stale {
+                    t(" 旧数据", " stale")
+                } else {
+                    ""
+                };
+                let reset = su
+                    .reset_date_slash()
+                    .map(|d| format!("  {} {d}", t("重置日", "Resets")))
+                    .unwrap_or_default();
+                if zh {
+                    lines.push(format!(
+                        "{}: 剩余 {remaining} ({pct:.1}%){stale}{reset}",
+                        su.node_id
+                    ));
+                } else {
+                    lines.push(format!(
+                        "{}: {remaining} left ({pct:.1}%){stale}{reset}",
+                        su.node_id
+                    ));
+                }
+            }
+        }
         if self.use_quota_endpoint() && !nodes.is_empty() {
             lines.push(format!(
                 "{} ({})",
@@ -562,7 +605,7 @@ impl StatusSnapshot {
         {
             lines.push(format!(
                 "{} {} / {}",
-                t("个人", "Personal"),
+                t("个人用量", "Personal Usage"),
                 format_bytes(q.billed_bytes),
                 format_bytes(q.limit_bytes)
             ));
@@ -576,7 +619,7 @@ impl StatusSnapshot {
             }
         }
         if let Some(at) = self.usage_fetched_at.as_deref().or_else(|| {
-            (!nodes.is_empty())
+            (!nodes.is_empty() || !self.shared_usage.is_empty())
                 .then_some(self.quota_fetched_at.as_deref())
                 .flatten()
         }) {

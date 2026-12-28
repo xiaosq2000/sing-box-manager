@@ -204,8 +204,7 @@ svg {
   margin-bottom: 24px;
 }
 section,
-details,
-#nodes li + li {
+details {
   border-top: 1px solid var(--border);
 }
 section {
@@ -328,6 +327,14 @@ a:hover {
   list-style: none;
   padding: 0;
   margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.nodes-caption {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--muted);
 }
 .bullets {
   padding-left: 1.25em;
@@ -340,9 +347,9 @@ a:hover {
   color: var(--muted);
 }
 #nodes li {
-  padding: 12px 0;
+  padding: 0;
   flex-wrap: wrap;
-  row-gap: 4px;
+  row-gap: 6px;
 }
 #nodes small {
   white-space: nowrap;
@@ -350,6 +357,26 @@ a:hover {
 #nodes .muted {
   margin-left: auto;
   font-size: 14px;
+}
+.shared-usage {
+  flex-basis: 100%;
+  margin-top: 4px;
+}
+.shared-usage .dates {
+  font-size: 13px;
+  gap: 6px 12px;
+}
+.shared-usage .usage-nums {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--ink);
+}
+.shared-usage .usage-nums small {
+  color: var(--muted);
+}
+.shared-usage .quota-svg {
+  margin-top: 8px;
 }
 .dates {
   justify-content: space-between;

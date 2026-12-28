@@ -300,11 +300,97 @@ fn probe_delay(a: &AppState, n: &Node, protocol: Option<usize>) -> Span<'static>
     }
 }
 
+fn label_width(a: &AppState) -> usize {
+    if a.ui.zh { 11 } else { 15 }
+}
+
 fn field(a: &AppState, label: &str, value: Span<'static>) -> Row {
     Line::from(vec![
-        a.ui.span(pad_right_display(label, 11), Role::Muted),
+        a.ui.span(pad_right_display(label, label_width(a)), Role::Muted),
         value,
     ])
+}
+
+fn shared_usage_pct_role(pct: f64) -> Option<Role> {
+    if pct >= 90.0 {
+        Some(Role::Error)
+    } else if pct >= 70.0 {
+        Some(Role::Warn)
+    } else {
+        None
+    }
+}
+
+fn shared_usage_block(
+    a: &AppState,
+    su: &sbm_model::NodeSharedUsage,
+    width: usize,
+) -> Option<(Vec<Row>, Vec<Span<'static>>)> {
+    let pct = su.used_percent()?;
+    let t = |z, e| a.t(z, e);
+    let col = label_width(a);
+    let value_width = width.saturating_sub(col).max(8);
+    let remaining = format_bytes(su.remaining_bytes());
+    let pct_text = format!("({pct:.1}%)");
+    let pct_span = match shared_usage_pct_role(pct) {
+        Some(role) => a.ui.span(pct_text.clone(), role),
+        None => Span::raw(pct_text.clone()),
+    };
+    let lead = if a.ui.zh {
+        format!("剩余 {remaining} ")
+    } else {
+        format!("{remaining} left ")
+    };
+    let lead_w = sbm_ui::display_width(&lead);
+    let pct_w = sbm_ui::display_width(&pct_text);
+    let label = a.ui.span(
+        pad_right_display(t("共享用量", "Shared Usage"), col),
+        Role::Muted,
+    );
+    let mut rows = Vec::with_capacity(2);
+    if lead_w + pct_w <= value_width {
+        rows.push(Line::from(vec![
+            label,
+            Span::raw(lead.clone()),
+            pct_span.clone(),
+        ]));
+    } else {
+        rows.push(Line::from(vec![
+            label,
+            Span::raw(truncate_display(&format!("{lead}{pct_text}"), value_width)),
+        ]));
+    }
+    let stale_tag = if su.stale {
+        t("  旧数据", "  stale")
+    } else {
+        ""
+    };
+    if let Some(date) = su
+        .reset_date_slash()
+        .map(|d| clean(&d))
+        .filter(|d| !d.is_empty())
+    {
+        let text = format!("{} {date}{stale_tag}", t("重置", "Resets"));
+        let indent = width
+            .saturating_sub(sbm_ui::display_width(&text))
+            .clamp(2, col);
+        rows.push(Line::from(
+            a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
+        ));
+    } else if su.stale {
+        let text = t("旧数据", "stale");
+        let indent = width
+            .saturating_sub(sbm_ui::display_width(text))
+            .clamp(2, col);
+        rows.push(Line::from(
+            a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
+        ));
+    }
+    let mut summary = vec![Span::raw(lead), pct_span];
+    if su.stale {
+        summary.push(a.ui.span(t(" 旧数据", " stale"), Role::Muted));
+    }
+    Some((rows, summary))
 }
 
 // Return both layouts from the same ID join; compact quota must retain its age.
@@ -312,17 +398,25 @@ fn node_usage(
     a: &AppState,
     n: &Node,
     width: usize,
-) -> (Vec<Row>, Option<Span<'static>>, Option<String>) {
+) -> (Vec<Row>, Option<Line<'static>>, Option<String>) {
     let t = |z, e| a.t(z, e);
-    let label = t("用量", "Usage");
-    let value_width = width.saturating_sub(11).max(8);
+    let label = t("个人用量", "Personal Usage");
+    let col = label_width(a);
+    let value_width = width.saturating_sub(col).max(8);
     if a.privacy_mask {
         return (vec![], None, None);
     }
     let Some(s) = &a.status else {
         let value = a.ui.span(t("不可用", "Unavailable"), Role::Muted);
-        return (vec![field(a, label, value.clone())], Some(value), None);
+        return (
+            vec![field(a, label, value.clone())],
+            Some(value.into()),
+            None,
+        );
     };
+    let shared = s
+        .shared_usage_for(&n.id)
+        .and_then(|su| shared_usage_block(a, su, width));
     let quota = s
         .usage
         .as_ref()
@@ -339,10 +433,16 @@ fn node_usage(
         let text = format!("{} {date}{suffix}", t("重置", "Resets"));
         let indent = width
             .saturating_sub(sbm_ui::display_width(&text))
-            .clamp(2, 11);
+            .clamp(2, col);
         Line::from(a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted))
     };
-    let (mut rows, summary) = if let Some(q) = quota {
+    let mut rows = Vec::new();
+    let mut summary = None;
+    if let Some((shared_rows, shared_summary)) = shared {
+        rows.extend(shared_rows);
+        summary = Some(Line::from(shared_summary));
+    }
+    if let Some(q) = quota {
         let age = if s.quota_stale {
             t(" · 旧周期", " · past cycle")
         } else {
@@ -354,16 +454,18 @@ fn node_usage(
             format_bytes(q.billed_bytes),
             format_bytes(q.limit_bytes)
         );
-        let mut rows = vec![field(
+        rows.push(field(
             a,
             label,
             truncate_display(&amount, value_width).into(),
-        )];
+        ));
         let resume = clean(&q.resume_date);
         if !resume.is_empty() {
             rows.push(resets(&resume, age));
         }
-        (rows, format!("{pct}{age}").into())
+        if summary.is_none() {
+            summary = Some(Line::from(format!("{pct}{age}")));
+        }
     } else if let Some((u, nu)) = recorded {
         let age = if s.cycle_stale {
             t(" · 旧周期", " · past cycle")
@@ -371,7 +473,7 @@ fn node_usage(
             ""
         };
         let billed = format_bytes(nu.billed_bytes);
-        let mut rows = vec![field(a, label, billed.clone().into())];
+        rows.push(field(a, label, billed.clone().into()));
         let end = clean(&u.cycle_end);
         if !end.is_empty() {
             let date = end
@@ -384,13 +486,15 @@ fn node_usage(
             let text = t("旧周期", "past cycle");
             let indent = width
                 .saturating_sub(sbm_ui::display_width(text))
-                .clamp(2, 11);
+                .clamp(2, col);
             rows.push(Line::from(
                 a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
             ));
         }
-        (rows, format!("{} {billed}{age}", t("已用", "Used")).into())
-    } else {
+        if summary.is_none() {
+            summary = Some(Line::from(format!("{} {billed}{age}", t("已用", "Used"))));
+        }
+    } else if rows.is_empty() {
         let value = a.ui.span(
             if s.usage.is_some() {
                 t("未采集用量", "Usage not collected")
@@ -399,8 +503,9 @@ fn node_usage(
             },
             Role::Muted,
         );
-        (vec![field(a, label, value.clone())], value)
-    };
+        rows.push(field(a, label, value.clone()));
+        summary = Some(value.into());
+    }
     let protection_text = protection.map(|p| crate::commands::protection_label(p, a.ui.zh));
     if let Some(ref text) = protection_text {
         rows.push(field(
@@ -409,7 +514,7 @@ fn node_usage(
             truncate_display(text, value_width).into(),
         ));
     }
-    (rows, Some(summary), protection_text)
+    (rows, summary, protection_text)
 }
 
 fn note_lines(ui: &Ui, note: &str, width: usize) -> Vec<Row> {
@@ -493,10 +598,11 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
             let (_, summary, protection) = node_usage(a, n, width);
             let budget = summary
                 .as_ref()
-                .map_or(width, |s| width.saturating_sub(s.width() + 3));
+                .map_or(width, |s| width.saturating_sub(s.width() + 2));
             let mut header = Line::from(Span::raw(truncate_display(&name, budget)).bold());
             if let Some(value) = summary {
-                header.spans.extend([" · ".into(), value]);
+                header.spans.push(Span::raw("  "));
+                header.spans.extend(value.spans);
             }
             full.push(header);
             if let Some(text) = protection {
@@ -543,14 +649,14 @@ fn preview(a: &AppState, width: usize) -> (Vec<Row>, [Row; 2]) {
         .map(|(p, _)| p.as_str())
         .collect::<Vec<_>>()
         .join(" · ");
-    if sbm_ui::display_width(&protocols) + 11 > width {
+    if sbm_ui::display_width(&protocols) + label_width(a) > width {
         full.push(Line::from(t("协议", "Protocols")).dim());
         full.push(protocols.into());
     } else {
         full.push(field(a, t("协议", "Protocols"), protocols.into()));
     }
     let (usage, summary, _) = node_usage(a, n, width);
-    let second = summary.map_or(latency, Line::from);
+    let second = summary.unwrap_or(latency);
     full.extend(usage);
     (full, [title, second])
 }

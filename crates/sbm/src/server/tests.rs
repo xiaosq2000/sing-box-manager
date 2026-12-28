@@ -190,7 +190,10 @@ async fn disabled_stats_hide_usage_but_not_manual_protection() {
     let html = portal_html(&state, token).await;
     assert!(html.contains("执行回执未知"));
     assert!(html.contains(r#"<aside class="notice" role="status">"#));
-    assert!(!html.contains("本期用量") && !html.contains("<summary>联系管理员</summary>"));
+    assert!(
+        !html.contains("<summary>个人用量</summary>")
+            && !html.contains("<summary>联系管理员</summary>")
+    );
     drop((state, writer));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -750,7 +753,7 @@ async fn portal_and_subscriptions_degrade_gracefully_across_missing_available_an
     )
     .unwrap();
     assert!(!html.contains(r#"class="metrics-row""#));
-    assert!(!html.contains("本期用量"));
+    assert!(!html.contains("<summary>个人用量</summary>"));
     assert!(!html.contains("近 30 天流量趋势"));
     assert!(!html.contains("热门访问域名"));
     assert!(!html.contains("healthy.example"));

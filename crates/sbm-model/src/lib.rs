@@ -973,6 +973,45 @@ pub struct QuotaProtectedNode {
     pub recovering: bool,
 }
 
+/// Shared node bandwidth allowance visible to an authorized account.
+///
+/// For non-privileged accounts on nodes with `privileged_reserve`, `limit_bytes`
+/// excludes the reserve and `used_bytes` is clamped to `limit_bytes` so 100%
+/// matches the protection trigger without disclosing privileged reserve usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSharedUsage {
+    pub node_id: String,
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
+    /// Calendar reset date (`YYYY-MM-DD`) in the server billing timezone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_date: Option<String>,
+    /// Exact UTC reset timestamp when driven by an authoritative provider clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix: Option<i64>,
+    /// True when the active-cycle measurement is older than the freshness budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+impl NodeSharedUsage {
+    /// Percentage of `limit_bytes` consumed, or `None` when `limit_bytes == 0`.
+    pub fn used_percent(&self) -> Option<f64> {
+        (self.limit_bytes > 0).then(|| (self.used_bytes as f64) * 100.0 / (self.limit_bytes as f64))
+    }
+
+    /// Remaining bytes available before hitting `limit_bytes`.
+    pub const fn remaining_bytes(&self) -> u64 {
+        self.limit_bytes.saturating_sub(self.used_bytes)
+    }
+
+    /// Calendar reset date formatted as `YYYY/MM/DD` for subscriber displays.
+    pub fn reset_date_slash(&self) -> Option<String> {
+        let raw = self.reset_date.as_deref()?.trim();
+        (!raw.is_empty()).then(|| raw.replace('-', "/"))
+    }
+}
+
 /// Multi-node quota protection status (`GET /sub/<token>/quota`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaStatus {
@@ -981,6 +1020,8 @@ pub struct QuotaStatus {
     pub timezone: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<QuotaProtectedNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_usage: Vec<NodeSharedUsage>,
 }
 
 /// Structured traffic and billing quota payload (`GET /sub/<token>/usage`).
@@ -1068,6 +1109,7 @@ pub struct PortalNodeSummary {
     pub name: String,
     pub is_default: bool,
     pub note: Option<String>,
+    pub shared_usage: Option<NodeSharedUsage>,
 }
 
 impl fmt::Debug for PortalNodeSummary {
@@ -1076,6 +1118,7 @@ impl fmt::Debug for PortalNodeSummary {
             .field("name", &self.name)
             .field("is_default", &self.is_default)
             .field("note", &self.note.as_ref().map(|_| "[REDACTED]"))
+            .field("shared_usage", &self.shared_usage)
             .finish()
     }
 }
@@ -1133,12 +1176,32 @@ mod tests {
             observed_at: "2026-01-01T00:00:00Z".into(),
             timezone: "UTC".into(),
             nodes: vec![node],
+            shared_usage: vec![NodeSharedUsage {
+                node_id: "edge".into(),
+                used_bytes: 420 << 30,
+                limit_bytes: 900 << 30,
+                reset_date: Some("2027-01-15".into()),
+                reset_at_unix: Some(1_800_000_000),
+                stale: false,
+            }],
         };
+        assert_eq!(
+            status.shared_usage[0].reset_date_slash().as_deref(),
+            Some("2027/01/15")
+        );
+        assert_eq!(status.shared_usage[0].remaining_bytes(), 480 << 30);
         for _ in 0..2 {
             let json = serde_json::to_string(&status).unwrap();
             assert_eq!(serde_json::from_str::<QuotaStatus>(&json).unwrap(), status);
             status.nodes.clear();
+            status.shared_usage.clear();
         }
+        // Legacy v0.16 JSON without shared_usage still deserializes cleanly.
+        let legacy_status: QuotaStatus = serde_json::from_str(
+            r#"{"version":1,"observed_at":"2026-01-01T00:00:00Z","timezone":"UTC"}"#,
+        )
+        .unwrap();
+        assert!(legacy_status.nodes.is_empty() && legacy_status.shared_usage.is_empty());
     }
 
     #[test]
@@ -1303,6 +1366,7 @@ mod tests {
             name: "main".into(),
             is_default: true,
             note: Some("private".into()),
+            shared_usage: None,
         };
         let debug = format!("{node:?}");
         assert!(debug.contains("[REDACTED]") && !debug.contains("private"));

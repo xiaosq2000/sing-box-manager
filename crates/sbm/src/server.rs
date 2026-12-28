@@ -984,6 +984,7 @@ struct PortalTraffic {
     daily: Vec<sbm_model::DailyTrafficPoint>,
     domains: Vec<sbm_model::DomainTrafficRow>,
     banners: Vec<PortalQuotaBanner>,
+    shared_usage: Vec<sbm_model::NodeSharedUsage>,
 }
 
 async fn subscription_quota(
@@ -1007,6 +1008,7 @@ async fn subscription_quota(
                 observed_at: account.now.to_rfc3339(),
                 timezone: s.traffic_stats.timezone.clone(),
                 nodes: traffic.banners.into_iter().map(|b| b.node).collect(),
+                shared_usage: traffic.shared_usage,
             }),
         )
             .into_response(),
@@ -1162,31 +1164,49 @@ async fn portal_traffic(
     let mut traffic = PortalTraffic::default();
     // One ordered projection for both wire formats and the page, including labels.
     for (id, name) in selectable_node_labels(s, &ids) {
+        let mut shared_usage = None;
+        if account.row.account.enabled {
+            if id == s.portal_node_id() {
+                shared_usage = portal_meter(
+                    state,
+                    account,
+                    &ids,
+                    include_usage,
+                    page_default.is_some(),
+                    name.clone(),
+                    &mut traffic,
+                )
+                .await?;
+            } else if let Some(view) = account.edge_views.get(&id) {
+                let node = &s.nodes[&id];
+                if node.is_provider_managed()
+                    && let Some(obs) = view.provider_observation.as_ref()
+                {
+                    shared_usage = crate::quota::project_provider_shared_usage(
+                        obs,
+                        node.privileged_reserve,
+                        account.row.account.privileged,
+                        &s.traffic_stats.timezone,
+                        account.now.timestamp(),
+                    );
+                }
+                if let Some(banner) =
+                    edge_banner(&id, name.clone(), node, &account.row.account, view)
+                {
+                    traffic.banners.push(banner);
+                }
+            }
+            if let Some(shared) = shared_usage.clone() {
+                traffic.shared_usage.push(shared);
+            }
+        }
         if let Some(default) = page_default {
             traffic.nodes.push(PortalNodeSummary {
-                name: name.clone(),
+                name,
                 is_default: id == default,
                 note: s.nodes[&id].note.clone(),
+                shared_usage,
             });
-        }
-        if !account.row.account.enabled {
-            continue;
-        }
-        if id == s.portal_node_id() {
-            portal_meter(
-                state,
-                account,
-                &ids,
-                include_usage,
-                page_default.is_some(),
-                name,
-                &mut traffic,
-            )
-            .await?;
-        } else if let Some(view) = account.edge_views.get(&id)
-            && let Some(banner) = edge_banner(&id, name, &s.nodes[&id], &account.row.account, view)
-        {
-            traffic.banners.push(banner);
         }
     }
     Ok(traffic)
@@ -1202,8 +1222,11 @@ async fn portal_meter(
     page: bool,
     node_name: String,
     traffic: &mut PortalTraffic,
-) -> Result<(), String> {
-    use crate::quota::{AccountPolicyInput, MonthlyQuota, OverrideMode, PersonalQuotaInput};
+) -> Result<Option<sbm_model::NodeSharedUsage>, String> {
+    use crate::quota::{
+        AccountPolicyInput, MonthlyQuota, OverrideMode, PersonalQuotaInput,
+        project_node_shared_usage, project_provider_shared_usage,
+    };
     use crate::reconcile::{Identity, ReconcileStatus, current_cycle, observe, sample};
     use sbm_model::{
         AccountQuotaUsage, QuotaDecision, QuotaEnforcement, QuotaObservation, QuotaProtectedNode,
@@ -1230,19 +1253,24 @@ async fn portal_meter(
     let previously_suspended = receipt
         .as_ref()
         .is_some_and(|p| p.decision.suspended_account_ids.contains(&a.id));
-    // Don't scan the shared pool on ordinary subscriptions without any quota policy.
+    let needs_shared_local =
+        !provider && s.traffic_stats.enabled && s.portal_node().plan_total_bytes.is_some();
+    // Don't scan the shared pool on ordinary subscriptions without any quota policy or plan total.
     let needs_policy = previously_suspended
         || account.admission.has_override()
         || reserve
         || a.monthly_quota_bytes.is_some();
     let needs_telemetry = s.traffic_stats.enabled
-        && (include_usage || (needs_policy && (!provider || a.monthly_quota_bytes.is_some())));
+        && (include_usage
+            || needs_shared_local
+            || (needs_policy && (!provider || a.monthly_quota_bytes.is_some())));
     let reading = if needs_telemetry {
         let ids = ids.clone();
         let settings = Arc::clone(s);
         let account_id = a.id;
         let initialized = identity.initialized(receipt.as_ref());
         let today = local_date(now, &s.traffic_stats.timezone)?;
+        let need_sample = needs_policy || needs_shared_local;
         let result = state
             .telemetry
             .read_optional(move |t| {
@@ -1253,7 +1281,7 @@ async fn portal_meter(
                     } else {
                         None
                     };
-                    let sample = if needs_policy {
+                    let sample = if need_sample {
                         Some(sample(t, &settings, now, initialized)?)
                     } else {
                         None
@@ -1309,16 +1337,47 @@ async fn portal_meter(
     } else {
         Ok(None)
     };
-    if !needs_policy {
-        return Ok(());
-    }
     let personal_resume_date = crate::time::resume_date_after(identity.cycle_identity.cycle_end);
+    let mut shared_usage = if provider {
+        account.admission.provider_observation().and_then(|obs| {
+            project_provider_shared_usage(
+                obs,
+                s.portal_node().privileged_reserve,
+                a.privileged,
+                &s.traffic_stats.timezone,
+                now.timestamp(),
+            )
+        })
+    } else {
+        None
+    };
+    if !needs_policy && !needs_shared_local {
+        return Ok(shared_usage);
+    }
     let accounts = vec![AccountPolicyInput {
         account_id: a.id,
         privileged: a.privileged,
         monthly_quota: a.monthly_quota_bytes.map(MonthlyQuota::new).transpose()?,
     }];
     let (input, observation) = observe(s, reading, &identity, receipt.as_ref(), &accounts, now);
+    if needs_shared_local
+        && let Some(plan_total) = s.portal_node().plan_total_bytes
+        && let Some(node_used) = observation.last_known_node_billed_bytes
+    {
+        shared_usage = project_node_shared_usage(
+            &identity.node_id,
+            node_used,
+            plan_total,
+            s.portal_node().privileged_reserve,
+            a.privileged,
+            Some(personal_resume_date.to_string()),
+            None,
+            observation.health() == "degraded",
+        );
+    }
+    if !needs_policy {
+        return Ok(shared_usage);
+    }
     if let (Some(usage), Some(limit_bytes)) = (&mut traffic.usage, a.monthly_quota_bytes) {
         usage.account_quota = Some(AccountQuotaUsage {
             node_id: identity.node_id.clone(),
@@ -1380,7 +1439,7 @@ async fn portal_meter(
         || recovering
         || (subject_to_auto && (degraded || enforcement != QuotaEnforcement::Verified)))
     {
-        return Ok(());
+        return Ok(shared_usage);
     }
     let status = QuotaProtectedNode {
         node_id: identity.node_id,
@@ -1423,7 +1482,7 @@ async fn portal_meter(
         subject_to_auto,
         measured,
     });
-    Ok(())
+    Ok(shared_usage)
 }
 
 async fn subscription_page(

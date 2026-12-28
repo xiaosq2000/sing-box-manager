@@ -130,6 +130,7 @@ fn populated_state() -> AppState {
         usage_fetched_at: None,
         quota_fetched_at: None,
         quota_nodes: vec![],
+        shared_usage: vec![],
         quota_fresh: false,
         usage: Some(Usage {
             account_quota: None,
@@ -1845,6 +1846,14 @@ fn canaries() -> AppState {
         privileged_exempt: false,
         recovering: false,
     }];
+    s.shared_usage = vec![sbm_model::NodeSharedUsage {
+        node_id: "can-id".into(),
+        used_bytes: 778,
+        limit_bytes: 941,
+        reset_date: Some("CAN-shared-reset".into()),
+        reset_at_unix: None,
+        stale: false,
+    }];
     s.desktop_scope_state = "CAN-desktop".into();
     s.lines.live_line = Some(line("can-id", Protocol::Trojan));
     s.lines.saved_line = Some(line("can-id", Protocol::Hysteria2));
@@ -2164,4 +2173,94 @@ fn narrow_home_footer_keeps_select_and_sanitizes_usage_dates() {
     let quoted = screen(&mut a, 80, 24);
     assert!(quoted.contains("Resets 2027-02-01"), "{quoted}");
     assert!(!quoted.contains('\x1b'));
+}
+
+#[test]
+fn shared_usage_renders_bilingual_tiers_single_node_and_respects_privacy_mask() {
+    use ratatui::style::Color;
+    for (used_gib, expected_pct, expected_color) in [
+        (420u64, "(46.7%)", Color::Reset),
+        (720u64, "(80.0%)", Color::Yellow),
+        (900u64, "(100.0%)", Color::Red),
+    ] {
+        let mut a = multi();
+        a.ui.zh = true;
+        a.ui.color = true;
+        a.status.as_mut().unwrap().shared_usage = vec![sbm_model::NodeSharedUsage {
+            node_id: "edge".into(),
+            used_bytes: used_gib << 30,
+            limit_bytes: 900 << 30,
+            reset_date: Some("\x1b[31m2027-01-15\x1b[0m".into()),
+            reset_at_unix: None,
+            stale: used_gib == 720,
+        }];
+        a.focus = app::Focus {
+            node: 1,
+            protocol: None,
+        };
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| render::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer();
+        let needle: Vec<&str> = expected_pct.split("").filter(|s| !s.is_empty()).collect();
+        let pct_colored = buf.content().windows(needle.len()).any(|cells| {
+            cells
+                .iter()
+                .zip(&needle)
+                .all(|(cell, ch)| cell.symbol() == *ch && cell.fg == expected_color)
+        });
+        assert!(
+            pct_colored,
+            "expected {expected_pct} tinted {expected_color:?} for {used_gib} GiB"
+        );
+        let text = screen(&mut a, 100, 24);
+        assert!(text.contains("共享用量"), "{text}");
+        assert!(text.contains("重置 2027/01/15"), "{text}");
+        assert!(
+            !text.contains('━'),
+            "TUI should stay plain text without loud bars: {text}"
+        );
+        assert!(!text.contains('\x1b'));
+        assert!(
+            !text.contains("未采集用量"),
+            "edge card with shared usage should omit redundant uncollected notice: {text}"
+        );
+        if used_gib == 720 {
+            assert!(text.contains("旧数据"), "{text}");
+        }
+        // English layout uses Shared Usage / Personal Usage and Resets YYYY/MM/DD.
+        a.ui.zh = false;
+        let en = screen(&mut a, 100, 24);
+        assert!(en.contains("Shared Usage"), "{en}");
+        assert!(en.contains("Resets 2027/01/15"), "{en}");
+        // Narrow layout fits cleanly without panicking.
+        let narrow = screen(&mut a, 40, 14);
+        assert!(
+            narrow.contains("left") || narrow.contains(expected_pct),
+            "{narrow}"
+        );
+        // Privacy mask hides shared usage completely.
+        a.privacy_mask = true;
+        let masked = screen(&mut a, 100, 24);
+        assert!(
+            !masked.contains("2027/01/15") && !masked.contains("GiB"),
+            "{masked}"
+        );
+    }
+
+    // Single-node protocol view keeps shared usage on one compact header line.
+    let mut single = populated_state();
+    single.ui.zh = true;
+    single.status.as_mut().unwrap().shared_usage = vec![sbm_model::NodeSharedUsage {
+        node_id: "main".into(),
+        used_bytes: 420 << 30,
+        limit_bytes: 900 << 30,
+        reset_date: Some("2027-01-15".into()),
+        reset_at_unix: None,
+        stale: false,
+    }];
+    let view = screen(&mut single, 90, 24);
+    assert!(view.contains("剩余 480 GiB (46.7%)"), "{view}");
+    single.privacy_mask = true;
+    let masked = screen(&mut single, 90, 24);
+    assert!(!masked.contains("480 GiB") && !masked.contains("46.7%"));
 }

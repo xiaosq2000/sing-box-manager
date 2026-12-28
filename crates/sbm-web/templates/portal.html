@@ -90,15 +90,16 @@
     <h3>如果我在港澳或海外，只想用它代理 AI 服务（如 ChatGPT）？</h3><p>在面板中切到「仅 AI」模式，或在终端运行 <code>sbc route ai-only</code>。只有受地区限制的 AI 服务会走代理，其余网页与下载都会直连。</p>
     <h3>订阅链接泄露了怎么办？</h3><p>请立即联系管理员重置链接，再用新链接重新导入。</p>
   </details>
-  {% if !model.nodes.is_empty() %}
-  <details id="nodes"><summary>可用节点</summary>
-    <ul class="node-list">{% for node in model.nodes %}
-      <li><strong>{{ node.name }}</strong>{% if node.is_default %}<small>默认</small>{% endif %}{% if let Some(note) = node.note %}<span class="muted">{{ note }}</span>{% endif %}</li>
+  {% if !nodes.is_empty() %}
+  <details id="nodes"{% if expand_nodes %} open{% endif %}><summary>可用节点</summary>
+    {% if expand_nodes %}<p class="nodes-caption">共享用量</p>{% endif %}
+    <ul class="node-list">{% for node in nodes %}
+      <li><strong>{{ node.name }}</strong>{% if node.is_default %}<small>默认</small>{% endif %}{% if let Some(note) = node.note %}<span class="muted">{{ note }}</span>{% endif %}{% if let Some(su) = node.shared_usage %}<div class="shared-usage"><div class="dates"><span class="usage-nums"><span>剩余 {{ su.remaining }}</span><small>已用 {{ su.percent }}</small>{% if su.stale %}<small>旧数据</small>{% endif %}</span>{% if let Some(reset) = su.reset %}<small>重置日 {{ reset }}</small>{% endif %}</div>{{ su.bar|safe }}</div>{% endif %}</li>
     {% endfor %}</ul>
   </details>
   {% endif %}
   {% if let Some(u) = usage %}
-  <details><summary>本期用量</summary>
+  <details><summary>个人用量</summary>
     <div class="dates"><small>{{ u.period.cycle_start }} ~ {{ u.period.cycle_end }} · {{ u.period.timezone }}</small><small>更新于 {{ u.period.updated_at }}</small></div>
     <dl class="metrics-row">
       <div><dt>已用</dt><dd>{{ u.billed_text }}</dd></div>

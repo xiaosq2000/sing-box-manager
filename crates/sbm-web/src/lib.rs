@@ -7,7 +7,10 @@ use sbm_model::{PortalViewModel, Protocol, build_mobile_import_links, mask_subsc
 use std::fmt;
 
 pub use sbm_model::ENVELOPE_VERSION;
-pub use svg::{format_bytes, render_daily_chart_svg, render_qr_svg, render_quota_bar_svg};
+pub use svg::{
+    format_bytes, render_daily_chart_svg, render_qr_svg, render_quota_bar_svg,
+    render_shared_usage_bar_svg,
+};
 
 pub const PORTAL_CSS: &str = include_str!("../assets/portal.css");
 pub const THEME_BOOT_JS: &str = r#"try{let t=localStorage.getItem("sbm-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch{}"#;
@@ -29,6 +32,8 @@ impl std::error::Error for WebRenderError {}
 #[template(path = "portal.html")]
 struct PortalTemplate<'a> {
     model: &'a PortalViewModel,
+    nodes: Vec<NodeView<'a>>,
+    expand_nodes: bool,
     contact: Option<&'a str>,
     quota_banners: Vec<String>,
     full_url: &'a str,
@@ -39,6 +44,21 @@ struct PortalTemplate<'a> {
     qr_svg: String,
     usage: Option<UsageView<'a>>,
     protocols: Vec<(&'static str, &'static str)>,
+}
+
+struct NodeView<'a> {
+    name: &'a str,
+    is_default: bool,
+    note: Option<&'a str>,
+    shared_usage: Option<SharedUsageView>,
+}
+
+struct SharedUsageView {
+    percent: String,
+    remaining: String,
+    reset: Option<String>,
+    stale: bool,
+    bar: String,
 }
 
 struct UsageView<'a> {
@@ -151,8 +171,35 @@ pub fn render_portal_html(model: &PortalViewModel) -> Result<String, WebRenderEr
                     .collect(),
             }
         });
+    let nodes: Vec<NodeView<'_>> = model
+        .nodes
+        .iter()
+        .map(|node| {
+            let shared_usage = node.shared_usage.as_ref().and_then(|su| {
+                let pct = su.used_percent()?;
+                let remaining = format_bytes(su.remaining_bytes());
+                let bar = render_shared_usage_bar_svg(pct, &remaining);
+                Some(SharedUsageView {
+                    percent: format!("{pct:.1}%"),
+                    remaining,
+                    reset: su.reset_date_slash(),
+                    stale: su.stale,
+                    bar,
+                })
+            });
+            NodeView {
+                name: &node.name,
+                is_default: node.is_default,
+                note: node.note.as_deref(),
+                shared_usage,
+            }
+        })
+        .collect();
+    let expand_nodes = nodes.iter().any(|n| n.shared_usage.is_some());
     PortalTemplate {
         model,
+        nodes,
+        expand_nodes,
         contact: model.contact.as_ref().map(|c| c.expose_secret().as_str()),
         quota_banners: model
             .quota_banners
