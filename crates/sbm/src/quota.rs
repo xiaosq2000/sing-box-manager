@@ -351,52 +351,32 @@ pub(crate) fn provider_observation_protects(
     provider_state(obs, reserve, "UTC", now_unix).automatic
 }
 
-/// Project one node's shared bandwidth allowance for an authorized account.
+/// Compute `(used_bytes, limit_bytes)` for one node's shared allowance (Scheme A).
 ///
-/// Ordinary accounts see `plan_total - privileged_reserve` with `used_bytes`
-/// clamped to that limit so 100% aligns with protection without revealing
-/// privileged reserve capacity or consumption. Privileged accounts see the
-/// full node `plan_total_bytes` and raw `node_used_bytes`.
-#[allow(clippy::too_many_arguments)]
-pub fn project_node_shared_usage(
-    node_id: &str,
+/// Ordinary accounts see `plan_total - privileged_reserve` clamped to that cap so
+/// 100% aligns with protection without revealing privileged reserve usage.
+pub fn resolve_shared_allowance(
     node_used_bytes: u64,
     plan_total_bytes: u64,
     reserve: Option<PrivilegeReserve>,
     privileged: bool,
-    reset_date: Option<String>,
-    reset_at_unix: Option<i64>,
-    stale: bool,
-) -> Option<sbm_model::NodeSharedUsage> {
+) -> Option<(u64, u64)> {
     if plan_total_bytes == 0 {
         return None;
     }
-    let (used_bytes, limit_bytes) = if privileged {
-        (node_used_bytes, plan_total_bytes)
-    } else if let Some(reserve) = reserve {
-        let reserve_bytes = reserve.resolve_bytes(plan_total_bytes).ok()?;
-        let shared_limit = plan_total_bytes.checked_sub(reserve_bytes)?;
-        if shared_limit == 0 {
-            return None;
-        }
-        (node_used_bytes.min(shared_limit), shared_limit)
-    } else {
-        (node_used_bytes.min(plan_total_bytes), plan_total_bytes)
+    if privileged {
+        return Some((node_used_bytes, plan_total_bytes));
+    }
+    let limit = match reserve {
+        Some(r) => plan_total_bytes
+            .checked_sub(r.resolve_bytes(plan_total_bytes).ok()?)
+            .filter(|&v| v > 0)?,
+        None => plan_total_bytes,
     };
-    Some(sbm_model::NodeSharedUsage {
-        node_id: node_id.to_owned(),
-        used_bytes,
-        limit_bytes,
-        reset_date,
-        reset_at_unix,
-        stale,
-    })
+    Some((node_used_bytes.min(limit), limit))
 }
 
 /// Project shared bandwidth allowance from an active-cycle provider observation.
-///
-/// Expired cycles (`now_unix >= obs.next_reset_unix`) return `None` so past-cycle
-/// totals are never shown after billing reset.
 pub fn project_provider_shared_usage(
     obs: &ProviderObservation,
     reserve: Option<PrivilegeReserve>,
@@ -407,19 +387,18 @@ pub fn project_provider_shared_usage(
     if now_unix >= obs.next_reset_unix {
         return None;
     }
+    let (used_bytes, limit_bytes) =
+        resolve_shared_allowance(obs.used_bytes, obs.plan_total_bytes, reserve, privileged)?;
     let stale = now_unix.saturating_sub(obs.observed_at_unix) > PROVIDER_FRESHNESS_SECS
         || obs.observed_at_unix > now_unix.saturating_add(PROVIDER_MAX_FUTURE_SKEW_SECS);
-    let reset = reset_date(obs.next_reset_unix, timezone).map(|d| d.to_string());
-    project_node_shared_usage(
-        &obs.node_id,
-        obs.used_bytes,
-        obs.plan_total_bytes,
-        reserve,
-        privileged,
-        reset,
-        Some(obs.next_reset_unix),
+    Some(sbm_model::NodeSharedUsage {
+        node_id: obs.node_id.clone(),
+        used_bytes,
+        limit_bytes,
+        reset_date: reset_date(obs.next_reset_unix, timezone).map(|d| d.to_string()),
+        reset_at_unix: Some(obs.next_reset_unix),
         stale,
-    )
+    })
 }
 
 fn provider_state(
@@ -1094,80 +1073,26 @@ mod tests {
     #[test]
     fn shared_usage_projection_enforces_scheme_a_clamping_and_freshness() {
         let reserve: PrivilegeReserve = "10%".parse().unwrap();
-        let total = 1000u64 << 30;
-        let shared_cap = 900u64 << 30;
-
-        // Ordinary user under cap sees plan_total - reserve and exact remaining.
-        let ordinary = project_node_shared_usage(
-            "tokyo",
-            420 << 30,
-            total,
-            Some(reserve),
-            false,
-            Some("2027-01-15".into()),
-            Some(1_800_000_000),
-            false,
-        )
-        .unwrap();
-        assert_eq!(ordinary.limit_bytes, shared_cap);
-        assert_eq!(ordinary.used_bytes, 420 << 30);
-        assert_eq!(ordinary.remaining_bytes(), 480 << 30);
-        assert!(!ordinary.stale);
-
-        // Once node consumption enters privileged reserve (950 GiB > 900 GiB),
-        // ordinary users are clamped to 100% / 0 B remaining while privileged
-        // users still see full node capacity (950 / 1000 GiB, 50 GiB remaining).
-        let ordinary_clamped = project_node_shared_usage(
-            "tokyo",
-            950 << 30,
-            total,
-            Some(reserve),
-            false,
-            Some("2027-01-15".into()),
-            Some(1_800_000_000),
-            false,
-        )
-        .unwrap();
-        assert_eq!(ordinary_clamped.used_bytes, shared_cap);
-        assert_eq!(ordinary_clamped.limit_bytes, shared_cap);
-        assert_eq!(ordinary_clamped.remaining_bytes(), 0);
-
-        let privileged = project_node_shared_usage(
-            "tokyo",
-            950 << 30,
-            total,
-            Some(reserve),
-            true,
-            Some("2027-01-15".into()),
-            Some(1_800_000_000),
-            false,
-        )
-        .unwrap();
-        assert_eq!(privileged.used_bytes, 950 << 30);
-        assert_eq!(privileged.limit_bytes, total);
-        assert_eq!(privileged.remaining_bytes(), 50 << 30);
-
-        // Zero plan_total or invalid reserve (>= plan_total) fails closed.
-        assert!(
-            project_node_shared_usage("tokyo", 10, 0, Some(reserve), false, None, None, false)
-                .is_none()
+        let (total, cap) = (1000u64 << 30, 900u64 << 30);
+        // Ordinary under cap, clamped inside reserve, privileged un-clamped, fail-closed invalid.
+        assert_eq!(
+            resolve_shared_allowance(420 << 30, total, Some(reserve), false),
+            Some((420 << 30, cap))
         );
-        let too_large_reserve: PrivilegeReserve = "2000GiB".parse().unwrap();
-        assert!(
-            project_node_shared_usage(
-                "tokyo",
-                10,
-                total,
-                Some(too_large_reserve),
-                false,
-                None,
-                None,
-                false
-            )
-            .is_none()
+        assert_eq!(
+            resolve_shared_allowance(950 << 30, total, Some(reserve), false),
+            Some((cap, cap))
+        );
+        assert_eq!(
+            resolve_shared_allowance(950 << 30, total, Some(reserve), true),
+            Some((950 << 30, total))
+        );
+        assert_eq!(resolve_shared_allowance(10, 0, Some(reserve), false), None);
+        assert_eq!(
+            resolve_shared_allowance(10, total, Some("2000GiB".parse().unwrap()), false),
+            None
         );
 
-        // Provider projection drops expired cycles and flags stale active observations.
         let obs = ProviderObservation {
             node_id: "edge".into(),
             used_bytes: 720 << 30,
@@ -1185,16 +1110,18 @@ mod tests {
             obs.observed_at_unix + 60,
         )
         .unwrap();
-        assert!(!fresh.stale && fresh.used_bytes == 720 << 30 && fresh.limit_bytes == shared_cap);
-        let stale = project_provider_shared_usage(
-            &obs,
-            Some(reserve),
-            false,
-            "Asia/Shanghai",
-            obs.observed_at_unix + PROVIDER_FRESHNESS_SECS + 1,
-        )
-        .unwrap();
-        assert!(stale.stale);
+        assert!(!fresh.stale && (fresh.used_bytes, fresh.limit_bytes) == (720 << 30, cap));
+        assert!(
+            project_provider_shared_usage(
+                &obs,
+                Some(reserve),
+                false,
+                "Asia/Shanghai",
+                obs.observed_at_unix + PROVIDER_FRESHNESS_SECS + 1,
+            )
+            .unwrap()
+            .stale
+        );
         assert!(
             project_provider_shared_usage(
                 &obs,

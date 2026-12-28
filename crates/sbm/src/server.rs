@@ -1225,7 +1225,7 @@ async fn portal_meter(
 ) -> Result<Option<sbm_model::NodeSharedUsage>, String> {
     use crate::quota::{
         AccountPolicyInput, MonthlyQuota, OverrideMode, PersonalQuotaInput,
-        project_node_shared_usage, project_provider_shared_usage,
+        project_provider_shared_usage, resolve_shared_allowance,
     };
     use crate::reconcile::{Identity, ReconcileStatus, current_cycle, observe, sample};
     use sbm_model::{
@@ -1363,17 +1363,21 @@ async fn portal_meter(
     if needs_shared_local
         && let Some(plan_total) = s.portal_node().plan_total_bytes
         && let Some(node_used) = observation.last_known_node_billed_bytes
-    {
-        shared_usage = project_node_shared_usage(
-            &identity.node_id,
+        && let Some((used_bytes, limit_bytes)) = resolve_shared_allowance(
             node_used,
             plan_total,
             s.portal_node().privileged_reserve,
             a.privileged,
-            Some(personal_resume_date.to_string()),
-            None,
-            observation.health() == "degraded",
-        );
+        )
+    {
+        shared_usage = Some(sbm_model::NodeSharedUsage {
+            node_id: identity.node_id.clone(),
+            used_bytes,
+            limit_bytes,
+            reset_date: Some(personal_resume_date.to_string()),
+            reset_at_unix: None,
+            stale: observation.health() == "degraded",
+        });
     }
     if !needs_policy {
         return Ok(shared_usage);

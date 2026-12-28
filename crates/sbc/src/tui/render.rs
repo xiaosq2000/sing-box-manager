@@ -321,76 +321,68 @@ fn shared_usage_pct_role(pct: f64) -> Option<Role> {
     }
 }
 
+fn muted_subline(a: &AppState, text: &str, width: usize) -> Row {
+    let indent = width
+        .saturating_sub(sbm_ui::display_width(text))
+        .clamp(2, label_width(a));
+    Line::from(a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted))
+}
+
 fn shared_usage_block(
     a: &AppState,
     su: &sbm_model::NodeSharedUsage,
     width: usize,
-) -> Option<(Vec<Row>, Vec<Span<'static>>)> {
+) -> Option<(Vec<Row>, Line<'static>)> {
     let pct = su.used_percent()?;
     let t = |z, e| a.t(z, e);
     let col = label_width(a);
     let value_width = width.saturating_sub(col).max(8);
-    let remaining = format_bytes(su.remaining_bytes());
+    let rem = format_bytes(su.remaining_bytes());
     let pct_text = format!("({pct:.1}%)");
     let pct_span = match shared_usage_pct_role(pct) {
         Some(role) => a.ui.span(pct_text.clone(), role),
         None => Span::raw(pct_text.clone()),
     };
     let lead = if a.ui.zh {
-        format!("剩余 {remaining} ")
+        format!("剩余 {rem} ")
     } else {
-        format!("{remaining} left ")
+        format!("{rem} left ")
     };
-    let lead_w = sbm_ui::display_width(&lead);
-    let pct_w = sbm_ui::display_width(&pct_text);
     let label = a.ui.span(
         pad_right_display(t("共享用量", "Shared Usage"), col),
         Role::Muted,
     );
-    let mut rows = Vec::with_capacity(2);
-    if lead_w + pct_w <= value_width {
-        rows.push(Line::from(vec![
-            label,
-            Span::raw(lead.clone()),
-            pct_span.clone(),
-        ]));
+    let first = if sbm_ui::display_width(&lead) + sbm_ui::display_width(&pct_text) <= value_width {
+        Line::from(vec![label, Span::raw(lead.clone()), pct_span.clone()])
     } else {
-        rows.push(Line::from(vec![
+        Line::from(vec![
             label,
             Span::raw(truncate_display(&format!("{lead}{pct_text}"), value_width)),
-        ]));
-    }
-    let stale_tag = if su.stale {
-        t("  旧数据", "  stale")
-    } else {
-        ""
+        ])
     };
-    if let Some(date) = su
+    let mut rows = vec![first];
+    let reset = su
         .reset_date_slash()
         .map(|d| clean(&d))
-        .filter(|d| !d.is_empty())
-    {
-        let text = format!("{} {date}{stale_tag}", t("重置", "Resets"));
-        let indent = width
-            .saturating_sub(sbm_ui::display_width(&text))
-            .clamp(2, col);
-        rows.push(Line::from(
-            a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
-        ));
-    } else if su.stale {
-        let text = t("旧数据", "stale");
-        let indent = width
-            .saturating_sub(sbm_ui::display_width(text))
-            .clamp(2, col);
-        rows.push(Line::from(
-            a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
-        ));
+        .filter(|d| !d.is_empty());
+    let sub = match (reset, su.stale) {
+        (Some(date), true) => Some(format!(
+            "{} {date}{}",
+            t("重置", "Resets"),
+            t("  旧数据", "  stale")
+        )),
+        (Some(date), false) => Some(format!("{} {date}", t("重置", "Resets"))),
+        (None, true) => Some(t("旧数据", "stale").into()),
+        (None, false) => None,
+    };
+    if let Some(text) = sub {
+        rows.push(muted_subline(a, &text, width));
     }
     let mut summary = vec![Span::raw(lead), pct_span];
     if su.stale {
         summary.push(a.ui.span(t(" 旧数据", " stale"), Role::Muted));
     }
-    Some((rows, summary))
+    Some((rows, Line::from(summary)))
 }
 
 // Return both layouts from the same ID join; compact quota must retain its age.
@@ -430,17 +422,13 @@ fn node_usage(
     });
     let protection = s.effective_quota_nodes().iter().find(|p| p.node_id == n.id);
     let resets = |date: &str, suffix: &str| {
-        let text = format!("{} {date}{suffix}", t("重置", "Resets"));
-        let indent = width
-            .saturating_sub(sbm_ui::display_width(&text))
-            .clamp(2, col);
-        Line::from(a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted))
+        muted_subline(a, &format!("{} {date}{suffix}", t("重置", "Resets")), width)
     };
     let mut rows = Vec::new();
     let mut summary = None;
     if let Some((shared_rows, shared_summary)) = shared {
         rows.extend(shared_rows);
-        summary = Some(Line::from(shared_summary));
+        summary = Some(shared_summary);
     }
     if let Some(q) = quota {
         let age = if s.quota_stale {
@@ -483,13 +471,7 @@ fn node_usage(
                 .map_or(end, |d| d.to_string());
             rows.push(resets(&date, age));
         } else if s.cycle_stale {
-            let text = t("旧周期", "past cycle");
-            let indent = width
-                .saturating_sub(sbm_ui::display_width(text))
-                .clamp(2, col);
-            rows.push(Line::from(
-                a.ui.span(format!("{}{text}", " ".repeat(indent)), Role::Muted),
-            ));
+            rows.push(muted_subline(a, t("旧周期", "past cycle"), width));
         }
         if summary.is_none() {
             summary = Some(Line::from(format!("{} {billed}{age}", t("已用", "Used"))));

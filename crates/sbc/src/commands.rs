@@ -370,7 +370,7 @@ pub(crate) async fn status_for(
         && fetched.quota_fetched_at == state.quota_fetched_at
         && state.quota_status.is_some();
     let projected = state.display_usage(usage_fresh);
-    let projected_quota = state.display_quota_status(quota_fresh).unwrap_or_default();
+    let projected_quota = state.display_quota(quota_fresh);
 
     let shell_scope_active = if Layout::current_os() == ClientOs::Windows {
         cfg.capture_mode == CaptureMode::Proxy && cfg.proxy_scopes.shell
@@ -414,8 +414,10 @@ pub(crate) async fn status_for(
         usage_fresh,
         usage_fetched_at: state.usage_fetched_at.clone(),
         quota_fresh,
-        quota_nodes: projected_quota.nodes,
-        shared_usage: projected_quota.shared_usage,
+        quota_nodes: projected_quota
+            .as_ref()
+            .map_or_else(Vec::new, |q| q.nodes.clone()),
+        shared_usage: projected_quota.map_or_else(Vec::new, |q| q.shared_usage),
         quota_fetched_at: state.quota_fetched_at.clone(),
         last_refresh_at: state.last_refresh_at.clone(),
     })
@@ -568,7 +570,7 @@ impl StatusSnapshot {
                 let Some(pct) = su.used_percent() else {
                     continue;
                 };
-                let remaining = format_bytes(su.remaining_bytes());
+                let rem = format_bytes(su.remaining_bytes());
                 let stale = if su.stale {
                     t(" 旧数据", " stale")
                 } else {
@@ -578,17 +580,12 @@ impl StatusSnapshot {
                     .reset_date_slash()
                     .map(|d| format!("  {} {d}", t("重置日", "Resets")))
                     .unwrap_or_default();
-                if zh {
-                    lines.push(format!(
-                        "{}: 剩余 {remaining} ({pct:.1}%){stale}{reset}",
-                        su.node_id
-                    ));
+                let body = if zh {
+                    format!("剩余 {rem} ({pct:.1}%)")
                 } else {
-                    lines.push(format!(
-                        "{}: {remaining} left ({pct:.1}%){stale}{reset}",
-                        su.node_id
-                    ));
-                }
+                    format!("{rem} left ({pct:.1}%)")
+                };
+                lines.push(format!("{}: {body}{stale}{reset}", su.node_id));
             }
         }
         if self.use_quota_endpoint() && !nodes.is_empty() {
