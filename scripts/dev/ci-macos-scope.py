@@ -1,4 +1,4 @@
-"""Decide whether sbc E2E and macOS CI jobs should run for a GitHub Actions event."""
+"""Decide whether Rust CI, sbc E2E, and macOS CI jobs should run for a GitHub Actions event."""
 
 # ruff: noqa: INP001 -- standalone CI helper script, not a package
 
@@ -20,6 +20,16 @@ SEMVER_RE = re.compile(
     r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\Z"
 )
 VERSION_BUMP_FILES = frozenset({"Cargo.toml", "Cargo.lock", "pixi.toml"})
+
+# Pure documentation files that never affect Rust compilation, tests, or packaged binaries.
+DOCS_ONLY_EXACT_PATHS = frozenset(
+    {
+        "AGENTS.md",
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+    }
+)
 
 # Paths whose changes can affect macOS compilation, packaging, Mach-O code
 # signing, dependencies, or the CI/release workflows themselves.
@@ -149,6 +159,16 @@ def normalize_repo_path(path: str) -> str:
     while normalized.startswith("./"):
         normalized = normalized[2:]
     return normalized
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Return True strictly for documentation files that never affect Rust code or builds."""
+    if not path or path != path.strip() or ".." in path.split("/"):
+        return False
+    normalized = normalize_repo_path(path)
+    if normalized in DOCS_ONLY_EXACT_PATHS:
+        return True
+    return normalized.startswith("docs/") and normalized.endswith(".md")
 
 
 def matches_macos_path(path: str) -> bool:
@@ -289,8 +309,14 @@ def _git_show_text(rev: str, path: str) -> str | None:
         return None
 
 
-def _all_modified_regular_files(base_rev: str, head_rev: str, expected: set[str]) -> bool:
-    """Verify every diff entry is an unchanged regular-file modification (`100644 -> 100644 M`)."""
+def _all_modified_regular_files(
+    base_rev: str,
+    head_rev: str,
+    expected: set[str],
+    *,
+    ignore_docs_only: bool = False,
+) -> bool:
+    """Verify every non-ignored diff entry is a regular-file modification (`100644 -> 100644 M`)."""
     result = subprocess.run(
         ["git", "diff", "--no-renames", "--raw", "-z", base_rev, head_rev],
         capture_output=True,
@@ -311,6 +337,10 @@ def _all_modified_regular_files(base_rev: str, head_rev: str, expected: set[str]
         if len(parts) != 5:
             return False
         old_mode, new_mode, _, _, status = parts
+        if ignore_docs_only and is_docs_only_path(path):
+            if new_mode not in {"100644", "000000"}:
+                return False
+            continue
         if old_mode != "100644" or new_mode != "100644" or status != "M":
             return False
         seen.add(path)
@@ -337,18 +367,21 @@ def is_version_only_bump(
     head_rev: str,
     changed_paths: list[str] | None,
 ) -> bool:
-    """Return True strictly when a diff only bumps the workspace SemVer in Cargo/pixi files."""
+    """Return True strictly when non-doc changes only bump workspace SemVer in Cargo/pixi files."""
     if not changed_paths:
         return False
     # Check exact raw paths (no stripping) so trailing-space filenames never collapse.
     path_set = set(changed_paths)
     if len(path_set) != len(changed_paths):
         return False
-    if "Cargo.toml" not in path_set or not path_set <= VERSION_BUMP_FILES:
+    non_doc_paths = {p for p in path_set if not is_docs_only_path(p)}
+    if "Cargo.toml" not in non_doc_paths or not non_doc_paths <= VERSION_BUMP_FILES:
         return False
 
     try:
-        if not _all_modified_regular_files(base_rev, head_rev, path_set):
+        if not _all_modified_regular_files(
+            base_rev, head_rev, non_doc_paths, ignore_docs_only=True
+        ):
             return False
 
         base_cargo_raw = _git_show_text(base_rev, "Cargo.toml")
@@ -375,7 +408,7 @@ def is_version_only_bump(
         if not _strict_equal(masked_base_cargo, masked_head_cargo):
             return False
 
-        if "pixi.toml" in path_set:
+        if "pixi.toml" in non_doc_paths:
             base_pixi_raw = _git_show_text(base_rev, "pixi.toml")
             head_pixi_raw = _git_show_text(head_rev, "pixi.toml")
             if base_pixi_raw is None or head_pixi_raw is None:
@@ -393,7 +426,7 @@ def is_version_only_bump(
             if not _strict_equal(base_pixi, head_pixi):
                 return False
 
-        if "Cargo.lock" in path_set:
+        if "Cargo.lock" in non_doc_paths:
             base_lock_raw = _git_show_text(base_rev, "Cargo.lock")
             head_lock_raw = _git_show_text(head_rev, "Cargo.lock")
             if base_lock_raw is None or head_lock_raw is None:
@@ -522,6 +555,23 @@ def decide_sbc_e2e(
     )
 
 
+def decide_rust(
+    event: str,
+    changed_paths: list[str] | None,
+) -> tuple[bool, str, int]:
+    """Return (run_rust, fixed_reason_code, non_doc_count); fail closed on empty/unknown diffs."""
+    if event not in {"pull_request", "push"}:
+        return True, "non_pr_event", 0
+    if changed_paths is None:
+        return True, "diff_unavailable", 0
+    if not changed_paths:
+        return True, "empty_diff", 0
+    non_doc_count = sum(1 for path in changed_paths if not is_docs_only_path(path))
+    if non_doc_count > 0:
+        return True, "non_doc_paths_matched", non_doc_count
+    return False, "docs_only", 0
+
+
 def parse_bool(raw: str) -> bool:
     return raw.strip().lower() in {"1", "true", "yes"}
 
@@ -608,15 +658,18 @@ def main() -> int:
         changed_paths,
         version_bump_only=version_bump_only,
     )
+    run_rust, rust_reason, rust_matched = decide_rust(args.event, changed_paths)
 
     macos_val = "true" if run_macos else "false"
     macos_e2e_val = "true" if run_macos_e2e else "false"
     e2e_val = "true" if run_e2e else "false"
+    rust_val = "true" if run_rust else "false"
     # Emit only fixed reason codes and counts — never echo untrusted PR filenames to stdout.
     print(
         f"run_macos={macos_val} reason={macos_reason} matched={macos_matched} "
         f"run_macos_e2e={macos_e2e_val} macos_e2e_reason={macos_e2e_reason} macos_e2e_matched={macos_e2e_matched} "
-        f"run_e2e={e2e_val} e2e_reason={e2e_reason} e2e_matched={e2e_matched}"
+        f"run_e2e={e2e_val} e2e_reason={e2e_reason} e2e_matched={e2e_matched} "
+        f"run_rust={rust_val} rust_reason={rust_reason} rust_matched={rust_matched}"
     )
 
     if args.github_output:
@@ -624,6 +677,7 @@ def main() -> int:
             handle.write(f"run_macos={macos_val}\n")
             handle.write(f"run_macos_e2e={macos_e2e_val}\n")
             handle.write(f"run_e2e={e2e_val}\n")
+            handle.write(f"run_rust={rust_val}\n")
 
     return 0
 
