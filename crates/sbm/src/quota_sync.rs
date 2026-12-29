@@ -181,6 +181,9 @@ pub struct QuotaSyncOptions<'a> {
     pub lock_path: Option<&'a Path>,
     /// Strictly ignore `api_key_env` and require SOPS inline provider keys (unattended timer runs).
     pub inline_credentials_only: bool,
+    /// Strip `SSH_AUTH_SOCK` from SSH child processes so unattended/preflight runs verify key auth
+    /// without relying on an interactive desktop or forwarded SSH agent.
+    pub strip_ssh_auth_sock: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -687,7 +690,10 @@ fn run_outcome_with(
             );
         }
     };
-    let remove = scrubbed_envs(s);
+    let mut remove = scrubbed_envs(s);
+    if opts.strip_ssh_auth_sock && !remove.iter().any(|k| k == "SSH_AUTH_SOCK") {
+        remove.push("SSH_AUTH_SOCK".to_string());
+    }
     let session = |id: &str| -> Result<SshSession, &'static str> {
         let (_, host) = resolve_node_ssh_target(None, s, Some(id))
             .map_err(|_| "invalid or missing SSH target configuration; run sbm check")?;

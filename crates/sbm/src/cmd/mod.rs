@@ -562,7 +562,19 @@ pub(super) fn run() -> Result<(), String> {
                 &dotenv,
                 default_operator_dir().as_deref(),
             )?;
-            check::run_check_command(&settings, loaded_key.as_ref(), json, reveal, &ui)
+            let include_local_timer = !cli.local
+                && env::var_os("SBM_FORWARDED").is_none()
+                && !env::var(OPERATOR_LOCAL_GUARD_ENV).is_ok_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
+            check::run_check_command(
+                &settings,
+                loaded_key.as_ref(),
+                json,
+                reveal,
+                include_local_timer,
+                &ui,
+            )
         }
         Commands::PortalState => {
             let path = ServerSettings::resolve_config_path(cli.config.as_deref())?;
@@ -705,11 +717,28 @@ pub(super) fn run() -> Result<(), String> {
                     remote_root,
                 },
         } => quota::sync(&cli, node.as_deref(), dry_run, notify, json, &remote_root),
+        Commands::Quota {
+            action: quota::Action::Timer { action },
+        } => quota::timer(&cli, action, &ui),
         Commands::Quota { action } => {
-            let Some(settings) = forward_or_load(&cli, fanout::quota_targets(&action))? else {
-                return Ok(());
+            let append_local_timer_warning =
+                matches!(action, quota::Action::Status { json: false, .. })
+                    && !cli.local
+                    && env::var_os("SBM_FORWARDED").is_none()
+                    && !env::var(OPERATOR_LOCAL_GUARD_ENV).is_ok_and(|v| {
+                        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                    });
+            let result = match forward_or_load(&cli, fanout::quota_targets(&action))? {
+                None => Ok(()),
+                Some(settings) => quota::run(&settings, action),
             };
-            quota::run(&settings, action)
+            if result.is_ok()
+                && append_local_timer_warning
+                && let Some(msg) = sbm::quota_timer::local_health_warning(cli.config.as_deref())
+            {
+                eprintln!("warning: {}", safe_text(&msg));
+            }
+            result
         }
         Commands::Notify { action } => run_notify_command(&cli, action, &ui),
         Commands::Traffic { action } => {
@@ -1140,5 +1169,72 @@ mod tests {
             }
             _ => panic!("expected billing command"),
         }
+    }
+
+    #[test]
+    fn quota_timer_cli_surface_and_remote_rejection() {
+        let install =
+            Cli::try_parse_from(["sbm", "quota", "timer", "install", "--adopt", "--json"]).unwrap();
+        assert!(matches!(
+            install.command,
+            Some(Commands::Quota {
+                action: quota::Action::Timer {
+                    action: quota::TimerAction::Install {
+                        adopt: true,
+                        json: true
+                    }
+                }
+            })
+        ));
+        let status = Cli::try_parse_from(["sbm", "quota", "timer", "status", "--json"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(Commands::Quota {
+                action: quota::Action::Timer {
+                    action: quota::TimerAction::Status { json: true }
+                }
+            })
+        ));
+        let run = Cli::try_parse_from(["sbm", "quota", "timer", "run"]).unwrap();
+        assert!(matches!(
+            run.command,
+            Some(Commands::Quota {
+                action: quota::Action::Timer {
+                    action: quota::TimerAction::Run { json: false }
+                }
+            })
+        ));
+        let uninstall =
+            Cli::try_parse_from(["sbm", "quota", "timer", "uninstall", "--purge-state"]).unwrap();
+        assert!(matches!(
+            uninstall.command,
+            Some(Commands::Quota {
+                action: quota::Action::Timer {
+                    action: quota::TimerAction::Uninstall {
+                        purge_state: true,
+                        json: false
+                    }
+                }
+            })
+        ));
+        // Explicitly forbidden flags from converged contract must not exist.
+        for bad in ["--interval=15m", "--no-dry-run", "--remote-root=/opt"] {
+            assert!(
+                Cli::try_parse_from(["sbm", "quota", "timer", "install", bad]).is_err(),
+                "must reject {bad}"
+            );
+        }
+        // `--remote` is rejected locally before any SSH forwarding.
+        let remote_cli =
+            Cli::try_parse_from(["sbm", "quota", "timer", "status", "--remote", "vps"]).unwrap();
+        assert!(
+            quota::timer(
+                &remote_cli,
+                quota::TimerAction::Status { json: false },
+                &Ui::detect()
+            )
+            .unwrap_err()
+            .contains("omit --remote")
+        );
     }
 }

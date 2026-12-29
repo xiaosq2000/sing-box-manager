@@ -317,6 +317,11 @@ impl DeployArgs {
                     if res.dry_run { " [dry-run]" } else { "" }
                 ))
             );
+            if !res.dry_run
+                && let Some(msg) = sbm::quota_timer::local_interval_drift_notice(&settings)
+            {
+                eprintln!("note: {msg}");
+            }
         }
         Ok(())
     }

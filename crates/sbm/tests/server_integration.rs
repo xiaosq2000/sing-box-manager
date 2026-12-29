@@ -3715,5 +3715,35 @@ nodes:
         String::from_utf8_lossy(&no_dotenv.stderr)
     );
 
+    // 5. `sbm quota timer` rejects `--remote` and `status --json` works without an inventory.
+    let timer_remote = run(&["quota", "timer", "status", "--remote", "vps"]);
+    assert!(!timer_remote.status.success());
+    assert!(String::from_utf8_lossy(&timer_remote.stderr).contains("omit --remote"));
+
+    let timer_status = run(&["quota", "timer", "status", "--json"]);
+    assert!(
+        timer_status.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&timer_status.stderr)
+    );
+    let timer_val: serde_json::Value =
+        serde_json::from_slice(&timer_status.stdout).expect("valid timer status json");
+    assert_eq!(timer_val["installed"], false);
+    assert!(timer_val["inventory_error"].is_string());
+
+    // 6. `sbm check --json` reports static quota_sync metadata cleanly.
+    let check_out = run(&["check", "--config", cfg.to_str().unwrap(), "--json"]);
+    assert!(
+        check_out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_val: serde_json::Value =
+        serde_json::from_slice(&check_out.stdout).expect("valid check json");
+    assert_eq!(check_val["quota_sync"]["interval"], "15m");
+    assert_eq!(check_val["quota_sync"]["freshness_secs"], 2700);
+    assert_eq!(check_val["quota_sync"]["alerts_enabled"], false);
+    assert!(check_val["notifications"]["email"].is_null());
+
     let _ = fs::remove_dir_all(&dir);
 }

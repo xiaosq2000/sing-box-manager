@@ -1,71 +1,57 @@
 # Schedule quota sync with systemd --user
 
-Run `sbm quota sync` every 15 minutes on a trusted Linux operator workstation, never on a public VPS. Provider API keys stay on the workstation.
+Run unattended quota sync on a trusted Linux operator workstation, never on a public VPS. Provider API keys, SOPS Age keys, and SMTP passwords stay on the workstation.
 
 ## Prerequisites
 
-- Bind a SOPS-encrypted `inventory.sops.yaml` with inline `nodes.<id>.provider.api_key` for unattended runs without a password-manager unlock.
-- Keep the Age private key at `~/.config/sops/age/keys.txt` (mode `0600`). The service sets `SOPS_AGE_KEY_FILE` explicitly.
-- Install `sbm` v0.16.0+ at `~/.local/bin/sbm`, `sops` at `/usr/local/bin/sops`, and `ssh` at `/usr/bin/ssh`. Adjust the unit paths if needed.
-- Verify non-interactive SSH key authentication (`BatchMode=yes`) and passwordless `sudo -n` for the required commands on the Portal and every Edge.
-- If the workstation user may log out, run `loginctl enable-linger "$USER"` to keep the user service manager running.
-
-## Pre-flight
-
-Run as the workstation user. The last command writes observations and reconciles enforcement.
+- Install a stable `sbm` binary (for example `~/.local/bin/sbm`), plus `sops` and `ssh` on `PATH`.
+- Keep your Age private key at `~/.config/sops/age/keys.txt` with mode `0600` (or set an absolute `SOPS_AGE_KEY_FILE`).
+- Bind a SOPS-encrypted inventory (`sbm config use ~/.config/sbm/inventory.sops.yaml`):
+  - Every node with `provider` configured must use an inline `api_key` inside `.sops.yaml` (unattended mode ignores `api_key_env` and `.env`).
+  - Optional: configure `notifications.email` (SOPS inline `password`, mandatory TLS on port `465` or `STARTTLS` on port `587`) for failure and recovery alerts.
+  - Optional: set `quota_sync.interval` (`5m`, `6m`, `10m`, `12m`, `15m`, `20m`, `30m`, or `60m`; default `15m`). If you change it from `15m`, deploy the updated Portal first (`sbm deploy`) so the Portal enforces the matching `3 × interval` freshness budget.
+- Verify non-interactive SSH key authentication (`BatchMode=yes`, without relying on an interactive `SSH_AUTH_SOCK`) and passwordless `sudo -n` on the Portal and every Edge.
+- Enable user linger so the timer survives logout and reboots:
 
 ```sh
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
-export SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/keys.txt"
-sbm config use ~/.config/sbm/inventory.sops.yaml
+sudo loginctl enable-linger "$USER"
+```
+
+## Install and manage the timer
+
+```sh
+# 1. Verify static config and test SMTP delivery (when notifications.email is configured):
 sbm check
-sbm quota sync --dry-run
-sbm quota sync
-mkdir -p ~/.config/systemd/user
+sbm notify test
+
+# 2. Run preflight (SOPS key, inline credentials, SMTP TLS+AUTH, clean-env dry-run,
+#    Portal freshness budget) and install + enable the systemd --user units:
+sbm quota timer install
+
+# 3. Inspect desired vs installed schedule, systemd state, linger, and alert state:
+sbm quota timer status
+
+# 4. Trigger an immediate unattended run through systemd --user (for example after a fix):
+sbm quota timer run
+
+# 5. Disable and remove managed units (add --purge-state to clear alert state under lock):
+sbm quota timer uninstall
+sbm quota timer uninstall --purge-state
 ```
 
-## User units
+If you previously installed manual `sbm-quota-sync.{service,timer}` units, pass `--adopt` once (`sbm quota timer install --adopt`) to let `sbm` manage them. `sbm quota timer uninstall` refuses to remove unmanaged unit files.
 
-`~/.config/systemd/user/sbm-quota-sync.service`:
+## Generated units and alert state
 
-```ini
-[Unit]
-Description=Sync sbm provider quotas and reconcile enforcement
+`sbm quota timer install` writes two managed units into `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`):
 
-[Service]
-Type=oneshot
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=SOPS_AGE_KEY_FILE=%h/.config/sops/age/keys.txt
-ExecStart=%h/.local/bin/sbm quota sync
-# Leave headroom for per-node SSH/provider timeout isolation on multi-node fleets.
-TimeoutStartSec=300
-NoNewPrivileges=yes
-```
+- `sbm-quota-sync.service`: runs `Type=oneshot` with `ExecStart=<sbm> --config <inventory.sops.yaml> quota sync --notify`, explicit `PATH`, `SOPS_AGE_KEY_FILE`, `TimeoutStartSec=300`, and `NoNewPrivileges=yes`.
+- `sbm-quota-sync.timer`: schedules `OnCalendar=*:0/<m>` (or `OnCalendar=*:00` for `60m`), `AccuracySec=15s`, `RandomizedDelaySec=min(60s, interval/10)`, and `Persistent=true`.
 
-`~/.config/systemd/user/sbm-quota-sync.timer`:
+Alert state is stored atomically (`0600` in a `0700` directory) at `$XDG_STATE_HOME/sbm/quota-sync-alert.json` (default `~/.local/state/sbm/quota-sync-alert.json`). Both `sbm quota timer status` and `sbm quota timer uninstall` continue to work even if the inventory cannot currently be decrypted.
 
-```ini
-[Unit]
-Description=Sync sbm quotas every 15 minutes
-
-[Timer]
-OnCalendar=*:0/15
-RandomizedDelaySec=60s
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-## Enable and inspect
+A successful oneshot service returns to `inactive (dead)` with `Result=success`. Inspect logs directly with:
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now sbm-quota-sync.timer
-systemctl --user list-timers sbm-quota-sync.timer
-systemctl --user status sbm-quota-sync.service
 journalctl --user -u sbm-quota-sync.service -n 50
-sbm quota status
 ```
-
-A successful oneshot service returns to inactive. If a node fails, check the journal for the affected node, verify key access and SSH without an interactive shell, then retry with `sbm quota sync --node <id>`. Inspect `sbm quota status --node <id>` for the observation and enforcement receipt. Edge receipts older than 45 minutes show `unknown`.

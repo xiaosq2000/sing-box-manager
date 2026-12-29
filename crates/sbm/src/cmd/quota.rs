@@ -10,6 +10,40 @@ use serde::Serialize;
 use serde_json::json;
 
 #[derive(clap::Subcommand, Debug, Clone)]
+pub enum TimerAction {
+    /// Run preflight checks and install or update the Linux systemd --user quota sync timer.
+    Install {
+        /// Adopt existing unmanaged sbm-quota-sync.{service,timer} unit files.
+        #[arg(long)]
+        adopt: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect installed timer units, systemd status, linger, and alert state.
+    Status {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger one immediate run via systemd --user and print refreshed timer status.
+    Run {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable and remove managed sbm-quota-sync systemd --user units.
+    Uninstall {
+        /// Also remove the persisted alert state file under lock.
+        #[arg(long)]
+        purge_state: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
 pub enum Action {
     /// Query providers on this workstation and reconcile Portal and Edge enforcement.
     Sync {
@@ -24,6 +58,11 @@ pub enum Action {
         json: bool,
         #[arg(long,default_value=sbm::provision::DEFAULT_REMOTE_ROOT)]
         remote_root: String,
+    },
+    /// Install, inspect, run, or uninstall the workstation systemd --user quota sync timer.
+    Timer {
+        #[command(subcommand)]
+        action: TimerAction,
     },
     /// Compare desired policy with enforcement receipts without writing any state.
     Status {
@@ -87,13 +126,26 @@ pub(super) fn sync(
         }
     }
     let project_root = super::resolve_project_root();
-    // Unattended `--notify` runs never load `.env` and strictly use SOPS inline credentials.
-    let dotenv = if notify {
-        std::collections::BTreeMap::new()
+    // Unattended `--notify` runs never load `.env` and strictly isolate SOPS to SOPS_AGE_KEY_FILE.
+    let s = if notify {
+        let empty = std::collections::BTreeMap::new();
+        let resolved = ServerSettings::resolve_operator_config_path(
+            cli.config.as_deref(),
+            &project_root,
+            &empty,
+        )?;
+        let loaded = if sbm::config::is_sops_path(&resolved) {
+            let age_key = sbm::quota_timer::resolve_age_key_path()?;
+            ServerSettings::load_sops_with_isolated_age_key(&resolved, &age_key, None)?
+        } else {
+            ServerSettings::load_file_with_dotenv(&resolved, &empty)?
+        };
+        loaded.validate_operator()?;
+        loaded
     } else {
-        super::load_local_env(&project_root)
+        let dotenv = super::load_local_env(&project_root);
+        ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?
     };
-    let s = ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
     if !notify {
         let report = quota_sync::run(
             &s,
@@ -103,6 +155,7 @@ pub(super) fn sync(
                 remote_root,
                 lock_path: None,
                 inline_credentials_only: false,
+                strip_ssh_auth_sock: false,
             },
         )?;
         print_sync_report(&report, json)?;
@@ -119,6 +172,7 @@ pub(super) fn sync(
             remote_root,
             lock_path: None,
             inline_credentials_only: true,
+            strip_ssh_auth_sock: true,
         },
     );
     let alert_summary =
@@ -320,9 +374,273 @@ fn mode_name(mode: Option<OverrideMode>) -> &'static str {
     }
 }
 
+pub(super) fn timer(cli: &super::Cli, action: TimerAction, ui: &Ui) -> Result<(), String> {
+    use sbm::quota_timer::{self, TimerHealth, TimerStatusReport};
+    if cli.remote.is_some() {
+        return Err(
+            "sbm quota timer always runs locally on the operator workstation (systemd --user); omit --remote"
+                .into(),
+        );
+    }
+    let print_status = |st: &TimerStatusReport| {
+        let headline = match st.health {
+            TimerHealth::Healthy => ui.ok("quota sync timer healthy"),
+            TimerHealth::Running => ui.ok("quota sync service currently running"),
+            TimerHealth::Warning => ui.warn("quota sync timer warning"),
+            TimerHealth::Failed => ui.err("quota sync timer failed"),
+            TimerHealth::NotInstalled => ui.warn("quota sync timer is not installed"),
+            TimerHealth::Unsupported => ui.warn("quota sync timer is only supported on Linux"),
+        };
+        println!("{headline}");
+        if let Some(ref meta) = st.installed_metadata {
+            println!(
+                "{}",
+                ui.kv(
+                    "Installed",
+                    &format!(
+                        "managed (interval={})",
+                        meta.interval.as_deref().unwrap_or("unknown")
+                    ),
+                    16
+                )
+            );
+        } else if st.installed {
+            println!("{}", ui.kv("Installed", "unmanaged", 16));
+        }
+        if let Some(ref des) = st.desired {
+            println!(
+                "{}",
+                ui.kv(
+                    "Desired",
+                    &format!(
+                        "{} (OnCalendar={}, freshness {}m, alerts {})",
+                        des.interval,
+                        des.calendar,
+                        des.required_freshness_secs / 60,
+                        if des.alerts_enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    ),
+                    16
+                )
+            );
+        } else if let Some(ref inv_err) = st.inventory_error {
+            println!(
+                "{}",
+                ui.kv(
+                    "Desired",
+                    &format!("unavailable ({})", safe_text(inv_err)),
+                    16
+                )
+            );
+        }
+        if let Some(ref t) = st.timer {
+            println!(
+                "{}",
+                ui.kv(
+                    "Timer unit",
+                    &format!(
+                        "{} ({}) / file={}",
+                        safe_text(&t.active_state),
+                        safe_text(&t.sub_state),
+                        safe_text(&t.unit_file_state)
+                    ),
+                    16
+                )
+            );
+            if let Some(ref next) = t.next_elapse_realtime {
+                println!("{}", ui.kv("Next run", &safe_text(next), 16));
+            }
+        }
+        if let Some(ref s) = st.service {
+            let exit_desc = s
+                .exec_main_status
+                .map_or_else(|| "-".into(), |c| c.to_string());
+            println!(
+                "{}",
+                ui.kv(
+                    "Service unit",
+                    &format!(
+                        "{} ({}, result={}, exit={}, {})",
+                        safe_text(&s.active_state),
+                        safe_text(&s.sub_state),
+                        safe_text(&s.result),
+                        exit_desc,
+                        if s.healthy { "healthy" } else { "unhealthy" }
+                    ),
+                    16
+                )
+            );
+        }
+        if let Some(linger) = st.linger_enabled {
+            println!(
+                "{}",
+                ui.kv(
+                    "Linger",
+                    if linger {
+                        "enabled (yes)"
+                    } else {
+                        "disabled (no) — run `sudo loginctl enable-linger \"$USER\"`"
+                    },
+                    16
+                )
+            );
+        }
+        if let Some(ref al) = st.alert_state {
+            let last_ok = al
+                .last_success_at
+                .and_then(timestamp)
+                .unwrap_or_else(|| "never".into());
+            let mut summary = format!(
+                "last_success={last_ok}, failures={}, busy={}",
+                al.consecutive_failures, al.consecutive_busy
+            );
+            if let Some(kind) = al.last_failure_kind {
+                summary.push_str(&format!(", last_failure={kind}"));
+            }
+            if al.pending_recovery.is_some() {
+                summary.push_str(", pending_recovery=yes");
+            }
+            if let Some(err) = al.last_delivery_error {
+                summary.push_str(&format!(", last_delivery_error={err}"));
+            }
+            println!("{}", ui.kv("Alert state", &summary, 16));
+        }
+        for drift in &st.drift_reasons {
+            println!("{}", ui.warn(&format!("drift: {}", safe_text(drift))));
+        }
+        for issue in &st.issues {
+            println!("{}", ui.warn(&safe_text(issue)));
+        }
+        if st.installed {
+            println!("{}", ui.kv("Logs", st.journal_hint, 16));
+        }
+    };
+
+    match action {
+        TimerAction::Install { adopt, json } => {
+            let report = quota_timer::install(cli.config.as_deref(), adopt)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "installed and enabled {} ({}, OnCalendar={}, RandomizedDelaySec={}s)",
+                        quota_timer::TIMER_UNIT_NAME,
+                        report.interval,
+                        report.calendar,
+                        report.randomized_delay_secs
+                    ))
+                );
+                println!("{}", ui.kv("Service unit", &report.service_path, 16));
+                println!("{}", ui.kv("Timer unit", &report.timer_path, 16));
+                println!(
+                    "{}",
+                    ui.kv(
+                        "Freshness",
+                        &format!(
+                            "Portal {}m >= required {}m",
+                            report.portal_freshness_secs / 60,
+                            report.required_freshness_secs / 60
+                        ),
+                        16
+                    )
+                );
+                println!(
+                    "{}",
+                    ui.kv(
+                        "Email alerts",
+                        if report.alerts_enabled {
+                            "enabled (SMTP TLS+AUTH preflight passed)"
+                        } else {
+                            "disabled"
+                        },
+                        16
+                    )
+                );
+                for warn in &report.warnings {
+                    println!("{}", ui.warn(&safe_text(warn)));
+                }
+            }
+            Ok(())
+        }
+        TimerAction::Status { json } => {
+            let report = quota_timer::status(cli.config.as_deref());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_status(&report);
+            }
+            Ok(())
+        }
+        TimerAction::Run { json } => {
+            let run_report = quota_timer::run_now(cli.config.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&run_report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_status(&run_report.status);
+            }
+            if run_report.succeeded {
+                Ok(())
+            } else if run_report.skipped_busy {
+                Err(format!(
+                    "{} was skipped because another quota sync held quota-sync.lock; retry once it completes",
+                    quota_timer::SERVICE_UNIT_NAME
+                ))
+            } else {
+                let svc_code = run_report
+                    .service_exit_code
+                    .map_or_else(|| "unknown".into(), |c| c.to_string());
+                Err(format!(
+                    "{} failed (systemctl exit {}, service exit {}, result {}); inspect `{}`",
+                    quota_timer::SERVICE_UNIT_NAME,
+                    run_report.systemctl_exit_code,
+                    svc_code,
+                    run_report.service_result.as_deref().unwrap_or("unknown"),
+                    quota_timer::JOURNAL_HINT
+                ))
+            }
+        }
+        TimerAction::Uninstall { purge_state, json } => {
+            let report = quota_timer::uninstall(purge_state)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "uninstalled managed quota sync timer units from {} (service_removed={}, timer_removed={}, state_purged={})",
+                        report.unit_dir,
+                        report.removed_service,
+                        report.removed_timer,
+                        report.purged_alert_state
+                    ))
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn run(s: &ServerSettings, action: Action) -> Result<(), String> {
     let (node, mode, until, json) = match action {
         Action::Sync { .. } => return Err("quota sync requires workstation dispatch".into()),
+        Action::Timer { .. } => return Err("quota timer requires workstation dispatch".into()),
         Action::Status { node, json } => return status(s, node.as_deref().map(str::trim), json),
         Action::Protect { node, until, json } => (node, Some(OverrideMode::Protect), until, json),
         Action::Allow { node, until, json } => (node, Some(OverrideMode::Allow), until, json),

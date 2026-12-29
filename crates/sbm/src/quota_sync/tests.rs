@@ -360,6 +360,7 @@ fn execute(
             remote_root: crate::provision::DEFAULT_REMOTE_ROOT,
             lock_path: Some(&f.dir.join("lock")),
             inline_credentials_only: false,
+            strip_ssh_auth_sock: false,
         },
         query,
         |host, remove| {
@@ -885,6 +886,7 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
         remote_root: crate::provision::DEFAULT_REMOTE_ROOT,
         lock_path: Some(&lock_path),
         inline_credentials_only: false,
+        strip_ssh_auth_sock: false,
     };
 
     // 1. Busy lock yields Skipped(Busy) without invoking billing or SSH.

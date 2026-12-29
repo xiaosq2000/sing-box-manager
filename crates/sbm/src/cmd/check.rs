@@ -35,6 +35,7 @@ pub(super) fn run_check_command(
     signing_key: Option<&LoadedSigningKey>,
     json: bool,
     reveal: bool,
+    include_local_timer: bool,
     ui: &Ui,
 ) -> Result<(), String> {
     for (id, node) in &settings.nodes {
@@ -88,6 +89,34 @@ pub(super) fn run_check_command(
         REDACTED
     };
     let config_path = display_config_path(settings, reveal);
+    // Strictly static summary for notifications & quota_sync (never initiates SMTP/network calls).
+    let email_json = settings.notifications.email.as_ref().map(|email| {
+        let tls_mode = match email.effective_tls() {
+            sbm::config::SmtpTlsMode::Implicit => "implicit",
+            sbm::config::SmtpTlsMode::Starttls => "starttls",
+        };
+        let to_vals: Vec<&str> = if reveal {
+            email.effective_to()
+        } else {
+            vec![REDACTED; email.effective_to().len()]
+        };
+        serde_json::json!({
+            "configured": true,
+            "host": if reveal { email.host.as_str() } else { REDACTED },
+            "port": email.effective_port(),
+            "tls": tls_mode,
+            "username": if reveal { email.username.as_str() } else { REDACTED },
+            "from": if reveal { email.effective_from() } else { REDACTED },
+            "to": to_vals,
+            "inline_password": true,
+        })
+    });
+    let effective_alerts = settings.effective_quota_sync_alerts();
+    let local_timer_summary = if include_local_timer {
+        sbm::quota_timer::check_summary(settings)
+    } else {
+        None
+    };
     if json {
         let nodes_json: Vec<serde_json::Value> = settings
             .nodes
@@ -181,6 +210,27 @@ pub(super) fn run_check_command(
                 "timezone": settings.traffic_stats.timezone,
                 "record_domains": settings.traffic_stats.record_domains,
             },
+            "notifications": {
+                "email": email_json,
+            },
+            "quota_sync": {
+                "interval": settings.quota_sync.interval.to_string(),
+                "freshness_secs": settings.provider_freshness_secs(),
+                "alerts_enabled": effective_alerts.is_some(),
+                "alerts": effective_alerts.as_ref().map(|a| serde_json::json!({
+                    "failure_threshold": a.failure_threshold,
+                    "cooldown_secs": a.cooldown.secs(),
+                    "notify_recovery": a.notify_recovery,
+                })),
+            },
+            "quota_timer": local_timer_summary.as_ref().map(|t| serde_json::json!({
+                "installed": t.installed,
+                "managed": t.managed,
+                "health": t.health.as_str(),
+                "interval": t.interval,
+                "drift_count": t.drift_count,
+                "issue_count": t.issue_count,
+            })),
             "nodes": nodes_json,
         });
 
@@ -261,6 +311,66 @@ pub(super) fn run_check_command(
             16
         )
     );
+    println!(
+        "{}",
+        ui.kv(
+            "Quota Sync",
+            &format!(
+                "{} (freshness {}m, alerts {})",
+                settings.quota_sync.interval,
+                settings.provider_freshness_secs() / 60,
+                if effective_alerts.is_some() {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ),
+            16
+        )
+    );
+    if let Some(email) = settings.notifications.email.as_ref() {
+        let tls_mode = match email.effective_tls() {
+            sbm::config::SmtpTlsMode::Implicit => "implicit",
+            sbm::config::SmtpTlsMode::Starttls => "starttls",
+        };
+        let host_disp = if reveal {
+            email.host.as_str()
+        } else {
+            REDACTED
+        };
+        println!(
+            "{}",
+            ui.kv(
+                "Notifications",
+                &format!(
+                    "email ({host_disp}:{}, {tls_mode}, sops inline password)",
+                    email.effective_port()
+                ),
+                16
+            )
+        );
+    }
+    if let Some(t) = &local_timer_summary
+        && t.installed
+    {
+        let extra = if t.drift_count > 0 || t.issue_count > 0 {
+            " — run `sbm quota timer status`"
+        } else {
+            ""
+        };
+        println!(
+            "{}",
+            ui.kv(
+                "Quota Timer",
+                &format!(
+                    "{} ({}){extra}",
+                    t.health.as_str(),
+                    t.interval.as_deref().unwrap_or("unmanaged")
+                ),
+                16
+            )
+        );
+    }
     for (id, node) in &settings.nodes {
         let mut quota = format!("billing day {}", node.effective_billing_day());
         if let Some(cap) = node.plan_total_bytes {
