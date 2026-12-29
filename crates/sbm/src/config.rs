@@ -1258,6 +1258,13 @@ fn decrypt_sops_inventory(
     path: &Path,
     dotenv: &BTreeMap<String, String>,
 ) -> Result<String, String> {
+    decrypt_sops_inventory_with(path, |tmp_path| decrypt_sops_file(tmp_path, dotenv))
+}
+
+fn decrypt_sops_inventory_with(
+    path: &Path,
+    decrypt: impl FnOnce(&Path) -> Result<String, String>,
+) -> Result<String, String> {
     use std::io::Write as _;
     let ciphertext = fs::read_to_string(path)
         .map_err(|err| format!("read SOPS inventory {}: {err}", path.display()))?;
@@ -1286,7 +1293,45 @@ fn decrypt_sops_inventory(
         .and_then(|_| file.flush())
         .map_err(|err| format!("write temporary SOPS buffer: {err}"))?;
     drop(file);
-    decrypt_sops_file(&tmp_path, dotenv)
+    decrypt(&tmp_path)
+}
+
+/// Decrypt a SOPS-encrypted file strictly using `age_key_file`, overriding any interactive
+/// `SOPS_AGE_KEY`, `SOPS_AGE_KEY_CMD`, or inherited `SOPS_AGE_KEY_FILE`.
+fn decrypt_sops_file_isolated(
+    path: &Path,
+    age_key_file: &Path,
+    sops_binary: Option<&Path>,
+) -> Result<String, String> {
+    let program = sops_binary.unwrap_or_else(|| Path::new("sops"));
+    let mut cmd = Command::new(program);
+    cmd.args(["--decrypt"])
+        .arg(path)
+        .env_remove("SOPS_AGE_KEY")
+        .env_remove("SOPS_AGE_KEY_CMD")
+        .env("SOPS_AGE_KEY_FILE", age_key_file);
+    let output = cmd.output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "sops is required to decrypt .sops.yaml inventories; install sops on PATH".to_string()
+        } else {
+            format!("run sops --decrypt {}: {err}", path.display())
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("decryption failed");
+        return Err(format!(
+            "sops --decrypt {} failed: {detail}",
+            path.display()
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| format!("decrypted {} is not valid UTF-8", path.display()))
 }
 
 /// Reject YAML tagged mapping keys (`? !tag key: value`) anywhere in a parsed document so
@@ -1561,6 +1606,35 @@ impl ServerSettings {
         dotenv: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
         Self::load_file_with_dotenv_and_policy(resolved, dotenv, false)
+    }
+
+    /// Load a SOPS-encrypted inventory strictly using `age_key_file`, removing interactive
+    /// `SOPS_AGE_KEY` and `SOPS_AGE_KEY_CMD` overrides (for unattended `--notify` and timer preflight).
+    pub fn load_sops_with_isolated_age_key(
+        resolved: &Path,
+        age_key_file: &Path,
+        sops_binary: Option<&Path>,
+    ) -> Result<Self, String> {
+        if !is_sops_path(resolved) {
+            return Err(format!(
+                "expected SOPS-encrypted inventory (.sops.yaml/.sops.yml), got {}",
+                resolved.display()
+            ));
+        }
+        let raw = decrypt_sops_inventory_with(resolved, |tmp| {
+            decrypt_sops_file_isolated(tmp, age_key_file, sops_binary)
+        })?;
+        let display_name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("inventory.sops.yaml");
+        Self::load_from_yaml_str_with_policy(
+            &raw,
+            display_name,
+            Some(resolved.to_path_buf()),
+            InventorySource::SopsDecrypted,
+            false,
+        )
     }
 
     fn load_file_with_dotenv_and_policy(
