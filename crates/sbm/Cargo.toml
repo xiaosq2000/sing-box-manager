@@ -28,6 +28,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2", "server"] }
 hyper-util = { workspace = true, features = ["service"] }
+lettre.workspace = true
 prost.workspace = true
 qrcode.workspace = true
 rcgen.workspace = true

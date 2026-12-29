@@ -61,6 +61,13 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+lettre = { version = "0.11", default-features = false, features = [
+  "builder",
+  "ring",
+  "smtp-transport",
+  "tokio1-rustls",
+  "webpki-roots",
+] }
 libc = "0.2"
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false }

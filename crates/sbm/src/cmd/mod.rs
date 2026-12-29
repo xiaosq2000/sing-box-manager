@@ -118,6 +118,16 @@ impl ReleaseInputs {
     }
 }
 
+#[derive(Subcommand, Debug, Clone)]
+enum NotifyAction {
+    /// Send a test notification email using `notifications.email` from the local inventory.
+    Test {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     #[command(name = "_runtime-capabilities", hide = true)]
@@ -252,6 +262,11 @@ enum Commands {
     Quota {
         #[command(subcommand)]
         action: quota::Action,
+    },
+    /// Test workstation notification channels (`notifications.email`).
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
     },
     /// Query billing-cycle traffic statistics and top domains.
     Traffic {
@@ -685,16 +700,18 @@ pub(super) fn run() -> Result<(), String> {
                 quota::Action::Sync {
                     node,
                     dry_run,
+                    notify,
                     json,
                     remote_root,
                 },
-        } => quota::sync(&cli, node.as_deref(), dry_run, json, &remote_root),
+        } => quota::sync(&cli, node.as_deref(), dry_run, notify, json, &remote_root),
         Commands::Quota { action } => {
             let Some(settings) = forward_or_load(&cli, fanout::quota_targets(&action))? else {
                 return Ok(());
             };
             quota::run(&settings, action)
         }
+        Commands::Notify { action } => run_notify_command(&cli, action, &ui),
         Commands::Traffic { action } => {
             let Some(settings) = forward_or_load_local_settings(&cli)? else {
                 return Ok(());
@@ -837,6 +854,65 @@ pub(super) fn run() -> Result<(), String> {
     }
 }
 
+fn run_notify_command(cli: &Cli, action: NotifyAction, ui: &Ui) -> Result<(), String> {
+    match action {
+        NotifyAction::Test { json } => {
+            if cli.remote.is_some() {
+                return Err(
+                    "sbm notify test always runs locally on the operator workstation (SMTP credentials never leave the workstation); omit --remote"
+                        .into(),
+                );
+            }
+            let project_root = resolve_project_root();
+            let dotenv = load_local_env(&project_root);
+            let settings =
+                ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
+            let email = settings.notifications.email.as_ref().ok_or_else(|| {
+                "notifications.email is not configured in inventory; add an encrypted notifications.email block in your .sops.yaml inventory first"
+                    .to_string()
+            })?;
+            let now = chrono::Utc::now();
+            let msg = sbm::quota_alert::format_test_email(&settings, now);
+            sbm::notify::send_email(email, &msg)
+                .map_err(|err| format!("email delivery failed ({}): {}", err.kind, err.message))?;
+            let tls_mode = match email.effective_tls() {
+                sbm::config::SmtpTlsMode::Implicit => "implicit",
+                sbm::config::SmtpTlsMode::Starttls => "starttls",
+            };
+            let recipients = email.effective_to();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "channel": "email",
+                        "status": "sent",
+                        "host": email.host,
+                        "port": email.effective_port(),
+                        "tls": tls_mode,
+                        "from": email.effective_from(),
+                        "to": recipients,
+                        "subject": msg.subject,
+                        "sent_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    ui.ok(&format!(
+                        "sent test email via {}:{} ({}) to {}",
+                        safe_text(&email.host),
+                        email.effective_port(),
+                        tls_mode,
+                        safe_text(&recipients.join(", "))
+                    ))
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,7 +949,36 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            matches!(cli.command,Some(Commands::Quota{action:quota::Action::Sync{node:Some(id),dry_run:true,json:true,remote_root}}) if id=="lax-b" && remote_root==DEFAULT_REMOTE_ROOT)
+            matches!(cli.command,Some(Commands::Quota{action:quota::Action::Sync{node:Some(id),dry_run:true,notify:false,json:true,remote_root}}) if id=="lax-b" && remote_root==DEFAULT_REMOTE_ROOT)
+        );
+        let notify_cli = Cli::try_parse_from(["sbm", "quota", "sync", "--notify"]).unwrap();
+        assert!(matches!(
+            notify_cli.command,
+            Some(Commands::Quota {
+                action: quota::Action::Sync {
+                    notify: true,
+                    dry_run: false,
+                    node: None,
+                    ..
+                }
+            })
+        ));
+        assert!(
+            quota::sync(
+                &notify_cli,
+                Some("lax-b"),
+                false,
+                true,
+                false,
+                DEFAULT_REMOTE_ROOT
+            )
+            .unwrap_err()
+            .contains("cannot combine --notify with --node")
+        );
+        assert!(
+            quota::sync(&notify_cli, None, true, true, false, DEFAULT_REMOTE_ROOT)
+                .unwrap_err()
+                .contains("cannot combine --notify with --dry-run")
         );
         let local = Cli::try_parse_from(["sbm", "quota", "sync", "--local"]).unwrap();
         assert!(local.local && local.remote.is_none());
@@ -885,9 +990,30 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["sbm", "quota", "sync", "--remote", "vps"]).unwrap();
         assert!(
-            quota::sync(&cli, None, false, false, DEFAULT_REMOTE_ROOT)
+            quota::sync(&cli, None, false, false, false, DEFAULT_REMOTE_ROOT)
                 .unwrap_err()
                 .contains("omit --remote")
+        );
+    }
+
+    #[test]
+    fn notify_test_parses_and_rejects_remote() {
+        let cli = Cli::try_parse_from(["sbm", "notify", "test", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Notify {
+                action: NotifyAction::Test { json: true }
+            })
+        ));
+        let remote_cli = Cli::try_parse_from(["sbm", "notify", "test", "--remote", "vps"]).unwrap();
+        assert!(
+            run_notify_command(
+                &remote_cli,
+                NotifyAction::Test { json: false },
+                &Ui::detect()
+            )
+            .unwrap_err()
+            .contains("omit --remote")
         );
     }
 

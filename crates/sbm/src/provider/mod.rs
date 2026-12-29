@@ -177,20 +177,29 @@ pub fn query_billing(
     settings: &ServerSettings,
     node_filter: Option<&str>,
 ) -> Result<BillingReport, String> {
-    query_billing_with_options(settings, node_filter, true)
+    query_billing_with_options(settings, node_filter, true, false)
 }
 
 pub fn query_billing_for_sync(
     settings: &ServerSettings,
     node_filter: Option<&str>,
 ) -> Result<BillingReport, String> {
-    query_billing_with_options(settings, node_filter, false)
+    query_billing_with_options(settings, node_filter, false, false)
+}
+
+/// Unattended provider billing query that strictly ignores `api_key_env` and reads only SOPS inline keys.
+pub fn query_billing_for_sync_inline_only(
+    settings: &ServerSettings,
+    node_filter: Option<&str>,
+) -> Result<BillingReport, String> {
+    query_billing_with_options(settings, node_filter, false, true)
 }
 
 fn query_billing_with_options(
     settings: &ServerSettings,
     node_filter: Option<&str>,
     require_provider_on_filter: bool,
+    inline_only: bool,
 ) -> Result<BillingReport, String> {
     let http = ReleaseHttpClient {
         timeout: Duration::from_secs(10),
@@ -203,22 +212,42 @@ fn query_billing_with_options(
         .enable_all()
         .build()
         .map_err(|err| format!("build billing async runtime: {err}"))?;
-    rt.block_on(query_billing_with(
-        settings,
-        node_filter,
-        &http,
-        require_provider_on_filter,
-        KIWIVM_API_BASE,
-        |k| env::var(k),
-        None,
-    ))
+    let result = rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            query_billing_with(
+                settings,
+                node_filter,
+                &http,
+                require_provider_on_filter,
+                inline_only,
+                KIWIVM_API_BASE,
+                move |k| {
+                    if inline_only {
+                        Err(env::VarError::NotPresent)
+                    } else {
+                        env::var(k)
+                    }
+                },
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err("provider billing query timed out after 30s".into()))
+    });
+    // Bound runtime teardown explicitly so a stalled blocking DNS lookup cannot hold
+    // quota-sync.lock indefinitely during `Runtime::drop`.
+    rt.shutdown_timeout(Duration::from_millis(50));
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_billing_with<F>(
     settings: &ServerSettings,
     node_filter: Option<&str>,
     http: &ReleaseHttpClient,
     require_provider_on_filter: bool,
+    inline_only: bool,
     kiwivm_api_base: &str,
     mut getenv: F,
     fixed_observed_at: Option<DateTime<Utc>>,
@@ -250,22 +279,32 @@ where
         let provider = settings.nodes[&node_id].provider.as_ref();
         let outcome = match provider {
             None => NodeBillingOutcome::Unconfigured,
-            Some(prov) => match prov.prepare_query_with(&mut getenv) {
-                Ok(query) => {
-                    pending.push(PendingTask {
-                        index: rows.len(),
-                        node_id,
-                        name,
-                        provider: prov.kind_name(),
-                        query,
-                    });
-                    rows.push(None);
-                    continue;
-                }
-                Err(err) => NodeBillingOutcome::Error {
-                    error: err.to_string(),
-                },
+            Some(prov) if inline_only && !prov.has_inline_api_key() => NodeBillingOutcome::Error {
+                error: "unattended --notify sync requires SOPS inline provider api_key (api_key_env is disabled)".to_string(),
             },
+            Some(prov) => {
+                let prepared = if inline_only {
+                    prov.prepare_query_with(|_| Err(env::VarError::NotPresent))
+                } else {
+                    prov.prepare_query_with(&mut getenv)
+                };
+                match prepared {
+                    Ok(query) => {
+                        pending.push(PendingTask {
+                            index: rows.len(),
+                            node_id,
+                            name,
+                            provider: prov.kind_name(),
+                            query,
+                        });
+                        rows.push(None);
+                        continue;
+                    }
+                    Err(err) => NodeBillingOutcome::Error {
+                        error: err.to_string(),
+                    },
+                }
+            }
         };
         rows.push(Some(NodeBillingRow {
             node_id,
@@ -773,6 +812,7 @@ nodes:
             None,
             &http,
             true,
+            false,
             &base,
             |k| {
                 if k == "KEY_A" {
@@ -857,6 +897,7 @@ nodes:
             Some("a_ok"),
             &http,
             true,
+            false,
             &base,
             |k| {
                 if k == "KEY_A" {
@@ -872,6 +913,71 @@ nodes:
         assert!(!one.has_errors());
         assert_eq!(one.nodes.len(), 1);
 
+        // Unattended inline-only mode ignores api_key_env even if the env var is populated:
+        // - f_missing_env (api_key_env only, no inline api_key) is rejected even when env is set.
+        // - a_ok (both api_key_env and inline api_key) skips KEY_A and uses inline `fallback-unused`.
+        // - b_susp (SOPS inline api_key) succeeds.
+        let inline_env_only = query_billing_with(
+            &settings,
+            Some("f_missing_env"),
+            &http,
+            false,
+            true,
+            &base,
+            |k| {
+                if k == "MISSING_ENV_VAR" {
+                    Ok("key-env-a".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            },
+            Some(now),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &inline_env_only.nodes[0].outcome,
+            NodeBillingOutcome::Error { error } if error.contains("SOPS inline provider api_key")
+        ));
+        let inline_skips_env_override = query_billing_with(
+            &settings,
+            Some("a_ok"),
+            &http,
+            false,
+            true,
+            &base,
+            |k| {
+                if k == "KEY_A" {
+                    Ok("key-env-a".to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            },
+            Some(now),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &inline_skips_env_override.nodes[0].outcome,
+            NodeBillingOutcome::Error { .. }
+        ));
+        let inline_sops_ok = query_billing_with(
+            &settings,
+            Some("b_susp"),
+            &http,
+            false,
+            true,
+            &base,
+            |_| Err(env::VarError::NotPresent),
+            Some(now),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            inline_sops_ok.nodes[0].outcome,
+            NodeBillingOutcome::Suspended(_)
+        ));
+
         // --node targeting unknown or unconfigured node fails fast.
         assert!(
             query_billing_with(
@@ -879,6 +985,7 @@ nodes:
                 Some("missing"),
                 &http,
                 true,
+                false,
                 &base,
                 |_| Err(env::VarError::NotPresent),
                 Some(now),
@@ -893,6 +1000,7 @@ nodes:
                 Some("g_unconf"),
                 &http,
                 true,
+                false,
                 &base,
                 |_| Err(env::VarError::NotPresent),
                 Some(now),

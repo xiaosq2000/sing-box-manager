@@ -17,6 +17,9 @@ pub enum Action {
         node: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Unattended timer mode: skip `.env`, use SOPS inline credentials only, update alert state, and email on failure/recovery.
+        #[arg(long)]
+        notify: bool,
         #[arg(long)]
         json: bool,
         #[arg(long,default_value=sbm::provision::DEFAULT_REMOTE_ROOT)]
@@ -62,29 +65,159 @@ pub(super) fn sync(
     cli: &super::Cli,
     node: Option<&str>,
     dry_run: bool,
+    notify: bool,
     json: bool,
     remote_root: &str,
 ) -> Result<(), String> {
-    use sbm::quota_sync::{self, QuotaSyncOptions};
+    use sbm::{
+        quota_alert,
+        quota_sync::{self, QuotaSyncOptions, SkipReason, SyncOutcome},
+    };
     if cli.remote.is_some() {
         return Err("sbm quota sync always runs locally on the operator workstation (provider API keys never leave the workstation); omit --remote".into());
     }
+    if notify {
+        if node.is_some() {
+            return Err(
+                "cannot combine --notify with --node (alerts track full-fleet sync health)".into(),
+            );
+        }
+        if dry_run {
+            return Err("cannot combine --notify with --dry-run".into());
+        }
+    }
     let project_root = super::resolve_project_root();
-    let dotenv = super::load_local_env(&project_root);
+    // Unattended `--notify` runs never load `.env` and strictly use SOPS inline credentials.
+    let dotenv = if notify {
+        std::collections::BTreeMap::new()
+    } else {
+        super::load_local_env(&project_root)
+    };
     let s = ServerSettings::load_operator(cli.config.as_deref(), &project_root, &dotenv)?;
-    let report = quota_sync::run(
+    if !notify {
+        let report = quota_sync::run(
+            &s,
+            QuotaSyncOptions {
+                node,
+                dry_run,
+                remote_root,
+                lock_path: None,
+                inline_credentials_only: false,
+            },
+        )?;
+        print_sync_report(&report, json)?;
+        return report.result();
+    }
+
+    // Sequential two-lock flow: `run_outcome` releases `quota-sync.lock` before
+    // `record_and_notify` acquires `quota-sync-alert.lock`.
+    let outcome = quota_sync::run_outcome(
         &s,
         QuotaSyncOptions {
-            node,
-            dry_run,
+            node: None,
+            dry_run: false,
             remote_root,
             lock_path: None,
+            inline_credentials_only: true,
         },
-    )?;
+    );
+    let alert_summary =
+        quota_alert::record_and_notify(&s, &outcome, s.config_path.as_deref(), None, None);
+    let (alert_meta, alert_error) = match &alert_summary {
+        Ok(summary) => (Some(summary), None),
+        Err(err) => {
+            eprintln!("sbm quota alert state error: {err}");
+            (None, Some(err.as_str()))
+        }
+    };
+
+    match &outcome {
+        SyncOutcome::Completed { report, .. } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "outcome": "completed",
+                        "report": report,
+                        "alert": alert_meta,
+                        "alert_error": alert_error,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                print_sync_report(report, false)?;
+            }
+            if let Some(err) = alert_error {
+                return Err(format!(
+                    "quota sync completed, but alert state tracking failed: {err}"
+                ));
+            }
+            Ok(())
+        }
+        SyncOutcome::Failed {
+            failure, report, ..
+        } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "outcome": "failed",
+                        "failure_kind": failure.kind.as_str(),
+                        "error": failure.summary,
+                        "report": report,
+                        "alert": alert_meta,
+                        "alert_error": alert_error,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else if let Some(report) = report {
+                print_sync_report(report, false)?;
+            }
+            if let Some(err) = alert_error {
+                Err(format!(
+                    "{}; alert state tracking also failed: {err}",
+                    failure.summary
+                ))
+            } else {
+                Err(failure.summary.clone())
+            }
+        }
+        SyncOutcome::Skipped(SkipReason::Busy) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "outcome": "skipped",
+                        "reason": "busy",
+                        "alert": alert_meta,
+                        "alert_error": alert_error,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                eprintln!(
+                    "sbm quota sync skipped: another quota sync process holds quota-sync.lock"
+                );
+            }
+            if let Some(err) = alert_error {
+                return Err(format!(
+                    "quota sync skipped (lock busy) and alert state tracking failed: {err}"
+                ));
+            }
+            if alert_meta.is_some_and(|a| a.busy_starved) {
+                Err("quota sync repeatedly blocked by quota-sync.lock".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn print_sync_report(report: &sbm::quota_sync::QuotaSyncReport, json: bool) -> Result<(), String> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
         );
     } else {
         let rows = report
@@ -123,8 +256,15 @@ pub(super) fn sync(
                 &rows
             )
         );
+        if report.freshness_drift {
+            eprintln!(
+                "warning: Portal freshness budget ({}m) is shorter than workstation requirement ({}m); deploy updated Portal config or lower quota_sync.interval",
+                report.portal_freshness_secs / 60,
+                report.required_freshness_secs / 60
+            );
+        }
     }
-    report.result()
+    Ok(())
 }
 
 fn parse_until(raw: &str, timezone: &str, now: DateTime<Utc>) -> Result<i64, String> {

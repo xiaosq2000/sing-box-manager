@@ -359,6 +359,7 @@ fn execute(
             dry_run,
             remote_root: crate::provision::DEFAULT_REMOTE_ROOT,
             lock_path: Some(&f.dir.join("lock")),
+            inline_credentials_only: false,
         },
         query,
         |host, remove| {
@@ -872,4 +873,282 @@ fn portal_info_and_edge_receipt_follow_configured_freshness_budget() {
         reconcile::load_edge_quota_view(&f.s, &db, EDGE, now + chrono::Duration::seconds(1801))
             .unwrap();
     assert_eq!(stale_view.enforcement, "unknown");
+}
+
+#[test]
+fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_lock() {
+    let f = Fixture::new();
+    let lock_path = f.dir.join("outcome.lock");
+    let opts = QuotaSyncOptions {
+        node: None,
+        dry_run: false,
+        remote_root: crate::provision::DEFAULT_REMOTE_ROOT,
+        lock_path: Some(&lock_path),
+        inline_credentials_only: false,
+    };
+
+    // 1. Busy lock yields Skipped(Busy) without invoking billing or SSH.
+    let held_guard = lock(Some(&lock_path)).unwrap();
+    let busy = run_outcome_with(
+        &f.s,
+        opts,
+        |_, _| panic!("billing must not run when lock is busy"),
+        |_, _| panic!("ssh must not run when lock is busy"),
+    );
+    assert!(matches!(busy, SyncOutcome::Skipped(SkipReason::Busy)));
+    drop(held_guard);
+
+    // 2. Portal command failure yields Failed(PortalUnavailable) and releases quota-sync.lock.
+    let mut failing_portal = MockSsh::new(&f.s);
+    failing_portal.info_error = Some("sudo: permission denied");
+    let failing_portal = Arc::new(failing_portal);
+    let portal_fail = run_outcome_with(&f.s, opts, billing, |host, _| {
+        SshSession::with_unattended_runner(host, failing_portal.clone())
+    });
+    match portal_fail {
+        SyncOutcome::Failed {
+            failure, report, ..
+        } => {
+            assert_eq!(failure.kind, SyncFailureKind::PortalUnavailable);
+            assert!(report.is_none());
+        }
+        other => panic!("expected PortalUnavailable failure, got {other:?}"),
+    }
+    drop(lock(Some(&lock_path)).expect("lock must be released after PortalUnavailable failure"));
+
+    // 2b. Portal SSH transport failure (exit 255) yields Failed(PortalTransport) and releases lock.
+    struct TransportFailRunner {
+        inner: Arc<MockSsh>,
+    }
+    impl CmdRunner for TransportFailRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+        ) -> Result<CmdOutput, String> {
+            if args.last().is_some_and(|cmd| cmd == INFO) {
+                return Ok(CmdOutput {
+                    exit_code: 255,
+                    stdout: String::new(),
+                    stderr: "Permission denied (publickey).".into(),
+                });
+            }
+            self.inner.run(program, args, input)
+        }
+    }
+    let transport_fail_runner = Arc::new(TransportFailRunner {
+        inner: Arc::new(MockSsh::new(&f.s)),
+    });
+    let transport_fail = run_outcome_with(&f.s, opts, billing, |host, _| {
+        SshSession::with_unattended_runner(host, transport_fail_runner.clone())
+    });
+    match transport_fail {
+        SyncOutcome::Failed {
+            failure, report, ..
+        } => {
+            assert_eq!(failure.kind, SyncFailureKind::PortalTransport);
+            assert!(report.is_none());
+        }
+        other => panic!("expected PortalTransport failure, got {other:?}"),
+    }
+    drop(lock(Some(&lock_path)).expect("lock must be released after PortalTransport failure"));
+
+    // 3. Billing failure yields Failed(ProviderQuery) and releases quota-sync.lock.
+    let mock_ok = Arc::new(MockSsh::new(&f.s));
+    let billing_fail = run_outcome_with(
+        &f.s,
+        opts,
+        |_, _| Err("upstream billing timeout".into()),
+        |host, _| SshSession::with_unattended_runner(host, mock_ok.clone()),
+    );
+    match billing_fail {
+        SyncOutcome::Failed {
+            failure, report, ..
+        } => {
+            assert_eq!(failure.kind, SyncFailureKind::ProviderQuery);
+            assert!(report.is_none());
+        }
+        other => panic!("expected ProviderQuery failure, got {other:?}"),
+    }
+    drop(lock(Some(&lock_path)).expect("lock must be released after ProviderBilling failure"));
+
+    // 4. Node sync failure yields Failed(NodeSync) with report and releases quota-sync.lock.
+    let node_fail = run_outcome_with(
+        &f.s,
+        opts,
+        |s, filter| {
+            let mut report = billing(s, filter)?;
+            for row in &mut report.nodes {
+                if row.node_id == EDGE {
+                    row.outcome = NodeBillingOutcome::Error {
+                        error: "simulated provider error".into(),
+                    };
+                }
+            }
+            Ok(report)
+        },
+        |host, _| SshSession::with_unattended_runner(host, mock_ok.clone()),
+    );
+    match node_fail {
+        SyncOutcome::Failed {
+            failure, report, ..
+        } => {
+            assert_eq!(failure.kind, SyncFailureKind::NodeSync);
+            assert!(report.is_some());
+        }
+        other => panic!("expected NodeSync failure, got {other:?}"),
+    }
+    drop(lock(Some(&lock_path)).expect("lock must be released after NodeSync failure"));
+
+    // 5. Healthy run yields Completed with portal freshness budget, monotonic order token, and releases lock.
+    let completed = run_outcome_with(&f.s, opts, billing, |host, _| {
+        SshSession::with_unattended_runner(host, mock_ok.clone())
+    });
+    let seq1 = match completed {
+        SyncOutcome::Completed {
+            report,
+            portal_freshness_secs,
+            freshness_drift,
+            order,
+        } => {
+            assert_eq!(portal_freshness_secs, 2700);
+            assert!(!freshness_drift);
+            assert!(!report.freshness_drift);
+            assert!(report.result().is_ok());
+            order.expect("completed sync must stamp sequence token")
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    drop(lock(Some(&lock_path)).expect("lock must be released after Completed"));
+
+    // 6. Initial Portal SSH failure on identity.json (exit 255) is classified as PortalTransport,
+    //    NOT PortalIdentity.
+    struct InitialSshFailRunner;
+    impl CmdRunner for InitialSshFailRunner {
+        fn run(&self, _: &str, _: &[String], _: Option<&[u8]>) -> Result<CmdOutput, String> {
+            Ok(CmdOutput {
+                exit_code: 255,
+                stdout: String::new(),
+                stderr: "ssh: connect to host portal port 22: Connection timed out".into(),
+            })
+        }
+    }
+    let initial_fail = run_outcome_with(&f.s, opts, billing, |host, _| {
+        SshSession::with_unattended_runner(host, Arc::new(InitialSshFailRunner))
+    });
+    match initial_fail {
+        SyncOutcome::Failed { failure, order, .. } => {
+            assert_eq!(failure.kind, SyncFailureKind::PortalTransport);
+            let seq2 = order.expect("failed sync after lock must advance sequence");
+            assert_eq!(seq2.lock_epoch, seq1.lock_epoch);
+            assert!(seq2.seq > seq1.seq);
+        }
+        other => panic!("expected PortalTransport on initial SSH failure, got {other:?}"),
+    }
+
+    // 7. Missing inline provider api_key in unattended mode fails fast as Configuration.
+    let inline_opts = QuotaSyncOptions {
+        inline_credentials_only: true,
+        ..opts
+    };
+    let inline_fail = run_outcome_with(
+        &f.s,
+        inline_opts,
+        |_, _| panic!("billing should not run when inline api_key is missing"),
+        |_, _| panic!("ssh should not run when inline api_key is missing"),
+    );
+    match inline_fail {
+        SyncOutcome::Failed { failure, .. } => {
+            assert_eq!(failure.kind, SyncFailureKind::Configuration);
+            assert!(
+                failure.summary.contains("SOPS inline provider api_key"),
+                "{}",
+                failure.summary
+            );
+        }
+        other => panic!("expected Configuration failure for missing inline key, got {other:?}"),
+    }
+
+    // 8. Malformed SSH target or --remote-root never echoes raw endpoint/path in SyncFailure.
+    let mut bad_ssh_fixture = Fixture::new();
+    bad_ssh_fixture.s.nodes.get_mut("main").unwrap().ssh_target =
+        Some("root@198.51.100.77 -p 2222".into());
+    let bad_ssh_out = run_outcome_with(&bad_ssh_fixture.s, opts, billing, |host, _| {
+        SshSession::with_unattended_runner(host, mock_ok.clone())
+    });
+    match bad_ssh_out {
+        SyncOutcome::Failed { failure, .. } => {
+            assert_eq!(failure.kind, SyncFailureKind::Configuration);
+            assert!(!failure.summary.contains("198.51.100.77"));
+            assert!(!failure.summary.contains("2222"));
+        }
+        other => panic!("expected sanitized Configuration failure, got {other:?}"),
+    }
+    let bad_root_out = run_outcome_with(
+        &f.s,
+        QuotaSyncOptions {
+            remote_root: "/secret/bad/path;rm -rf /",
+            ..opts
+        },
+        billing,
+        |host, _| SshSession::with_unattended_runner(host, mock_ok.clone()),
+    );
+    match bad_root_out {
+        SyncOutcome::Failed { failure, .. } => {
+            assert_eq!(failure.kind, SyncFailureKind::Configuration);
+            assert!(!failure.summary.contains("/secret/bad/path"));
+        }
+        other => panic!("expected sanitized remote_root failure, got {other:?}"),
+    }
+
+    // 9. Portal freshness rollback (workstation 60m => 180m required vs legacy 45m Portal)
+    //    completes non-blockingly and flags freshness_drift.
+    let mut drift_fixture = Fixture::new();
+    drift_fixture.s.quota_sync.interval = crate::config::QuotaSyncInterval::parse("60m").unwrap();
+    struct LegacyPortalFreshnessRunner {
+        inner: Arc<MockSsh>,
+    }
+    impl CmdRunner for LegacyPortalFreshnessRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+        ) -> Result<CmdOutput, String> {
+            let mut out = self.inner.run(program, args, input)?;
+            if args.last().is_some_and(|cmd| cmd == INFO) && out.success() {
+                let mut val: Value = serde_json::from_str(&out.stdout).unwrap();
+                val.as_object_mut().unwrap().remove("freshness_secs");
+                out.stdout = val.to_string();
+            }
+            Ok(out)
+        }
+    }
+    let legacy_runner = Arc::new(LegacyPortalFreshnessRunner {
+        inner: Arc::new(MockSsh::new(&drift_fixture.s)),
+    });
+    let drift_out = run_outcome_with(
+        &drift_fixture.s,
+        QuotaSyncOptions {
+            lock_path: Some(&drift_fixture.dir.join("drift.lock")),
+            ..opts
+        },
+        billing,
+        |host, _| SshSession::with_unattended_runner(host, legacy_runner.clone()),
+    );
+    match drift_out {
+        SyncOutcome::Completed {
+            report,
+            portal_freshness_secs,
+            freshness_drift,
+            ..
+        } => {
+            assert_eq!(portal_freshness_secs, 2700);
+            assert_eq!(report.required_freshness_secs, 10800);
+            assert!(freshness_drift);
+            assert!(report.freshness_drift);
+        }
+        other => panic!("expected non-blocking Completed with freshness_drift, got {other:?}"),
+    }
 }

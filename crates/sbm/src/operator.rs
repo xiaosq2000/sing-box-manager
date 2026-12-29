@@ -546,7 +546,7 @@ pub fn init_signing_key_file(
     Ok(pub_b64)
 }
 
-fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
     let existed = dir.exists();
     fs::create_dir_all(dir).map_err(|err| format!("create directory {}: {err}", dir.display()))?;
     #[cfg(unix)]
@@ -555,6 +555,93 @@ fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+/// Create or validate a private directory owned by the effective user with strict `0700` mode,
+/// rejecting symlinks, non-directories, and foreign ownership.
+pub(crate) fn ensure_owned_private_dir_0700(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700).recursive(true);
+                builder
+                    .create(dir)
+                    .map_err(|e| format!("create private directory {}: {e}", dir.display()))?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "inspect private directory {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("inspect private directory {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink state/lock directory: {}",
+                dir.display()
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "expected directory at {}, found non-directory",
+                dir.display()
+            ));
+        }
+        let euid = rustix::process::geteuid().as_raw();
+        if meta.uid() != euid {
+            return Err(format!(
+                "refusing state/lock directory {} owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                euid
+            ));
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o1000 != 0 {
+            return Err(format!(
+                "refusing sticky shared directory {} as private state/lock directory",
+                dir.display()
+            ));
+        }
+        if mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                format!(
+                    "restrict permissions on private directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+            let after = fs::symlink_metadata(dir)
+                .map_err(|e| format!("re-verify private directory {}: {e}", dir.display()))?;
+            if after.file_type().is_symlink()
+                || !after.file_type().is_dir()
+                || after.uid() != euid
+                || after.permissions().mode() & 0o077 != 0
+            {
+                return Err(format!(
+                    "private directory {} failed ownership/mode verification",
+                    dir.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("create private directory {}: {e}", dir.display()))?;
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("inspect private directory {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!("expected directory at {}", dir.display()));
+        }
+        Ok(())
+    }
 }
 
 fn create_new_private_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -591,7 +678,7 @@ fn create_new_private_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn atomic_write_private_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_private_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut rnd = [0u8; 8];
     let _ = getrandom::getrandom(&mut rnd);
     let mut suffix = String::with_capacity(16);

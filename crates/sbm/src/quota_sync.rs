@@ -1,8 +1,9 @@
 //! Narrow Portal observation endpoints and workstation-only quota reconciliation.
 use crate::{
-    config::ServerSettings,
+    config::{ServerSettings, generate_hex_secret},
     edge::remote::{self, EdgeSyncOutcome, ReceiptWriteback},
-    operator::resolve_node_ssh_target,
+    identity::IdentityVerifyError,
+    operator::{ensure_owned_private_dir_0700, resolve_node_ssh_target},
     provider::{self, BillingReport, NodeBillingOutcome, NodeBillingRow},
     quota::{NodeEnforcementReceipt, ProviderObservation, provider_observation_protects},
     reconcile::EffectiveRoster,
@@ -13,7 +14,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -172,11 +173,257 @@ pub fn ingest(
     Ok(response)
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct QuotaSyncOptions<'a> {
     pub node: Option<&'a str>,
     pub dry_run: bool,
     pub remote_root: &'a str,
     pub lock_path: Option<&'a Path>,
+    /// Strictly ignore `api_key_env` and require SOPS inline provider keys (unattended timer runs).
+    pub inline_credentials_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncFailureKind {
+    Configuration,
+    ProviderQuery,
+    PortalTransport,
+    PortalIdentity,
+    PortalUnavailable,
+    PortalIncompatible,
+    NodeSync,
+    Internal,
+}
+
+impl SyncFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Configuration => "configuration",
+            Self::ProviderQuery => "provider_query",
+            Self::PortalTransport => "portal_transport",
+            Self::PortalIdentity => "portal_identity",
+            Self::PortalUnavailable => "portal_unavailable",
+            Self::PortalIncompatible => "portal_incompatible",
+            Self::NodeSync => "node_sync",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Allowlisted human description safe for outbound alert emails and persisted alert state.
+    pub const fn safe_alert_description(self) -> &'static str {
+        match self {
+            Self::Configuration => {
+                "workstation configuration or inline credential error; run sbm check and verify SOPS inline provider api_key"
+            }
+            Self::ProviderQuery => {
+                "provider billing query failed; run sbm billing on the workstation"
+            }
+            Self::PortalTransport => {
+                "Portal SSH connection failed; check network connectivity and SSH keys"
+            }
+            Self::PortalIdentity => {
+                "Portal host identity verification failed; verify Portal deployment"
+            }
+            Self::PortalUnavailable => {
+                "Portal quota state command failed; check sudo permissions and Portal service"
+            }
+            Self::PortalIncompatible => {
+                "Portal version is incompatible with quota sync; deploy updated Portal release"
+            }
+            Self::NodeSync => {
+                "one or more nodes failed during quota sync; inspect node status table below"
+            }
+            Self::Internal => {
+                "internal workstation quota sync lock or runtime error; check local permissions"
+            }
+        }
+    }
+}
+
+/// Strictly ordered sequence token stamped inside `quota-sync.lock` before releasing it.
+///
+/// Guarantees total outcome ordering across non-nested `quota-sync.lock` -> `quota-sync-alert.lock`
+/// handoffs without relying on wall-clock timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRunOrder {
+    pub lock_epoch: String,
+    pub seq: u64,
+}
+
+impl std::fmt::Display for SyncFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncFailure {
+    pub kind: SyncFailureKind,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Busy,
+}
+
+#[derive(Debug)]
+pub enum SyncOutcome {
+    Completed {
+        report: QuotaSyncReport,
+        portal_freshness_secs: i64,
+        freshness_drift: bool,
+        order: Option<SyncRunOrder>,
+    },
+    Failed {
+        failure: SyncFailure,
+        report: Option<QuotaSyncReport>,
+        portal_freshness_secs: Option<i64>,
+        freshness_drift: bool,
+        order: Option<SyncRunOrder>,
+    },
+    Skipped(SkipReason),
+}
+
+impl SyncOutcome {
+    pub fn order(&self) -> Option<&SyncRunOrder> {
+        match self {
+            Self::Completed { order, .. } | Self::Failed { order, .. } => order.as_ref(),
+            Self::Skipped(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum LockError {
+    Busy(String),
+    Io(String),
+}
+
+impl LockError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Busy(m) | Self::Io(m) => m,
+        }
+    }
+}
+
+pub(crate) struct FileLock(std::fs::File);
+
+impl FileLock {
+    /// Atomically increment the persistent `<epoch>:<seq>` token stored inside this exclusively
+    /// locked file, providing a total causal order across sequential non-nested locks.
+    fn advance_sequence(&mut self) -> Result<SyncRunOrder, String> {
+        let mut raw = String::new();
+        self.0
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek lock sequence: {e}"))?;
+        let mut bounded = (&self.0).take(128);
+        bounded
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("read lock sequence: {e}"))?;
+        let (epoch, prev_seq) = parse_lock_sequence(&raw).unwrap_or_else(|| {
+            let new_epoch = generate_hex_secret(8).unwrap_or_else(|_| "0000000000000000".into());
+            (new_epoch, 0)
+        });
+        let next = SyncRunOrder {
+            lock_epoch: epoch,
+            seq: prev_seq.saturating_add(1),
+        };
+        let encoded = format!("{}:{}\n", next.lock_epoch, next.seq);
+        self.0
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("rewind lock sequence: {e}"))?;
+        self.0
+            .set_len(0)
+            .map_err(|e| format!("truncate lock sequence: {e}"))?;
+        self.0
+            .write_all(encoded.as_bytes())
+            .and_then(|()| self.0.flush())
+            .map_err(|e| format!("write lock sequence: {e}"))?;
+        Ok(next)
+    }
+}
+
+fn parse_lock_sequence(raw: &str) -> Option<(String, u64)> {
+    let trimmed = raw.trim();
+    let (epoch, seq_str) = trimmed.split_once(':')?;
+    if epoch.is_empty() || epoch.len() > 64 || !epoch.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    Some((epoch.to_string(), seq))
+}
+
+impl std::ops::Deref for FileLock {
+    type Target = std::fs::File;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description so a concurrently forked
+        // child waiting for execve() cannot transiently hold the flock open.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn acquire_file_lock(
+    path: &Path,
+    label: &str,
+    blocking: bool,
+) -> Result<FileLock, LockError> {
+    #[cfg(unix)]
+    use rustix::fs::OFlags;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let error = |e: std::io::Error| LockError::Io(format!("{label} lock {}: {e}", path.display()));
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_owned_private_dir_0700(parent).map_err(LockError::Io)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    let file = options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(error)?;
+    #[cfg(unix)]
+    {
+        let meta = file.metadata().map_err(error)?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(LockError::Io(format!(
+                "unsafe {label} lock: {}",
+                path.display()
+            )));
+        }
+    }
+    if blocking {
+        file.lock().map_err(error)?;
+    } else {
+        file.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => LockError::Busy(format!(
+                "another sbm {label} process is already running (lock held: {})",
+                path.display()
+            )),
+            fs::TryLockError::Error(e) => error(e),
+        })?;
+    }
+    let lock = FileLock(file);
+    #[cfg(unix)]
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(error)?;
+    Ok(lock)
 }
 
 fn env_dir(key: &str) -> Option<std::path::PathBuf> {
@@ -199,88 +446,34 @@ fn default_lock_path() -> std::path::PathBuf {
 #[cfg(unix)]
 fn default_lock_path() -> std::path::PathBuf {
     if let Some(runtime) = env_dir("XDG_RUNTIME_DIR") {
-        return runtime.join("sbm-quota-sync.lock");
+        return runtime.join("sbm/quota-sync.lock");
     }
     if let Some(cache) =
         env_dir("XDG_CACHE_HOME").or_else(|| env_dir("HOME").map(|home| home.join(".cache")))
     {
         return cache.join("sbm/quota-sync.lock");
     }
-    std::env::temp_dir().join(format!(
-        "sbm-quota-sync-{}.lock",
-        rustix::process::getuid().as_raw()
-    ))
+    std::env::temp_dir()
+        .join(format!(
+            "sbm-runtime-{}",
+            rustix::process::getuid().as_raw()
+        ))
+        .join("quota-sync.lock")
 }
 
-struct QuotaSyncLock(std::fs::File);
-
-impl std::ops::Deref for QuotaSyncLock {
-    type Target = std::fs::File;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for QuotaSyncLock {
-    fn drop(&mut self) {
-        // Explicitly unlock the open file description so a concurrently forked
-        // child waiting for execve() cannot transiently hold the flock open.
-        let _ = self.0.unlock();
-    }
-}
-
-fn lock(custom: Option<&Path>) -> Result<QuotaSyncLock, String> {
-    #[cfg(unix)]
-    use rustix::fs::OFlags;
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+fn lock(custom: Option<&Path>) -> Result<FileLock, LockError> {
     let path = custom.map(Path::to_owned).unwrap_or_else(default_lock_path);
-    let error = |e: std::io::Error| format!("quota sync lock {}: {e}", path.display());
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.recursive(true).create(parent).map_err(error)?;
-    }
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    options
-        .mode(0o600)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    let file = options
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(error)?;
-    #[cfg(unix)]
-    {
-        let meta = file.metadata().map_err(error)?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw()
-        {
-            return Err(format!("unsafe quota sync lock: {}", path.display()));
-        }
-    }
-    file.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => format!(
-            "another sbm quota sync process is already running (lock held: {})",
-            path.display()
-        ),
-        fs::TryLockError::Error(e) => error(e),
-    })?;
-    let lock = QuotaSyncLock(file);
-    #[cfg(unix)]
-    lock.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(error)?;
-    Ok(lock)
+    acquire_file_lock(&path, "quota sync", false)
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct QuotaSyncReport {
     pub schema_version: u32,
     pub dry_run: bool,
     pub observed_at: String,
+    pub required_freshness_secs: i64,
+    pub portal_freshness_secs: i64,
+    pub freshness_drift: bool,
     pub nodes: Vec<QuotaSyncNodeReport>,
 }
 
@@ -293,7 +486,7 @@ impl QuotaSyncReport {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct QuotaSyncNodeReport {
     pub node_id: String,
     pub name: String,
@@ -338,12 +531,23 @@ fn scrubbed_envs(s: &ServerSettings) -> Vec<String> {
 }
 
 pub fn run(s: &ServerSettings, opts: QuotaSyncOptions<'_>) -> Result<QuotaSyncReport, String> {
-    run_with(
-        s,
-        opts,
-        provider::query_billing_for_sync,
-        SshSession::connect_unattended,
-    )
+    let query = if opts.inline_credentials_only {
+        provider::query_billing_for_sync_inline_only
+    } else {
+        provider::query_billing_for_sync
+    };
+    run_with(s, opts, query, SshSession::connect_unattended)
+}
+
+/// Run workstation quota sync and return a typed [`SyncOutcome`] covering pre-report failures,
+/// per-node failures, and lock contention; `quota-sync.lock` is released before returning.
+pub fn run_outcome(s: &ServerSettings, opts: QuotaSyncOptions<'_>) -> SyncOutcome {
+    let query = if opts.inline_credentials_only {
+        provider::query_billing_for_sync_inline_only
+    } else {
+        provider::query_billing_for_sync
+    };
+    run_outcome_with(s, opts, query, SshSession::connect_unattended)
 }
 
 fn run_with(
@@ -352,42 +556,233 @@ fn run_with(
     query: impl FnOnce(&ServerSettings, Option<&str>) -> Result<BillingReport, String>,
     connect: impl Fn(&str, Vec<String>) -> Result<SshSession, String>,
 ) -> Result<QuotaSyncReport, String> {
+    match run_outcome_with(s, opts, query, connect) {
+        SyncOutcome::Completed { report, .. } => Ok(report),
+        SyncOutcome::Failed {
+            report: Some(report),
+            ..
+        } => Ok(report),
+        SyncOutcome::Failed {
+            failure,
+            report: None,
+            ..
+        } => Err(failure.summary),
+        SyncOutcome::Skipped(SkipReason::Busy) => {
+            let path = opts
+                .lock_path
+                .map(Path::to_owned)
+                .unwrap_or_else(default_lock_path);
+            Err(format!(
+                "another sbm quota sync process is already running (lock held: {})",
+                path.display()
+            ))
+        }
+    }
+}
+
+fn stamp_order(lock_guard: &mut Option<FileLock>) -> Result<Option<SyncRunOrder>, String> {
+    match lock_guard.as_mut() {
+        Some(g) => g.advance_sequence().map(Some),
+        None => Ok(None),
+    }
+}
+
+fn fail_global(
+    kind: SyncFailureKind,
+    summary: impl Into<String>,
+    lock_guard: &mut Option<FileLock>,
+) -> SyncOutcome {
+    let summary = summary.into();
+    match stamp_order(lock_guard) {
+        Ok(order) => SyncOutcome::Failed {
+            failure: SyncFailure { kind, summary },
+            report: None,
+            portal_freshness_secs: None,
+            freshness_drift: false,
+            order,
+        },
+        Err(_) => SyncOutcome::Failed {
+            failure: SyncFailure {
+                kind: SyncFailureKind::Internal,
+                summary: "failed to persist quota-sync.lock sequence token".into(),
+            },
+            report: None,
+            portal_freshness_secs: None,
+            freshness_drift: false,
+            order: None,
+        },
+    }
+}
+
+fn run_outcome_with(
+    s: &ServerSettings,
+    opts: QuotaSyncOptions<'_>,
+    query: impl FnOnce(&ServerSettings, Option<&str>) -> Result<BillingReport, String>,
+    connect: impl Fn(&str, Vec<String>) -> Result<SshSession, String>,
+) -> SyncOutcome {
+    let mut lock_guard: Option<FileLock> = None;
     let filter = opts.node.map(str::trim);
     if let Some(id) = filter
         && !s.nodes.contains_key(id)
     {
-        return Err(format!("unknown node {id:?}"));
+        return fail_global(
+            SyncFailureKind::Configuration,
+            format!("unknown node {id:?}"),
+            &mut lock_guard,
+        );
     }
-    let root = crate::provision::validate_remote_root(opts.remote_root)?;
-    let _lock = (!opts.dry_run).then(|| lock(opts.lock_path)).transpose()?;
-    let billing = query(s, filter)?;
-    let remove = scrubbed_envs(s);
-    let session = |id: &str| {
-        let (_, host) = resolve_node_ssh_target(None, s, Some(id))?;
-        connect(&host, remove.clone())
+    let root = match crate::provision::validate_remote_root(opts.remote_root) {
+        Ok(root) => root,
+        Err(_) => {
+            return fail_global(
+                SyncFailureKind::Configuration,
+                "invalid --remote-root path",
+                &mut lock_guard,
+            );
+        }
     };
-    let portal = session(s.portal_node_id())?;
-    remote::verified_portal(s, &portal)
-        .map_err(|_| "cannot verify Portal identity; check SSH and Portal deployment")?;
-    let out = portal.run_remote_raw(INFO, None)?;
-    if !out.success() {
-        let message = if out.exit_code == 255 {
-            "Portal SSH unavailable"
-        } else if out.stderr.contains("unrecognized subcommand") || out.stderr.contains("migrate") {
-            UPGRADE
-        } else {
-            "cannot read Portal quota state; check sudo permissions and Portal deployment"
-        };
-        return Err(message.into());
+    if !opts.dry_run {
+        match lock(opts.lock_path) {
+            Ok(guard) => lock_guard = Some(guard),
+            Err(LockError::Busy(_)) => return SyncOutcome::Skipped(SkipReason::Busy),
+            Err(LockError::Io(_)) => {
+                return fail_global(
+                    SyncFailureKind::Internal,
+                    "unable to acquire quota-sync.lock; check local permissions",
+                    &mut lock_guard,
+                );
+            }
+        }
     }
-    let info: PortalInfo = serde_json::from_str(&out.stdout).map_err(|_| UPGRADE)?;
+    if opts.inline_credentials_only {
+        let missing: Vec<&str> = s
+            .nodes
+            .iter()
+            .filter(|(id, _)| filter.is_none_or(|f| f == id.as_str()))
+            .filter_map(|(id, node)| {
+                node.provider
+                    .as_ref()
+                    .filter(|p| !p.has_inline_api_key())
+                    .map(|_| id.as_str())
+            })
+            .collect();
+        if !missing.is_empty() {
+            return fail_global(
+                SyncFailureKind::Configuration,
+                format!(
+                    "unattended --notify sync requires SOPS inline provider api_key for node(s): {} (api_key_env is disabled)",
+                    missing.join(", ")
+                ),
+                &mut lock_guard,
+            );
+        }
+    }
+    let billing = match query(s, filter) {
+        Ok(b) => b,
+        Err(_) => {
+            return fail_global(
+                SyncFailureKind::ProviderQuery,
+                "provider billing query failed; run sbm billing",
+                &mut lock_guard,
+            );
+        }
+    };
+    let remove = scrubbed_envs(s);
+    let session = |id: &str| -> Result<SshSession, &'static str> {
+        let (_, host) = resolve_node_ssh_target(None, s, Some(id))
+            .map_err(|_| "invalid or missing SSH target configuration; run sbm check")?;
+        connect(&host, remove.clone())
+            .map_err(|_| "invalid or missing SSH target configuration; run sbm check")
+    };
+    let portal = match session(s.portal_node_id()) {
+        Ok(p) => p,
+        Err(msg) => return fail_global(SyncFailureKind::Configuration, msg, &mut lock_guard),
+    };
+    match remote::verify_portal_classified(s, &portal) {
+        Ok(()) => {}
+        Err(IdentityVerifyError::Transport(_)) => {
+            return fail_global(
+                SyncFailureKind::PortalTransport,
+                "Portal SSH unavailable",
+                &mut lock_guard,
+            );
+        }
+        Err(IdentityVerifyError::Command(_)) => {
+            return fail_global(
+                SyncFailureKind::PortalUnavailable,
+                "cannot verify Portal identity; check sudo permissions and Portal deployment",
+                &mut lock_guard,
+            );
+        }
+        Err(IdentityVerifyError::Mismatch(_)) => {
+            return fail_global(
+                SyncFailureKind::PortalIdentity,
+                "cannot verify Portal identity; check Portal deployment",
+                &mut lock_guard,
+            );
+        }
+    }
+    let out = match portal.run_remote_raw(INFO, None) {
+        Ok(out) => out,
+        Err(_) => {
+            return fail_global(
+                SyncFailureKind::PortalTransport,
+                "Portal SSH unavailable",
+                &mut lock_guard,
+            );
+        }
+    };
+    if !out.success() {
+        if out.exit_code == 255 {
+            return fail_global(
+                SyncFailureKind::PortalTransport,
+                "Portal SSH unavailable",
+                &mut lock_guard,
+            );
+        }
+        if out.stderr.contains("unrecognized subcommand") || out.stderr.contains("migrate") {
+            return fail_global(
+                SyncFailureKind::PortalIncompatible,
+                UPGRADE,
+                &mut lock_guard,
+            );
+        }
+        return fail_global(
+            SyncFailureKind::PortalUnavailable,
+            "cannot read Portal quota state; check sudo permissions and Portal deployment",
+            &mut lock_guard,
+        );
+    }
+    let info: PortalInfo = match serde_json::from_str(&out.stdout) {
+        Ok(info) => info,
+        Err(_) => {
+            return fail_global(
+                SyncFailureKind::PortalIncompatible,
+                UPGRADE,
+                &mut lock_guard,
+            );
+        }
+    };
     if info.format_version != 1 {
-        return Err(UPGRADE.into());
+        return fail_global(
+            SyncFailureKind::PortalIncompatible,
+            UPGRADE,
+            &mut lock_guard,
+        );
     }
     if info.portal_node_id != s.portal_node_id() {
-        return Err("Portal node mismatch".into());
+        return fail_global(
+            SyncFailureKind::PortalIdentity,
+            "Portal node mismatch",
+            &mut lock_guard,
+        );
     }
-    info.effective_freshness_secs()?;
+    let portal_freshness_secs = match info.effective_freshness_secs() {
+        Ok(secs) => secs,
+        Err(err) => return fail_global(SyncFailureKind::PortalIncompatible, err, &mut lock_guard),
+    };
+    let required_freshness_secs = s.provider_freshness_secs();
+    let freshness_drift = portal_freshness_secs < required_freshness_secs;
     let mut nodes = Vec::new();
     for billing_row in billing.nodes {
         let mut row = process_observation(&portal, &info, billing_row, opts.dry_run);
@@ -399,12 +794,58 @@ fn run_with(
         }
         nodes.push(row);
     }
-    Ok(QuotaSyncReport {
+    let report = QuotaSyncReport {
         schema_version: QUOTA_SYNC_SCHEMA_VERSION,
         dry_run: opts.dry_run,
         observed_at: billing.observed_at,
+        required_freshness_secs,
+        portal_freshness_secs,
+        freshness_drift,
         nodes,
-    })
+    };
+    let order = match stamp_order(&mut lock_guard) {
+        Ok(order) => order,
+        Err(_) => {
+            return SyncOutcome::Failed {
+                failure: SyncFailure {
+                    kind: SyncFailureKind::Internal,
+                    summary: "failed to persist quota-sync.lock sequence token".into(),
+                },
+                report: Some(report),
+                portal_freshness_secs: Some(portal_freshness_secs),
+                freshness_drift,
+                order: None,
+            };
+        }
+    };
+    let failed_ids: Vec<&str> = report
+        .nodes
+        .iter()
+        .filter(|r| r.error.is_some())
+        .map(|r| r.node_id.as_str())
+        .collect();
+    if failed_ids.is_empty() {
+        SyncOutcome::Completed {
+            report,
+            portal_freshness_secs,
+            freshness_drift,
+            order,
+        }
+    } else {
+        SyncOutcome::Failed {
+            failure: SyncFailure {
+                kind: SyncFailureKind::NodeSync,
+                summary: format!(
+                    "one or more nodes failed during quota sync ({})",
+                    failed_ids.join(", ")
+                ),
+            },
+            report: Some(report),
+            portal_freshness_secs: Some(portal_freshness_secs),
+            freshness_drift,
+            order,
+        }
+    }
 }
 
 fn process_observation(
@@ -530,13 +971,15 @@ fn reconcile_edge(
     row: &mut QuotaSyncNodeReport,
     root: &str,
     dry: bool,
-    session: &impl Fn(&str) -> Result<SshSession, String>,
+    session: &impl Fn(&str) -> Result<SshSession, &'static str>,
 ) -> Result<&'static str, String> {
     let id = &row.node_id;
-    s.require_explicit_edge_access(id)?;
-    s.to_edge_runtime_config(id)?;
+    s.require_explicit_edge_access(id)
+        .map_err(|_| "invalid Edge access configuration; run sbm check".to_string())?;
+    s.to_edge_runtime_config(id)
+        .map_err(|_| "invalid Edge runtime configuration; run sbm check".to_string())?;
     let digest = remote::digest(portal, id)?;
-    let edge = session(id)?;
+    let edge = session(id).map_err(|msg| msg.to_string())?;
     let state = remote::state(&edge, id, root)
         .map_err(|_| "cannot inspect Edge; check SSH, identity and deployment")?;
     let reasons = &mut row.drift_reasons;
