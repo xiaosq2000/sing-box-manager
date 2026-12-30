@@ -2049,7 +2049,6 @@ fn run_now_with(
         ));
     }
 
-    let before_state = state_path.and_then(|p| read_alert_state_readonly(p).ok().flatten());
     let out = runner.run(
         "systemctl",
         &["--user", "start", SERVICE_UNIT_NAME],
@@ -2075,26 +2074,12 @@ fn run_now_with(
             && s.exec_main_status == Some(0)
     });
 
-    // Detect lock-busy / superseded skip (including when an inventory switch leaves foreign-bound
-    // alert state unchanged on disk despite exit code 0).
     let installed_inv = metadata.inventory_path.as_deref();
-    let skipped_busy = if out.success() {
-        match (before_state.as_ref(), refreshed.alert_state.as_ref()) {
-            (Some(before), Some(after)) => {
-                (after.consecutive_busy > before.consecutive_busy
-                    && after.last_applied_seq == before.last_applied_seq)
-                    || (installed_inv.is_some() && after.inventory_path.as_deref() != installed_inv)
-                    || (before == after)
-            }
-            (None, Some(after)) => {
-                (after.consecutive_busy > 0 && after.last_success_at.is_none())
-                    || (installed_inv.is_some() && after.inventory_path.as_deref() != installed_inv)
-            }
-            _ => false,
-        }
-    } else {
-        false
-    };
+    let skipped_busy = out.success()
+        && refreshed.alert_state.as_ref().is_some_and(|after| {
+            after.consecutive_busy > 0
+                || (installed_inv.is_some() && after.inventory_path.as_deref() != installed_inv)
+        });
     let succeeded = out.success() && !skipped_busy && service_completed_ok;
 
     Ok(TimerRunReport {
@@ -3473,7 +3458,6 @@ sops:
             },
             portal_freshness_secs: portal_fresh,
             freshness_drift: portal_fresh < required_fresh,
-            order: None,
         };
 
         // 3. Portal freshness mismatch fails install cleanly.
