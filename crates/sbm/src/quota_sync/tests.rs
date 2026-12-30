@@ -1003,25 +1003,23 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
     }
     drop(lock(Some(&lock_path)).expect("lock must be released after NodeSync failure"));
 
-    // 5. Healthy run yields Completed with portal freshness budget, monotonic order token, and releases lock.
+    // 5. Healthy run yields Completed with portal freshness budget and releases lock.
     let completed = run_outcome_with(&f.s, opts, billing, |host, _| {
         SshSession::with_unattended_runner(host, mock_ok.clone())
     });
-    let seq1 = match completed {
+    match completed {
         SyncOutcome::Completed {
             report,
             portal_freshness_secs,
             freshness_drift,
-            order,
         } => {
             assert_eq!(portal_freshness_secs, 2700);
             assert!(!freshness_drift);
             assert!(!report.freshness_drift);
             assert!(report.result().is_ok());
-            order.expect("completed sync must stamp sequence token")
         }
         other => panic!("expected Completed, got {other:?}"),
-    };
+    }
     drop(lock(Some(&lock_path)).expect("lock must be released after Completed"));
 
     // 6. Initial Portal SSH failure on identity.json (exit 255) is classified as PortalTransport,
@@ -1040,11 +1038,8 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
         SshSession::with_unattended_runner(host, Arc::new(InitialSshFailRunner))
     });
     match initial_fail {
-        SyncOutcome::Failed { failure, order, .. } => {
+        SyncOutcome::Failed { failure, .. } => {
             assert_eq!(failure.kind, SyncFailureKind::PortalTransport);
-            let seq2 = order.expect("failed sync after lock must advance sequence");
-            assert_eq!(seq2.lock_epoch, seq1.lock_epoch);
-            assert!(seq2.seq > seq1.seq);
         }
         other => panic!("expected PortalTransport on initial SSH failure, got {other:?}"),
     }

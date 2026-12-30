@@ -1,32 +1,26 @@
-//! Deterministic workstation failure-alert state machine, sequential alert locking,
-//! atomic private state persistence, and sanitized ops-style email formatting.
-//!
-//! Locking invariant:
-//! - `quota-sync.lock` (owned by `quota_sync`) and `quota-sync-alert.lock` (owned here) are
-//!   strictly sequential and NEVER nested: `quota-sync.lock` is released before `process_outcome`
-//!   acquires `quota-sync-alert.lock`.
+//! Workstation alerts acquire quota-sync-alert.lock only after quota-sync.lock is released.
 
-use std::env;
-use std::fs;
+use std::io::{ErrorKind, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{QuotaSyncAlertSettings, ServerSettings};
+use crate::config::{EmailNotificationSettings, QuotaSyncAlertSettings, ServerSettings};
 use crate::notify::{self, DeliveryError, DeliveryErrorKind, NotificationMessage};
 use crate::operator::{atomic_write_private_0600, ensure_owned_private_dir_0700};
 use crate::quota_sync::{
-    QuotaSyncReport, SkipReason, SyncFailureKind, SyncOutcome, SyncRunOrder, acquire_file_lock,
+    QuotaSyncReport, SkipReason, SyncFailureKind, SyncOutcome, acquire_file_lock,
 };
 
-pub const ALERT_STATE_SCHEMA_VERSION: u32 = 1;
-pub const MAX_ALERT_STATE_BYTES: usize = 64 * 1024;
+const ALERT_STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_ALERT_STATE_BYTES: usize = 64 * 1024;
 const BASE_DELIVERY_BACKOFF_SECS: i64 = 15 * 60;
 
 /// Snapshot of a resolved incident waiting for recovery email delivery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRecovery {
     pub previous_failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,10 +33,6 @@ pub struct AlertState {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_lock_epoch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_applied_seq: Option<u64>,
     #[serde(default)]
     pub consecutive_failures: u32,
     #[serde(default)]
@@ -78,8 +68,6 @@ impl Default for AlertState {
         Self {
             schema_version: ALERT_STATE_SCHEMA_VERSION,
             inventory_path: None,
-            last_lock_epoch: None,
-            last_applied_seq: None,
             consecutive_failures: 0,
             consecutive_busy: 0,
             first_failure_at: None,
@@ -98,24 +86,11 @@ impl Default for AlertState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AlertAction {
-    SendFailure {
-        consecutive_failures: u32,
-        first_failure_at: i64,
-    },
-    SendBusy {
-        consecutive_busy: u32,
-    },
-    SendRecovery(PendingRecovery),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlertPlan {
-    pub next_state: AlertState,
-    pub action: Option<AlertAction>,
-    pub busy_starved: bool,
-    pub superseded: bool,
+#[derive(Debug, PartialEq, Eq)]
+enum AlertAction {
+    Failure { count: u32, since: i64 },
+    Busy(u32),
+    Recovery(PendingRecovery),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,40 +110,28 @@ pub struct AlertRunSummary {
     pub state_warning: Option<String>,
 }
 
-/// Resolve the workstation alert state directory (`$XDG_STATE_HOME/sbm` or `$HOME/.local/state/sbm`).
-///
-/// Fails closed on Unix if neither `XDG_STATE_HOME` nor `HOME` is an absolute path rather than
-/// falling back to a shared world-writable temporary directory.
 pub fn default_state_dir() -> Result<PathBuf, String> {
     default_state_dir_with(|k| env::var(k).ok())
 }
 
-pub fn default_state_dir_with<F>(mut getenv: F) -> Result<PathBuf, String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
+fn default_state_dir_with(getenv: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
     #[cfg(not(unix))]
     {
-        if let Some(dir) = getenv("LOCALAPPDATA")
+        getenv("LOCALAPPDATA")
             .or_else(|| getenv("APPDATA"))
             .filter(|v| !v.trim().is_empty())
-        {
-            return Ok(PathBuf::from(dir.trim()).join("sbm"));
-        }
-        Err("cannot resolve alert state directory: set LOCALAPPDATA or APPDATA".into())
+            .map(|v| Path::new(v.trim()).join("sbm"))
+            .ok_or_else(|| {
+                "cannot resolve alert state directory: set LOCALAPPDATA or APPDATA".into()
+            })
     }
     #[cfg(unix)]
     {
-        if let Some(xdg) = getenv("XDG_STATE_HOME").filter(|v| !v.trim().is_empty()) {
-            let p = PathBuf::from(xdg.trim());
-            if p.is_absolute() {
-                return Ok(p.join("sbm"));
-            }
-        }
-        if let Some(home) = getenv("HOME").filter(|v| !v.trim().is_empty()) {
-            let p = PathBuf::from(home.trim());
-            if p.is_absolute() {
-                return Ok(p.join(".local").join("state").join("sbm"));
+        for (key, suffix) in [("XDG_STATE_HOME", "sbm"), ("HOME", ".local/state/sbm")] {
+            if let Some(dir) = getenv(key)
+                && Path::new(dir.trim()).is_absolute()
+            {
+                return Ok(Path::new(dir.trim()).join(suffix));
             }
         }
         Err("cannot resolve alert state directory: set an absolute XDG_STATE_HOME or HOME".into())
@@ -183,7 +146,6 @@ pub fn default_alert_lock_path() -> Result<PathBuf, String> {
     Ok(default_state_dir()?.join("quota-sync-alert.lock"))
 }
 
-/// Canonicalize an inventory path consistently with `sbm config use` for state binding.
 pub fn normalize_inventory_binding(path: Option<&Path>) -> Option<String> {
     let raw = path?;
     let canonical = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
@@ -191,39 +153,30 @@ pub fn normalize_inventory_binding(path: Option<&Path>) -> Option<String> {
 }
 
 pub fn read_alert_state_readonly(path: &Path) -> Result<Option<AlertState>, String> {
-    if !path.exists() {
-        return Ok(None);
+    let name = path.display();
+    let read_error = |e| format!("read alert state {name}: {e}");
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(read_error(e)),
+    };
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err(format!("alert state {name} is not a regular file"));
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("inspect alert state {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "alert state {} is not a regular file",
-            path.display()
-        ));
+    let mut bytes = Vec::new();
+    let limit = MAX_ALERT_STATE_BYTES;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() > limit {
+        return Err(format!("alert state {name} exceeds {limit} bytes"));
     }
-    if meta.len() > MAX_ALERT_STATE_BYTES as u64 {
+    let state: AlertState =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse alert state {name}: {e}"))?;
+    let version = state.schema_version;
+    if version != ALERT_STATE_SCHEMA_VERSION {
         return Err(format!(
-            "alert state {} exceeds {} bytes",
-            path.display(),
-            MAX_ALERT_STATE_BYTES
-        ));
-    }
-    let bytes = fs::read(path).map_err(|e| format!("read alert state {}: {e}", path.display()))?;
-    if bytes.len() > MAX_ALERT_STATE_BYTES {
-        return Err(format!(
-            "alert state {} exceeds {} bytes",
-            path.display(),
-            MAX_ALERT_STATE_BYTES
-        ));
-    }
-    let state: AlertState = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse alert state {}: {e}", path.display()))?;
-    if state.schema_version != ALERT_STATE_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported alert state schema_version {} in {}",
-            state.schema_version,
-            path.display()
+            "unsupported alert state schema_version {version} in {name}"
         ));
     }
     Ok(Some(state))
@@ -235,133 +188,94 @@ fn write_alert_state(path: &Path, state: &AlertState) -> Result<(), String> {
     }
     let body =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize alert state: {e}"))?;
-    if body.len() > MAX_ALERT_STATE_BYTES {
+    let size = body.len();
+    if size > MAX_ALERT_STATE_BYTES {
         return Err(format!(
-            "refusing to write alert state exceeding {} bytes ({} bytes)",
-            MAX_ALERT_STATE_BYTES,
-            body.len()
+            "refusing to write alert state exceeding {MAX_ALERT_STATE_BYTES} bytes ({size} bytes)"
         ));
     }
     atomic_write_private_0600(path, &body)
 }
 
-/// Remove the alert state file under `quota-sync-alert.lock` (used by `timer uninstall --purge-state`).
 pub fn purge_alert_state(state_path: &Path, lock_path: &Path) -> Result<bool, String> {
     let _lock = acquire_file_lock(lock_path, "quota alert", true).map_err(|e| e.into_message())?;
-    if !state_path.exists() {
-        return Ok(false);
+    match fs::remove_file(state_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("remove alert state {}: {e}", state_path.display())),
     }
-    fs::remove_file(state_path)
-        .map_err(|e| format!("remove alert state {}: {e}", state_path.display()))?;
-    Ok(true)
 }
 
 fn busy_threshold(policy: &QuotaSyncAlertSettings) -> u32 {
     policy.failure_threshold.saturating_add(1).max(3)
 }
 
-fn delivery_backoff_secs(consecutive_delivery_failures: u32, cooldown_secs: i64) -> i64 {
-    if consecutive_delivery_failures == 0 {
+fn delivery_backoff_secs(failures: u32, cooldown: i64) -> i64 {
+    if failures == 0 {
         return 0;
     }
-    let shift = (consecutive_delivery_failures - 1).min(10);
-    let backoff = BASE_DELIVERY_BACKOFF_SECS.saturating_mul(1i64 << shift);
-    backoff.min(cooldown_secs.max(BASE_DELIVERY_BACKOFF_SECS))
+    let shift = (failures - 1).min(10);
+    (BASE_DELIVERY_BACKOFF_SECS << shift).min(cooldown.max(BASE_DELIVERY_BACKOFF_SECS))
 }
 
-fn delivery_backoff_ready(state: &AlertState, cooldown_secs: i64, now: i64) -> bool {
-    let Some(last_attempt) = state.last_delivery_attempt_at else {
-        return true;
-    };
-    if state.consecutive_delivery_failures == 0 {
-        return true;
-    }
-    let backoff = delivery_backoff_secs(state.consecutive_delivery_failures, cooldown_secs);
-    now.saturating_sub(last_attempt) >= backoff
+fn delivery_backoff_ready(state: &AlertState, cooldown: i64, now: i64) -> bool {
+    let delay = delivery_backoff_secs(state.consecutive_delivery_failures, cooldown);
+    delay == 0
+        || state
+            .last_delivery_attempt_at
+            .is_none_or(|last| now.saturating_sub(last) >= delay)
 }
 
-/// Pure deterministic state transition for one unattended quota sync run.
-///
-/// If `policy` is `None` (email alerts disabled or unconfigured), state tracking still records
-/// health/freshness timestamps and failure counts, while `action` is always `None`.
-pub fn plan_transition(
+fn plan_transition(
     prev: &AlertState,
     outcome: &SyncOutcome,
     policy: Option<&QuotaSyncAlertSettings>,
     inventory_id: Option<&str>,
     now: i64,
-) -> AlertPlan {
-    // Enforce causal ordering BEFORE resetting for an inventory change so a delayed outcome
-    // from an earlier inventory can never overwrite newer alert state.
-    if let Some(SyncRunOrder { lock_epoch, seq }) = outcome.order()
-        && prev.last_lock_epoch.as_deref() == Some(lock_epoch.as_str())
-        && prev.last_applied_seq.is_some_and(|last| *seq <= last)
-    {
-        return AlertPlan {
-            next_state: prev.clone(),
-            action: None,
-            busy_starved: false,
-            superseded: true,
-        };
-    }
-
-    let switching_inventory = prev.inventory_path.as_deref().is_some()
-        && inventory_id.is_some()
+) -> (AlertState, Option<AlertAction>) {
+    let switching = inventory_id.is_some()
+        && prev.inventory_path.is_some()
         && prev.inventory_path.as_deref() != inventory_id;
-    // Unordered outcomes (Busy or sequence-less errors) must never switch inventory bindings
-    // and erase another inventory's active incident counters or pending recovery.
-    if switching_inventory
-        && (matches!(outcome, SyncOutcome::Skipped(SkipReason::Busy))
-            || (outcome.order().is_none() && prev.last_applied_seq.is_some()))
-    {
-        return AlertPlan {
-            next_state: prev.clone(),
-            action: None,
-            busy_starved: false,
-            superseded: true,
-        };
-    }
-
-    let mut state = if switching_inventory {
-        // Preserve the monotonic ordering watermark across inventory resets.
-        AlertState {
-            last_lock_epoch: prev.last_lock_epoch.clone(),
-            last_applied_seq: prev.last_applied_seq,
-            ..AlertState::default()
+    let mut state = if switching {
+        // Contention and local setup errors don't establish a new fleet binding.
+        if matches!(outcome, SyncOutcome::Skipped(SkipReason::Busy))
+            || matches!(outcome, SyncOutcome::Failed { report: None, failure, .. }
+                if failure.kind == SyncFailureKind::Internal)
+        {
+            return (prev.clone(), None);
         }
+        AlertState::default()
     } else {
         prev.clone()
     };
-    state.schema_version = ALERT_STATE_SCHEMA_VERSION;
-    if let Some(id) = inventory_id {
-        state.inventory_path = Some(id.to_string());
-    }
-    if let Some(SyncRunOrder { lock_epoch, seq }) = outcome.order() {
-        state.last_lock_epoch = Some(lock_epoch.clone());
-        state.last_applied_seq = Some(*seq);
+    if state.inventory_path.is_none() {
+        state.inventory_path = inventory_id.map(str::to_owned);
     }
 
-    let effective_policy = policy.cloned().unwrap_or_default();
-    let cooldown_secs = effective_policy.cooldown.secs().min(i64::MAX as u64) as i64;
     let can_send = policy.is_some();
+    let policy = policy.cloned().unwrap_or_default();
+    let cooldown = policy.cooldown.secs() as i64;
+    let delivery_ready = can_send && delivery_backoff_ready(&state, cooldown, now);
+    let incident_due = delivery_ready
+        && state
+            .last_alert_sent_at
+            .is_none_or(|sent| now.saturating_sub(sent) >= cooldown);
 
-    match outcome {
+    let action = match outcome {
         SyncOutcome::Completed {
             portal_freshness_secs,
             freshness_drift,
             ..
         } => {
-            let pending_snapshot = if let Some(existing) = state.pending_recovery.clone() {
-                Some(existing)
+            if !can_send || !policy.notify_recovery {
+                state.pending_recovery = None;
             } else if state.last_alert_sent_at.is_some() {
-                Some(PendingRecovery {
+                state.pending_recovery.get_or_insert(PendingRecovery {
                     previous_failures: state.consecutive_failures,
                     first_failure_at: state.first_failure_at,
                     recovered_at: now,
-                })
-            } else {
-                None
-            };
+                });
+            }
             state.consecutive_failures = 0;
             state.consecutive_busy = 0;
             state.first_failure_at = None;
@@ -372,29 +286,10 @@ pub fn plan_transition(
             state.last_success_at = Some(now);
             state.last_portal_freshness_secs = Some(*portal_freshness_secs);
             state.portal_freshness_drift = *freshness_drift;
-
-            let action = if can_send && effective_policy.notify_recovery {
-                if let Some(snap) = pending_snapshot {
-                    state.pending_recovery = Some(snap.clone());
-                    if delivery_backoff_ready(&state, cooldown_secs, now) {
-                        Some(AlertAction::SendRecovery(snap))
-                    } else {
-                        None
-                    }
-                } else {
-                    state.pending_recovery = None;
-                    None
-                }
-            } else {
-                state.pending_recovery = None;
-                None
-            };
-            AlertPlan {
-                next_state: state,
-                action,
-                busy_starved: false,
-                superseded: false,
-            }
+            state
+                .pending_recovery
+                .filter(|_| delivery_ready)
+                .map(AlertAction::Recovery)
         }
         SyncOutcome::Failed {
             failure,
@@ -407,96 +302,41 @@ pub fn plan_transition(
                 state.portal_freshness_drift = *freshness_drift;
             }
             state.consecutive_busy = 0;
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            let first_failure_at = state.first_failure_at.unwrap_or(now);
-            state.first_failure_at = Some(first_failure_at);
+            let count = state.consecutive_failures.saturating_add(1);
+            state.consecutive_failures = count;
+            let since = *state.first_failure_at.get_or_insert(now);
             state.last_failure_at = Some(now);
             state.last_failure_kind = Some(failure.kind);
-            // Persist strictly allowlisted static diagnostics so arbitrary paths/endpoints never
-            // reach disk or exceed the 64 KiB state cap.
-            state.last_failure_summary = Some(failure.kind.safe_alert_description().to_string());
-            // A fresh failure supersedes any pending recovery from an earlier resolved incident.
+            state.last_failure_summary = Some(failure.kind.safe_alert_description().into());
             state.pending_recovery = None;
-
-            let cooldown_elapsed = state
-                .last_alert_sent_at
-                .is_none_or(|sent| now.saturating_sub(sent) >= cooldown_secs);
-            let action = if can_send
-                && state.consecutive_failures >= effective_policy.failure_threshold
-                && cooldown_elapsed
-                && delivery_backoff_ready(&state, cooldown_secs, now)
-            {
-                Some(AlertAction::SendFailure {
-                    consecutive_failures: state.consecutive_failures,
-                    first_failure_at,
-                })
-            } else {
-                None
-            };
-            AlertPlan {
-                next_state: state,
-                action,
-                busy_starved: false,
-                superseded: false,
-            }
+            (incident_due && count >= policy.failure_threshold)
+                .then_some(AlertAction::Failure { count, since })
         }
         SyncOutcome::Skipped(SkipReason::Busy) => {
             state.consecutive_busy = state.consecutive_busy.saturating_add(1);
-            let limit = busy_threshold(&effective_policy);
-            let busy_starved = state.consecutive_busy >= limit;
-            let cooldown_elapsed = state
-                .last_alert_sent_at
-                .is_none_or(|sent| now.saturating_sub(sent) >= cooldown_secs);
-            let action = if can_send
-                && busy_starved
-                && cooldown_elapsed
-                && delivery_backoff_ready(&state, cooldown_secs, now)
-            {
-                Some(AlertAction::SendBusy {
-                    consecutive_busy: state.consecutive_busy,
-                })
-            } else {
-                None
-            };
-            AlertPlan {
-                next_state: state,
-                action,
-                busy_starved,
-                superseded: false,
-            }
+            (incident_due && state.consecutive_busy >= busy_threshold(&policy))
+                .then_some(AlertAction::Busy(state.consecutive_busy))
         }
-    }
+    };
+    (state, action)
 }
 
-/// Apply the result of an attempted email delivery to the planned state.
-pub fn apply_delivery_result(
+fn apply_delivery_result(
     state: &mut AlertState,
     action: &AlertAction,
     result: Result<(), DeliveryErrorKind>,
     now: i64,
 ) {
     state.last_delivery_attempt_at = Some(now);
-    match result {
-        Ok(()) => {
-            state.last_delivery_error = None;
-            state.consecutive_delivery_failures = 0;
-            match action {
-                AlertAction::SendFailure { .. } | AlertAction::SendBusy { .. } => {
-                    state.last_alert_sent_at = Some(now);
-                }
-                AlertAction::SendRecovery(_) => {
-                    state.pending_recovery = None;
-                }
-            }
-        }
-        Err(kind) => {
-            state.last_delivery_error = Some(kind);
-            state.consecutive_delivery_failures =
-                state.consecutive_delivery_failures.saturating_add(1);
-            if let AlertAction::SendRecovery(snap) = action {
-                state.pending_recovery = Some(snap.clone());
-            }
-        }
+    state.last_delivery_error = result.err();
+    if result.is_err() {
+        state.consecutive_delivery_failures = state.consecutive_delivery_failures.saturating_add(1);
+        return;
+    }
+    state.consecutive_delivery_failures = 0;
+    match action {
+        AlertAction::Recovery(_) => state.pending_recovery = None,
+        _ => state.last_alert_sent_at = Some(now),
     }
 }
 
@@ -524,46 +364,29 @@ fn format_timestamp_dual(unix: i64, timezone: &str) -> String {
 
 fn format_duration_human(secs: i64) -> String {
     let secs = secs.max(0);
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    if hours > 0 {
-        format!("{hours}h {mins}m")
-    } else if mins > 0 {
-        format!("{mins}m")
-    } else {
-        format!("{secs}s")
+    match (secs / 3600, secs / 60 % 60) {
+        (0, 0) => format!("{secs}s"),
+        (0, mins) => format!("{mins}m"),
+        (hours, mins) => format!("{hours}h {mins}m"),
     }
 }
 
 fn format_report_table(report: &QuotaSyncReport) -> String {
     let mut out = String::from(
-        "Node          Role    Provider      Ingest         Sync                   Detail\n",
-    );
-    out.push_str(
-        "------------  ------  ------------  -------------  ---------------------  ------\n",
+        "\nNode          Role    Provider      Ingest         Sync                   Detail\n\
+         ------------  ------  ------------  -------------  ---------------------  ------\n",
     );
     for row in &report.nodes {
-        let provider = format!(
-            "{} ({})",
-            row.provider.as_deref().unwrap_or("-"),
-            row.provider_status
-        );
-        // Never interpolate arbitrary error strings into outbound emails; construct details
-        // strictly from allowlisted status fields and drift reasons.
-        let detail = if !row.drift_reasons.is_empty() {
-            row.drift_reasons.join(", ")
-        } else if row.error.is_some() {
-            if row.provider_status == "error" {
-                "provider_error".to_string()
-            } else if row.ingest_action == "error" {
-                "ingest_error".to_string()
-            } else if row.sync_action == "error" {
-                "sync_error".to_string()
-            } else {
-                "failed".to_string()
-            }
-        } else {
-            "-".to_string()
+        let name = row.provider.as_deref().unwrap_or("-");
+        let provider = format!("{name} ({})", row.provider_status);
+        // Only static drift reasons and allowlisted statuses belong in email.
+        let detail = match (row.provider_status, row.ingest_action, row.sync_action) {
+            _ if !row.drift_reasons.is_empty() => row.drift_reasons.join(", "),
+            _ if row.error.is_none() => "-".into(),
+            ("error", _, _) => "provider_error".into(),
+            (_, "error", _) => "ingest_error".into(),
+            (_, _, "error") => "sync_error".into(),
+            _ => "failed".into(),
         };
         out.push_str(&format!(
             "{:<12}  {:<6}  {:<12}  {:<13}  {:<21}  {}\n",
@@ -579,13 +402,9 @@ pub fn format_test_email(s: &ServerSettings, now: DateTime<Utc>) -> Notification
     NotificationMessage {
         subject: format!("[sbm] Test notification — {site}"),
         body: format!(
-            "This is a test notification from sing-box-manager (sbm).\n\
-             \n\
-             Site:        {site}\n\
-             Portal node: {}\n\
-             Sent at:     {ts}\n\
-             Interval:    {} (freshness budget {}m)\n\
-             \n\
+            "This is a test notification from sing-box-manager (sbm).\n\n\
+             Site:        {site}\nPortal node: {}\nSent at:     {ts}\n\
+             Interval:    {} (freshness budget {}m)\n\n\
              If you received this message, SMTP delivery from your workstation is working.\n",
             s.portal_node_id(),
             s.quota_sync.interval,
@@ -594,114 +413,81 @@ pub fn format_test_email(s: &ServerSettings, now: DateTime<Utc>) -> Notification
     }
 }
 
-pub fn format_alert_email(
+fn format_alert_email(
     s: &ServerSettings,
     action: &AlertAction,
     outcome: &SyncOutcome,
     now: i64,
 ) -> NotificationMessage {
     let site = site_label(s);
-    let ts = format_timestamp_dual(now, &s.traffic_stats.timezone);
-    match action {
-        AlertAction::SendFailure {
-            consecutive_failures,
-            first_failure_at,
-        } => {
-            let duration = format_duration_human(now.saturating_sub(*first_failure_at));
-            let first_ts = format_timestamp_dual(*first_failure_at, &s.traffic_stats.timezone);
-            let (kind_str, summary, report) = match outcome {
+    let node = s.portal_node_id();
+    let timestamp = |at| format_timestamp_dual(at, &s.traffic_stats.timezone);
+    let ts = timestamp(now);
+    let (subject, body) = match action {
+        AlertAction::Failure { count, since } => {
+            let first = timestamp(*since);
+            let duration = format_duration_human(now.saturating_sub(*since));
+            let (kind, summary, table) = match outcome {
                 SyncOutcome::Failed {
                     failure, report, ..
                 } => (
                     failure.kind.as_str(),
                     failure.kind.safe_alert_description(),
-                    report.as_ref(),
+                    report.as_ref().map(format_report_table).unwrap_or_default(),
                 ),
-                _ => ("unknown", "quota sync failed", None),
+                _ => ("unknown", "quota sync failed", String::new()),
             };
-            let mut body = format!(
-                "Unattended quota sync has failed {consecutive_failures} consecutive time(s).\n\
-                 \n\
-                 Site:          {site}\n\
-                 Portal node:   {}\n\
-                 Failure kind:  {kind_str}\n\
-                 Summary:       {summary}\n\
-                 First failure: {first_ts} ({duration} ago)\n\
-                 Last attempt:  {ts}\n",
-                s.portal_node_id(),
-            );
-            if let Some(report) = report {
-                body.push('\n');
-                body.push_str(&format_report_table(report));
-            }
-            body.push_str(
-                "\nRecommended checks on the operator workstation:\n\
-                 - sbm quota timer status\n\
-                 - sbm quota sync --dry-run\n\
-                 - sbm billing\n\
-                 - sbm quota timer run   (after fixing, to verify and clear alert state)\n",
-            );
-            NotificationMessage {
-                subject: format!(
-                    "[sbm] Quota sync failed ({consecutive_failures} consecutive) — {site}"
+            (
+                format!("[sbm] Quota sync failed ({count} consecutive) — {site}"),
+                format!(
+                    "Unattended quota sync has failed {count} consecutive time(s).\n\n\
+                     Site:          {site}\nPortal node:   {node}\n\
+                     Failure kind:  {kind}\nSummary:       {summary}\n\
+                     First failure: {first} ({duration} ago)\nLast attempt:  {ts}\n{table}\n\
+                     Recommended checks on the operator workstation:\n\
+                     - sbm quota timer status\n\
+                     - sbm quota sync --dry-run\n\
+                     - sbm billing\n\
+                     - sbm quota timer run   (after fixing, to verify and clear alert state)\n"
                 ),
-                body,
-            }
+            )
         }
-        AlertAction::SendBusy { consecutive_busy } => NotificationMessage {
-            subject: format!(
-                "[sbm] Quota sync blocked by lock ({consecutive_busy} consecutive) — {site}"
-            ),
-            body: format!(
-                "Unattended quota sync could not acquire quota-sync.lock for {consecutive_busy} consecutive run(s).\n\
-                 Another sbm quota sync process may be hung on the operator workstation.\n\
-                 \n\
-                 Site:        {site}\n\
-                 Portal node: {}\n\
-                 Observed at: {ts}\n\
-                 \n\
+        AlertAction::Busy(count) => (
+            format!("[sbm] Quota sync blocked by lock ({count} consecutive) — {site}"),
+            format!(
+                "Unattended quota sync could not acquire quota-sync.lock for {count} consecutive run(s).\n\
+                 Another sbm quota sync process may be hung on the operator workstation.\n\n\
+                 Site:        {site}\nPortal node: {node}\nObserved at: {ts}\n\n\
                  Recommended checks on the operator workstation:\n\
                  - sbm quota timer status\n\
                  - ps -ef | grep sbm\n\
-                 - sbm quota timer run   (after clearing the stuck process)\n",
-                s.portal_node_id(),
+                 - sbm quota timer run   (after clearing the stuck process)\n"
             ),
-        },
-        AlertAction::SendRecovery(snap) => {
-            let recovered_ts = format_timestamp_dual(snap.recovered_at, &s.traffic_stats.timezone);
+        ),
+        AlertAction::Recovery(snap) => {
+            let recovered = timestamp(snap.recovered_at);
             let outage = snap
                 .first_failure_at
                 .map(|start| format_duration_human(snap.recovered_at.saturating_sub(start)))
                 .unwrap_or_else(|| "unknown".into());
-            let prior = if snap.previous_failures > 0 {
-                format!(
-                    "{} consecutive failure(s), duration {outage}",
-                    snap.previous_failures
-                )
-            } else {
-                format!("duration {outage}")
+            let prior = match snap.previous_failures {
+                0 => format!("duration {outage}"),
+                n => format!("{n} consecutive failure(s), duration {outage}"),
             };
-            NotificationMessage {
-                subject: format!("[sbm] Quota sync recovered — {site}"),
-                body: format!(
-                    "Quota sync completed successfully.\n\
-                     \n\
-                     Site:           {site}\n\
-                     Portal node:    {}\n\
-                     Recovered at:   {recovered_ts}\n\
-                     Prior incident: {prior}\n\
-                     \n\
-                     Verify live enforcement if needed with `sbm quota status`.\n",
-                    s.portal_node_id(),
+            (
+                format!("[sbm] Quota sync recovered — {site}"),
+                format!(
+                    "Quota sync completed successfully.\n\n\
+                     Site:           {site}\nPortal node:    {node}\n\
+                     Recovered at:   {recovered}\nPrior incident: {prior}\n\n\
+                     Verify live enforcement if needed with `sbm quota status`.\n"
                 ),
-            }
+            )
         }
-    }
+    };
+    NotificationMessage { subject, body }
 }
 
-/// Record one unattended sync outcome under `quota-sync-alert.lock` and deliver email if due.
-///
-/// Call strictly AFTER `quota-sync.lock` has been released.
 pub fn record_and_notify(
     s: &ServerSettings,
     outcome: &SyncOutcome,
@@ -709,14 +495,8 @@ pub fn record_and_notify(
     state_path: Option<&Path>,
     lock_path: Option<&Path>,
 ) -> Result<AlertRunSummary, String> {
-    let state_path = match state_path {
-        Some(p) => p.to_owned(),
-        None => default_alert_state_path()?,
-    };
-    let lock_path = match lock_path {
-        Some(p) => p.to_owned(),
-        None => default_alert_lock_path()?,
-    };
+    let state_path = state_path.map_or_else(default_alert_state_path, |p| Ok(p.to_owned()))?;
+    let lock_path = lock_path.map_or_else(default_alert_lock_path, |p| Ok(p.to_owned()))?;
     record_and_notify_with(
         s,
         outcome,
@@ -728,96 +508,62 @@ pub fn record_and_notify(
     )
 }
 
-fn record_and_notify_with<C, F>(
+fn record_and_notify_with(
     s: &ServerSettings,
     outcome: &SyncOutcome,
     inventory_path: Option<&Path>,
     state_path: &Path,
     lock_path: &Path,
-    clock: C,
-    mut deliver: F,
-) -> Result<AlertRunSummary, String>
-where
-    C: FnOnce() -> i64,
-    F: FnMut(
-        &crate::config::EmailNotificationSettings,
-        &NotificationMessage,
-    ) -> Result<(), DeliveryError>,
-{
+    clock: impl FnOnce() -> i64,
+    deliver: impl FnOnce(&EmailNotificationSettings, &NotificationMessage) -> Result<(), DeliveryError>,
+) -> Result<AlertRunSummary, String> {
     let _lock = acquire_file_lock(lock_path, "quota alert", true).map_err(|e| e.into_message())?;
-    // Capture timestamp strictly after acquiring quota-sync-alert.lock so queued runs do not
-    // record pre-wait timestamps.
     let now = clock();
-    let mut state_warning = None;
-    let prev = match read_alert_state_readonly(state_path) {
-        Ok(Some(st)) => st,
-        Ok(None) => AlertState::default(),
-        Err(err) => {
-            state_warning = Some(format!("reset unreadable alert state: {err}"));
-            AlertState::default()
-        }
+    let (prev, state_warning) = match read_alert_state_readonly(state_path) {
+        Ok(state) => (state.unwrap_or_default(), None),
+        Err(err) => (
+            AlertState::default(),
+            Some(format!("reset unreadable alert state: {err}")),
+        ),
     };
     let binding = normalize_inventory_binding(inventory_path);
     let policy = s.effective_quota_sync_alerts();
-    let mut plan = plan_transition(&prev, outcome, policy.as_ref(), binding.as_deref(), now);
-
-    if plan.superseded {
-        return Ok(AlertRunSummary {
-            state_path: state_path.display().to_string(),
-            action: "superseded",
-            email_sent: false,
-            delivery_error: None,
-            busy_starved: false,
-            superseded: true,
-            portal_freshness_drift: plan.next_state.portal_freshness_drift,
-            consecutive_failures: plan.next_state.consecutive_failures,
-            consecutive_busy: plan.next_state.consecutive_busy,
-            pending_recovery: plan.next_state.pending_recovery.is_some(),
-            state_warning,
-        });
-    }
-
-    let mut email_sent = false;
-    let mut delivery_error = None;
-    let mut action_name = "none";
-
-    if let Some(ref action) = plan.action {
-        action_name = match action {
-            AlertAction::SendFailure { .. } => "failure_alert",
-            AlertAction::SendBusy { .. } => "busy_alert",
-            AlertAction::SendRecovery(_) => "recovery_alert",
-        };
-        if let Some(email_cfg) = s.notifications.email.as_ref() {
+    let (mut state, action) =
+        plan_transition(&prev, outcome, policy.as_ref(), binding.as_deref(), now);
+    let (email_sent, delivery_error) =
+        if let (Some(action), Some(email)) = (&action, &s.notifications.email) {
             let msg = format_alert_email(s, action, outcome, now);
-            match deliver(email_cfg, &msg) {
-                Ok(()) => {
-                    email_sent = true;
-                    apply_delivery_result(&mut plan.next_state, action, Ok(()), now);
-                }
-                Err(err) => {
-                    delivery_error = Some(err.kind);
-                    eprintln!(
-                        "sbm quota alert email failed ({}): {}",
-                        err.kind, err.message
-                    );
-                    apply_delivery_result(&mut plan.next_state, action, Err(err.kind), now);
-                }
-            }
-        }
-    }
+            let result = deliver(email, &msg).map_err(|err| {
+                eprintln!("sbm quota alert email failed ({}): {err}", err.kind);
+                err.kind
+            });
+            apply_delivery_result(&mut state, action, result, now);
+            (result.is_ok(), result.err())
+        } else {
+            (false, None)
+        };
 
-    write_alert_state(state_path, &plan.next_state)?;
+    let bound = binding.is_none() || state.inventory_path == binding;
+    if bound {
+        write_alert_state(state_path, &state)?;
+    }
     Ok(AlertRunSummary {
         state_path: state_path.display().to_string(),
-        action: action_name,
+        action: match action {
+            Some(AlertAction::Failure { .. }) => "failure_alert",
+            Some(AlertAction::Busy(_)) => "busy_alert",
+            Some(AlertAction::Recovery(_)) => "recovery_alert",
+            None => "none",
+        },
         email_sent,
         delivery_error,
-        busy_starved: plan.busy_starved,
+        busy_starved: bound
+            && state.consecutive_busy >= busy_threshold(&policy.unwrap_or_default()),
         superseded: false,
-        portal_freshness_drift: plan.next_state.portal_freshness_drift,
-        consecutive_failures: plan.next_state.consecutive_failures,
-        consecutive_busy: plan.next_state.consecutive_busy,
-        pending_recovery: plan.next_state.pending_recovery.is_some(),
+        portal_freshness_drift: state.portal_freshness_drift,
+        consecutive_failures: state.consecutive_failures,
+        consecutive_busy: state.consecutive_busy,
+        pending_recovery: state.pending_recovery.is_some(),
         state_warning,
     })
 }
@@ -829,7 +575,6 @@ mod tests {
     use crate::quota_sync::{QuotaSyncNodeReport, SyncFailure};
     use sbm_model::Secret;
     use std::path::PathBuf;
-    use std::sync::{Arc, Barrier};
 
     fn sample_settings(host: &str) -> ServerSettings {
         let mut s = ServerSettings::load_from_yaml_str(
@@ -861,28 +606,6 @@ mod tests {
             report: None,
             portal_freshness_secs: Some(2700),
             freshness_drift: false,
-            order: None,
-        }
-    }
-
-    fn failed_outcome_ordered(
-        kind: SyncFailureKind,
-        summary: &str,
-        epoch: &str,
-        seq: u64,
-    ) -> SyncOutcome {
-        SyncOutcome::Failed {
-            failure: SyncFailure {
-                kind,
-                summary: summary.into(),
-            },
-            report: None,
-            portal_freshness_secs: Some(2700),
-            freshness_drift: false,
-            order: Some(SyncRunOrder {
-                lock_epoch: epoch.into(),
-                seq,
-            }),
         }
     }
 
@@ -899,27 +622,6 @@ mod tests {
             },
             portal_freshness_secs: freshness,
             freshness_drift: freshness < 2700,
-            order: None,
-        }
-    }
-
-    fn ok_outcome_ordered(freshness: i64, epoch: &str, seq: u64) -> SyncOutcome {
-        SyncOutcome::Completed {
-            report: QuotaSyncReport {
-                schema_version: 1,
-                dry_run: false,
-                observed_at: "2026-12-28T00:00:00Z".into(),
-                required_freshness_secs: 2700,
-                portal_freshness_secs: freshness,
-                freshness_drift: freshness < 2700,
-                nodes: vec![],
-            },
-            portal_freshness_secs: freshness,
-            freshness_drift: freshness < 2700,
-            order: Some(SyncRunOrder {
-                lock_epoch: epoch.into(),
-                seq,
-            }),
         }
     }
 
@@ -931,208 +633,146 @@ mod tests {
             cooldown: AlertCooldown::from_secs(6 * 3600).unwrap(),
             notify_recovery: true,
         };
-        let mut st = AlertState::default();
         let inv = Some("/etc/inv.sops.yaml");
+        let step = |state: &AlertState, outcome: &SyncOutcome, now| {
+            plan_transition(state, outcome, Some(&policy), inv, now)
+        };
+        let down = failed_outcome(SyncFailureKind::PortalTransport, "down");
+        let edge = failed_outcome(SyncFailureKind::NodeSync, "edge");
+        let ok = ok_outcome(5400);
 
-        // Failure #1 below threshold -> no email.
-        let p1 = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::PortalTransport, "down"),
-            Some(&policy),
-            inv,
-            1000,
-        );
-        assert!(p1.action.is_none());
-        assert_eq!(p1.next_state.consecutive_failures, 1);
-        st = p1.next_state;
+        let (st, action) = step(&AlertState::default(), &down, 1000);
+        assert!(action.is_none());
+        assert_eq!(st.consecutive_failures, 1);
+        let (st, action) = step(&st, &ok, 1900);
+        assert!(action.is_none());
+        assert_eq!(st.consecutive_failures, 0);
+        assert_eq!(st.last_portal_freshness_secs, Some(5400));
 
-        // Recovery before threshold -> clears count, no recovery email.
-        let p_clear = plan_transition(&st, &ok_outcome(5400), Some(&policy), inv, 1900);
-        assert!(p_clear.action.is_none());
-        assert_eq!(p_clear.next_state.consecutive_failures, 0);
-        assert_eq!(p_clear.next_state.last_portal_freshness_secs, Some(5400));
-        st = p_clear.next_state;
-
-        // Failure #1 then #2 -> triggers failure alert.
-        st = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::PortalTransport, "down"),
-            Some(&policy),
-            inv,
-            2000,
-        )
-        .next_state;
-        let p2 = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::PortalTransport, "down"),
-            Some(&policy),
-            inv,
-            2900,
-        );
-        let act2 = p2.action.clone().expect("alert at threshold");
-        assert!(matches!(
-            act2,
-            AlertAction::SendFailure {
-                consecutive_failures: 2,
-                first_failure_at: 2000
+        let (st, _) = step(&st, &down, 2000);
+        let (mut st, action) = step(&st, &down, 2900);
+        let alert = action.expect("alert at threshold");
+        assert_eq!(
+            alert,
+            AlertAction::Failure {
+                count: 2,
+                since: 2000,
             }
-        ));
-        st = p2.next_state;
-
-        // Delivery auth failure -> does NOT advance last_alert_sent_at, activates 15m backoff.
-        apply_delivery_result(&mut st, &act2, Err(DeliveryErrorKind::Auth), 2900);
+        );
+        apply_delivery_result(&mut st, &alert, Err(DeliveryErrorKind::Auth), 2900);
         assert!(st.last_alert_sent_at.is_none());
         assert_eq!(st.consecutive_delivery_failures, 1);
-        // 5 minutes later -> suppressed by 15m SMTP retry backoff.
-        let p_backoff = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::PortalTransport, "down"),
-            Some(&policy),
-            inv,
-            2900 + 300,
+
+        let (st, action) = step(&st, &down, 3200);
+        assert!(action.is_none());
+        let (mut st, action) = step(&st, &down, 3800);
+        apply_delivery_result(
+            &mut st,
+            &action.expect("retry after 15m backoff"),
+            Ok(()),
+            3800,
         );
-        assert!(p_backoff.action.is_none());
-        st = p_backoff.next_state;
-        // 15 minutes later -> retries alert and succeeds.
-        let p_retry = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::PortalTransport, "down"),
-            Some(&policy),
-            inv,
-            2900 + 900,
-        );
-        let act_retry = p_retry.action.clone().expect("retry after 15m backoff");
-        st = p_retry.next_state;
-        apply_delivery_result(&mut st, &act_retry, Ok(()), 3800);
         assert_eq!(st.last_alert_sent_at, Some(3800));
         assert_eq!(st.consecutive_delivery_failures, 0);
 
-        // Within 6h cooldown -> muted.
-        let p_cool = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::NodeSync, "edge"),
-            Some(&policy),
-            inv,
-            3800 + 3600,
+        let (st, action) = step(&st, &edge, 3800 + 3600);
+        assert!(action.is_none());
+        let repeat = 3800 + 6 * 3600;
+        let (mut st, action) = step(&st, &edge, repeat);
+        apply_delivery_result(
+            &mut st,
+            &action.expect("repeat after cooldown"),
+            Ok(()),
+            repeat,
         );
-        assert!(p_cool.action.is_none());
-        st = p_cool.next_state;
 
-        // After 6h cooldown -> repeat alert fires.
-        let p_repeat = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::NodeSync, "edge"),
-            Some(&policy),
-            inv,
-            3800 + 6 * 3600,
-        );
-        let act_rep = p_repeat
-            .action
-            .clone()
-            .expect("repeat alert after cooldown");
-        st = p_repeat.next_state;
-        apply_delivery_result(&mut st, &act_rep, Ok(()), 3800 + 6 * 3600);
-
-        // Sync recovers, but recovery email delivery fails -> clears failures, retains snapshot!
-        let t_rec = 3800 + 7 * 3600;
-        let p_rec = plan_transition(&st, &ok_outcome(5400), Some(&policy), inv, t_rec);
-        let act_rec = p_rec.action.clone().expect("recovery email");
-        let expected_snap = PendingRecovery {
+        // Recovery bypasses incident cooldown but retries with the original snapshot.
+        let recovered = repeat + 3600;
+        let (mut st, action) = step(&st, &ok, recovered);
+        let recovery = action.expect("recovery email");
+        let snap = PendingRecovery {
             previous_failures: 6,
             first_failure_at: Some(2000),
-            recovered_at: t_rec,
+            recovered_at: recovered,
         };
-        assert_eq!(act_rec, AlertAction::SendRecovery(expected_snap.clone()));
-        st = p_rec.next_state;
+        assert_eq!(recovery, AlertAction::Recovery(snap));
         assert_eq!(st.consecutive_failures, 0);
-        apply_delivery_result(&mut st, &act_rec, Err(DeliveryErrorKind::Connect), t_rec);
-        assert_eq!(st.pending_recovery.as_ref(), Some(&expected_snap));
-
-        // Next clean sync hours later after SMTP recovery retries with the ORIGINAL incident
-        // failure count, start time, and recovery timestamp (never losing details or using retry time).
-        let t_retry = t_rec + 3 * 3600;
-        let p_rec2 = plan_transition(&st, &ok_outcome(5400), Some(&policy), inv, t_retry);
-        let act_rec2 = p_rec2.action.clone().expect("retry pending recovery");
-        assert_eq!(act_rec2, AlertAction::SendRecovery(expected_snap.clone()));
-        let s = sample_settings("vpn.example.com");
-        let rec_msg = format_alert_email(&s, &act_rec2, &ok_outcome(5400), t_retry);
-        assert!(rec_msg.body.contains("6 consecutive failure(s)"));
-        assert!(!rec_msg.body.contains("duration unknown"));
-        let expected_rec_ts = format_timestamp_dual(t_rec, &s.traffic_stats.timezone);
-        assert!(rec_msg.body.contains(&expected_rec_ts), "{}", rec_msg.body);
-        st = p_rec2.next_state;
-        apply_delivery_result(&mut st, &act_rec2, Ok(()), t_retry);
-        assert!(st.pending_recovery.is_none());
-
-        // New failure while pending_recovery is set cancels stale pending recovery.
-        st.pending_recovery = Some(expected_snap);
-        let p_new_fail = plan_transition(
-            &st,
-            &failed_outcome(SyncFailureKind::PortalTransport, "down again"),
-            Some(&policy),
-            inv,
-            t_retry + 1800,
+        apply_delivery_result(
+            &mut st,
+            &recovery,
+            Err(DeliveryErrorKind::Connect),
+            recovered,
         );
-        assert!(p_new_fail.next_state.pending_recovery.is_none());
-        assert!(p_new_fail.action.is_none());
+        assert_eq!(st.pending_recovery.as_ref(), Some(&snap));
+        let (st, action) = step(&st, &ok, recovered + 899);
+        assert!(action.is_none());
+        let (mut st, action) = step(&st, &ok, recovered + 900);
+        assert_eq!(action.as_ref(), Some(&recovery));
+        apply_delivery_result(
+            &mut st,
+            &recovery,
+            Err(DeliveryErrorKind::Connect),
+            recovered + 900,
+        );
+        let (st, action) = step(&st, &ok, recovered + 2699);
+        assert!(action.is_none());
+        let retry = recovered + 2700;
+        let (mut st, action) = step(&st, &ok, retry);
+        assert_eq!(action.as_ref(), Some(&recovery));
+        let s = sample_settings("vpn.example.com");
+        let msg = format_alert_email(&s, &recovery, &ok, retry);
+        assert!(msg.body.contains("6 consecutive failure(s)"));
+        assert!(!msg.body.contains("duration unknown"));
+        assert!(
+            msg.body
+                .contains(&format_timestamp_dual(recovered, &s.traffic_stats.timezone))
+        );
+
+        let (silent, action) = plan_transition(&st, &down, None, inv, retry);
+        assert!(action.is_none());
+        assert_eq!(silent.consecutive_failures, 1);
+        assert!(silent.pending_recovery.is_none());
+        let (failed, action) = step(&st, &down, retry);
+        assert!(failed.pending_recovery.is_none());
+        assert!(action.is_none());
+        let disabled = QuotaSyncAlertSettings {
+            notify_recovery: false,
+            ..policy
+        };
+        let (clean, action) = plan_transition(&st, &ok, Some(&disabled), inv, retry);
+        assert!(clean.pending_recovery.is_none() && action.is_none());
+        apply_delivery_result(&mut st, &recovery, Ok(()), retry);
+        assert!(st.pending_recovery.is_none());
     }
 
     #[test]
     fn busy_starvation_alerts_inventory_change_resets_and_clock_rewind_is_safe() {
-        let policy = QuotaSyncAlertSettings::default(); // failure_threshold=2 => busy_threshold=3
-        let mut st = AlertState::default();
+        let policy = QuotaSyncAlertSettings::default();
         let inv_a = Some("/etc/sbm/a.sops.yaml");
         let inv_b = Some("/etc/sbm/b.sops.yaml");
+        let busy = SyncOutcome::Skipped(SkipReason::Busy);
+        let skip = |st: &AlertState, now| plan_transition(st, &busy, Some(&policy), inv_a, now);
+        let (st, action) = skip(&AlertState::default(), 1000);
+        assert!(action.is_none());
+        let (st, action) = skip(&st, 2000);
+        assert!(action.is_none());
+        let (mut st, action) = skip(&st, 3000);
+        assert_eq!(action, Some(AlertAction::Busy(3)));
+        apply_delivery_result(&mut st, &action.unwrap(), Ok(()), 3000);
+        let (_, action) = skip(&st, 2000);
+        assert!(action.is_none());
 
-        for i in 1..=2 {
-            let p = plan_transition(
-                &st,
-                &SyncOutcome::Skipped(SkipReason::Busy),
-                Some(&policy),
-                inv_a,
-                1000 * i,
-            );
-            assert!(!p.busy_starved && p.action.is_none());
-            st = p.next_state;
-        }
-        let p3 = plan_transition(
-            &st,
-            &SyncOutcome::Skipped(SkipReason::Busy),
-            Some(&policy),
-            inv_a,
-            3000,
-        );
-        assert!(p3.busy_starved);
-        assert!(matches!(
-            p3.action,
-            Some(AlertAction::SendBusy {
-                consecutive_busy: 3
-            })
-        ));
-        st = p3.next_state;
-        apply_delivery_result(&mut st, &p3.action.unwrap(), Ok(()), 3000);
-
-        // Clock rewind (now < last_alert_sent_at) stays safely within cooldown without panicking.
-        let p_rewind = plan_transition(
-            &st,
-            &SyncOutcome::Skipped(SkipReason::Busy),
-            Some(&policy),
-            inv_a,
-            2000,
-        );
-        assert!(p_rewind.action.is_none());
-
-        // Switching inventory resets incident counters cleanly.
-        let p_switch = plan_transition(
+        let (switched, action) = plan_transition(
             &st,
             &failed_outcome(SyncFailureKind::PortalTransport, "err"),
             Some(&policy),
             inv_b,
             4000,
         );
-        assert_eq!(p_switch.next_state.consecutive_busy, 0);
-        assert_eq!(p_switch.next_state.consecutive_failures, 1);
-        assert!(p_switch.next_state.last_alert_sent_at.is_none());
+        assert_eq!(switched.inventory_path.as_deref(), inv_b);
+        assert_eq!(switched.consecutive_busy, 0);
+        assert_eq!(switched.consecutive_failures, 1);
+        assert!(switched.last_alert_sent_at.is_none() && action.is_none());
     }
 
     #[test]
@@ -1168,21 +808,42 @@ mod tests {
             report: Some(report),
             portal_freshness_secs: Some(2700),
             freshness_drift: false,
-            order: None,
         };
         let msg = format_alert_email(
             &s_domain,
-            &AlertAction::SendFailure {
-                consecutive_failures: 2,
-                first_failure_at: 1_766_900_000,
+            &AlertAction::Failure {
+                count: 2,
+                since: 1_766_900_000,
             },
             &outcome,
             1_766_901_800,
         );
-        assert!(msg.subject.contains("vpn.example.com"));
-        assert!(msg.body.contains("edge-hk"));
-        assert!(msg.body.contains("provider_error"));
-        assert!(msg.body.contains("sbm quota timer run"));
+        assert_eq!(
+            msg.subject,
+            "[sbm] Quota sync failed (2 consecutive) — vpn.example.com"
+        );
+        let first = format_timestamp_dual(1_766_900_000, &s_domain.traffic_stats.timezone);
+        let last = format_timestamp_dual(1_766_901_800, &s_domain.traffic_stats.timezone);
+        assert_eq!(
+            msg.body,
+            format!(
+                "Unattended quota sync has failed 2 consecutive time(s).\n\n\
+             Site:          vpn.example.com\n\
+             Portal node:   main\n\
+             Failure kind:  node_sync\n\
+             Summary:       one or more nodes failed during quota sync; inspect node status table below\n\
+             First failure: {first} (30m ago)\n\
+             Last attempt:  {last}\n\n\
+             Node          Role    Provider      Ingest         Sync                   Detail\n\
+             ------------  ------  ------------  -------------  ---------------------  ------\n\
+             edge-hk       edge    kiwivm (error)  skipped        error                  provider_error\n\n\
+             Recommended checks on the operator workstation:\n\
+             - sbm quota timer status\n\
+             - sbm quota sync --dry-run\n\
+             - sbm billing\n\
+             - sbm quota timer run   (after fixing, to verify and clear alert state)\n"
+            )
+        );
         for forbidden in [
             "SENTINEL-SMTP-PASS",
             "SENTINEL-SSH-LEAK",
@@ -1279,181 +940,136 @@ mod tests {
                 .contains("exceeding")
         );
 
+        fs::write(&state_path, vec![b' '; MAX_ALERT_STATE_BYTES + 1]).unwrap();
+        assert!(
+            read_alert_state_readonly(&state_path)
+                .unwrap_err()
+                .contains("exceeds")
+        );
         assert!(purge_alert_state(&state_path, &lock_path).unwrap());
         assert!(!purge_alert_state(&state_path, &lock_path).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sequential_locks_drop_out_of_order_outcomes_under_concurrent_handoff() {
-        let dir = env::temp_dir().join(format!(
-            "sbm-alert-order-{}",
-            crate::config::generate_hex_secret(8).unwrap()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let state_path = Arc::new(dir.join("state/quota-sync-alert.json"));
-        let lock_path = Arc::new(dir.join("state/quota-sync-alert.lock"));
-        let inv = Arc::new(PathBuf::from("/etc/sbm/order.sops.yaml"));
-        let s = Arc::new(sample_settings("vpn.example.com"));
+    fn reads_v0_18_0_alert_state_with_legacy_lock_fields() {
+        let dir = env::temp_dir().join(crate::config::generate_hex_secret(12).unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("quota-sync-alert.json");
+        fs::write(
+            &path,
+            br#"{
+            "schema_version": 1,
+            "inventory_path": "/fixture/a.yaml",
+            "last_lock_epoch": "abcdef0123456789",
+            "last_applied_seq": 42,
+            "consecutive_failures": 3,
+            "first_failure_at": 1000,
+            "last_alert_sent_at": 1900
+        }"#,
+        )
+        .unwrap();
+        let state = read_alert_state_readonly(&path).unwrap().unwrap();
+        assert_eq!(state.inventory_path.as_deref(), Some("/fixture/a.yaml"));
+        assert_eq!(state.consecutive_failures, 3);
+        assert_eq!(state.first_failure_at, Some(1000));
+        assert_eq!(state.last_alert_sent_at, Some(1900));
+        let json = serde_json::to_value(state).unwrap();
+        assert!(json.get("last_lock_epoch").is_none());
+        assert!(json.get("last_applied_seq").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        // Case 1: Run A fails (seq=1) but gets delayed; Run B completes (seq=2) and commits first.
-        // When A resumes and acquires quota-sync-alert.lock, A MUST be dropped as superseded.
-        let b_done = Arc::new(Barrier::new(2));
-        let b_done_t = Arc::clone(&b_done);
-        let s_a = Arc::clone(&s);
-        let sp_a = Arc::clone(&state_path);
-        let lp_a = Arc::clone(&lock_path);
-        let inv_a = Arc::clone(&inv);
-
-        let handle_a = std::thread::spawn(move || {
-            b_done_t.wait();
+    #[test]
+    fn foreign_busy_and_local_failures_preserve_incident_and_pending_recovery() {
+        let dir = env::temp_dir().join(crate::config::generate_hex_secret(12).unwrap());
+        let path = dir.join("quota-sync-alert.json");
+        let lock = dir.join("quota-sync-alert.lock");
+        let s = sample_settings("vpn.example.com");
+        let inv_a = Path::new("/fixture/a.yaml");
+        let inv_b = Path::new("/fixture/b.yaml");
+        let record = |inv, outcome: &SyncOutcome| {
             record_and_notify_with(
-                &s_a,
-                &failed_outcome_ordered(
-                    SyncFailureKind::PortalTransport,
-                    "old fail",
-                    "abcd1234",
-                    1,
-                ),
-                Some(&inv_a),
-                &sp_a,
-                &lp_a,
-                || 1100,
+                &s,
+                outcome,
+                Some(inv),
+                &path,
+                &lock,
+                || 4000,
+                |_, _| panic!("unexpected delivery"),
+            )
+            .unwrap()
+        };
+        let active = AlertState {
+            inventory_path: normalize_inventory_binding(Some(inv_a)),
+            consecutive_failures: 3,
+            consecutive_busy: 3,
+            first_failure_at: Some(1000),
+            last_alert_sent_at: Some(1900),
+            ..AlertState::default()
+        };
+        let (pending, _) = plan_transition(
+            &active,
+            &ok_outcome(2700),
+            s.effective_quota_sync_alerts().as_ref(),
+            active.inventory_path.as_deref(),
+            3000,
+        );
+        assert!(pending.pending_recovery.is_some());
+        let busy = SyncOutcome::Skipped(SkipReason::Busy);
+        for original in [active, pending] {
+            let bytes = serde_json::to_vec(&original).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            for outcome in [
+                &busy,
+                &failed_outcome(SyncFailureKind::Internal, "lock error"),
+            ] {
+                let summary = record(inv_b, outcome);
+                assert_eq!(summary.action, "none");
+                assert!(!summary.busy_starved && !summary.email_sent);
+                assert_eq!(serde_json::to_value(summary).unwrap()["superseded"], false);
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+        }
+        // A real post-lock Configuration failure for inventory B switches binding and tracks B.
+        let cfg_fail = record(
+            inv_b,
+            &failed_outcome(SyncFailureKind::Configuration, "missing inline api_key"),
+        );
+        assert_eq!(cfg_fail.consecutive_failures, 1);
+        assert_eq!(
+            read_alert_state_readonly(&path)
+                .unwrap()
+                .unwrap()
+                .inventory_path,
+            normalize_inventory_binding(Some(inv_b))
+        );
+        let switched = record(inv_b, &ok_outcome(2700));
+        assert!(!switched.pending_recovery);
+        let state = read_alert_state_readonly(&path).unwrap().unwrap();
+        assert_eq!(
+            state.inventory_path,
+            normalize_inventory_binding(Some(inv_b))
+        );
+        assert_eq!(state.last_success_at, Some(4000));
+
+        for count in 1..=3 {
+            let summary = record_and_notify_with(
+                &s,
+                &busy,
+                Some(inv_b),
+                &path,
+                &lock,
+                || 5000,
                 |_, _| Ok(()),
             )
-            .unwrap()
-        });
-
-        let res_b = record_and_notify_with(
-            &s,
-            &ok_outcome_ordered(2700, "abcd1234", 2),
-            Some(&inv),
-            &state_path,
-            &lock_path,
-            || 1200,
-            |_, _| Ok(()),
-        )
-        .unwrap();
-        assert!(!res_b.superseded);
-        b_done.wait();
-        let res_a = handle_a.join().unwrap();
-        assert!(res_a.superseded);
-        assert_eq!(res_a.action, "superseded");
-        let after_case1 = read_alert_state_readonly(&state_path).unwrap().unwrap();
-        assert_eq!(after_case1.consecutive_failures, 0);
-        assert_eq!(after_case1.last_applied_seq, Some(2));
-
-        // Case 2: Run C succeeds (seq=3) but gets delayed; Run D fails (seq=4) and commits first.
-        // When stale C resumes, it MUST NOT clear D's active failure or send a false recovery.
-        let d_done = Arc::new(Barrier::new(2));
-        let d_done_t = Arc::clone(&d_done);
-        let s_c = Arc::clone(&s);
-        let sp_c = Arc::clone(&state_path);
-        let lp_c = Arc::clone(&lock_path);
-        let inv_c = Arc::clone(&inv);
-        let handle_c = std::thread::spawn(move || {
-            d_done_t.wait();
-            record_and_notify_with(
-                &s_c,
-                &ok_outcome_ordered(2700, "abcd1234", 3),
-                Some(&inv_c),
-                &sp_c,
-                &lp_c,
-                || 1300,
-                |_, _| panic!("stale superseded outcome must never send email"),
-            )
-            .unwrap()
-        });
-
-        let res_d = record_and_notify_with(
-            &s,
-            &failed_outcome_ordered(SyncFailureKind::PortalTransport, "real fail", "abcd1234", 4),
-            Some(&inv),
-            &state_path,
-            &lock_path,
-            || 1400,
-            |_, _| Ok(()),
-        )
-        .unwrap();
-        assert!(!res_d.superseded);
-        d_done.wait();
-        let res_c = handle_c.join().unwrap();
-        assert!(res_c.superseded);
-        let after_case2 = read_alert_state_readonly(&state_path).unwrap().unwrap();
-        assert_eq!(after_case2.consecutive_failures, 1);
-        assert_eq!(after_case2.last_applied_seq, Some(4));
-
-        // Case 3: Inventory switches (seq=5 commits for inv B), then a delayed outcome from
-        // old inv A (seq=4) arrives and MUST be dropped as superseded instead of resetting inv B.
-        let inv_b = PathBuf::from("/etc/sbm/other.sops.yaml");
-        let res_inv_b = record_and_notify_with(
-            &s,
-            &ok_outcome_ordered(2700, "abcd1234", 5),
-            Some(&inv_b),
-            &state_path,
-            &lock_path,
-            || 1500,
-            |_, _| Ok(()),
-        )
-        .unwrap();
-        assert!(!res_inv_b.superseded);
-        let delayed_inv_a = record_and_notify_with(
-            &s,
-            &failed_outcome_ordered(
-                SyncFailureKind::PortalTransport,
-                "stale inv A",
-                "abcd1234",
-                4,
-            ),
-            Some(&inv),
-            &state_path,
-            &lock_path,
-            || 1600,
-            |_, _| panic!("delayed old-inventory outcome must not trigger email"),
-        )
-        .unwrap();
-        assert!(delayed_inv_a.superseded);
-        let after_case3 = read_alert_state_readonly(&state_path).unwrap().unwrap();
-        assert_eq!(
-            after_case3.inventory_path.as_deref(),
-            Some("/etc/sbm/other.sops.yaml")
-        );
-        assert_eq!(after_case3.consecutive_failures, 0);
-        assert_eq!(after_case3.last_applied_seq, Some(5));
-
-        // Case 4: Unordered outcomes (Busy or sequence-less failure) from old inv A must never
-        // switch inventory bindings or reset inv B's state.
-        let unordered_busy = record_and_notify_with(
-            &s,
-            &SyncOutcome::Skipped(SkipReason::Busy),
-            Some(&inv),
-            &state_path,
-            &lock_path,
-            || 1650,
-            |_, _| panic!("unordered Busy from old inventory must not send email"),
-        )
-        .unwrap();
-        assert!(unordered_busy.superseded);
-        let unordered_fail = record_and_notify_with(
-            &s,
-            &failed_outcome(SyncFailureKind::Internal, "unordered fail"),
-            Some(&inv),
-            &state_path,
-            &lock_path,
-            || 1700,
-            |_, _| panic!("unordered failure from old inventory must not send email"),
-        )
-        .unwrap();
-        assert!(unordered_fail.superseded);
-        let after_case4 = read_alert_state_readonly(&state_path).unwrap().unwrap();
-        assert_eq!(
-            after_case4.inventory_path.as_deref(),
-            Some("/etc/sbm/other.sops.yaml")
-        );
-        assert_eq!(after_case4.consecutive_failures, 0);
-        assert_eq!(after_case4.consecutive_busy, 0);
-
-        let _ = fs::remove_dir_all(&dir);
+            .unwrap();
+            assert_eq!(summary.consecutive_busy, count);
+            assert_eq!(summary.busy_starved, count == 3);
+            assert_eq!(summary.email_sent, count == 3);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
