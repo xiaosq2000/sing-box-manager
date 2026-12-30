@@ -11,7 +11,7 @@
 - Treat the operator workstation as a single-admin trusted host: do not defend against hostile same-UID local processes, local `PATH` shadowing, or symlink races unless explicitly scoped. Public VPS boundaries (`sbm serve`, `runtime.yaml`, Edge rosters, SOPS decryption) remain strict.
 - Target <= 500 added production lines per PR (excluding tests and `Cargo.lock`); stop to split or simplify before exceeding ~800 production lines.
 - Triage external review findings with a 3-way verdict (`Fix`, `Simplify`, or `Reject` when outside the trust boundary or net complexity exceeds risk); never pile defensive guards onto a design that can be simplified instead.
-- Prefer mature pure-Rust third-party crates that satisfy `xtask/tests/workspace_policy.rs` over self-rolled protocol or transport code.
+- Prefer mature pure-Rust third-party crates that satisfy `xtask/tests/workspace_policy.rs` over self-rolled protocol or transport code. Keep the workspace-wide zero-OpenSSL / zero-`aws-lc-rs` / zero-`native-tls` guardrail (`rustls + ring + webpki-roots`, plus no `core-foundation-sys` in `sbc*`) so `cargo-zigbuild` static musl cross-builds remain reproducible and single-provider.
 
 ## Repository safeguards
 
