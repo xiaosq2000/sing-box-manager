@@ -997,11 +997,19 @@ fn strip_port(addr: &str) -> &str {
     trimmed
 }
 
+struct ConnDriver(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Pure-Rust HTTP/2 gRPC server-streaming subscription to `sing-box` 1.14 `SubscribeConnections`.
 pub struct ConnectionStream {
     body: Incoming,
     buf: BytesMut,
-    _driver: crate::http_client::ConnDriver,
+    _driver: ConnDriver,
 }
 
 impl ConnectionStream {
@@ -1019,7 +1027,7 @@ impl ConnectionStream {
                 .await
                 .map_err(|err| format!("http2 handshake with {listen_addr}: {err}"))?;
 
-        let driver = crate::http_client::ConnDriver(tokio::spawn(async move {
+        let driver = ConnDriver(tokio::spawn(async move {
             let _ = conn.await;
         }));
 
