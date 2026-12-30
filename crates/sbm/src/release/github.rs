@@ -117,12 +117,10 @@ pub fn check_latest_sbm_version(
     current_version: &str,
     release_repo: &str,
 ) -> Result<VersionCheckReport, String> {
-    let http = ReleaseHttpClient {
-        timeout: Duration::from_secs(15),
-        overall_timeout: Some(Duration::from_secs(30)),
-        max_retries: 2,
-        ..ReleaseHttpClient::default()
-    };
+    let http = ReleaseHttpClient::default()
+        .with_timeout(Duration::from_secs(15))
+        .with_overall_timeout(Duration::from_secs(30))
+        .with_max_retries(2);
     let token = resolve_github_token_from_env(|k| std::env::var(k).ok());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -927,10 +925,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let http = ReleaseHttpClient {
-            retry_base_delay: Duration::from_millis(1),
-            ..ReleaseHttpClient::default()
-        };
+        let http = ReleaseHttpClient::default().with_retry_base_delay(Duration::from_millis(1));
         let base = format!("http://127.0.0.1:{port}");
         for (cur, expected) in [
             ("0.11.1", VersionCheckStatus::UpdateAvailable),
