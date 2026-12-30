@@ -351,7 +351,11 @@ async fn portal_provider_protection_without_local_statistics() {
 
 #[tokio::test]
 async fn portal_local_personal_meter_and_provider_reserve_are_independent() {
+    use chrono::Datelike;
     let (dir, mut s) = fixture();
+    let today = sbm::time::local_date(Utc::now(), &s.traffic_stats.timezone).unwrap();
+    // Keep the local billing reset 10–25 days out so `now + 1d` stays before it on month-end days.
+    s.nodes.get_mut("main").unwrap().billing_day = Some(if today.day() <= 15 { 25 } else { 10 });
     let mut obs = provider_fixture(&mut s, "main");
     let mut db = Store::open(&s.database_path).unwrap();
     db.ensure_all_nodes_secrets(&s).unwrap();
