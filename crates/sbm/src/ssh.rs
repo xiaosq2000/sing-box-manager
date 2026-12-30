@@ -10,11 +10,10 @@
 //!   or remote command errors.
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::generate_hex_secret;
 use crate::operator::validate_remote_host;
@@ -112,62 +111,6 @@ impl CmdRunner for SanitizedCmdRunner {
     }
 }
 
-fn wait_child_bounded(
-    child: &mut std::process::Child,
-    deadline: Option<Instant>,
-    limit: Option<Duration>,
-) -> Result<std::process::ExitStatus, String> {
-    let Some(deadline) = deadline else {
-        return child.wait().map_err(|_| "SSH wait failed".to_string());
-    };
-    let timeout_secs = limit.map_or(0, |d| d.as_secs());
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("SSH command timed out after {timeout_secs}s"));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("SSH wait failed".to_string());
-            }
-        }
-    }
-}
-
-fn recv_pipe_bounded(
-    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    deadline: Option<Instant>,
-    limit: Option<Duration>,
-) -> Result<Vec<u8>, String> {
-    let timeout_secs = limit.map_or(0, |d| d.as_secs());
-    match deadline {
-        None => rx
-            .recv()
-            .map_err(|_| "SSH stream failed".to_string())?
-            .map_err(|_| "SSH read failed".to_string()),
-        Some(end) => {
-            let remaining = end.saturating_duration_since(Instant::now());
-            rx.recv_timeout(remaining)
-                .map_err(|err| match err {
-                    std::sync::mpsc::RecvTimeoutError::Timeout => {
-                        format!("SSH command timed out after {timeout_secs}s")
-                    }
-                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                        "SSH stream failed".to_string()
-                    }
-                })?
-                .map_err(|_| "SSH read failed".to_string())
-        }
-    }
-}
-
 fn run_process(
     program: &str,
     args: &[String],
@@ -179,81 +122,23 @@ fn run_process(
     for var in env_remove {
         cmd.env_remove(var);
     }
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
+    cmd.args(args);
+    let bounded = args.iter().any(|s| s == "BatchMode=yes") || timeout.is_some();
+    let output = crate::process::run_bounded(
+        cmd,
+        stdin_data,
+        timeout,
+        bounded.then_some(crate::edge::MAX_WIRE + 1),
+        "SSH command",
+    )?;
+    let stdout = if bounded {
+        String::from_utf8(output.stdout).map_err(|_| "invalid SSH response")?
     } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("spawn {program}: {err}"))?;
-    let deadline = timeout.map(|d| Instant::now() + d);
-    // Drain both pipes concurrently, but never buffer unbounded output from a secret channel.
-    if args.iter().any(|s| s == "BatchMode=yes") || timeout.is_some() {
-        use std::io::Read;
-        let read_bounded = |mut stream: Box<dyn Read + Send>| -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            (&mut stream)
-                .take(crate::edge::MAX_WIRE as u64 + 1)
-                .read_to_end(&mut buf)?;
-            std::io::copy(&mut stream, &mut std::io::sink())?;
-            Ok(buf)
-        };
-        let stdout = child.stdout.take().ok_or("missing stdout")?;
-        let stderr = child.stderr.take().ok_or("missing stderr")?;
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let (err_tx, err_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = out_tx.send(read_bounded(Box::new(stdout)));
-        });
-        std::thread::spawn(move || {
-            let _ = err_tx.send(read_bounded(Box::new(stderr)));
-        });
-        let stdin_rx = if let (Some(data), Some(mut input)) = (stdin_data, child.stdin.take()) {
-            let owned = data.to_vec();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = input.write_all(&owned);
-                drop(input);
-                let _ = tx.send(());
-            });
-            Some(rx)
-        } else {
-            None
-        };
-        // Enforce a single shared deadline across child execution AND pipe draining so neither
-        // a hung child nor a descendant holding inherited pipe FDs can stall unattended sync.
-        let status = wait_child_bounded(&mut child, deadline, timeout)?;
-        if let Some(rx) = stdin_rx {
-            if let Some(end) = deadline {
-                let _ = rx.recv_timeout(end.saturating_duration_since(Instant::now()));
-            } else {
-                let _ = rx.recv();
-            }
-        }
-        let stdout_bytes = recv_pipe_bounded(out_rx, deadline, timeout)?;
-        let stderr_bytes = recv_pipe_bounded(err_rx, deadline, timeout)?;
-        let stdout_text = String::from_utf8(stdout_bytes).map_err(|_| "invalid SSH response")?;
-        return Ok(CmdOutput {
-            exit_code: status.code().unwrap_or(-1),
-            stdout: stdout_text,
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        });
-    }
-    if let Some(data) = stdin_data
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(data)
-            .map_err(|err| format!("write stdin to {program}: {err}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("wait for {program}: {err}"))?;
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
     Ok(CmdOutput {
-        exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        exit_code: output.exit_code,
+        stdout,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
@@ -867,7 +752,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn batch_keeps_one_overflow_byte_per_stream_while_interactive_keeps_all() {
+        let cap = crate::edge::MAX_WIRE + 1;
+        let data = vec![b'x'; cap + 1];
+        let mut args = vec!["-c".into(), "tee /dev/stderr".into()];
+        let out = RealCmdRunner.run("sh", &args, Some(&data)).unwrap();
+        assert_eq!(out.stdout.len(), data.len());
+        assert_eq!(out.stderr.len(), data.len());
+
+        args.push("BatchMode=yes".into());
+        let out = RealCmdRunner.run("sh", &args, Some(&data)).unwrap();
+        assert_eq!(out.stdout.len(), cap);
+        assert_eq!(out.stderr.len(), cap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_bounded_stdout_requires_utf8() {
+        let mut args = vec!["-c".into(), r"printf '\377'; printf '\377' >&2".into()];
+        let out = RealCmdRunner.run("sh", &args, None).unwrap();
+        assert_eq!(out.stdout, "\u{fffd}");
+        assert_eq!(out.stderr, "\u{fffd}");
+
+        let timed = run_process("sh", &args, None, &[], Some(Duration::from_secs(5)));
+        assert_eq!(timed.unwrap_err(), "invalid SSH response");
+        args.push("BatchMode=yes".into());
+        let batch = RealCmdRunner.run("sh", &args, None);
+        assert_eq!(batch.unwrap_err(), "invalid SSH response");
+        args[1] = r"printf '\377' >&2".into();
+        assert_eq!(
+            RealCmdRunner.run("sh", &args, None).unwrap().stderr,
+            "\u{fffd}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unattended_runner_kills_and_reaps_timed_out_subprocess() {
+        use std::time::Instant;
+
         let runner = SanitizedCmdRunner {
             env_remove: Vec::new(),
             timeout: Some(Duration::from_millis(150)),

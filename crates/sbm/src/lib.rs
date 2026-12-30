@@ -12,6 +12,7 @@ pub mod http_client;
 pub mod identity;
 pub mod notify;
 pub mod operator;
+pub(crate) mod process;
 pub mod proto;
 pub mod provider;
 pub mod provision;
