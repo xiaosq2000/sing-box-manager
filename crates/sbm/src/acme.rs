@@ -1,57 +1,37 @@
-//! Pure-Rust RFC 8555 ACMEv2 client (`TLS-ALPN-01` + `HTTP-01`) built on `ring`, `rcgen`,
-//! `hyper`, and `tokio-rustls` (zero `aws-lc-rs`, zero OpenSSL, zero platform verifier deps).
+//! RFC 8555 issuance via instant-acme, with a direct, bounded HTTP transport.
 
 use std::collections::BTreeMap;
 use std::fs;
-
+use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::pin::Pin;
+use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri, header};
-use http_body_util::{BodyExt, Full};
-
+use http_body_util::BodyExt;
+use instant_acme::{
+    Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, Challenge,
+    ChallengeStatus, ChallengeType, HttpClient, Identifier, LetsEncrypt, NewAccount, NewOrder,
+    OrderStatus, RetryPolicy,
+};
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256,
 };
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
-use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::time::timeout_at;
-use tokio_rustls::TlsConnector;
 
 use crate::config::AcmeChallengeMode;
-use crate::http_client::{self, USER_AGENT, redact_url_for_error};
+use crate::http_client::{build_reqwest_client, build_rustls_client_config, redact_url_for_error};
 
-pub const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str =
-    "https://acme-v02.api.letsencrypt.org/directory";
-pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str =
-    "https://acme-staging-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str = LetsEncrypt::Production.url();
+pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str = LetsEncrypt::Staging.url();
 
-const ACME_CONTENT_TYPE: &str = "application/jose+json";
 const MAX_ACME_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const ACME_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ORDER_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Persisted ACMEv2 account state keyed by directory URL (so staging & production never collide).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct AccountStoreFile {
-    #[serde(default)]
-    accounts: BTreeMap<String, StoredAcmeAccount>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredAcmeAccount {
-    pkcs8_b64: String,
-    kid: String,
-}
+type AcmeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Callback interface installed while an ACME order proves domain control.
 pub trait ChallengeResponder: Send + Sync {
@@ -83,375 +63,144 @@ pub struct AcmeOrderConfig {
     pub alpn_available: bool,
     pub http_available: bool,
     pub account_file: std::path::PathBuf,
-    /// Optional extra trust roots (used by offline mock ACME CA integration tests).
+    /// Optional replacement trust roots (used by offline mock ACME CA integration tests).
     pub custom_ca_roots: Vec<CertificateDer<'static>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Directory {
-    #[serde(rename = "newNonce")]
-    new_nonce: String,
-    #[serde(rename = "newAccount")]
-    new_account: String,
-    #[serde(rename = "newOrder")]
-    new_order: String,
+#[derive(Clone)]
+struct ReqwestAcmeHttp {
+    client: reqwest::Client,
+    directory_url: Uri,
 }
 
-#[derive(Debug, Deserialize)]
-struct AcmeOrder {
-    status: String,
-    #[serde(default)]
-    authorizations: Vec<String>,
-    #[serde(default)]
-    finalize: Option<String>,
-    #[serde(default)]
-    certificate: Option<String>,
-    #[serde(default)]
-    error: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AcmeAuthorization {
-    status: String,
-    identifier: AcmeIdentifier,
-    #[serde(default)]
-    challenges: Vec<AcmeChallenge>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AcmeIdentifier {
-    value: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AcmeChallenge {
-    #[serde(rename = "type")]
-    kind: String,
-    url: String,
-    #[serde(default)]
-    token: Option<String>,
-    status: String,
-}
-
-struct AcmeHttpResponse {
-    status: u16,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-struct AcmeHttpClient {
-    connector: TlsConnector,
-}
-
-impl AcmeHttpClient {
-    fn new(custom_roots: &[CertificateDer<'static>]) -> Result<Self, String> {
-        let roots = if custom_roots.is_empty() {
-            http_client::default_roots()
-        } else {
-            let mut roots = RootCertStore::empty();
-            for cert in custom_roots {
-                roots
-                    .add(cert.clone())
-                    .map_err(|err| format!("add custom ACME CA root: {err}"))?;
-            }
-            Arc::new(roots)
-        };
+impl ReqwestAcmeHttp {
+    fn new(cfg: &AcmeOrderConfig) -> AcmeResult<Self> {
         Ok(Self {
-            connector: http_client::tls_connector(roots)?,
+            directory_url: endpoint_uri(&cfg.directory_url)?,
+            client: build_reqwest_client(
+                build_rustls_client_config(&cfg.custom_ca_roots)?,
+                None,
+                Some(ACME_REQUEST_TIMEOUT),
+            )?,
         })
     }
 
-    async fn send(
-        &self,
-        method: Method,
-        url: &str,
-        content_type: Option<&str>,
-        accept: Option<&str>,
-        body: Vec<u8>,
-    ) -> Result<AcmeHttpResponse, String> {
-        let deadline = tokio::time::Instant::now() + ACME_REQUEST_TIMEOUT;
-        let safe = redact_url_for_error(url);
-        let uri: Uri = url
-            .parse()
-            .map_err(|err| format!("invalid ACME URL {safe:?}: {err}"))?;
-        let scheme = uri
-            .scheme_str()
-            .ok_or_else(|| format!("ACME URL missing scheme: {safe:?}"))?
-            .to_ascii_lowercase();
-        let authority = uri
-            .authority()
-            .ok_or_else(|| format!("ACME URL missing authority: {safe:?}"))?;
-        let host = authority
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let is_loopback = sbm_model::is_loopback_host(authority.host());
-        match scheme.as_str() {
-            "https" => {}
-            "http" if is_loopback => {}
-            _ => {
-                return Err(format!(
-                    "refusing non-HTTPS ACME URL outside loopback: {safe}"
-                ));
-            }
-        }
-        let port = authority
-            .port_u16()
-            .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let path_and_query = uri
-            .path_and_query()
-            .map(|pq| pq.as_str().to_string())
-            .unwrap_or_else(|| "/".to_string());
-        let host_hdr = if let Some(p) = authority.port_u16() {
-            if host.contains(':') {
-                format!("[{host}]:{p}")
-            } else {
-                format!("{host}:{p}")
-            }
-        } else if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
-
-        let tcp = http_client::connect_direct(&host, port, deadline)
+    async fn send(&self, req: Request<BodyWrapper<Bytes>>) -> AcmeResult<BytesResponse> {
+        let (request, body) = req.into_parts();
+        let url = request_url(&request.uri)?;
+        let safe = redact_url_for_error(url.as_str());
+        let transport_error =
+            |err: reqwest::Error| format!("request to {safe}: {}", err.without_url());
+        let is_head = request.method == Method::HEAD;
+        let is_directory = request.method == Method::GET && request.uri == self.directory_url;
+        let mut headers = request.headers;
+        headers.remove(header::USER_AGENT);
+        let body = body.collect().await?.to_bytes();
+        let mut resp = self
+            .client
+            .request(request.method, url)
+            .headers(headers)
+            .body(body)
+            .send()
             .await
-            .map_err(|e| e.into_string())?;
-        let connector = (scheme == "https").then_some(&self.connector);
-        let mut req = Request::builder()
-            .method(method.clone())
-            .uri(path_and_query)
-            .header(header::HOST, host_hdr)
-            .header(header::USER_AGENT, USER_AGENT)
-            .header(header::CONNECTION, "close")
-            .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(ct) = content_type {
-            req = req.header(header::CONTENT_TYPE, ct);
-        }
-        if let Some(acc) = accept {
-            req = req.header(header::ACCEPT, acc);
-        }
-        let req = req
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|err| format!("build ACME request: {err}"))?;
-        timeout_at(deadline, async {
-            let (resp, _driver) = http_client::send_http1(tcp, connector, &host, port, req)
-                .await
-                .map_err(|e| e.into_string())?;
-            let status = resp.status().as_u16();
-            let headers = resp.headers().clone();
+            .map_err(transport_error)?;
 
-            let mut out = Vec::new();
-            if method != Method::HEAD {
-                let mut resp_body = resp.into_body();
-                while let Some(frame) = resp_body.frame().await {
-                    let frame = frame.map_err(|err| format!("read ACME body: {err}"))?;
-                    if let Ok(chunk) = frame.into_data() {
-                        if out.len().saturating_add(chunk.len()) > MAX_ACME_RESPONSE_BYTES {
-                            return Err("ACME response exceeded 2 MiB limit".to_string());
-                        }
-                        out.extend_from_slice(&chunk);
-                    }
-                }
-            }
-
-            Ok(AcmeHttpResponse {
-                status,
-                headers,
-                body: out,
-            })
-        })
-        .await
-        .map_err(|_| format!("ACME HTTP request timed out for {safe}"))?
-    }
-}
-
-/// Build the RFC 7638 canonical JWK JSON object and SHA-256 thumbprint for a P-256 `EcdsaKeyPair`.
-fn p256_jwk_and_thumbprint(key_pair: &EcdsaKeyPair) -> Result<(Value, String), String> {
-    let pub_bytes = key_pair.public_key().as_ref();
-    // Uncompressed SEC1 point: 0x04 || X (32 bytes) || Y (32 bytes).
-    if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-        return Err(format!(
-            "unexpected P-256 public key encoding length: {}",
-            pub_bytes.len()
-        ));
-    }
-    let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
-    let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
-    // RFC 7638 requires members in exact lexicographical order with no whitespace.
-    let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-    let thumbprint = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()));
-    let jwk = json!({
-        "crv": "P-256",
-        "kty": "EC",
-        "x": x,
-        "y": y,
-    });
-    Ok((jwk, thumbprint))
-}
-
-fn sign_jws(
-    key_pair: &EcdsaKeyPair,
-    rng: &SystemRandom,
-    url: &str,
-    nonce: &str,
-    kid: Option<&str>,
-    jwk: Option<&Value>,
-    payload: Option<&Value>,
-) -> Result<Vec<u8>, String> {
-    let protected_val = match (kid, jwk) {
-        (Some(k), _) => json!({
-            "alg": "ES256",
-            "kid": k,
-            "nonce": nonce,
-            "url": url,
-        }),
-        (None, Some(j)) => json!({
-            "alg": "ES256",
-            "jwk": j,
-            "nonce": nonce,
-            "url": url,
-        }),
-        (None, None) => return Err("JWS requires either kid or jwk".to_string()),
-    };
-    let protected_b64 = URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(&protected_val)
-            .map_err(|err| format!("serialize JWS protected header: {err}"))?,
-    );
-    let payload_b64 = match payload {
-        Some(v) => URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(v).map_err(|err| format!("serialize JWS payload: {err}"))?),
-        None => String::new(),
-    };
-    let signing_input = format!("{protected_b64}.{payload_b64}");
-    let sig = key_pair
-        .sign(rng, signing_input.as_bytes())
-        .map_err(|_| "ES256 JWS signing failed".to_string())?;
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
-    serde_json::to_vec(&json!({
-        "protected": protected_b64,
-        "payload": payload_b64,
-        "signature": sig_b64,
-    }))
-    .map_err(|err| format!("serialize JWS envelope: {err}"))
-}
-
-struct AcmeSession {
-    http: AcmeHttpClient,
-    rng: SystemRandom,
-    directory: Directory,
-    key_pair: EcdsaKeyPair,
-    jwk: Value,
-    thumbprint: String,
-    kid: Option<String>,
-    nonce: Option<String>,
-}
-
-impl AcmeSession {
-    async fn fetch_nonce(&mut self) -> Result<String, String> {
-        if let Some(n) = self.nonce.take() {
-            return Ok(n);
-        }
-        let resp = self
-            .http
-            .send(
-                Method::HEAD,
-                &self.directory.new_nonce,
-                None,
-                None,
-                Vec::new(),
-            )
-            .await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("ACME newNonce returned HTTP {}", resp.status));
-        }
-        resp.headers
-            .get("replay-nonce")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .ok_or_else(|| "ACME newNonce response missing Replay-Nonce header".to_string())
-    }
-
-    fn record_nonce(&mut self, headers: &HeaderMap) {
-        if let Some(val) = headers.get("replay-nonce").and_then(|v| v.to_str().ok())
-            && !val.trim().is_empty()
+        // instant-acme accepts redirects as success, including newAccount with Location.
+        let status = resp.status();
+        if status.is_informational()
+            || status.is_redirection()
+            || (is_directory && !status.is_success())
         {
-            self.nonce = Some(val.trim().to_string());
+            return Err(format!("unexpected HTTP {status} from {safe}").into());
         }
-    }
 
-    async fn post_signed(
-        &mut self,
-        url: &str,
-        payload: Option<&Value>,
-        use_jwk: bool,
-        accept: Option<&str>,
-    ) -> Result<AcmeHttpResponse, String> {
-        for attempt in 0..2 {
-            let nonce = self.fetch_nonce().await?;
-            let jws = if use_jwk {
-                sign_jws(
-                    &self.key_pair,
-                    &self.rng,
-                    url,
-                    &nonce,
-                    None,
-                    Some(&self.jwk),
-                    payload,
-                )?
-            } else {
-                let kid = self
-                    .kid
-                    .as_deref()
-                    .ok_or_else(|| "ACME session missing account kid".to_string())?;
-                sign_jws(
-                    &self.key_pair,
-                    &self.rng,
-                    url,
-                    &nonce,
-                    Some(kid),
-                    None,
-                    payload,
-                )?
-            };
-            let resp = self
-                .http
-                .send(Method::POST, url, Some(ACME_CONTENT_TYPE), accept, jws)
-                .await?;
-            self.record_nonce(&resp.headers);
-            if resp.status == 400 && attempt == 0 && is_bad_nonce(&resp.body) {
-                continue;
+        let mut buf = Vec::new();
+        if !is_head {
+            while let Some(chunk) = resp.chunk().await.map_err(transport_error)? {
+                if buf.len().saturating_add(chunk.len()) > MAX_ACME_RESPONSE_BYTES {
+                    return Err("ACME response exceeded 2 MiB limit".into());
+                }
+                buf.extend_from_slice(&chunk);
             }
-            return Ok(resp);
         }
-        Err(format!(
-            "ACME request to {} failed after badNonce retry",
-            redact_url_for_error(url)
-        ))
+        if is_directory {
+            validate_directory(&buf)?;
+        }
+        let (mut parts, _) = http::Response::from(resp).into_parts();
+        sanitize_retry_after(&mut parts.headers);
+        Ok(BytesResponse {
+            parts,
+            body: Box::new(Bytes::from(buf)),
+        })
     }
 }
 
-fn is_bad_nonce(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("type")?.as_str().map(str::to_string))
-        .is_some_and(|t| t == "urn:ietf:params:acme:error:badNonce")
+impl HttpClient for ReqwestAcmeHttp {
+    fn request(
+        &self,
+        req: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let http = self.clone();
+        Box::pin(async move { http.send(req).await.map_err(instant_acme::Error::Other) })
+    }
 }
 
-fn parse_retry_after(headers: &HeaderMap) -> Duration {
-    if let Some(secs) = headers
-        .get(header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+fn request_url(uri: &Uri) -> AcmeResult<reqwest::Url> {
+    let url = reqwest::Url::parse(&uri.to_string())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || uri
+            .authority()
+            .is_some_and(|auth| auth.as_str().contains('@'))
     {
-        return Duration::from_secs(secs.clamp(1, 15));
+        return Err("refusing userinfo in ACME URL".into());
     }
-    Duration::from_secs(2)
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if url.host_str().is_some_and(sbm_model::is_loopback_host) => Ok(url),
+        _ => Err("refusing non-HTTPS ACME URL outside loopback".into()),
+    }
 }
 
-fn format_acme_error(step: &str, status: u16, body: &[u8]) -> String {
-    let snippet = String::from_utf8_lossy(body);
+// instant-acme 0.8.6 builds directory and newNonce requests with expect().
+// Check the exact URI parser it uses before handing either URL to the library.
+fn endpoint_uri(raw: &str) -> AcmeResult<Uri> {
+    let uri = raw.parse()?;
+    request_url(&uri)?;
+    Ok(uri)
+}
+
+fn validate_directory(body: &[u8]) -> AcmeResult<()> {
+    let directory: serde_json::Value = serde_json::from_slice(body)?;
+    let nonce = directory["newNonce"]
+        .as_str()
+        .ok_or("missing directory newNonce URL")?;
+    endpoint_uri(nonce).map_err(|err| format!("invalid directory newNonce URL: {err}"))?;
+    Ok(())
+}
+
+fn sanitize_retry_after(headers: &mut HeaderMap) {
+    let Some(value) = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return;
+    };
+    // instant-acme adds parsed u64 seconds to SystemTime unchecked. Rust's
+    // integer parser also accepts a leading '+'. Leave HTTP dates untouched.
+    let value = value.trim();
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = digits
+            .parse::<u64>()
+            .unwrap_or(u64::MAX)
+            .min(ORDER_POLL_TIMEOUT.as_secs());
+        headers.insert(header::RETRY_AFTER, secs.into());
+    }
+}
+
+fn format_acme_error(step: &str, error: impl std::fmt::Display) -> String {
+    let snippet = error.to_string();
     let mut chars = snippet
         .split_whitespace()
         .map(|word| {
@@ -468,68 +217,88 @@ fn format_acme_error(step: &str, status: u16, body: &[u8]) -> String {
     if chars.next().is_some() {
         preview.push_str("...");
     }
-    format!("ACME {step} failed (HTTP {status}): {preview}")
+    format!("ACME {step} failed: {preview}")
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AccountStoreFile {
+    #[serde(default)]
+    accounts: BTreeMap<String, serde_json::Value>,
 }
 
 fn load_account_store(path: &Path) -> AccountStoreFile {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_account_store(path: &Path, store: &AccountStoreFile) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create ACME account dir {}: {err}", parent.display()))?;
+    match fs::read(path) {
+        Ok(bytes) => {
+            if let Ok(store) = serde_json::from_slice(&bytes) {
+                return store;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return AccountStoreFile::default();
+        }
+        Err(_) => {}
     }
-    let json = serde_json::to_string_pretty(store)
-        .map_err(|err| format!("serialize ACME account store: {err}"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("acme-account.json");
-    let tmp = path.with_file_name(format!(
-        ".{file_name}.tmp.{}",
-        crate::config::generate_hex_secret(8)?
-    ));
-    write_new_private_file(&tmp, format!("{json}\n").as_bytes(), 0o600)?;
-    fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!(
-            "atomically install ACME account store {}: {err}",
-            path.display()
-        )
-    })
+    eprintln!("sbm tls: unreadable or legacy ACME account store; registering a new account");
+    AccountStoreFile::default()
 }
 
-fn write_new_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    use std::io::Write as _;
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(mode)
-            .open(path)
-            .map_err(|err| format!("create {}: {err}", path.display()))?
-    };
-    #[cfg(not(unix))]
-    let mut file = {
-        let _ = mode;
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-            .map_err(|err| format!("create {}: {err}", path.display()))?
-    };
-    file.write_all(bytes)
-        .map_err(|err| format!("write {}: {err}", path.display()))?;
-    file.sync_all()
-        .map_err(|err| format!("fsync {}: {err}", path.display()))
+async fn load_or_register_account(cfg: &AcmeOrderConfig) -> AcmeResult<Account> {
+    let http = ReqwestAcmeHttp::new(cfg)?;
+    let mut store = load_account_store(&cfg.account_file);
+    if let Some(entry) = store.accounts.remove(&cfg.directory_url) {
+        if entry.get("directory").and_then(serde_json::Value::as_str)
+            == Some(cfg.directory_url.as_str())
+            && entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+            && entry.get("urls").is_none()
+            && let Ok(creds) = serde_json::from_value::<AccountCredentials>(entry)
+        {
+            match Account::builder_with_http(Box::new(http.clone()))
+                .from_credentials(creds)
+                .await
+            {
+                Ok(account) => return Ok(account),
+                Err(instant_acme::Error::KeyRejected) => {
+                    eprintln!(
+                        "sbm tls: cached ACME account key rejected; registering a new account"
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            eprintln!("sbm tls: invalid cached ACME credentials; registering a new account");
+        }
+    }
+
+    let contact = cfg
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|email| format!("mailto:{email}"));
+    let (account, creds) = Account::builder_with_http(Box::new(http))
+        .create(
+            &NewAccount {
+                contact: contact.as_deref().as_slice(),
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            },
+            cfg.directory_url.clone(),
+            None,
+        )
+        .await?;
+    if account.id().trim().is_empty() {
+        return Err("ACME newAccount response missing account URL".into());
+    }
+    store
+        .accounts
+        .insert(cfg.directory_url.clone(), serde_json::to_value(&creds)?);
+    let mut bytes = serde_json::to_vec_pretty(&store)?;
+    bytes.push(b'\n');
+    crate::tls::atomic_write_file_synced(&cfg.account_file, &bytes, 0o600)?;
+    Ok(account)
 }
 
 /// Build an RFC 8737 `TLS-ALPN-01` self-signed challenge certificate for `domain`.
@@ -537,13 +306,13 @@ pub fn generate_tls_alpn_challenge_cert(
     domain: &str,
     key_authorization: &str,
 ) -> Result<(String, String), String> {
-    let digest = Sha256::digest(key_authorization.as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, key_authorization.as_bytes());
     let mut params = CertificateParams::new(vec![domain.to_string()])
         .map_err(|err| format!("build TLS-ALPN-01 cert params for {domain}: {err}"))?;
     params.distinguished_name = DistinguishedName::new();
     params
         .custom_extensions
-        .push(CustomExtension::new_acme_identifier(&digest));
+        .push(CustomExtension::new_acme_identifier(digest.as_ref()));
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
         .map_err(|err| format!("generate TLS-ALPN-01 keypair: {err}"))?;
     let cert = params
@@ -584,376 +353,101 @@ pub async fn issue_certificate(
     cfg: &AcmeOrderConfig,
     responder: &dyn ChallengeResponder,
 ) -> Result<IssuedCertificate, String> {
-    let http = AcmeHttpClient::new(&cfg.custom_ca_roots)?;
-    let rng = SystemRandom::new();
+    use ChallengeType::{Http01, TlsAlpn01};
 
-    // 1. Fetch ACME directory.
-    let dir_resp = http
-        .send(
-            Method::GET,
-            &cfg.directory_url,
-            None,
-            Some("application/json"),
-            Vec::new(),
-        )
-        .await?;
-    if !(200..300).contains(&dir_resp.status) {
-        return Err(format_acme_error(
-            "directory",
-            dir_resp.status,
-            &dir_resp.body,
-        ));
-    }
-    let directory: Directory = serde_json::from_slice(&dir_resp.body)
-        .map_err(|err| format!("parse ACME directory: {err}"))?;
-
-    // 2. Load or generate persistent ES256 account key & register/recover account.
-    let mut store = load_account_store(&cfg.account_file);
-    let (pkcs8_bytes, saved_kid) = if let Some(entry) = store.accounts.get(&cfg.directory_url) {
-        let der = URL_SAFE_NO_PAD
-            .decode(entry.pkcs8_b64.trim())
-            .map_err(|err| format!("decode persisted ACME account key: {err}"))?;
-        (der, Some(entry.kid.clone()))
-    } else {
-        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-            .map_err(|_| "generate ACME account P-256 keypair failed".to_string())?;
-        (doc.as_ref().to_vec(), None)
-    };
-    let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes, &rng)
-        .map_err(|_| "load ACME account P-256 keypair from PKCS#8 failed".to_string())?;
-    let (jwk, thumbprint) = p256_jwk_and_thumbprint(&key_pair)?;
-
-    let mut session = AcmeSession {
-        http,
-        rng,
-        directory,
-        key_pair,
-        jwk,
-        thumbprint,
-        kid: saved_kid.clone(),
-        nonce: None,
-    };
-
-    if session.kid.is_none() {
-        let mut acct_payload = serde_json::Map::new();
-        acct_payload.insert("termsOfServiceAgreed".to_string(), Value::Bool(true));
-        if let Some(email) = cfg
-            .email
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            acct_payload.insert("contact".to_string(), json!([format!("mailto:{email}")]));
-        }
-        let payload = Value::Object(acct_payload);
-        let resp = session
-            .post_signed(
-                &session.directory.new_account.clone(),
-                Some(&payload),
-                true,
-                None,
-            )
-            .await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format_acme_error("newAccount", resp.status, &resp.body));
-        }
-        let kid = resp
-            .headers
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .ok_or_else(|| "ACME newAccount response missing Location header".to_string())?;
-        session.kid = Some(kid.clone());
-        store.accounts.insert(
-            cfg.directory_url.clone(),
-            StoredAcmeAccount {
-                pkcs8_b64: URL_SAFE_NO_PAD.encode(&pkcs8_bytes),
-                kid,
-            },
-        );
-        save_account_store(&cfg.account_file, &store)?;
-    }
-
-    // 3. Execute ACME order; in `Alpn` mode with `http_available`, automatically fall back to a
-    //    fresh `HTTP-01` order if `TLS-ALPN-01` authorization validation fails.
-    let can_fallback_http =
-        cfg.challenge_mode == AcmeChallengeMode::Alpn && cfg.alpn_available && cfg.http_available;
-    let preferred: &[&str] = match cfg.challenge_mode {
-        AcmeChallengeMode::Alpn => {
-            if cfg.alpn_available {
-                &["tls-alpn-01", "http-01"]
-            } else {
-                &["http-01"]
-            }
-        }
-        AcmeChallengeMode::Http => {
-            if cfg.http_available {
-                &["http-01"]
-            } else {
-                &["tls-alpn-01"]
-            }
-        }
-    };
-
-    match run_acme_order(&mut session, &cfg.domain, preferred, responder).await {
-        Ok(issued) => Ok(issued),
-        Err(first_err) if can_fallback_http => {
+    let account = load_or_register_account(cfg)
+        .await
+        .map_err(|err| format_acme_error("account", err))?;
+    let preferred: &[ChallengeType] =
+        match (cfg.challenge_mode, cfg.alpn_available, cfg.http_available) {
+            (AcmeChallengeMode::Alpn, true, true) => &[TlsAlpn01, Http01],
+            (_, true, false) => &[TlsAlpn01],
+            (_, _, true) => &[Http01],
+            (_, false, false) => &[], // Only an already-valid authorization can succeed.
+        };
+    match run_acme_order(&account, &cfg.domain, preferred, responder).await {
+        Err(err) if preferred == [TlsAlpn01, Http01] => {
             eprintln!(
-                "sbm tls: TLS-ALPN-01 attempt for {} failed ({first_err}); falling back to HTTP-01",
-                cfg.domain
+                "sbm tls: {}; falling back to HTTP-01",
+                format_acme_error("TLS-ALPN-01 order", err)
             );
-            run_acme_order(&mut session, &cfg.domain, &["http-01"], responder).await
+            run_acme_order(&account, &cfg.domain, &[Http01], responder).await
         }
-        Err(err) => Err(err),
+        result => result,
     }
+    .map_err(|err| format_acme_error("order", err))
+}
+
+fn select_challenge(
+    preferred: &[ChallengeType],
+    offered: &[Challenge],
+) -> AcmeResult<ChallengeType> {
+    let chosen = preferred
+        .iter()
+        .find_map(|wanted| offered.iter().find(|ch| ch.r#type == *wanted))
+        .ok_or("no compatible ACME challenge")?;
+    // Unknown challenges (e.g. dns-persist-01) may legitimately omit the token.
+    if chosen.token.trim().is_empty() {
+        return Err("missing ACME challenge token".into());
+    }
+    Ok(chosen.r#type.clone())
 }
 
 async fn run_acme_order(
-    session: &mut AcmeSession,
+    account: &Account,
     domain: &str,
-    preferred_challenges: &[&str],
+    preferred_challenges: &[ChallengeType],
     responder: &dyn ChallengeResponder,
-) -> Result<IssuedCertificate, String> {
-    let order_payload = json!({
-        "identifiers": [{ "type": "dns", "value": domain }]
-    });
-    let order_resp = session
-        .post_signed(
-            &session.directory.new_order.clone(),
-            Some(&order_payload),
-            false,
-            None,
-        )
-        .await?;
-    if !(200..300).contains(&order_resp.status) {
-        return Err(format_acme_error(
-            "newOrder",
-            order_resp.status,
-            &order_resp.body,
-        ));
+) -> AcmeResult<IssuedCertificate> {
+    let identifiers = [Identifier::Dns(domain.to_string())];
+    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+    if order.state().authorizations.len() > identifiers.len() {
+        return Err("ACME order returned more authorizations than identifiers".into());
     }
-    let order_url = order_resp
-        .headers
-        .get(header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .ok_or_else(|| "ACME newOrder response missing Location header".to_string())?;
-    let mut order: AcmeOrder = serde_json::from_slice(&order_resp.body)
-        .map_err(|err| format!("parse ACME order: {err}"))?;
-
-    // Complete pending authorizations (RAII guard always clears active challenges on exit).
     let mut guard = ActiveChallengeGuard::new(responder);
-    for authz_url in &order.authorizations {
-        let authz_resp = session.post_signed(authz_url, None, false, None).await?;
-        if !(200..300).contains(&authz_resp.status) {
-            return Err(format_acme_error(
-                "getAuthorization",
-                authz_resp.status,
-                &authz_resp.body,
-            ));
+    let mut authorizations = order.authorizations();
+    while let Some(authz) = authorizations.next().await {
+        let mut authz = authz?;
+        match authz.status {
+            AuthorizationStatus::Valid => continue,
+            AuthorizationStatus::Pending => {}
+            status => return Err(format!("unexpected authorization status: {status:?}").into()),
         }
-        let authz: AcmeAuthorization = serde_json::from_slice(&authz_resp.body)
-            .map_err(|err| format!("parse ACME authorization: {err}"))?;
-        if authz.status == "valid" {
-            continue;
+        let chosen = select_challenge(preferred_challenges, &authz.challenges)?;
+        let mut chall = authz.challenge(chosen).ok_or("missing ACME challenge")?;
+        let key_auth = chall.key_authorization();
+        match chall.r#type {
+            ChallengeType::TlsAlpn01 => {
+                let (cert, key) = generate_tls_alpn_challenge_cert(domain, key_auth.as_str())?;
+                responder.set_alpn_challenge(domain, &cert, &key)?;
+                guard.alpn_domains.push(domain.to_string());
+            }
+            ChallengeType::Http01 => {
+                responder.set_http_challenge(&chall.token, key_auth.as_str());
+                guard.http_tokens.push(chall.token.clone());
+            }
+            _ => return Err("unsupported ACME challenge".into()),
         }
-        if authz.status != "pending" {
-            return Err(format!(
-                "ACME authorization for {} in unexpected status: {}",
-                authz.identifier.value, authz.status
-            ));
+        if chall.status != ChallengeStatus::Valid {
+            chall.set_ready().await?;
         }
-
-        let chosen = preferred_challenges
-            .iter()
-            .find_map(|wanted| authz.challenges.iter().find(|c| c.kind == *wanted))
-            .ok_or_else(|| {
-                format!(
-                    "ACME server offered no compatible challenge for {} (wanted {:?})",
-                    authz.identifier.value, preferred_challenges
-                )
-            })?;
-        let token = chosen
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "ACME {} challenge for {} missing token",
-                    chosen.kind, authz.identifier.value
-                )
-            })?;
-
-        let key_auth = format!("{token}.{}", session.thumbprint);
-        match chosen.kind.as_str() {
-            "tls-alpn-01" => {
-                let (cert_pem, key_pem) =
-                    generate_tls_alpn_challenge_cert(&authz.identifier.value, &key_auth)?;
-                responder.set_alpn_challenge(&authz.identifier.value, &cert_pem, &key_pem)?;
-                guard.alpn_domains.push(authz.identifier.value.clone());
-            }
-            "http-01" => {
-                responder.set_http_challenge(token, &key_auth);
-                guard.http_tokens.push(token.to_string());
-            }
-            other => {
-                return Err(format!("unsupported ACME challenge type: {other}"));
-            }
-        }
-
-        if chosen.status != "valid" {
-            let empty_obj = json!({});
-            let trig_resp = session
-                .post_signed(&chosen.url, Some(&empty_obj), false, None)
-                .await?;
-            if !(200..300).contains(&trig_resp.status) {
-                return Err(format_acme_error(
-                    "triggerChallenge",
-                    trig_resp.status,
-                    &trig_resp.body,
-                ));
-            }
-        }
-
-        // Poll authorization until valid or invalid.
-        let deadline = Instant::now() + ORDER_POLL_TIMEOUT;
-        loop {
-            let poll = session.post_signed(authz_url, None, false, None).await?;
-            if !(200..300).contains(&poll.status) {
-                return Err(format_acme_error(
-                    "pollAuthorization",
-                    poll.status,
-                    &poll.body,
-                ));
-            }
-            let cur: AcmeAuthorization = serde_json::from_slice(&poll.body)
-                .map_err(|err| format!("parse polled authorization: {err}"))?;
-            match cur.status.as_str() {
-                "valid" => break,
-                "invalid" | "revoked" | "expired" => {
-                    return Err(format!(
-                        "ACME authorization for {} failed with status {}: {}",
-                        cur.identifier.value,
-                        cur.status,
-                        String::from_utf8_lossy(&poll.body)
-                    ));
-                }
-                _ => {
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "ACME authorization for {} timed out (last status: {})",
-                            cur.identifier.value, cur.status
-                        ));
-                    }
-                    tokio::time::sleep(parse_retry_after(&poll.headers)).await;
-                }
-            }
-        }
+    }
+    let retry_policy = RetryPolicy::new()
+        .initial_delay(Duration::from_secs(2))
+        .backoff(1.0)
+        .timeout(ORDER_POLL_TIMEOUT);
+    if order.poll_ready(&retry_policy).await? != OrderStatus::Ready {
+        return Err("ACME order invalid before finalization".into());
     }
     drop(guard);
 
-    // Wait for order status == ready and finalize with an RFC 8555 compliant ECDSA P-256 CSR
-    // (empty DistinguishedName so Let's Encrypt Boulder never rejects rcgen's default CN!).
-    let deadline = Instant::now() + ORDER_POLL_TIMEOUT;
-    while order.status == "pending" {
-        if Instant::now() >= deadline {
-            return Err("ACME order timed out waiting for ready status".to_string());
-        }
-        let poll = session.post_signed(&order_url, None, false, None).await?;
-        if !(200..300).contains(&poll.status) {
-            return Err(format_acme_error("pollOrder", poll.status, &poll.body));
-        }
-        order = serde_json::from_slice(&poll.body)
-            .map_err(|err| format!("parse polled ACME order: {err}"))?;
-        if order.status == "pending" {
-            tokio::time::sleep(parse_retry_after(&poll.headers)).await;
-        }
-    }
-
-    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-        .map_err(|err| format!("generate leaf P-256 keypair: {err}"))?;
-    let mut csr_params = CertificateParams::new(vec![domain.to_string()])
-        .map_err(|err| format!("build CSR params for {domain}: {err}"))?;
-    csr_params.distinguished_name = DistinguishedName::new();
-    let csr = csr_params
-        .serialize_request(&leaf_key)
-        .map_err(|err| format!("serialize CSR for {domain}: {err}"))?;
-
-    if order.status != "ready" {
-        return Err(format!(
-            "ACME order not ready for CSR finalization (status: {}, error: {:?})",
-            order.status, order.error
-        ));
-    }
-    let finalize_url = order
-        .finalize
-        .as_deref()
-        .ok_or_else(|| "ACME ready order missing finalize URL".to_string())?
-        .to_string();
-    let fin_payload = json!({
-        "csr": URL_SAFE_NO_PAD.encode(csr.der().as_ref()),
-    });
-    let fin_resp = session
-        .post_signed(&finalize_url, Some(&fin_payload), false, None)
-        .await?;
-    if !(200..300).contains(&fin_resp.status) {
-        return Err(format_acme_error(
-            "finalizeOrder",
-            fin_resp.status,
-            &fin_resp.body,
-        ));
-    }
-    order = serde_json::from_slice(&fin_resp.body)
-        .map_err(|err| format!("parse finalized ACME order: {err}"))?;
-
-    let deadline = Instant::now() + ORDER_POLL_TIMEOUT;
-    while order.status != "valid" {
-        if order.status == "invalid" {
-            return Err(format!("ACME order became invalid: {:?}", order.error));
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "ACME order timed out waiting for certificate (status: {})",
-                order.status
-            ));
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let poll = session.post_signed(&order_url, None, false, None).await?;
-        if !(200..300).contains(&poll.status) {
-            return Err(format_acme_error(
-                "pollFinalizedOrder",
-                poll.status,
-                &poll.body,
-            ));
-        }
-        order = serde_json::from_slice(&poll.body)
-            .map_err(|err| format!("parse polled finalized order: {err}"))?;
-    }
-
-    // Download PEM certificate chain via POST-as-GET.
-    let cert_url = order
-        .certificate
-        .as_deref()
-        .ok_or_else(|| "ACME valid order missing certificate URL".to_string())?;
-    let cert_resp = session
-        .post_signed(
-            cert_url,
-            None,
-            false,
-            Some("application/pem-certificate-chain"),
-        )
-        .await?;
-    if !(200..300).contains(&cert_resp.status) {
-        return Err(format_acme_error(
-            "downloadCertificate",
-            cert_resp.status,
-            &cert_resp.body,
-        ));
-    }
-    let fullchain_pem = String::from_utf8(cert_resp.body)
-        .map_err(|err| format!("downloaded ACME certificate chain is not UTF-8 PEM: {err}"))?;
-
+    // Boulder rejects rcgen's default common name. Request only the DNS SAN.
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let mut params = CertificateParams::new(vec![domain.to_string()])?;
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(&leaf_key)?;
+    order.finalize_csr(csr.der()).await?;
+    let fullchain_pem = order.poll_certificate(&retry_policy).await?;
     Ok(IssuedCertificate {
         fullchain_pem,
         privkey_pem: leaf_key.serialize_pem(),
@@ -963,19 +457,230 @@ async fn run_acme_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::routing::{get, head, post};
+    use serde_json::json;
+    use tokio::net::TcpListener;
 
     #[test]
     fn error_preview_is_single_line_redacted_and_unicode_safe() {
         let body = format!("a{}", "界".repeat(301));
-        assert!(
-            format_acme_error("test", 400, body.as_bytes())
-                .ends_with(&format!("a{}...", "界".repeat(299)))
-        );
+        assert!(format_acme_error("test", body).ends_with(&format!("a{}...", "界".repeat(299))));
         let msg = format_acme_error(
             "test",
-            400,
-            b"bad\r\nhttps://user:secret@example.org/?token=secret",
+            "bad\r\nhttps://user:secret@example.org/?token=secret",
         );
         assert!(msg.ends_with("bad <redacted-url>"));
+    }
+
+    #[test]
+    fn endpoint_policy_checks_parsed_origins() {
+        for raw in [
+            "http://127.0.0.1",
+            "http://[::1]:8080/",
+            "http://localhost/",
+            "https://example.org/",
+        ] {
+            endpoint_uri(raw).unwrap();
+        }
+        for raw in [
+            "http://example.org/",
+            "https://user:secret@example.org/",
+            "http://user@localhost/",
+            "ftp://localhost/",
+        ] {
+            let err = endpoint_uri(raw).unwrap_err().to_string();
+            assert!(!err.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn client_preference_wins_and_only_the_selected_token_is_required() {
+        use ChallengeType::{Http01, TlsAlpn01};
+        let mut offered: Vec<Challenge> = serde_json::from_value(json!([
+            {"type": "dns-persist-01", "url": "/dns", "status": "pending"},
+            {"type": "http-01", "url": "/http", "status": "pending", "token": "ok"},
+            {"type": "tls-alpn-01", "url": "/alpn", "status": "pending", "token": "ok"}
+        ]))
+        .unwrap();
+        let preferred = [TlsAlpn01, Http01];
+        assert_eq!(select_challenge(&preferred, &offered).unwrap(), TlsAlpn01);
+        for token in ["", " \t"] {
+            offered[2].token = token.into();
+            assert!(
+                select_challenge(&preferred, &offered)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("token")
+            );
+            assert_eq!(select_challenge(&[Http01], &offered).unwrap(), Http01);
+        }
+    }
+
+    #[test]
+    fn retry_after_caps_numeric_delays_but_preserves_http_dates() {
+        let mut headers = HeaderMap::new();
+        let date = "Fri, 31 Dec 1999 23:59:59 GMT";
+        for (raw, expected) in [
+            ("99999999999999999999", "120"),
+            ("18446744073709551615", "120"),
+            ("+18446744073709551615", "120"),
+            (" 17 ", "17"),
+            (date, date),
+        ] {
+            headers.insert(header::RETRY_AFTER, raw.parse().unwrap());
+            sanitize_retry_after(&mut headers);
+            assert_eq!(headers[header::RETRY_AFTER], expected);
+        }
+    }
+
+    fn test_config(base: &str) -> AcmeOrderConfig {
+        AcmeOrderConfig {
+            directory_url: format!("{base}/directory?token=secret"),
+            domain: "example.org".into(),
+            email: None,
+            challenge_mode: AcmeChallengeMode::Http,
+            alpn_available: false,
+            http_available: true,
+            account_file: Default::default(),
+            custom_ca_roots: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_rejects_upgrades_and_oversize_bodies_and_bounds_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/upgrade",
+                get(async || http::StatusCode::SWITCHING_PROTOCOLS),
+            )
+            .route(
+                "/large",
+                get(async || vec![0_u8; MAX_ACME_RESPONSE_BYTES + 1]),
+            )
+            .route(
+                "/retry",
+                get(async |headers: HeaderMap| {
+                    assert_eq!(headers[header::USER_AGENT], crate::http_client::USER_AGENT);
+                    [(header::RETRY_AFTER, "99999999999999999999")]
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = ReqwestAcmeHttp::new(&test_config(&base)).unwrap();
+        let get = |path: &str| {
+            http.request(
+                Request::get(format!("{base}/{path}"))
+                    .body(BodyWrapper::default())
+                    .unwrap(),
+            )
+        };
+        for (path, expected) in [("upgrade", "101"), ("large", "2 MiB")] {
+            let err = get(path).await.err().expect("must fail").to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+        let response = get("retry").await.unwrap();
+        assert_eq!(response.parts.headers[header::RETRY_AFTER], "120");
+        server.abort();
+    }
+
+    fn registration_routes(base: &str, bad_nonce: bool) -> Router {
+        let directory = json!({
+            "newNonce": if bad_nonce { "not a URI".to_string() } else { format!("{base}/nonce") },
+            "newAccount": format!("{base}/account"),
+            "newOrder": format!("{base}/order"),
+        });
+        Router::new()
+            .route(
+                "/directory",
+                get(async move |headers: HeaderMap| {
+                    assert_eq!(headers[header::USER_AGENT], crate::http_client::USER_AGENT);
+                    axum::Json(directory)
+                }),
+            )
+            .route("/nonce", head(async || [("replay-nonce", "nonce")]))
+    }
+
+    async fn registration_error(bad_nonce: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = registration_routes(&base, bad_nonce).route(
+            "/account",
+            post(async || (http::StatusCode::FOUND, [(header::LOCATION, "/secret")])),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = test_config(&base);
+        let err = load_or_register_account(&cfg)
+            .await
+            .err()
+            .expect("must fail")
+            .to_string();
+        server.abort();
+        assert!(!err.contains("secret"));
+        err
+    }
+
+    async fn check_account_replacement(field: &str, invalid: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = registration_routes(&base, false).route(
+            "/account",
+            post(async || {
+                (
+                    http::StatusCode::CREATED,
+                    [(header::LOCATION, "/account/1")],
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = test_config(&base);
+        cfg.account_file = std::env::temp_dir().join(format!(
+            "sbm-acme-{}-{}.json",
+            std::process::id(),
+            addr.port()
+        ));
+
+        // Start with native credentials so only the selected field is invalid.
+        load_or_register_account(&cfg).await.unwrap();
+        let mut store = load_account_store(&cfg.account_file);
+        let entry = store.accounts.get_mut(&cfg.directory_url).unwrap();
+        entry[field] = json!(invalid);
+        let old_key = entry["key_pkcs8"].clone();
+        let other = "https://other.example/directory";
+        let unrelated = json!({"directory": other, "id": "untouched"});
+        store.accounts.insert(other.into(), unrelated.clone());
+        fs::write(&cfg.account_file, serde_json::to_vec(&store).unwrap()).unwrap();
+
+        load_or_register_account(&cfg).await.unwrap();
+        let saved = load_account_store(&cfg.account_file);
+        fs::remove_file(&cfg.account_file).unwrap();
+        server.abort();
+        assert_eq!(saved.accounts[other], unrelated);
+        let replacement = &saved.accounts[&cfg.directory_url];
+        assert_eq!(replacement["directory"], cfg.directory_url);
+        assert!(replacement["key_pkcs8"] != old_key);
+        assert!(serde_json::from_value::<AccountCredentials>(replacement.clone()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn empty_cached_directory_triggers_registration() {
+        check_account_replacement("directory", "").await;
+    }
+
+    #[tokio::test]
+    async fn rejected_cached_key_triggers_registration() {
+        check_account_replacement("key_pkcs8", "AA").await;
+    }
+
+    #[tokio::test]
+    async fn new_account_redirect_is_not_registration() {
+        assert!(registration_error(false).await.contains("302"));
+    }
+
+    #[tokio::test]
+    async fn malformed_new_nonce_fails_before_instant_acme_builds_head() {
+        assert!(registration_error(true).await.contains("newNonce"));
     }
 }

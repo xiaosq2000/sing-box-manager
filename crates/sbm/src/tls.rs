@@ -340,12 +340,7 @@ fn write_acme_provenance(
         domain: domain.to_string(),
     })
     .map_err(|err| format!("serialize ACME cert provenance: {err}"))?;
-    let tmp = unique_sibling_temp_path(&meta_path)?;
-    write_new_file_synced(&tmp, format!("{payload}\n").as_bytes(), 0o644)?;
-    fs::rename(&tmp, &meta_path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("install ACME provenance {}: {err}", meta_path.display())
-    })
+    atomic_write_file_synced(&meta_path, format!("{payload}\n").as_bytes(), 0o644)
 }
 
 /// Load an RFC 8737 `TLS-ALPN-01` challenge certificate + key (skips `webpki` `keys_match`
@@ -533,6 +528,21 @@ pub fn atomic_write_tls_files(
     }
 
     Ok(loaded)
+}
+
+pub(crate) fn atomic_write_file_synced(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
+    }
+    let tmp = unique_sibling_temp_path(path)?;
+    write_new_file_synced(&tmp, bytes, mode)
+        .and_then(|()| {
+            fs::rename(&tmp, path).map_err(|err| format!("install {}: {err}", path.display()))
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 fn write_new_file_synced(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {

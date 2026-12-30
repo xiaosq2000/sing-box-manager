@@ -10,9 +10,13 @@ use serde_json::Value;
 const FORBIDDEN_WORKSPACE_WIDE: &[&str] = &[
     "aws-lc-rs",
     "aws-lc-sys",
-    "openssl-sys",
+    "core-foundation-sys",
     "native-tls",
+    "openssl-sys",
+    "rustls-native-certs",
+    "rustls-platform-verifier",
     "security-framework-sys",
+    "system-configuration",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -25,7 +29,13 @@ fn workspace_root() -> PathBuf {
 fn load_metadata() -> Value {
     let output = Command::new("cargo")
         .current_dir(workspace_root())
-        .args(["metadata", "--format-version", "1", "--locked"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--all-features",
+        ])
         .output()
         .expect("run cargo metadata");
     assert!(
@@ -169,11 +179,36 @@ fn workspace_crate_dag_matches_architecture_plan() {
 #[test]
 fn forbidden_external_dependencies_are_absent() {
     let metadata = load_metadata();
-    let packages = metadata["packages"].as_array().expect("packages");
-    let all_names: BTreeSet<&str> = packages
-        .iter()
-        .filter_map(|pkg| pkg["name"].as_str())
+    // Metadata unifies weak optional features even for disabled edges (e.g.
+    // instant-acme's optional hyper-rustls transport). Check what Cargo actually
+    // enables across all targets, including build and dev dependencies.
+    let tree = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args([
+            "tree",
+            "--locked",
+            "--workspace",
+            "--all-features",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "--color",
+            "never",
+        ])
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        tree.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let tree = String::from_utf8(tree.stdout).expect("cargo tree output");
+    let all_names: BTreeSet<_> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
         .collect();
+    assert!(all_names.contains("sbm"));
 
     for banned in FORBIDDEN_WORKSPACE_WIDE {
         assert!(
@@ -194,27 +229,49 @@ fn forbidden_external_dependencies_are_absent() {
                 "windows-sys",
                 "rustix",
                 "reqwest",
+                "instant-acme",
                 "axum",
                 "rusqlite",
                 "ring",
             ],
         ),
-        ("sbm-crypto", &["ring", "cc", "tokio", "hyper", "rusqlite"]),
+        (
+            "sbm-crypto",
+            &["ring", "cc", "tokio", "hyper", "rusqlite", "instant-acme"],
+        ),
         (
             "sbm-config",
             &[
                 "tokio",
                 "hyper",
                 "reqwest",
+                "instant-acme",
                 "windows-sys",
                 "rustix",
                 "rusqlite",
             ],
         ),
-        ("sbm-ui", &["tokio", "hyper", "reqwest", "axum", "rusqlite"]),
+        (
+            "sbm-ui",
+            &[
+                "tokio",
+                "hyper",
+                "reqwest",
+                "instant-acme",
+                "axum",
+                "rusqlite",
+            ],
+        ),
         (
             "sbm-web",
-            &["tokio", "hyper", "reqwest", "axum", "rusqlite"],
+            &[
+                "tokio",
+                "hyper",
+                "reqwest",
+                "instant-acme",
+                "axum",
+                "rusqlite",
+            ],
         ),
         (
             "sbc-core",
@@ -225,14 +282,22 @@ fn forbidden_external_dependencies_are_absent() {
                 "ratatui",
                 "axum",
                 "rusqlite",
-                "core-foundation-sys",
+                "reqwest",
+                "instant-acme",
             ],
         ),
         (
             "sbc-platform",
-            &["clap", "ratatui", "axum", "rusqlite", "core-foundation-sys"],
+            &[
+                "clap",
+                "ratatui",
+                "axum",
+                "rusqlite",
+                "reqwest",
+                "instant-acme",
+            ],
         ),
-        ("sbc", &["axum", "rusqlite", "core-foundation-sys"]),
+        ("sbc", &["axum", "rusqlite", "reqwest", "instant-acme"]),
     ];
 
     for (crate_name, banned_list) in per_crate_bans {

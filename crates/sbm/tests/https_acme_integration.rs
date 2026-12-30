@@ -26,6 +26,7 @@ use rcgen::{
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use sbm::acme::{AcmeOrderConfig, issue_certificate};
 use sbm::config::{
     AcmeChallengeMode, HttpsMode, HttpsSettings, Hysteria2Settings, NodeSettings, PortalSettings,
     RoutingSettings, ServerSettings, TlsSettings, TrafficStatsSettings,
@@ -33,8 +34,8 @@ use sbm::config::{
 use sbm::server::{AppState, build_health_router, build_public_router};
 use sbm::store::Store;
 use sbm::tls::{
-    AcmeEnsureOptions, TlsDomainTarget, TlsRuntime, ensure_target_certificate, serve_http_redirect,
-    serve_https,
+    AcmeEnsureOptions, LiveCertResolver, TlsDomainTarget, TlsRuntime, ensure_target_certificate,
+    load_certified_key_from_pem, serve_http_redirect, serve_https,
 };
 use sbm_model::{Envelope, Protocol};
 use serde_json::{Value, json};
@@ -96,7 +97,9 @@ struct MockCaState {
     inner: Arc<Mutex<MockCaInner>>,
 }
 
+#[derive(Default)]
 struct MockCaInner {
+    registrations: usize,
     thumbprint: String,
     nonce_counter: u64,
     order_counter: u64,
@@ -192,7 +195,11 @@ async fn mock_ca_new_nonce(State(st): State<MockCaState>) -> Response {
 async fn mock_ca_new_account(State(st): State<MockCaState>, body: Bytes) -> Response {
     let (prot, _payload) = decode_jws_parts(&body);
     let thumb = jwk_thumbprint(&prot["jwk"]);
-    st.inner.lock().unwrap().thumbprint = thumb;
+    {
+        let mut inner = st.inner.lock().unwrap();
+        inner.thumbprint = thumb;
+        inner.registrations += 1;
+    }
     with_nonce(
         &st,
         StatusCode::CREATED,
@@ -288,6 +295,17 @@ async fn mock_ca_trigger_alpn(
             g.fail_alpn,
         )
     };
+    let response = |status: &str| {
+        with_nonce(
+            &st,
+            StatusCode::OK,
+            json!({
+                "type": "tls-alpn-01", "url": format!("{}/chall/alpn/{id}", st.base_url),
+                "token": token, "status": status
+            }),
+            None,
+        )
+    };
     if fail_alpn {
         {
             let mut g = st.inner.lock().unwrap();
@@ -295,7 +313,7 @@ async fn mock_ca_trigger_alpn(
             o.authz_status = "invalid".to_string();
             o.status = "invalid".to_string();
         }
-        return with_nonce(&st, StatusCode::OK, json!({"status": "invalid"}), None);
+        return response("invalid");
     }
     let expected_digest = Sha256::digest(format!("{token}.{thumbprint}").as_bytes());
 
@@ -333,7 +351,7 @@ async fn mock_ca_trigger_alpn(
         o.authz_status = "valid".to_string();
         o.status = "ready".to_string();
     }
-    with_nonce(&st, StatusCode::OK, json!({"status": "valid"}), None)
+    response("valid")
 }
 
 async fn mock_ca_trigger_http(
@@ -374,7 +392,15 @@ async fn mock_ca_trigger_http(
         o.authz_status = "valid".to_string();
         o.status = "ready".to_string();
     }
-    with_nonce(&st, StatusCode::OK, json!({"status": "valid"}), None)
+    with_nonce(
+        &st,
+        StatusCode::OK,
+        json!({
+            "type": "http-01", "url": format!("{}/chall/http/{id}", st.base_url),
+            "token": token, "status": "valid"
+        }),
+        None,
+    )
 }
 
 async fn mock_ca_order(
@@ -431,7 +457,8 @@ fn extract_p256_pubkey_from_csr_der(csr_der: &[u8]) -> CsrPublicKey {
     // CertificationRequestInfo ::= SEQUENCE { version, subject, subjectPKInfo, attributes }
     let (_, info, _) = read_der_tlv(req_body);
     let (_, _, rest) = read_der_tlv(info); // skip version
-    let (_, _, rest) = read_der_tlv(rest); // skip subject
+    let (_, subject, rest) = read_der_tlv(rest);
+    assert!(subject.is_empty(), "Boulder requires an empty CSR subject");
     let (_, spki, _) = read_der_tlv(rest); // SubjectPublicKeyInfo SEQUENCE
     let (_, _, rest_spki) = read_der_tlv(spki); // skip algorithm
     let (bit_tag, bit_body, _) = read_der_tlv(rest_spki);
@@ -680,6 +707,97 @@ async fn http1_get(port: u16, host: &str, path: &str) -> (u16, HashMap<String, S
     (status, headers, String::from_utf8_lossy(&body).into_owned())
 }
 
+fn mock_ca_router(ca_state: MockCaState) -> Router {
+    Router::new()
+        .route("/directory", get(mock_ca_directory))
+        .route("/new-nonce", head(mock_ca_new_nonce))
+        .route("/new-account", post(mock_ca_new_account))
+        .route("/new-order", post(mock_ca_new_order))
+        .route("/authz/{id}", post(mock_ca_authz))
+        .route("/chall/alpn/{id}", post(mock_ca_trigger_alpn))
+        .route("/chall/http/{id}", post(mock_ca_trigger_http))
+        .route("/order/{id}", post(mock_ca_order))
+        .route("/finalize/{id}", post(mock_ca_finalize))
+        .route("/cert/{id}", post(mock_ca_cert))
+        .with_state(ca_state)
+}
+
+// Use the production HTTPS server so the ACME transport negotiates real TLS and HTTP/2.
+#[tokio::test]
+async fn https_directory_requires_custom_ca_roots() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("https://{}", listener.local_addr().unwrap());
+    let ca_key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["mock-acme-ca.local".into()]).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .signed_by(&key, &Issuer::new(params, &ca_key))
+        .unwrap();
+    let loaded =
+        load_certified_key_from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap();
+    let resolver = Arc::new(LiveCertResolver::new());
+    resolver.set_live_cert(loaded.key);
+
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let runtime = TlsRuntime::new(HttpsMode::Acme);
+    let state = MockCaState {
+        base_url: base_url.clone(),
+        target_https_port: 0,
+        target_http_port: http.local_addr().unwrap().port(),
+        ca_cert_pem: root.pem(),
+        ca_key_pem: ca_key.serialize_pem(),
+        inner: Default::default(),
+    };
+    let (shutdown, rx) = watch::channel(false);
+    let ca = tokio::spawn(serve_https(
+        listener,
+        resolver,
+        mock_ca_router(state.clone()),
+        rx.clone(),
+    ));
+    let responder = tokio::spawn(serve_http_redirect(
+        http,
+        runtime.http_challenges.clone(),
+        "https://vpn.example.com".into(),
+        rx,
+    ));
+    let dir = env::temp_dir().join(format!("sbm-https-ca-{}", std::process::id()));
+    let mut cfg = AcmeOrderConfig {
+        directory_url: format!("{base_url}/directory?token=secret"),
+        domain: "vpn.example.com".into(),
+        email: None,
+        challenge_mode: AcmeChallengeMode::Http,
+        alpn_available: false,
+        http_available: true,
+        account_file: dir.join("acme-account.json"),
+        custom_ca_roots: vec![],
+    };
+    let error = issue_certificate(&cfg, &runtime).await.unwrap_err();
+    assert!(
+        error.contains("request to") && !error.contains("secret"),
+        "{error}"
+    );
+    assert_eq!(state.inner.lock().unwrap().nonce_counter, 0);
+
+    cfg.custom_ca_roots.push(root.der().clone());
+    let issued = issue_certificate(&cfg, &runtime).await.unwrap();
+    load_certified_key_from_pem(
+        issued.fullchain_pem.as_bytes(),
+        issued.privkey_pem.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(state.inner.lock().unwrap().http_verified, 1);
+    assert!(runtime.http_challenges.read().unwrap().is_empty());
+
+    shutdown.send(true).unwrap();
+    ca.await.unwrap().unwrap();
+    responder.await.unwrap().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() {
     let dir = env::temp_dir().join(format!("sbm-https-acme-e2e-{}", std::process::id()));
@@ -751,28 +869,9 @@ async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() 
         target_http_port: http_port,
         ca_cert_pem: ca_cert.pem(),
         ca_key_pem: ca_key.serialize_pem(),
-        inner: Arc::new(Mutex::new(MockCaInner {
-            thumbprint: String::new(),
-            nonce_counter: 0,
-            order_counter: 0,
-            alpn_verified: 0,
-            http_verified: 0,
-            fail_alpn: false,
-            orders: HashMap::new(),
-        })),
+        inner: Default::default(),
     };
-    let ca_router = Router::new()
-        .route("/directory", get(mock_ca_directory))
-        .route("/new-nonce", head(mock_ca_new_nonce))
-        .route("/new-account", post(mock_ca_new_account))
-        .route("/new-order", post(mock_ca_new_order))
-        .route("/authz/{id}", post(mock_ca_authz))
-        .route("/chall/alpn/{id}", post(mock_ca_trigger_alpn))
-        .route("/chall/http/{id}", post(mock_ca_trigger_http))
-        .route("/order/{id}", post(mock_ca_order))
-        .route("/finalize/{id}", post(mock_ca_finalize))
-        .route("/cert/{id}", post(mock_ca_cert))
-        .with_state(ca_state.clone());
+    let ca_router = mock_ca_router(ca_state.clone());
     let ca_srv = tokio::spawn(async move {
         let _ = axum::serve(ca_listener, ca_router).await;
     });
@@ -792,6 +891,12 @@ async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() 
     };
     let account_file = settings.tls_storage_dir().join("acme-account.json");
     let dir_url = format!("http://127.0.0.1:{ca_port}/directory");
+    // A v0.19 account must be replaced on first use, then reused on renewal.
+    fs::create_dir_all(account_file.parent().unwrap()).unwrap();
+    let legacy = json!({"accounts": { &dir_url: {"pkcs8_b64": "old", "kid": "old"} }});
+    fs::write(&account_file, legacy.to_string()).unwrap();
+    #[cfg(unix)]
+    let old_metadata = fs::metadata(&account_file).unwrap();
     let renewed = ensure_target_certificate(
         &target,
         &AcmeEnsureOptions {
@@ -813,7 +918,21 @@ async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() 
     assert_eq!(ca_state.inner.lock().unwrap().alpn_verified, 1);
     assert!(cert_path.is_file());
     assert!(key_path.is_file());
-    assert!(account_file.is_file());
+    assert_eq!(ca_state.inner.lock().unwrap().registrations, 1);
+    let stored: Value = serde_json::from_slice(&fs::read(&account_file).unwrap()).unwrap();
+    let _: instant_acme::AccountCredentials =
+        serde_json::from_value(stored["accounts"][&dir_url].clone()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = fs::metadata(&account_file).unwrap();
+        assert_ne!(
+            old_metadata.ino(),
+            metadata.ino(),
+            "must replace, not truncate"
+        );
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
 
     // After issuance, loopback /health/ reports tls_ready=true + cert_not_after.
     let (code, _, health_after) = http1_get(health_port, "127.0.0.1", "/health/").await;
@@ -888,6 +1007,8 @@ async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() 
     .await
     .expect("HTTP-01 fallback renewal after TLS-ALPN-01 failure must succeed");
     assert!(renewed_2);
+    assert_eq!(ca_state.inner.lock().unwrap().registrations, 1);
+    assert_eq!(ca_state.inner.lock().unwrap().order_counter, 3);
     assert_eq!(ca_state.inner.lock().unwrap().http_verified, 1);
 
     let (code_sub_2, _, _, cert_der_2) =

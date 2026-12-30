@@ -61,6 +61,9 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+instant-acme = { version = "0.8", default-features = false, features = [
+  "ring",
+] }
 lettre = { version = "0.11", default-features = false, features = [
   "builder",
   "ring",
@@ -78,6 +81,10 @@ rcgen = { version = "0.14", default-features = false, features = [
   "crypto",
   "pem",
   "ring",
+] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "http2",
+  "rustls-tls-no-provider",
 ] }
 ring = "0.17"
 rusqlite = { version = "0.43", default-features = false, features = [
