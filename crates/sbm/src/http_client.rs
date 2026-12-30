@@ -510,6 +510,53 @@ pub(crate) fn default_roots() -> Arc<RootCertStore> {
         .clone()
 }
 
+pub(crate) fn build_rustls_client_config(
+    custom_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<ClientConfig, String> {
+    let roots = if custom_roots.is_empty() {
+        default_roots()
+    } else {
+        let mut roots = RootCertStore::empty();
+        for cert in custom_roots {
+            roots
+                .add(cert.clone())
+                .map_err(|err| format!("add custom CA root: {err}"))?;
+        }
+        Arc::new(roots)
+    };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("configure TLS versions: {err}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+pub(crate) fn build_reqwest_client(
+    tls: ClientConfig,
+    proxy: Option<reqwest::Proxy>,
+    request_timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .use_preconfigured_tls(tls)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent(USER_AGENT);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy);
+    }
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|err| format!("build HTTP client: {}", err.without_url()))
+}
+
 pub(crate) fn tls_connector(roots: Arc<RootCertStore>) -> Result<TlsConnector, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
