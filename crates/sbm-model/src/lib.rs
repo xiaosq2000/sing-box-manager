@@ -947,7 +947,11 @@ pub struct AccountQuotaUsage {
 
 impl AccountQuotaUsage {
     pub fn quota_percent(&self) -> Option<f64> {
-        (self.limit_bytes > 0).then(|| self.billed_bytes as f64 * 100.0 / self.limit_bytes as f64)
+        if self.limit_bytes == 0 {
+            None
+        } else {
+            Some(self.billed_bytes as f64 * 100.0 / self.limit_bytes as f64)
+        }
     }
 }
 
@@ -997,7 +1001,11 @@ pub struct NodeSharedUsage {
 impl NodeSharedUsage {
     /// Percentage of `limit_bytes` consumed, or `None` when `limit_bytes == 0`.
     pub fn used_percent(&self) -> Option<f64> {
-        (self.limit_bytes > 0).then(|| (self.used_bytes as f64) * 100.0 / (self.limit_bytes as f64))
+        if self.limit_bytes == 0 {
+            None
+        } else {
+            Some((self.used_bytes as f64) * 100.0 / (self.limit_bytes as f64))
+        }
     }
 
     /// Remaining bytes available before hitting `limit_bytes`.
