@@ -1,6 +1,6 @@
 //! Narrow Portal observation endpoints and workstation-only quota reconciliation.
 use crate::{
-    config::{ServerSettings, generate_hex_secret},
+    config::ServerSettings,
     edge::remote::{self, EdgeSyncOutcome, ReceiptWriteback},
     identity::IdentityVerifyError,
     operator::{ensure_owned_private_dir_0700, resolve_node_ssh_target},
@@ -14,7 +14,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek, SeekFrom, Write},
+    io::Read,
     path::Path,
 };
 
@@ -244,16 +244,6 @@ impl SyncFailureKind {
     }
 }
 
-/// Strictly ordered sequence token stamped inside `quota-sync.lock` before releasing it.
-///
-/// Guarantees total outcome ordering across non-nested `quota-sync.lock` -> `quota-sync-alert.lock`
-/// handoffs without relying on wall-clock timestamps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncRunOrder {
-    pub lock_epoch: String,
-    pub seq: u64,
-}
-
 impl std::fmt::Display for SyncFailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -277,25 +267,14 @@ pub enum SyncOutcome {
         report: QuotaSyncReport,
         portal_freshness_secs: i64,
         freshness_drift: bool,
-        order: Option<SyncRunOrder>,
     },
     Failed {
         failure: SyncFailure,
         report: Option<QuotaSyncReport>,
         portal_freshness_secs: Option<i64>,
         freshness_drift: bool,
-        order: Option<SyncRunOrder>,
     },
     Skipped(SkipReason),
-}
-
-impl SyncOutcome {
-    pub fn order(&self) -> Option<&SyncRunOrder> {
-        match self {
-            Self::Completed { order, .. } | Self::Failed { order, .. } => order.as_ref(),
-            Self::Skipped(_) => None,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -313,51 +292,6 @@ impl LockError {
 }
 
 pub(crate) struct FileLock(std::fs::File);
-
-impl FileLock {
-    /// Atomically increment the persistent `<epoch>:<seq>` token stored inside this exclusively
-    /// locked file, providing a total causal order across sequential non-nested locks.
-    fn advance_sequence(&mut self) -> Result<SyncRunOrder, String> {
-        let mut raw = String::new();
-        self.0
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| format!("seek lock sequence: {e}"))?;
-        let mut bounded = (&self.0).take(128);
-        bounded
-            .read_to_string(&mut raw)
-            .map_err(|e| format!("read lock sequence: {e}"))?;
-        let (epoch, prev_seq) = parse_lock_sequence(&raw).unwrap_or_else(|| {
-            let new_epoch = generate_hex_secret(8).unwrap_or_else(|_| "0000000000000000".into());
-            (new_epoch, 0)
-        });
-        let next = SyncRunOrder {
-            lock_epoch: epoch,
-            seq: prev_seq.saturating_add(1),
-        };
-        let encoded = format!("{}:{}\n", next.lock_epoch, next.seq);
-        self.0
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| format!("rewind lock sequence: {e}"))?;
-        self.0
-            .set_len(0)
-            .map_err(|e| format!("truncate lock sequence: {e}"))?;
-        self.0
-            .write_all(encoded.as_bytes())
-            .and_then(|()| self.0.flush())
-            .map_err(|e| format!("write lock sequence: {e}"))?;
-        Ok(next)
-    }
-}
-
-fn parse_lock_sequence(raw: &str) -> Option<(String, u64)> {
-    let trimmed = raw.trim();
-    let (epoch, seq_str) = trimmed.split_once(':')?;
-    if epoch.is_empty() || epoch.len() > 64 || !epoch.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let seq = seq_str.parse::<u64>().ok()?;
-    Some((epoch.to_string(), seq))
-}
 
 impl std::ops::Deref for FileLock {
     type Target = std::fs::File;
@@ -583,37 +517,15 @@ fn run_with(
     }
 }
 
-fn stamp_order(lock_guard: &mut Option<FileLock>) -> Result<Option<SyncRunOrder>, String> {
-    match lock_guard.as_mut() {
-        Some(g) => g.advance_sequence().map(Some),
-        None => Ok(None),
-    }
-}
-
-fn fail_global(
-    kind: SyncFailureKind,
-    summary: impl Into<String>,
-    lock_guard: &mut Option<FileLock>,
-) -> SyncOutcome {
-    let summary = summary.into();
-    match stamp_order(lock_guard) {
-        Ok(order) => SyncOutcome::Failed {
-            failure: SyncFailure { kind, summary },
-            report: None,
-            portal_freshness_secs: None,
-            freshness_drift: false,
-            order,
+fn fail_global(kind: SyncFailureKind, summary: impl Into<String>) -> SyncOutcome {
+    SyncOutcome::Failed {
+        failure: SyncFailure {
+            kind,
+            summary: summary.into(),
         },
-        Err(_) => SyncOutcome::Failed {
-            failure: SyncFailure {
-                kind: SyncFailureKind::Internal,
-                summary: "failed to persist quota-sync.lock sequence token".into(),
-            },
-            report: None,
-            portal_freshness_secs: None,
-            freshness_drift: false,
-            order: None,
-        },
+        report: None,
+        portal_freshness_secs: None,
+        freshness_drift: false,
     }
 }
 
@@ -623,7 +535,6 @@ fn run_outcome_with(
     query: impl FnOnce(&ServerSettings, Option<&str>) -> Result<BillingReport, String>,
     connect: impl Fn(&str, Vec<String>) -> Result<SshSession, String>,
 ) -> SyncOutcome {
-    let mut lock_guard: Option<FileLock> = None;
     let filter = opts.node.map(str::trim);
     if let Some(id) = filter
         && !s.nodes.contains_key(id)
@@ -631,32 +542,28 @@ fn run_outcome_with(
         return fail_global(
             SyncFailureKind::Configuration,
             format!("unknown node {id:?}"),
-            &mut lock_guard,
         );
     }
     let root = match crate::provision::validate_remote_root(opts.remote_root) {
         Ok(root) => root,
         Err(_) => {
-            return fail_global(
-                SyncFailureKind::Configuration,
-                "invalid --remote-root path",
-                &mut lock_guard,
-            );
+            return fail_global(SyncFailureKind::Configuration, "invalid --remote-root path");
         }
     };
-    if !opts.dry_run {
+    let _lock = if opts.dry_run {
+        None
+    } else {
         match lock(opts.lock_path) {
-            Ok(guard) => lock_guard = Some(guard),
+            Ok(guard) => Some(guard),
             Err(LockError::Busy(_)) => return SyncOutcome::Skipped(SkipReason::Busy),
             Err(LockError::Io(_)) => {
                 return fail_global(
                     SyncFailureKind::Internal,
                     "unable to acquire quota-sync.lock; check local permissions",
-                    &mut lock_guard,
                 );
             }
         }
-    }
+    };
     if opts.inline_credentials_only {
         let missing: Vec<&str> = s
             .nodes
@@ -676,7 +583,6 @@ fn run_outcome_with(
                     "unattended --notify sync requires SOPS inline provider api_key for node(s): {} (api_key_env is disabled)",
                     missing.join(", ")
                 ),
-                &mut lock_guard,
             );
         }
     }
@@ -686,7 +592,6 @@ fn run_outcome_with(
             return fail_global(
                 SyncFailureKind::ProviderQuery,
                 "provider billing query failed; run sbm billing",
-                &mut lock_guard,
             );
         }
     };
@@ -702,90 +607,59 @@ fn run_outcome_with(
     };
     let portal = match session(s.portal_node_id()) {
         Ok(p) => p,
-        Err(msg) => return fail_global(SyncFailureKind::Configuration, msg, &mut lock_guard),
+        Err(msg) => return fail_global(SyncFailureKind::Configuration, msg),
     };
     match remote::verify_portal_classified(s, &portal) {
         Ok(()) => {}
         Err(IdentityVerifyError::Transport(_)) => {
-            return fail_global(
-                SyncFailureKind::PortalTransport,
-                "Portal SSH unavailable",
-                &mut lock_guard,
-            );
+            return fail_global(SyncFailureKind::PortalTransport, "Portal SSH unavailable");
         }
         Err(IdentityVerifyError::Command(_)) => {
             return fail_global(
                 SyncFailureKind::PortalUnavailable,
                 "cannot verify Portal identity; check sudo permissions and Portal deployment",
-                &mut lock_guard,
             );
         }
         Err(IdentityVerifyError::Mismatch(_)) => {
             return fail_global(
                 SyncFailureKind::PortalIdentity,
                 "cannot verify Portal identity; check Portal deployment",
-                &mut lock_guard,
             );
         }
     }
     let out = match portal.run_remote_raw(INFO, None) {
         Ok(out) => out,
         Err(_) => {
-            return fail_global(
-                SyncFailureKind::PortalTransport,
-                "Portal SSH unavailable",
-                &mut lock_guard,
-            );
+            return fail_global(SyncFailureKind::PortalTransport, "Portal SSH unavailable");
         }
     };
     if !out.success() {
         if out.exit_code == 255 {
-            return fail_global(
-                SyncFailureKind::PortalTransport,
-                "Portal SSH unavailable",
-                &mut lock_guard,
-            );
+            return fail_global(SyncFailureKind::PortalTransport, "Portal SSH unavailable");
         }
         if out.stderr.contains("unrecognized subcommand") || out.stderr.contains("migrate") {
-            return fail_global(
-                SyncFailureKind::PortalIncompatible,
-                UPGRADE,
-                &mut lock_guard,
-            );
+            return fail_global(SyncFailureKind::PortalIncompatible, UPGRADE);
         }
         return fail_global(
             SyncFailureKind::PortalUnavailable,
             "cannot read Portal quota state; check sudo permissions and Portal deployment",
-            &mut lock_guard,
         );
     }
     let info: PortalInfo = match serde_json::from_str(&out.stdout) {
         Ok(info) => info,
         Err(_) => {
-            return fail_global(
-                SyncFailureKind::PortalIncompatible,
-                UPGRADE,
-                &mut lock_guard,
-            );
+            return fail_global(SyncFailureKind::PortalIncompatible, UPGRADE);
         }
     };
     if info.format_version != 1 {
-        return fail_global(
-            SyncFailureKind::PortalIncompatible,
-            UPGRADE,
-            &mut lock_guard,
-        );
+        return fail_global(SyncFailureKind::PortalIncompatible, UPGRADE);
     }
     if info.portal_node_id != s.portal_node_id() {
-        return fail_global(
-            SyncFailureKind::PortalIdentity,
-            "Portal node mismatch",
-            &mut lock_guard,
-        );
+        return fail_global(SyncFailureKind::PortalIdentity, "Portal node mismatch");
     }
     let portal_freshness_secs = match info.effective_freshness_secs() {
         Ok(secs) => secs,
-        Err(err) => return fail_global(SyncFailureKind::PortalIncompatible, err, &mut lock_guard),
+        Err(err) => return fail_global(SyncFailureKind::PortalIncompatible, err),
     };
     let required_freshness_secs = s.provider_freshness_secs();
     let freshness_drift = portal_freshness_secs < required_freshness_secs;
@@ -809,21 +683,6 @@ fn run_outcome_with(
         freshness_drift,
         nodes,
     };
-    let order = match stamp_order(&mut lock_guard) {
-        Ok(order) => order,
-        Err(_) => {
-            return SyncOutcome::Failed {
-                failure: SyncFailure {
-                    kind: SyncFailureKind::Internal,
-                    summary: "failed to persist quota-sync.lock sequence token".into(),
-                },
-                report: Some(report),
-                portal_freshness_secs: Some(portal_freshness_secs),
-                freshness_drift,
-                order: None,
-            };
-        }
-    };
     let failed_ids: Vec<&str> = report
         .nodes
         .iter()
@@ -835,7 +694,6 @@ fn run_outcome_with(
             report,
             portal_freshness_secs,
             freshness_drift,
-            order,
         }
     } else {
         SyncOutcome::Failed {
@@ -849,7 +707,6 @@ fn run_outcome_with(
             report: Some(report),
             portal_freshness_secs: Some(portal_freshness_secs),
             freshness_drift,
-            order,
         }
     }
 }
