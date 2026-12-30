@@ -22,7 +22,9 @@ use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AcmeChallengeMode;
-use crate::http_client::{build_reqwest_client, build_rustls_client_config, redact_url_for_error};
+use crate::http_client::{
+    build_reqwest_client, build_rustls_client_config, redact_url_for_error, validate_origin_url,
+};
 
 pub const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str = LetsEncrypt::Production.url();
 pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str = LetsEncrypt::Staging.url();
@@ -87,7 +89,7 @@ impl ReqwestAcmeHttp {
 
     async fn send(&self, req: Request<BodyWrapper<Bytes>>) -> AcmeResult<BytesResponse> {
         let (request, body) = req.into_parts();
-        let url = request_url(&request.uri)?;
+        let url = validate_origin_url(&request.uri.to_string())?;
         let safe = redact_url_for_error(url.as_str());
         let transport_error =
             |err: reqwest::Error| format!("request to {safe}: {}", err.without_url());
@@ -145,28 +147,11 @@ impl HttpClient for ReqwestAcmeHttp {
     }
 }
 
-fn request_url(uri: &Uri) -> AcmeResult<reqwest::Url> {
-    let url = reqwest::Url::parse(&uri.to_string())?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || uri
-            .authority()
-            .is_some_and(|auth| auth.as_str().contains('@'))
-    {
-        return Err("refusing userinfo in ACME URL".into());
-    }
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if url.host_str().is_some_and(sbm_model::is_loopback_host) => Ok(url),
-        _ => Err("refusing non-HTTPS ACME URL outside loopback".into()),
-    }
-}
-
 // instant-acme 0.8.6 builds directory and newNonce requests with expect().
 // Check the exact URI parser it uses before handing either URL to the library.
 fn endpoint_uri(raw: &str) -> AcmeResult<Uri> {
-    let uri = raw.parse()?;
-    request_url(&uri)?;
+    let uri: Uri = raw.parse()?;
+    validate_origin_url(&uri.to_string())?;
     Ok(uri)
 }
 
@@ -302,17 +287,16 @@ async fn load_or_register_account(cfg: &AcmeOrderConfig) -> AcmeResult<Account> 
 }
 
 /// Build an RFC 8737 `TLS-ALPN-01` self-signed challenge certificate for `domain`.
-pub fn generate_tls_alpn_challenge_cert(
+fn generate_tls_alpn_challenge_cert(
     domain: &str,
-    key_authorization: &str,
+    key_auth_digest: &[u8],
 ) -> Result<(String, String), String> {
-    let digest = ring::digest::digest(&ring::digest::SHA256, key_authorization.as_bytes());
     let mut params = CertificateParams::new(vec![domain.to_string()])
         .map_err(|err| format!("build TLS-ALPN-01 cert params for {domain}: {err}"))?;
     params.distinguished_name = DistinguishedName::new();
     params
         .custom_extensions
-        .push(CustomExtension::new_acme_identifier(digest.as_ref()));
+        .push(CustomExtension::new_acme_identifier(key_auth_digest));
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
         .map_err(|err| format!("generate TLS-ALPN-01 keypair: {err}"))?;
     let cert = params
@@ -418,7 +402,8 @@ async fn run_acme_order(
         let key_auth = chall.key_authorization();
         match chall.r#type {
             ChallengeType::TlsAlpn01 => {
-                let (cert, key) = generate_tls_alpn_challenge_cert(domain, key_auth.as_str())?;
+                let (cert, key) =
+                    generate_tls_alpn_challenge_cert(domain, key_auth.digest().as_ref())?;
                 responder.set_alpn_challenge(domain, &cert, &key)?;
                 guard.alpn_domains.push(domain.to_string());
             }

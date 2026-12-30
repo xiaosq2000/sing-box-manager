@@ -15,11 +15,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 
-pub const USER_AGENT: &str = "sing-box-manager";
+pub(crate) const USER_AGENT: &str = "sing-box-manager";
 const DEFAULT_MAX_REDIRECTS: usize = 10;
-pub const DEFAULT_MAX_RETRIES: usize = 3;
-pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_RETRIES: usize = 3;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// HTTP response held in memory (used for JSON API calls and bounded `.srs` rule sets).
 #[derive(Debug, Clone)]
@@ -233,7 +233,7 @@ fn proxy_for_url(url: &Url, explicit: Option<&str>) -> Result<Option<Url>, Strin
     parse_http_proxy(&raw).map(Some)
 }
 
-pub(crate) fn default_roots() -> Arc<RootCertStore> {
+fn default_roots() -> Arc<RootCertStore> {
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
@@ -297,17 +297,15 @@ fn allow_bearer_for_host(host: &str, allow_loopback: bool) -> bool {
         || (allow_loopback && is_loopback_host(host))
 }
 
-fn validate_origin_url(raw: &str) -> Result<Url, RequestError> {
-    let url = Url::parse(raw).map_err(|e| RequestError::Fatal(format!("invalid URL: {e}")))?;
+pub(crate) fn validate_origin_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
     validate_origin(url, raw)
 }
 
-fn validate_origin(url: Url, raw: &str) -> Result<Url, RequestError> {
+fn validate_origin(url: Url, raw: &str) -> Result<Url, String> {
     let raw = raw.trim();
     if raw.bytes().any(|b| b.is_ascii_control()) {
-        return Err(RequestError::Fatal(
-            "control characters are not allowed in request URLs".into(),
-        ));
+        return Err("control characters are not allowed in request URLs".into());
     }
     // URL parsing discards empty userinfo. Check the original authority as well,
     // including scheme-relative redirects and backslashes accepted by special URLs.
@@ -331,16 +329,12 @@ fn validate_origin(url: Url, raw: &str) -> Result<Url, RequestError> {
                 .contains('@')
         })
     {
-        return Err(RequestError::Fatal(
-            "userinfo is not allowed in request URLs".into(),
-        ));
+        return Err("userinfo is not allowed in request URLs".into());
     }
     match url.scheme() {
         "https" => Ok(url),
         "http" if url.host_str().is_some_and(is_loopback_host) => Ok(url),
-        _ => Err(RequestError::Fatal(
-            "refusing non-HTTPS URL outside loopback".into(),
-        )),
+        _ => Err("refusing non-HTTPS URL outside loopback".into()),
     }
 }
 
@@ -540,7 +534,7 @@ impl ReleaseHttpClient {
         consume: impl Fn(Response) -> F,
     ) -> Result<(u16, Option<T>), String> {
         let overall_deadline = self.overall_deadline();
-        let initial = validate_origin_url(raw).map_err(RequestError::into_string)?;
+        let initial = validate_origin_url(raw)?;
         let timeout = || {
             format!(
                 "HTTP request timed out for {}",
@@ -632,7 +626,7 @@ impl ReleaseHttpClient {
             let next = url
                 .join(location)
                 .map_err(|e| RequestError::Fatal(format!("invalid redirect URL: {e}")))?;
-            url = validate_origin(next, location)?;
+            url = validate_origin(next, location).map_err(RequestError::Fatal)?;
         }
         Err(RequestError::Fatal(format!(
             "too many redirects fetching {}",
@@ -756,7 +750,7 @@ mod tests {
             "http://@localhost/",
             "https://:@github.com/",
         ] {
-            let err = validate_origin_url(raw).unwrap_err().into_string();
+            let err = validate_origin_url(raw).unwrap_err();
             assert!(err.contains("userinfo"));
             assert!(!err.contains("alice") && !err.contains("TOPSECRET"));
         }
@@ -880,7 +874,7 @@ mod tests {
         assert!(!redacted.contains("veid"));
 
         let auth_url = "http://alice:TOPSECRET@example.com/path?x=1";
-        let err = validate_origin_url(auth_url).unwrap_err().into_string();
+        let err = validate_origin_url(auth_url).unwrap_err();
         assert!(!err.contains("TOPSECRET"));
         assert!(!err.contains("alice"));
 
