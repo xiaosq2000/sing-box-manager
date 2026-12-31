@@ -2013,16 +2013,12 @@ name = "sbc-core"
 version = "0.20.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
  "chrono",
  "chrono-tz",
  "flate2",
  "futures-util",
  "getrandom 0.2.17",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "libc",
  "rcgen",
  "reqwest",
