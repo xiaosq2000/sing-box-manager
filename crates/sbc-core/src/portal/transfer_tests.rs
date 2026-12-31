@@ -2,8 +2,8 @@ use super::*;
 use sbm_model::{ClientManifest, MANIFEST_VERSION, ManifestArtifact};
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::net::TcpListener;
+use tokio::time::{Instant, sleep};
 
 const TOKEN: &str = "Gs7Ne0JyRFlItsrdAAky8w";
 const PATH: &str = "rules/geosite-cn.srs";
@@ -248,6 +248,10 @@ async fn completed_tamper_oversize_and_http_rejections_never_retry() {
             "maximum allowed size",
         ),
         (
+            "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n".into(),
+            "HTTP 302",
+        ),
+        (
             "HTTP/1.1 403 Forbidden\r\nContent-Length: 8\r\n\r\n".into(),
             "HTTP 403",
         ),
@@ -308,34 +312,8 @@ async fn metadata_timeout_names_resource_and_phase() {
         .fetch_subscription(&https, None, "1.0.0")
         .await
         .unwrap_err();
-    assert_eq!(err, "subscription: TLS handshake timed out");
+    assert_eq!(err, "subscription: response headers timed out");
     let link = serve(vec![(HEAD.into(), Some(PAYLOAD))]).await;
     let err = client.fetch_catalog(&link, &[]).await.unwrap_err();
     assert_eq!(err, "manifest.json: response body timed out");
-}
-
-#[tokio::test]
-async fn staggered_race_skips_a_blackholed_family() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let local = listener.local_addr().unwrap();
-    let dead = "[2001:db8::1]:443".parse().unwrap();
-    let attempts = Arc::new(Mutex::new(Vec::new()));
-    let start = Instant::now();
-    let race = transport::race([dead, dead, local].into_iter(), |addr| {
-        attempts.lock().unwrap().push(addr);
-        async move {
-            if addr == dead {
-                std::future::pending().await
-            } else {
-                TcpStream::connect(addr).await
-            }
-        }
-    });
-    let socket = timeout(Duration::from_secs(2), race)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(socket.peer_addr().unwrap(), local);
-    assert!(start.elapsed() >= Duration::from_millis(200));
-    assert_eq!(*attempts.lock().unwrap(), [dead, local]);
 }

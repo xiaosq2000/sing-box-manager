@@ -1,11 +1,13 @@
-//! Shared connection lifetime, trust roots, and bounded HTTP header I/O.
+//! Shared HTTP client policy, TLS configuration, and trust roots.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{ClientConfig, RootCertStore};
+use std::error::Error;
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio_rustls::TlsConnector;
 
 /// Aborting on drop also covers cancellation before response headers arrive.
+#[allow(dead_code)]
 pub(crate) struct ConnDriver(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for ConnDriver {
@@ -14,22 +16,52 @@ impl Drop for ConnDriver {
     }
 }
 
-/// Build a `tokio-rustls` [`TlsConnector`] backed by `ring` + either custom `roots` or `webpki-roots`.
+#[allow(dead_code)]
 pub fn tls_connector_with_roots(roots: Option<Arc<RootCertStore>>) -> Result<TlsConnector, String> {
+    let config = tls_client_config(roots)?;
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+pub(crate) fn tls_client_config(roots: Option<Arc<RootCertStore>>) -> Result<ClientConfig, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let root_store = match roots {
-        Some(custom) => custom,
-        None => default_root_cert_store(),
-    };
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("configure TLS versions: {err}"))?
-        .with_root_certificates(root_store)
+        .with_root_certificates(roots.unwrap_or_else(default_root_cert_store))
         .with_no_client_auth();
-    // Diagnostic probes must always measure a full TLS handshake.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
-    Ok(TlsConnector::from(Arc::new(config)))
+    Ok(config)
+}
+
+pub(crate) fn client_builder(
+    roots: Option<Arc<RootCertStore>>,
+) -> Result<reqwest::ClientBuilder, String> {
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls(tls_client_config(roots)?)
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0))
+}
+
+pub(crate) fn find_tls_error(mut err: &(dyn Error + 'static)) -> Option<String> {
+    loop {
+        if let Some(tls) = err.downcast_ref::<rustls::Error>() {
+            return Some(tls.to_string());
+        }
+        if let Some(dns) = err.downcast_ref::<rustls::pki_types::InvalidDnsNameError>() {
+            return Some(dns.to_string());
+        }
+        // io::Error::source() skips its immediate boxed payload.
+        err = if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            io.get_ref()?
+        } else {
+            err.source()?
+        };
+    }
 }
 
 /// Default `RootCertStore` backed by `webpki-roots`, optionally augmented with PEM certs
@@ -73,6 +105,7 @@ pub fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
 const MAX_LINE: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64 * 1024;
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum HeaderError {
     Io,
@@ -80,6 +113,7 @@ pub(crate) enum HeaderError {
     LimitExceeded,
 }
 
+#[allow(dead_code)]
 pub(crate) async fn read_header_line_bounded(
     reader: &mut (impl AsyncBufRead + Unpin),
     total_bytes: &mut usize,
