@@ -7,7 +7,7 @@ use sbm::server::{
     build_router,
 };
 use sbm::store::Store;
-use sbm::telemetry::telemetry_db_path;
+use sbm::telemetry::{ClientObserver, telemetry_db_path};
 use sbm::tls::{
     TlsRuntime, acme_cert_is_usable, acme_directory_url, bind_dual_stack, resolve_acme_targets,
     run_acme_manager, run_manual_cert_watcher, serve_http_redirect, serve_https,
@@ -116,7 +116,9 @@ pub(super) fn run_serve(
     }
 
     let settings = Arc::new(settings);
+    let observer = ClientObserver::new();
     let app_state = AppState {
+        client_observer: Some(observer.clone()),
         settings: Arc::clone(&settings),
         readers,
         telemetry,
@@ -164,6 +166,7 @@ pub(super) fn run_serve(
             settings.traffic_stats.timezone.clone(),
         );
         writer_cfg.credentials_path = Some(settings.database_path.clone());
+        writer_cfg.client_observer = Some(observer);
         let telemetry_handle = Some(tokio::spawn(run_telemetry_service(
             collector_cfg,
             writer_cfg,

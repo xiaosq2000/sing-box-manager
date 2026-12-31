@@ -168,7 +168,15 @@ async fn http_request(
 }
 
 async fn wal_server(settings: &ServerSettings) -> (u16, tokio::task::JoinHandle<()>) {
+    observed_server(settings, None).await
+}
+
+async fn observed_server(
+    settings: &ServerSettings,
+    client_observer: Option<sbm::telemetry::ClientObserver>,
+) -> (u16, tokio::task::JoinHandle<()>) {
     let app = build_router(AppState {
+        client_observer,
         settings: Arc::new(settings.clone()),
         readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
@@ -535,6 +543,7 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     store.ensure_all_nodes_secrets(&settings).unwrap();
 
     let app = build_router(AppState {
+        client_observer: None,
         settings: Arc::clone(&settings),
         readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
@@ -762,6 +771,8 @@ async fn sbm_serve_http_lifecycle_is_read_only_and_preserves_etag_isolation() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[path = "server_integration/clients.rs"]
+mod clients;
 #[path = "server_integration/edge.rs"]
 mod edge;
 #[path = "server_integration/quota_policy.rs"]
@@ -1311,6 +1322,7 @@ async fn sbm_serve_supports_release_layout_and_enforces_host_allowlist() {
 
     store.ensure_all_nodes_secrets(&settings).unwrap();
     let app = build_router(AppState {
+        client_observer: None,
         settings: Arc::clone(&settings),
         readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
@@ -2408,6 +2420,7 @@ async fn multi_node_policy_isolation_derived_credentials_and_weighted_billing() 
 
     store.ensure_all_nodes_secrets(&settings).unwrap();
     let app = build_router(AppState {
+        client_observer: None,
         readers: ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2).unwrap(),
         settings: Arc::new(settings),
