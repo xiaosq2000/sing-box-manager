@@ -166,6 +166,20 @@ fn workspace_crate_dag_matches_architecture_plan() {
                     || !matches!(dep_name, "windows-sys" | "rustix" | "windows" | "zbus"),
                 "sbc-core must not depend directly on {dep_name}"
             );
+            // reqwest brings its HTTP transport transitively; only TLS test fixtures use tokio-rustls.
+            if name == "sbc-core" {
+                assert!(
+                    !matches!(
+                        dep_name,
+                        "hyper" | "hyper-util" | "http-body-util" | "bytes"
+                    ),
+                    "sbc-core must not depend directly on {dep_name}"
+                );
+                assert!(
+                    dep_name != "tokio-rustls" || dep["kind"].as_str() == Some("dev"),
+                    "sbc-core may only depend on tokio-rustls as a dev-dependency"
+                );
+            }
             if workspace_names.contains(dep_name) {
                 assert!(
                     allowed.contains(dep_name),
@@ -282,22 +296,14 @@ fn forbidden_external_dependencies_are_absent() {
                 "ratatui",
                 "axum",
                 "rusqlite",
-                "reqwest",
                 "instant-acme",
             ],
         ),
         (
             "sbc-platform",
-            &[
-                "clap",
-                "ratatui",
-                "axum",
-                "rusqlite",
-                "reqwest",
-                "instant-acme",
-            ],
+            &["clap", "ratatui", "axum", "rusqlite", "instant-acme"],
         ),
-        ("sbc", &["axum", "rusqlite", "reqwest", "instant-acme"]),
+        ("sbc", &["axum", "rusqlite", "instant-acme"]),
     ];
 
     for (crate_name, banned_list) in per_crate_bans {
