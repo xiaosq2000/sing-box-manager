@@ -1,4 +1,5 @@
 //! Shared HTTP client policy, TLS configuration, and trust roots.
+#[cfg(feature = "e2e-test-hooks")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{ClientConfig, RootCertStore};
 use std::error::Error;
@@ -82,6 +83,7 @@ fn default_root_cert_store() -> Arc<RootCertStore> {
 }
 
 /// Parse PEM-encoded X.509 certificates into `store` using standard Base64 decoding.
+#[cfg(feature = "e2e-test-hooks")]
 pub fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
     let mut in_block = false;
     let mut b64 = String::new();

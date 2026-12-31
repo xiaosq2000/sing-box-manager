@@ -1,92 +1,22 @@
-//! Pure-Rust diagnostic engine built on `tokio` + `hyper` + `tokio-rustls` (`ring` +
-//! `webpki-roots` + injectable `RootCertStore` for isolated tests).
+//! Pure-Rust diagnostics using `reqwest` with the shared HTTP/1.1 and rustls policy.
 //!
-//! Guarantees:
-//! - Fresh TCP/TLS connection per request (zero keep-alive reuse, never inherits ambient env proxy).
-//! - Explicit `BeforeDial` pre-connect & post-connect hook (for TUN route/interface guards).
-//! - Redirects never followed (`3xx` reported as `redirect-not-followed`).
-//! - Exact TTFB (`first_response_ms`) and bounded single-stream download throughput (`1..=99 MB`).
+//! Each probe uses a fresh connection, never inherits ambient proxies or follows redirects,
+//! and measures time to response headers and bounded single-stream download throughput.
 
+use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::http_io::{ConnDriver, HeaderError, read_header_line_bounded};
-pub use crate::http_io::{add_pem_certs_to_store, tls_connector_with_roots};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
-use http::{Method, Request, Uri, header};
-use http_body_util::{BodyExt, Empty};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use crate::http_io;
+use http::{Uri, header};
+use reqwest::{Client, Proxy, RequestBuilder, Url};
 use rustls::RootCertStore;
-use rustls::pki_types::ServerName;
 use sbm_config::LocalProxyAuth;
 use sbm_crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-use tokio::net::TcpStream;
-
-/// Thin post-TLS / post-TCP stream wrapper recording the exact `Instant` the very first
-/// HTTP response byte arrives (true TTFB, independent of trailing header delays).
-struct FirstByteTimerIo<T> {
-    inner: T,
-    first_byte: Arc<Mutex<Option<Instant>>>,
-}
-
-impl<T> FirstByteTimerIo<T> {
-    fn new(inner: T) -> (Self, Arc<Mutex<Option<Instant>>>) {
-        let slot = Arc::new(Mutex::new(None));
-        (
-            Self {
-                inner,
-                first_byte: Arc::clone(&slot),
-            },
-            slot,
-        )
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for FirstByteTimerIo<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        let before = buf.filled().len();
-        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(())))
-            && buf.filled().len() > before
-            && let Ok(mut guard) = this.first_byte.lock()
-            && guard.is_none()
-        {
-            *guard = Some(Instant::now());
-        }
-        poll
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for FirstByteTimerIo<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
+use tokio::time::{Instant, timeout_at};
+use tower::{BoxError, ServiceExt, layer::layer_fn, service_fn};
 
 /// Maximum number of targets permitted in a single `sbc check` invocation.
 pub const MAX_CHECK_TARGETS: usize = 24;
@@ -214,17 +144,18 @@ pub fn parse_check_target(value: &str) -> Result<CheckTarget, String> {
     let authority = uri
         .authority()
         .ok_or_else(|| "invalid-target".to_string())?;
-    if authority.as_str().contains('@') {
+    if authority.as_str().contains('@') || authority.host().contains('%') {
         return Err("invalid-target".to_string());
     }
-    let host = authority
-        .host()
+    // Validate the same canonical host reqwest will dial (e.g. 127.1 becomes 127.0.0.1).
+    let url = Url::parse(value).map_err(|_| "invalid-target".to_string())?;
+    let host = url
+        .host_str()
+        .unwrap_or_default()
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.contains('%')
-    {
+        .trim_end_matches('.');
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
         return Err("invalid-target".to_string());
     }
     if let Ok(ip) = host.parse::<IpAddr>()
@@ -232,10 +163,11 @@ pub fn parse_check_target(value: &str) -> Result<CheckTarget, String> {
     {
         return Err("invalid-target".to_string());
     }
-    let digest = sha256_hex(value.as_bytes());
+    let canonical = url.to_string();
+    let digest = sha256_hex(canonical.as_bytes());
     Ok(CheckTarget {
         id: format!("url-{}", &digest[..12]),
-        url: value.to_string(),
+        url: canonical,
         category: "custom".to_string(),
     })
 }
@@ -289,7 +221,7 @@ pub struct ProxyEndpoint {
     pub auth: Option<LocalProxyAuth>,
 }
 
-/// Hook run before AND immediately after TCP dial (e.g. verifying TUN capture state).
+/// Run before connecting and again after connection setup, before writing the origin request.
 pub type BeforeDialHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// HTTP diagnostic requester with isolated connection lifecycle and injectable root CAs.
@@ -365,31 +297,12 @@ impl DiagnosticRequester {
             body: Vec::new(),
         };
 
-        let Ok(uri) = url_str.parse::<Uri>() else {
+        if !url_str.parse::<Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
+        }) {
             sample.issue = "invalid-target".to_string();
             return sample;
-        };
-        let scheme = match uri.scheme_str() {
-            Some("https") => "https",
-            Some("http") => "http",
-            _ => {
-                sample.issue = "invalid-target".to_string();
-                return sample;
-            }
-        };
-        let Some(authority) = uri.authority() else {
-            sample.issue = "invalid-target".to_string();
-            return sample;
-        };
-        let target_host = authority
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let target_port = authority
-            .port_u16()
-            .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+        }
 
         let overall_limit = if download {
             self.download_timeout
@@ -398,218 +311,85 @@ impl DiagnosticRequester {
         };
         let start = Instant::now();
 
-        let deadline = tokio::time::Instant::from_std(start) + overall_limit;
-        let fut = self.execute_once(
-            scheme,
-            &target_host,
-            target_port,
-            authority.as_str(),
-            url_str,
-            path_and_query,
-            max_bytes,
-            download,
-            start,
-            deadline,
-            &mut sample,
-        );
-
-        if tokio::time::timeout_at(deadline, fut).await.is_err() {
-            if sample.issue.is_empty() {
-                sample.issue = "timeout".to_string();
+        let client = match self.client(overall_limit) {
+            Ok(client) => client,
+            Err(issue) => {
+                sample.issue = issue.to_string();
+                return sample;
             }
-            if download && sample.stop_reason == "failed" {
-                sample.stop_reason = "timeout".to_string();
-            }
+        };
+        let request = client
+            .get(url_str)
+            .header(header::CONNECTION, "close")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::CACHE_CONTROL, "no-cache");
+        let probe = self.execute_once(request, max_bytes, download, start, &mut sample);
+        if timeout_at(start + overall_limit, probe).await.is_err() && sample.issue.is_empty() {
+            sample.issue = "timeout".to_string();
+        }
+        if download && sample.issue == "timeout" && sample.stop_reason == "failed" {
+            sample.stop_reason = "timeout".to_string();
         }
         sample
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_once(
-        &self,
-        scheme: &str,
-        target_host: &str,
-        target_port: u16,
-        authority_str: &str,
-        full_url: &str,
-        path_and_query: &str,
-        max_bytes: u64,
-        download: bool,
-        start: Instant,
-        deadline: tokio::time::Instant,
-        sample: &mut DiagnosticSample,
-    ) {
-        if let Some(hook) = &self.before_dial
-            && hook().is_err()
-        {
-            sample.issue = "before-dial".to_string();
-            return;
-        }
+    fn client(&self, overall_limit: Duration) -> Result<Client, &'static str> {
+        let mut builder = http_io::client_builder(self.roots.clone())
+            .map_err(|_| "tls")?
+            .connect_timeout(Duration::from_secs(5).min(overall_limit));
 
-        let (dial_host, dial_port) = match &self.proxy {
-            Some(p) => (p.host.as_str(), p.port),
-            None => (target_host, target_port),
-        };
-        let tcp = match tokio::time::timeout(
-            Duration::from_secs(5),
-            TcpStream::connect((dial_host, dial_port)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                sample.issue = classify_io_error(&err).to_string();
-                return;
-            }
-            Err(_) => {
-                sample.issue = "timeout".to_string();
-                return;
-            }
-        };
-
-        if let Some(hook) = &self.before_dial
-            && hook().is_err()
-        {
-            drop(tcp);
-            sample.issue = "before-dial".to_string();
-            return;
-        }
-
-        if scheme == "https" {
-            let tcp = if let Some(proxy) = &self.proxy {
-                match http_connect_tunnel(
-                    tcp,
-                    target_host,
-                    target_port,
-                    proxy.auth.as_ref(),
-                    deadline,
-                )
-                .await
-                {
-                    Ok(tunneled) => tunneled,
-                    Err(issue) => {
-                        sample.issue = issue;
-                        return;
-                    }
-                }
+        if let Some(proxy) = &self.proxy {
+            let host = &proxy.host;
+            let port = proxy.port;
+            let proxy_url = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("http://[{host}]:{port}")
             } else {
-                BufReader::new(tcp)
+                format!("http://{host}:{port}")
             };
-
-            let connector = match tls_connector_with_roots(self.roots.clone()) {
-                Ok(c) => c,
-                Err(_) => {
-                    sample.issue = "tls".to_string();
-                    return;
-                }
-            };
-            let Ok(server_name) = ServerName::try_from(target_host.to_string()) else {
-                sample.issue = "invalid-target".to_string();
-                return;
-            };
-            let tls_stream = match tokio::time::timeout(
-                Duration::from_secs(5),
-                connector.connect(server_name, tcp),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(_)) => {
-                    sample.issue = "tls".to_string();
-                    return;
-                }
-                Err(_) => {
-                    sample.issue = "timeout".to_string();
-                    return;
-                }
-            };
-
-            self.run_http1(
-                tls_stream,
-                path_and_query,
-                authority_str,
-                None,
-                max_bytes,
-                download,
-                start,
-                sample,
-            )
-            .await;
-        } else {
-            let (req_target, proxy_auth) = match &self.proxy {
-                Some(p) => (full_url, p.auth.as_ref()),
-                None => (path_and_query, None),
-            };
-            self.run_http1(
-                tcp,
-                req_target,
-                authority_str,
-                proxy_auth,
-                max_bytes,
-                download,
-                start,
-                sample,
-            )
-            .await;
+            let mut p = Proxy::all(proxy_url).map_err(|_| "proxy-connect")?;
+            if let Some(auth) = &proxy.auth {
+                // reqwest stores proxy credentials in URL userinfo, which hyper-util percent-decodes.
+                let user = auth.username.replace('%', "%25");
+                let pass = auth.password.expose_secret().replace('%', "%25");
+                p = p.basic_auth(&user, &pass);
+            }
+            builder = builder.proxy(p);
         }
+
+        if let Some(hook) = self.before_dial.clone() {
+            builder = builder.connector_layer(layer_fn(move |inner| {
+                let hook = hook.clone();
+                service_fn(move |req| {
+                    let inner = Clone::clone(&inner);
+                    let hook = hook.clone();
+                    async move {
+                        hook().map_err(|_| BeforeDialError)?;
+                        let conn = ServiceExt::oneshot(inner, req).await?;
+                        hook().map_err(|_| BeforeDialError)?;
+                        Ok::<_, BoxError>(conn)
+                    }
+                })
+            }));
+        }
+        builder.build().map_err(|_| "http-error")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_http1<T>(
+    async fn execute_once(
         &self,
-        stream: T,
-        req_uri: &str,
-        host_header: &str,
-        proxy_auth: Option<&LocalProxyAuth>,
+        request: RequestBuilder,
         max_bytes: u64,
         download: bool,
         start: Instant,
         sample: &mut DiagnosticSample,
-    ) where
-        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    {
-        let (timed_stream, first_byte_slot) = FirstByteTimerIo::new(stream);
-        let (mut sender, conn) = match http1::handshake(TokioIo::new(timed_stream)).await {
-            Ok(pair) => pair,
-            Err(_) => {
-                sample.issue = "connection".to_string();
+    ) {
+        let mut resp = match request.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                sample.issue = request_issue(&err).to_string();
                 return;
             }
         };
-        let _driver = ConnDriver(tokio::spawn(async move {
-            let _ = conn.await;
-        }));
-
-        let mut builder = Request::builder()
-            .method(Method::GET)
-            .uri(req_uri)
-            .header(header::HOST, host_header)
-            .header(header::CONNECTION, "close")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::CACHE_CONTROL, "no-cache");
-        if let Some(auth) = proxy_auth {
-            builder = builder.header(header::PROXY_AUTHORIZATION, basic_auth_header(auth));
-        }
-        let Ok(req) = builder.body(Empty::<Bytes>::new()) else {
-            sample.issue = "invalid-target".to_string();
-            return;
-        };
-
-        let resp = match sender.send_request(req).await {
-            Ok(r) => r,
-            Err(_) => {
-                sample.issue = "connection".to_string();
-                return;
-            }
-        };
-
-        let first_at = first_byte_slot
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .unwrap_or_else(Instant::now);
-        sample.first_response_ms =
-            Some(first_at.saturating_duration_since(start).as_secs_f64() * 1000.0);
+        sample.first_response_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         let status = resp.status().as_u16();
         sample.http_status = Some(status);
         sample.transport = "responded".to_string();
@@ -622,113 +402,78 @@ impl DiagnosticRequester {
         }
         .to_string();
 
-        let content_encoding = resp
-            .headers()
-            .get(header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let content_length = resp
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-
-        let mut body = resp.into_body();
-
         if !download {
-            while let Some(next) = body.frame().await {
-                match next {
-                    Ok(frame) => {
-                        if let Ok(chunk) = frame.into_data() {
-                            let remaining = (max_bytes as usize).saturating_sub(sample.body.len());
-                            if remaining == 0 {
-                                break;
-                            }
-                            let take = chunk.len().min(remaining);
-                            sample.body.extend_from_slice(&chunk[..take]);
-                            if sample.body.len() >= max_bytes as usize {
-                                break;
-                            }
-                        }
+            while sample.payload_bytes < max_bytes {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let take = (chunk.len() as u64).min(max_bytes - sample.payload_bytes);
+                        sample.body.extend_from_slice(&chunk[..take as usize]);
+                        sample.payload_bytes += take;
                     }
-                    Err(_) => {
+                    Ok(None) => break,
+                    Err(err) => {
                         sample.transport = "failed".to_string();
-                        sample.issue = "connection".to_string();
+                        sample.issue = request_issue(&err).to_string();
                         break;
                     }
                 }
             }
-            sample.payload_bytes = sample.body.len() as u64;
             return;
         }
 
-        // Bounded download measurement path.
-        if !(200..300).contains(&status) {
+        if !resp.status().is_success() {
             return;
         }
-        if !content_encoding.is_empty() && content_encoding != "identity" {
-            sample.issue = "invalid-download".to_string();
-            sample.stop_reason = "invalid-response".to_string();
-            return;
-        }
-        if let Some(cl) = content_length
-            && cl != max_bytes
-        {
+        let encoded = resp
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|v| {
+                let value = v.as_bytes().trim_ascii();
+                !value.is_empty() && !value.eq_ignore_ascii_case(b"identity")
+            });
+        if encoded || resp.content_length().is_some_and(|len| len != max_bytes) {
             sample.issue = "invalid-download".to_string();
             sample.stop_reason = "invalid-response".to_string();
             return;
         }
 
         let mut began: Option<Instant> = None;
-        let mut window_ended = false;
-        let mut stalled = false;
 
         while sample.payload_bytes < max_bytes {
-            let step_limit = if let Some(t0) = began {
-                let remaining_window = self.download_window.saturating_sub(t0.elapsed());
-                if remaining_window.is_zero() {
-                    window_ended = true;
-                    break;
-                }
-                remaining_window.min(self.stall_timeout)
-            } else {
-                self.stall_timeout
-            };
+            let now = Instant::now();
+            let stall = now + self.stall_timeout;
+            let window = began.map(|start| start + self.download_window);
+            let deadline = window.map_or(stall, |end| end.min(stall));
+            if window.is_some_and(|end| end <= now) {
+                sample.stop_reason = "time-window-ended".to_string();
+                break;
+            }
 
-            match tokio::time::timeout(step_limit, body.frame()).await {
+            match timeout_at(deadline, resp.chunk()).await {
                 Err(_) => {
-                    if let Some(t0) = began
-                        && t0.elapsed() >= self.download_window
-                    {
-                        window_ended = true;
+                    if window == Some(deadline) {
+                        sample.stop_reason = "time-window-ended".to_string();
                     } else {
-                        stalled = true;
                         sample.issue = "stalled".to_string();
+                        sample.stop_reason = "stalled".to_string();
                     }
                     break;
                 }
-                Ok(None) => {
-                    if sample.payload_bytes < max_bytes {
-                        sample.issue = "short-payload".to_string();
-                    }
+                Ok(Ok(None)) => {
+                    sample.issue = "short-payload".to_string();
                     break;
                 }
-                Ok(Some(Err(_))) => {
+                Ok(Err(err)) => {
                     sample.transport = "failed".to_string();
-                    sample.issue = "connection".to_string();
+                    sample.issue = request_issue(&err).to_string();
                     break;
                 }
-                Ok(Some(Ok(frame))) => {
-                    if let Ok(chunk) = frame.into_data()
-                        && !chunk.is_empty()
-                    {
-                        if began.is_none() {
-                            began = Some(Instant::now());
-                        }
-                        let take = (chunk.len() as u64).min(max_bytes - sample.payload_bytes);
-                        sample.payload_bytes += take;
+                Ok(Ok(Some(chunk))) => {
+                    if !chunk.is_empty() {
+                        began.get_or_insert_with(Instant::now);
+                        sample.payload_bytes +=
+                            (chunk.len() as u64).min(max_bytes - sample.payload_bytes);
                     }
                 }
             }
@@ -736,102 +481,61 @@ impl DiagnosticRequester {
 
         if sample.payload_bytes >= max_bytes {
             sample.stop_reason = "payload-complete".to_string();
-        } else if window_ended {
-            sample.stop_reason = "time-window-ended".to_string();
-        } else if stalled {
-            sample.stop_reason = "stalled".to_string();
         }
 
-        if sample.payload_bytes == 0 {
+        let Some(began) = began else {
             if sample.issue.is_empty() {
                 sample.issue = "empty-payload".to_string();
             }
             return;
-        }
-        let elapsed = began
-            .map(|t0| t0.elapsed())
-            .unwrap_or(Duration::from_micros(1))
-            .max(Duration::from_micros(1));
+        };
+        let elapsed = began.elapsed().max(Duration::from_micros(1));
         sample.transfer_ms = Some(elapsed.as_secs_f64() * 1000.0);
         sample.mbit_per_second =
             Some((sample.payload_bytes as f64) * 8.0 / elapsed.as_secs_f64() / 1_000_000.0);
     }
 }
 
-fn basic_auth_header(auth: &LocalProxyAuth) -> String {
-    let raw = format!("{}:{}", auth.username, auth.password.expose_secret());
-    format!("Basic {}", STANDARD.encode(raw.as_bytes()))
+#[derive(Debug)]
+struct BeforeDialError;
+
+impl std::fmt::Display for BeforeDialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("before-dial")
+    }
 }
 
-async fn http_connect_tunnel(
-    mut tcp: TcpStream,
-    host: &str,
-    port: u16,
-    auth: Option<&LocalProxyAuth>,
-    overall_deadline: tokio::time::Instant,
-) -> Result<BufReader<TcpStream>, String> {
-    let deadline = overall_deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
-    let authority = if host.contains(':') {
-        format!("[{host}]:{port}")
+impl Error for BeforeDialError {}
+
+fn request_issue(err: &reqwest::Error) -> &'static str {
+    if http_io::find_tls_error(err).is_some() {
+        return "tls";
+    }
+    if err.is_timeout() {
+        return "timeout";
+    }
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if cause.is::<BeforeDialError>() {
+            return "before-dial";
+        }
+        // The connector's DNS and tunnel errors have no public reqwest predicates.
+        match cause.to_string().as_str() {
+            "dns error" => return "dns",
+            "tunnel error: unexpected end of file" => return "connection",
+            msg if msg.starts_with("tunnel error: ") => return "proxy-connect",
+            _ => {}
+        }
+        source = if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            io.get_ref().map(|e| e as &dyn Error)
+        } else {
+            cause.source()
+        };
+    }
+    if err.is_builder() {
+        "invalid-target"
     } else {
-        format!("{host}:{port}")
-    };
-    let mut req = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    );
-    if let Some(creds) = auth {
-        req.push_str(&format!(
-            "Proxy-Authorization: {}\r\n",
-            basic_auth_header(creds)
-        ));
-    }
-    req.push_str("\r\n");
-
-    tokio::time::timeout_at(deadline, async {
-        tcp.write_all(req.as_bytes())
-            .await
-            .map_err(|_| "connection".to_string())?;
-        tcp.flush().await.map_err(|_| "connection".to_string())?;
-
-        let mut reader = BufReader::new(tcp);
-        let mut total_hdr_bytes = 0usize;
-        let status_line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes)
-            .await
-            .map_err(connect_header_error)?;
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        loop {
-            let line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes)
-                .await
-                .map_err(connect_header_error)?;
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-        }
-        if !(200..300).contains(&status) {
-            return Err("proxy-connect".to_string());
-        }
-        Ok(reader)
-    })
-    .await
-    .map_err(|_| "timeout".to_string())?
-}
-
-fn connect_header_error(error: HeaderError) -> String {
-    match error {
-        HeaderError::Io | HeaderError::UnexpectedEof => "connection",
-        HeaderError::LimitExceeded => "proxy-connect",
-    }
-    .to_string()
-}
-
-fn classify_io_error(err: &std::io::Error) -> &'static str {
-    match err.kind() {
-        std::io::ErrorKind::TimedOut => "timeout",
-        _ => "connection",
+        "connection"
     }
 }
 
@@ -1026,35 +730,11 @@ pub async fn measure_download_speed(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     use super::*;
-
-    #[tokio::test]
-    async fn connect_preserves_bytes_after_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tcp = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut peer, _) = listener.accept().await.unwrap();
-        peer.write_all(b"HTTP/1.1 200 OK\r\n\r\ntail")
-            .await
-            .unwrap();
-        peer.shutdown().await.unwrap();
-        let mut tunnel = http_connect_tunnel(
-            tcp,
-            "example.org",
-            443,
-            None,
-            tokio::time::Instant::now() + Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-        let mut tail = [0; 4];
-        tunnel.read_exact(&mut tail).await.unwrap();
-        assert_eq!(&tail, b"tail");
-    }
 
     #[test]
     fn validates_presets_targets_and_exit_ips() {
@@ -1065,6 +745,7 @@ mod tests {
         assert!(parse_check_target("https://example.com/").is_ok());
         assert!(parse_check_target("http://example.com/").is_err());
         assert!(parse_check_target("https://127.0.0.1/").is_err());
+        assert!(parse_check_target("https://127.1/").is_err());
         assert!(parse_check_target("https://100.64.0.2/").is_err());
         assert!(parse_check_target("https://localhost/").is_err());
 
@@ -1088,47 +769,175 @@ mod tests {
         );
     }
 
+    async fn read_headers(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            buf.push(stream.read_u8().await.unwrap());
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    fn loopback_proxy(listener: &TcpListener) -> ProxyEndpoint {
+        ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            auth: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn before_dial_rejections_prevent_dial_or_request_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = format!("http://{}/", listener.local_addr().unwrap());
+        for (proxy, url) in [
+            (None, direct.as_str()),
+            (Some(loopback_proxy(&listener)), "http://probe.invalid/"),
+        ] {
+            for reject_at in [1, 2] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let counter = calls.clone();
+                let requester = DiagnosticRequester {
+                    proxy: proxy.clone(),
+                    before_dial: Some(Arc::new(move || {
+                        if counter.fetch_add(1, Ordering::SeqCst) + 1 == reject_at {
+                            return Err("tun down".into());
+                        }
+                        Ok(())
+                    })),
+                    ..Default::default()
+                };
+                let sample = requester.fetch(url, 1, false).await;
+                assert_eq!(sample.transport, "failed");
+                assert_eq!(sample.issue, "before-dial");
+                assert_eq!(calls.load(Ordering::SeqCst), reject_at);
+                if reject_at == 1 {
+                    assert!(
+                        timeout(Duration::from_millis(50), listener.accept())
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    let (mut socket, _) = timeout(Duration::from_secs(1), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let n = timeout(Duration::from_secs(1), socket.read(&mut [0]))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(n, 0, "expected EOF without any request bytes");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_classifies_rejection_and_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let requester = DiagnosticRequester {
+            proxy: Some(loopback_proxy(&listener)),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            for response in ["HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", ""] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let headers = read_headers(&mut socket).await;
+                assert!(headers.starts_with("CONNECT probe.invalid:443 HTTP/1.1\r\n"));
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        for issue in ["proxy-connect", "connection"] {
+            let sample = requester.fetch("https://probe.invalid/", 1, false).await;
+            assert_eq!(sample.issue, issue);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_connect_verifies_tls_and_keeps_proxy_auth_out_of_origin_request() {
+        let cert = rcgen::generate_simple_self_signed(vec!["probe.invalid".into()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy = loopback_proxy(&listener);
+        proxy.auth = Some(LocalProxyAuth {
+            username: "user".into(),
+            password: "pass".into(),
+        });
+        let mut requester = DiagnosticRequester {
+            proxy: Some(proxy),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            for trusted in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let headers = read_headers(&mut socket).await;
+                assert!(headers.starts_with("CONNECT probe.invalid:443 HTTP/1.1\r\n"));
+                assert!(headers.lines().any(|h| {
+                    h.split_once(": ").is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("proxy-authorization")
+                            && value == "Basic dXNlcjpwYXNz"
+                    })
+                }));
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let tls = acceptor.accept(socket).await;
+                if !trusted {
+                    assert!(tls.is_err());
+                    continue;
+                }
+                let mut tls = tls.unwrap();
+                let get = read_headers(&mut tls).await.to_ascii_lowercase();
+                assert!(get.starts_with("get /check http/1.1\r\n"));
+                assert!(get.contains("cache-control: no-cache\r\n"));
+                assert!(get.contains("accept-encoding: identity\r\n"));
+                assert!(!get.contains("proxy-authorization:"));
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let url = "https://probe.invalid/check";
+        assert_eq!(requester.fetch(url, 3, false).await.issue, "tls");
+        requester.roots = Some(Arc::new(roots));
+        let sample = requester.fetch(url, 3, false).await;
+        assert!(sample.passed(false), "{sample:?}");
+        assert_eq!(sample.body, b"123");
+        assert_eq!(sample.payload_bytes, 3);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn requester_enforces_no_redirects_before_dial_and_bounded_download() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
         let srv = tokio::spawn(async move {
-            for _ in 0..4 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    if path.starts_with("/redirect") {
-                        let resp = "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else if path.starts_with("/down") {
-                        let payload = vec![b'x'; 65_536];
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            payload.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&payload).await;
-                    } else {
-                        let body = b"1.1.1.1";
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(body).await;
-                    }
-                });
-            }
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert!(read_headers(&mut sock).await.starts_with("GET /redirect "));
+            sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert!(read_headers(&mut sock).await.starts_with("GET /down "));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+                .await
+                .unwrap();
+            sock.write_all(&vec![b'x'; 65_536]).await.unwrap();
         });
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1159,47 +968,75 @@ mod tests {
         assert_eq!(r2.payload_bytes, 65_536);
         assert!(r2.mbit_per_second.unwrap() > 0.0);
 
-        // 3. BeforeDial abort prevents connection cleanly.
-        let failing = DiagnosticRequester {
-            before_dial: Some(Arc::new(|| Err("tun down".to_string()))),
-            ..DiagnosticRequester::default()
-        };
-        let r3 = failing
-            .fetch(&format!("http://127.0.0.1:{port}/ip"), 256, false)
-            .await;
-        assert_eq!(r3.transport, "failed");
-        assert_eq!(r3.issue, "before-dial");
+        srv.await.unwrap();
+    }
 
-        // 4. FirstResponseMS timestamps the first response byte, not delayed trailing headers.
+    #[tokio::test]
+    async fn download_rejects_encoded_or_wrong_length_and_distinguishes_time_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for headers in [
+                "Content-Encoding: gzip\r\n",
+                "Content-Length: 9\r\n",
+                "",
+                "",
+                "",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_headers(&mut socket).await;
+                let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\nx");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                // Hold the response open until the client stops reading.
+                let _ = socket.read(&mut [0]).await;
+            }
+        });
+
+        let mut req = DiagnosticRequester::default();
+        for _ in 0..2 {
+            let sample = req.fetch(&url, 10, true).await;
+            assert_eq!(sample.issue, "invalid-download");
+            assert_eq!(sample.stop_reason, "invalid-response");
+        }
+        let short = Duration::from_millis(100);
+        req.stall_timeout = short;
+        assert_eq!(req.fetch(&url, 10, true).await.issue, "stalled");
+        req.stall_timeout = Duration::from_secs(5);
+        req.download_window = short;
+        let window = req.fetch(&url, 10, true).await;
+        assert!(window.passed(true));
+        assert_eq!(window.stop_reason, "time-window-ended");
+        assert_eq!(window.payload_bytes, 1);
+        req.download_window = Duration::from_secs(5);
+        req.download_timeout = short;
+        let expired = req.fetch(&url, 10, true).await;
+        assert_eq!(expired.issue, "timeout");
+        assert_eq!(expired.stop_reason, "timeout");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_response_includes_trailing_headers() {
         let delayed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let delayed_port = delayed_listener.local_addr().unwrap().port();
         let delayed_srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = delayed_listener.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n").await;
-                let _ = sock.flush().await;
-                tokio::time::sleep(Duration::from_millis(160)).await;
-                let _ = sock
-                    .write_all(b"Content-Length: 2\r\nConnection: close\r\n\r\nok")
-                    .await;
-            }
+            let (mut sock, _) = delayed_listener.accept().await.unwrap();
+            read_headers(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            sock.write_all(b"Content-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
         });
-        let r4 = DiagnosticRequester::default()
+        let sample = DiagnosticRequester::default()
             .fetch(
                 &format!("http://127.0.0.1:{delayed_port}/slow-hdr"),
                 64,
                 false,
             )
             .await;
-        assert!(r4.passed(false));
-        assert!(
-            r4.first_response_ms.unwrap() < 120.0,
-            "expected first-byte TTFB < 120ms despite 160ms header delay, got {:?}",
-            r4.first_response_ms
-        );
-        delayed_srv.abort();
-
-        srv.abort();
+        assert!(sample.passed(false));
+        assert!(sample.first_response_ms.unwrap() >= 150.0);
+        delayed_srv.await.unwrap();
     }
 }
