@@ -40,7 +40,7 @@
 **TL;DR：** 在完全不改变 VPS 二进制路径名、systemd 单元与历史 `dep-<seq>` 回滚契约的前提下，按“公共领域 / 工作站运维 / VPS 服务端”拆解 `crates/sbm` 内的 7 个巨型单文件，消除内部职责混杂并为 `v0.24.0` 的独立 `sbm` / `sbmd` crate 拆分铺平跑道。
 
 - **聚焦 `sbm` 侧高内聚拆解（暂不动 `sbc` 侧大文件，控制单版战线）**：
-  - [config.rs](../crates/sbm/src/config.rs)（4,139 行）→ 拆分为 `schema`、`sops`、校验与远端 `runtime.yaml` 投影子模块，将工作站专属字段加载与 VPS 运行时配置边界分离。
+  - [config/mod.rs](../crates/sbm/src/config/mod.rs)（4,139 行）→ 拆分为 `schema`、`sops`、校验与远端 `runtime.yaml` 投影子模块，将工作站专属字段加载与 VPS 运行时配置边界分离。
   - [collector/mod.rs](../crates/sbm/src/collector/mod.rs)（3,688 行）→ 拆分为 `live`、`tracker`、`grpc` 与 `writer`（同时方便 `v0.23.0` 接入 `WriterMailbox` 控制面缓冲）。
   - [store/mod.rs](../crates/sbm/src/store/mod.rs)（3,606 行）→ 拆分为 `schema`、`migrate`、`accounts`、`quota`、`backup`。
   - [telemetry/mod.rs](../crates/sbm/src/telemetry/mod.rs)（2,983 行）→ 拆分为 `files`、`ip`、`writer`、`queries`、`sources`。
