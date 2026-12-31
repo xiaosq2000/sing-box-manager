@@ -13,16 +13,19 @@ use super::{
     WARN_RATE_LIMIT, WRITER_BUSY_TIMEOUT_MS,
 };
 use crate::telemetry::{
-    DomainRowDelta, PRUNE_BATCH_SIZE, SourceIpRowDelta, TelemetryStore, UsageCommitError,
-    UsageRowDelta, domain_retention_start, ensure_distinct_telemetry_path,
-    source_ip_retention_start, try_acquire_telemetry_lock,
+    ClientObservation, ClientObserver, DomainRowDelta, PRUNE_BATCH_SIZE, SourceIpRowDelta,
+    TelemetryStore, UsageCommitError, UsageRowDelta, client_retention_cutoff,
+    domain_retention_start, ensure_distinct_telemetry_path, source_ip_retention_start,
+    try_acquire_telemetry_lock,
 };
+use crate::time::format_utc_rfc3339;
 
 /// Configuration for the single-owner `telemetry.db` writer & TTL pruner.
 #[derive(Clone)]
 pub struct TelemetryWriterConfig {
     pub telemetry_path: PathBuf,
     pub credentials_path: Option<PathBuf>,
+    pub client_observer: Option<ClientObserver>,
     pub timezone: String,
     pub flush_interval: Duration,
     pub prune_interval: Duration,
@@ -49,6 +52,7 @@ impl TelemetryWriterConfig {
         Self {
             telemetry_path,
             credentials_path: None,
+            client_observer: None,
             timezone,
             flush_interval: DEFAULT_FLUSH_INTERVAL,
             prune_interval: DEFAULT_PRUNE_INTERVAL,
@@ -232,7 +236,7 @@ impl WriterMailboxState {
         let recorded_at = self
             .pending_recorded_at
             .take()
-            .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            .unwrap_or_else(|| format_utc_rfc3339(Utc::now()));
         (
             TelemetryRollup {
                 dropped_usage: std::mem::take(&mut self.dropped_usage),
@@ -274,10 +278,7 @@ impl WriterMailbox {
             return;
         }
         mb.heartbeat = mb.connected_node.clone().map(|node| (node, now));
-        mb.merge_rollup(
-            rollup,
-            now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        );
+        mb.merge_rollup(rollup, format_utc_rfc3339(now));
         mb.flush_requested = true;
         self.inner.1.notify_one();
     }
@@ -576,6 +577,34 @@ impl TelemetryWriterState {
         !dropped_usage && usage_ok && self.retained_usage.is_empty()
     }
 
+    fn flush_clients(&mut self, deltas: &[ClientObservation], now: DateTime<Utc>) {
+        if !self.has_lock() {
+            return;
+        }
+        let result = self
+            .ensure_store()
+            .map_err(|err| err.to_string())
+            .and_then(|store| store.apply_client_deltas(deltas, client_retention_cutoff(now)));
+        if let Err(err) = result {
+            self.warn_rate_limited(&format!("client flush failed: {err}"));
+            self.close_store();
+        }
+    }
+
+    fn prune_clients_once(&mut self, now: DateTime<Utc>) {
+        if self.prepare_prune().is_err() {
+            return;
+        }
+        let result = self
+            .ensure_store()
+            .map_err(|err| err.to_string())
+            .and_then(|store| store.prune_expired_clients(client_retention_cutoff(now)));
+        if let Err(err) = result {
+            self.warn_rate_limited(&format!("client TTL prune failed: {err}"));
+            self.close_store();
+        }
+    }
+
     fn prepare_prune(&mut self) -> Result<bool, PruneBatchOutcome> {
         // When stats are disabled and no telemetry.db exists yet, never create an empty file.
         if self.store.is_none() {
@@ -671,7 +700,9 @@ pub(super) fn spawn_worker(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let worker_path = writer_cfg.telemetry_path.clone();
     let worker_cred_path = writer_cfg.credentials_path.clone();
-    let lock_retry_interval = writer_cfg.flush_interval.max(Duration::from_millis(10));
+    let flush_interval = writer_cfg.flush_interval;
+    let lock_retry_interval = flush_interval.max(Duration::from_millis(10));
+    let client_observer = writer_cfg.client_observer.clone();
     #[cfg(test)]
     let on_flush_hook = writer_cfg.on_flush_hook.clone();
 
@@ -687,22 +718,22 @@ pub(super) fn spawn_worker(
             {
                 state.on_flush_hook = on_flush_hook;
             }
+            let mut lock_notified = false;
             if state.ensure_lock() {
                 let _ = lock_owned_tx.send(true);
+                lock_notified = true;
             }
             // Independent per-table TTL backlogs so a failure on one table never blocks
             // physical retention cleanup on the other table.
             let mut domains_backlog: Option<NaiveDate> = None;
             let mut sources_backlog: Option<NaiveDate> = None;
+            let mut next_client_flush = Instant::now() + flush_interval;
 
+            let (mailbox, ready) = &*worker_mailbox.inner;
             loop {
-                let (batch, flush_requested, heartbeat, prune_today, shutting_down) = {
-                    let mut mb = worker_mailbox
-                        .inner
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    loop {
+                let (batch, dataplane_flush, heartbeat, prune_today, shutting_down) = {
+                    let mut mb = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                    let dp_flush = loop {
                         let has_flush = mb.flush_requested
                             || !mb.pending_usage.is_empty()
                             || !mb.pending_domains.is_empty()
@@ -710,35 +741,41 @@ pub(super) fn spawn_worker(
                         let has_prune = mb.prune_requested.is_some()
                             || domains_backlog.is_some()
                             || sources_backlog.is_some();
-                        if mb.shutdown || has_flush || (has_prune && state.has_lock()) {
-                            break;
+                        let clients_due = client_observer.is_some()
+                            && state.has_lock()
+                            && Instant::now() >= next_client_flush;
+                        if mb.shutdown
+                            || has_flush
+                            || clients_due
+                            || (has_prune && state.has_lock())
+                        {
+                            break has_flush;
                         }
-                        if !state.has_lock() {
-                            let (guard, timeout_res) = worker_mailbox
-                                .inner
-                                .1
-                                .wait_timeout(mb, lock_retry_interval)
-                                .unwrap_or_else(|e| e.into_inner());
-                            mb = guard;
-                            if timeout_res.timed_out() {
-                                break;
-                            }
+                        let timeout = if !state.has_lock() {
+                            lock_retry_interval
+                        } else if client_observer.is_some() {
+                            next_client_flush.saturating_duration_since(Instant::now())
                         } else {
-                            mb = worker_mailbox
-                                .inner
-                                .1
-                                .wait(mb)
-                                .unwrap_or_else(|e| e.into_inner());
+                            mb = ready.wait(mb).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        };
+                        let (guard, result) = ready
+                            .wait_timeout(mb, timeout)
+                            .unwrap_or_else(|e| e.into_inner());
+                        mb = guard;
+                        if result.timed_out() && !state.has_lock() {
+                            break false;
                         }
-                    }
-                    let flush_req = mb.flush_requested
-                        || !mb.pending_usage.is_empty()
-                        || !mb.pending_domains.is_empty()
-                        || !mb.pending_sources.is_empty();
+                    };
                     let batch = mb.take_rollup();
                     let heartbeat = mb.heartbeat.take();
-                    let prune_today = mb.prune_requested.take();
-                    (batch, flush_req, heartbeat, prune_today, mb.shutdown)
+                    // Leave the initial prune pending across advisory lock retries.
+                    let prune_today = if state.has_lock() {
+                        mb.prune_requested.take()
+                    } else {
+                        None
+                    };
+                    (batch, dp_flush, heartbeat, prune_today, mb.shutdown)
                 };
                 let (rollup, recorded_at) = batch;
 
@@ -747,12 +784,31 @@ pub(super) fn spawn_worker(
                     sources_backlog = Some(sources_backlog.map_or(today, |d| d.max(today)));
                 }
 
-                if !state.has_lock() && state.ensure_lock() {
-                    let _ = lock_owned_tx.send(true);
+                if !state.has_lock() {
+                    state.ensure_lock();
                 }
 
-                if flush_requested || !rollup.is_empty() || !state.retained_usage.is_empty() {
+                if dataplane_flush || !rollup.is_empty() || !state.retained_usage.is_empty() {
                     state.flush_and_heartbeat(rollup, &recorded_at, heartbeat);
+                }
+
+                if !lock_notified && state.has_lock() {
+                    let _ = lock_owned_tx.send(true);
+                    lock_notified = true;
+                }
+
+                if let Some(observer) = client_observer.as_ref()
+                    && state.has_lock()
+                    && (shutting_down || Instant::now() >= next_client_flush)
+                {
+                    next_client_flush = Instant::now() + flush_interval;
+                    let (clients, dropped) = observer.take_all();
+                    if dropped > 0 {
+                        state.warn_rate_limited(&format!("dropped {dropped} client observations"));
+                    }
+                    if !clients.is_empty() {
+                        state.flush_clients(&clients, Utc::now());
+                    }
                 }
 
                 if shutting_down {
@@ -760,6 +816,9 @@ pub(super) fn spawn_worker(
                 }
 
                 if state.has_lock() {
+                    if prune_today.is_some() {
+                        state.prune_clients_once(Utc::now());
+                    }
                     if let Some(today) = domains_backlog {
                         domains_backlog = match state.prune_domains_one_batch(today) {
                             PruneBatchOutcome::Done | PruneBatchOutcome::Error => None,

@@ -281,6 +281,7 @@ async fn edge_quota_isolates_cross_tenant_drift_manual_unprovisioned_and_public_
 
     // Serve via build_public_router to verify public HTTPS route registration too.
     let app = sbm::server::build_public_router(AppState {
+        client_observer: None,
         settings: Arc::new(s.clone()),
         readers: ReadOnlyStorePool::open(&s.database_path, 2).unwrap(),
         telemetry: ReadOnlyTelemetryPool::open_telemetry(&s.database_path, 2).unwrap(),

@@ -1,5 +1,6 @@
 mod account;
 mod check;
+mod clients;
 mod db;
 mod deploy;
 mod fanout;
@@ -272,6 +273,21 @@ enum Commands {
     Traffic {
         #[command(subcommand)]
         action: TrafficAction,
+    },
+
+    /// Inspect observed client versions/types (30d portal-wide) and 7d portal source IPs.
+    Clients {
+        /// Optional username for single-account client and 7-day source IP breakdown.
+        user: Option<String>,
+        /// List flat per-client details across all enabled accounts (including idle).
+        #[arg(long, conflicts_with = "user")]
+        all: bool,
+        /// Redact 7-day source IPs and /24·/48 prefixes in both table and JSON output.
+        #[arg(long)]
+        redact: bool,
+        /// Emit versioned machine-readable JSON (`schema_version: 1`).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Query authoritative VPS provider billing usage and reset dates locally (read-only).
@@ -746,6 +762,17 @@ pub(super) fn run() -> Result<(), String> {
                 return Ok(());
             };
             traffic::run_traffic_command(&settings, action, &ui)
+        }
+        Commands::Clients {
+            user,
+            all,
+            redact,
+            json,
+        } => {
+            let Some(settings) = forward_or_load_local_settings(&cli)? else {
+                return Ok(());
+            };
+            clients::run_clients_command(&settings, user, all, redact, json, &ui)
         }
         Commands::Billing(args) => operator::billing(&cli, args, &ui),
         Commands::Live {

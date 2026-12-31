@@ -34,23 +34,16 @@
 
 ---
 
-## 3. v0.23.0 · 轻量全端客户端版本与端型观测（草案）
+## 3. v0.23.0 · 轻量全端客户端版本与端型观测
 
-**TL;DR：** 管理员可通过 `sbm clients`（总览 / `--all` / `<user>`）只读查看各账户近期 `sbc` 版本、内核版本与移动端客户端类型，并同步关联门户节点近 7 天来源 IP/网段；零客户端持久化追踪种子、零 `sbm.db` 迁移，维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"` 零破坏上线，开启 `v0.24.0` 大清仓前的现网观测窗口。
+**TL;DR：** 管理员用 `sbm clients` 只读查看过去 30 天门户观测到的客户端类型、版本与内核版本，并对照门户节点近 7 天的来源 IP 和网段；不跟踪设备、不迁移 `sbm.db`，保持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"`。
 
-### 架构边界
-
-- **极简 `account_clients` 表、无追踪种子、零 `sbm.db` 迁移**：
-  - 在 `telemetry.db` 以纯增式 DDL 自动创建 `account_clients (account_id, client_key)` 及 `(last_seen_at)` 索引（不触碰 `sbm.db` schema、不进 `deploy --migrate` 门禁、可随时无损回滚），不持久化控制面 `PeerIp`。
-  - **零每机追踪种子**：无客户端新增磁盘文件、无配置字段、无卸载哨兵竞态；`sbc` 在已鉴权元数据白名单请求（`/sub/{token}`、`?format=sbc`、`/usage`、`/files/manifest.json`）发送无追踪性的 `User-Agent: sbc/<build_version> (<platform>)` 与 `X-SBC-Core-Version`（`.sig` 与制品/规则下载一律无头）。
-  - 采集入口严格收口在门户路由返回成功（`200`/`304`）且为 `Method::GET` 的已鉴权元数据路由，非阻塞写入 `WriterMailbox` 有界控制面缓冲并由单一 `TelemetryWriter` 60s 刷盘（独立于 `traffic_stats.enabled` 与 `--no-collector`）；统一 UTC RFC3339 时间戳与 30 天滑窗分批清理。
-  - 严格锚定 UA 分类器：`sbc/<ver> (<platform>)` 按 `sbc:<platform>` 聚合记录最新 `sbc` 版本、`sing-box` 内核版本与 `last_subscription_at`；无 `sbc/` UA 的 `sbc` 端点请求归 `sbc-legacy`；移动端默认 `/sub/{token}` 官方 UA 识别 `SFA`/Android、`SFI`/iOS、`SFM`/macOS、`SFT`/tvOS 与内核版本，其他未知归 `mobile-unknown`。
-- **诚实双口径只读视图 `sbm clients`**：
-  - 统一走 `forward_over_ssh`、版本化 `--json`（`schema_version: 1`）与 `--redact`（与 `traffic sources`/`live` 同口径脱敏 7 天来源 IP 与网段）：
-    - `sbm clients`（总览）：顶部呈现活跃账户版本分布（`sbc` 版本、内核版本、移动端类型），每账户行展示 30 天内观测到的客户端端型/版本并融合门户近 7 天来源 IP/网段数（显式标注双口径：`Clients: portal-wide 30d` vs `Sources: <scope_node> 7d dataplane`）。
-    - `sbm clients --all`（与 `<user>` 互斥）：平铺全部活跃账户的客户端版本明细。
-    - `sbm clients <user>`：单账户客户端版本明细 + 复用 `build_sources_report` 的近 7 天来源 IP 与 `/24`·`/48` 网段明细。
-  - 维持代码默认 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"`，待现网运行一个观测周期、看清旧端分布后再择机启动 `v0.24.0` 维护窗口。
+- **采集边界**：仅记录已鉴权且成功（`200` / `304`）的元数据 `GET`：`/sub/{token}`（含 `?format=sbc` 和移动端订阅）及其 `/usage`、`/quota`、`/files/manifest.json` 子路径。`sbc` 在白名单请求上发送 `User-Agent: sbc/<build_version> (<platform>)` 和可用的 `X-SBC-Core-Version`，签名、制品与规则下载不附带这些标头。无设备标识，不存原始 UA 或控制面 IP。
+- **存储与保留**：`telemetry.db` 增量建表 `account_clients`，每个 `(account_id, client_key)` 仅保留最新版本组合、首次和最近观测时间及最近订阅时间。`client_key` 为封闭的 14 键枚举：6 个桌面平台、`sbc:other`、`sbc-legacy`、`sfa`、`sfi`、`sfm`、`sft`、`sing-box`、`mobile-unknown`。有界 `ClientObserver` 非阻塞合并，单写者默认每 60 秒刷盘，不依赖流量统计或 gRPC 采集。按 UTC 滚动 30 天，利用 `last_seen_at` 索引以单条 `DELETE` 清理过期行；查询时也过滤过期记录和订阅时间。
+- **双口径只读视图**：控制面为门户全局 30 天，数据面仅计门户节点按配置时区的最近 7 个自然日，不含 Edge。支持 SSH 转发、`--json`（`schema_version: 1`）及 `--redact`（表格和 JSON 均脱敏来源 IP 与 `/24`、`/48` 网段）。
+  - `sbm clients`：`Coverage` 将启用账户划分为已观测、仅数据面有记录（`dataplane-only`）和空闲三组。版本和端型分布按桶内账户去重；总览逐账户列出前两组及来源 IP、网段数。
+  - `sbm clients --all`：平铺全部启用账户的逐客户端明细，无观测的账户也各列一行。
+  - `sbm clients <user>`（与 `--all` 互斥）：查看单账户客户端明细及逐 IP 流量，可查已停用账户。所有视图均在聚合前排除已删除账户。
 
 ---
 
@@ -60,7 +53,7 @@
 
 - **`sbm` / `sbmd` 独立工作区 Crate 拆分与编译期硬隔离**：
   - **`sbm`（纯工作站运维 CLI）**：承载 `config`、`key`、`version`、`check`、`billing`、`notify`、`release`、`deploy`、`rollback`、`gc`、`provision`、`quota sync|timer|status` 及经 SSH 转发至 VPS `sbmd` 的远程命令；移除工作站 `--local` 服务端模式，暂不纳入工作站原位自升级（继续 `sbm version --check` + SHA256SUMS 安装）。
-  - **`sbmd`（VPS 受管服务端与本机排障二进制）**：承载 `serve`、`reconcile`、内部 `_*` RPC，并**保留 `account` / `secret` / `db` / `traffic` / `live` / `quota` / `tls` / `gc` / `check` 本机运维命令**，既承接工作站 SSH 转发，也方便应急直连 VPS 排障。
+  - **`sbmd`（VPS 受管服务端与本机排障二进制）**：承载 `serve`、`reconcile`、内部 `_*` RPC，并**保留 `account` / `secret` / `db` / `traffic` / `live` / `clients` / `quota` / `tls` / `gc` / `check` 本机运维命令**，既承接工作站 SSH 转发，也方便应急直连 VPS 排障。
   - **编译期依赖硬隔离**：共享领域库（`sbm-model`、`sbm-crypto`、`sbm-config`、`sbm-ui` 及必要的精简公共协议/配置库），由 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 强制校验——`sbmd` 严禁依赖 SMTP（`lettre`）、云厂商 `provider`、`quota_timer`、`quota_alert`；`sbm` 严禁依赖 `axum`、`rusqlite`、`sbm-web`、`instant-acme`、`prost`。
   - **一次性 VPS 切换**：借本轮基线重置窗口同步更新发布资产（`sbm` + `sbmd`）、systemd 单元、部署路径（`/usr/local/bin/sbmd`）与 SSH 转发目标，不长期背负双二进制名兼容壳；完成硬切后从 `v0.24.0` 新基线起恢复严格 `dep-<seq>` 回滚契约。
 - **保留现网数据的全员凭据轮换与强制客户端升级**：

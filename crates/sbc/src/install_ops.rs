@@ -199,7 +199,9 @@ pub async fn cmd_install(
         );
     }
 
+    let initial = storage.load_state().unwrap_or_default();
     let portal = PortalClient {
+        core_version: initial.installed_sing_box_version,
         progress: crate::commands::progress::observer(json_out),
         ..Default::default()
     };
@@ -249,7 +251,7 @@ pub async fn cmd_install(
         &host.member_path(Layout::current_os().host_service_entry()),
         &catalog.sbc_version,
     )?;
-    let initial_link_id = storage.load_state().unwrap_or_default().link_id;
+    let initial_link_id = initial.link_id;
     let (usage, quota) = tokio::join!(portal.fetch_usage(&link), portal.fetch_quota(&link));
 
     let route_override = match &args.route {

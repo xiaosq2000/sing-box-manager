@@ -1094,6 +1094,59 @@ async fn stalled_writer_shutdown_completes_within_budget_without_hanging_runtime
 }
 
 #[tokio::test]
+async fn clients_prune_on_tick_and_drain_before_deadline_on_shutdown() {
+    use crate::telemetry::{ClientKey, ClientObservation, ClientObserver};
+    let dir = std::env::temp_dir().join(format!(
+        "sbm-client-prune-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("telemetry.db");
+    let mut db = TelemetryStore::open(&path).unwrap();
+    let observer = ClientObserver::new();
+    let mut cfg = TelemetryWriterConfig::new(path.clone(), "UTC".into());
+    cfg.client_observer = Some(observer.clone());
+    cfg.prune_interval = Duration::from_millis(25);
+    let (stop, rx) = watch::channel(false);
+    let service = tokio::spawn(run_telemetry_service(None, cfg, rx));
+
+    let obs = |at| ClientObservation {
+        account_id: 1,
+        client_key: ClientKey::SbcLegacy,
+        client_version: None,
+        core_version: None,
+        first_seen_at: at,
+        last_seen_at: at,
+        last_subscription_at: None,
+    };
+    let expired = Utc::now() - chrono::Duration::days(31);
+    // Insert after the initial prune; the next tick must clean it up without any requests.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    db.apply_client_deltas(&[obs(expired)], expired).unwrap();
+    let count = || {
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM account_clients", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    observer.record(obs(Utc::now()));
+    stop.send(true).unwrap();
+    service.await.unwrap();
+    assert_eq!(count(), 1);
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn stats_disabled_self_heals_lock_and_drains_large_expired_domain_backlog() {
     let dir = std::env::temp_dir().join(format!(
         "sbm-f09-f10-prune-{}-{}",
@@ -1624,5 +1677,83 @@ async fn stats_disabled_drains_expired_source_ips_7d_backlog() {
     let _ = stop_tx.send(true);
     svc.await.unwrap();
     assert_eq!(remaining, 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn client_observations_survive_lock_handoff_and_notify_lock_owner() {
+    use crate::telemetry::{ClientKey, ClientObservation, ClientObserver};
+
+    let dir = std::env::temp_dir().join(format!(
+        "sbm-cl-handoff-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let tpath = telemetry_db_path(&dir.join("sbm.db"));
+    let held = try_acquire_telemetry_lock(&tpath).unwrap().unwrap();
+
+    let observer = ClientObserver::new();
+    let now = Utc::now();
+    observer.record(ClientObservation {
+        account_id: 7,
+        client_key: ClientKey::Sfi,
+        client_version: Some("1.12.1".into()),
+        core_version: Some("1.11.3".into()),
+        first_seen_at: now,
+        last_seen_at: now,
+        last_subscription_at: Some(now),
+    });
+
+    let mut wcfg = TelemetryWriterConfig::new(tpath.clone(), "UTC".into());
+    wcfg.flush_interval = Duration::from_millis(20);
+    wcfg.prune_interval = Duration::from_secs(3600);
+    wcfg.shutdown_timeout = Duration::from_secs(3);
+    wcfg.client_observer = Some(observer.clone());
+
+    let mailbox = WriterMailbox::new();
+    let done = Arc::new(tokio::sync::Notify::new());
+    let (lock_tx, mut lock_rx) = watch::channel(false);
+    let worker = writer::spawn_worker(&wcfg, mailbox.clone(), Arc::clone(&done), lock_tx).unwrap();
+
+    // Let several flush intervals elapse while locked: observations must NOT be dropped.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!*lock_rx.borrow());
+    assert!(!tpath.exists());
+
+    // Release lock: worker must notify lock_owned_tx AND flush buffered clients.
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*lock_rx.borrow() {
+            lock_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("worker must notify lock ownership after handoff");
+
+    let mut count = 0i64;
+    for _ in 0..50 {
+        if let Ok(Some(ro)) = TelemetryStore::open_read_only(&tpath) {
+            count = ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM account_clients", [], |r| r.get(0))
+                .unwrap_or(0);
+            if count == 1 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(count, 1);
+
+    let done_fut = done.notified();
+    tokio::pin!(done_fut);
+    done_fut.as_mut().enable();
+    if !mailbox.submit_shutdown(TelemetryRollup::default(), "2026-12-31T00:00:00Z".into()) {
+        tokio::time::timeout(Duration::from_secs(2), done_fut)
+            .await
+            .unwrap();
+    }
+    worker.join().unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }

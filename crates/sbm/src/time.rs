@@ -3,6 +3,11 @@
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use chrono_tz::Tz;
 
+/// Fixed-width UTC seconds for lexicographically ordered telemetry timestamps.
+pub fn format_utc_rfc3339(ts: DateTime<Utc>) -> String {
+    ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 /// Billing cycle boundaries in the configured local timezone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BillingCycle {

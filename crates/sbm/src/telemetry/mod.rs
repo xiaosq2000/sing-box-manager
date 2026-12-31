@@ -8,6 +8,7 @@
 //! - Uses additive-only `CREATE TABLE IF NOT EXISTS` DDL so future releases never require a
 //!   `deploy --migrate` maintenance window or block rollbacks.
 
+mod clients;
 mod queries;
 mod sources;
 mod writer;
@@ -26,6 +27,13 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use crate::store::{Store, assert_safe_sqlite_version};
 
+#[cfg(test)]
+use clients::MAX_PENDING_CLIENT_KEYS;
+pub use clients::{
+    AccountClientsSummary, ClassifiedClient, ClientEndpointRecord, ClientKey, ClientObservation,
+    ClientObserver, ClientRouteKind, ClientsCoverage, ClientsDistribution, ClientsReport,
+    ClientsStatus, classify_client_request, client_retention_cutoff,
+};
 pub use queries::{
     NodeCycleUsage, PortalCycleSummary, PortalUserCycleTotals, UserCycleTotals,
     billed_bytes_for_raw,
@@ -114,6 +122,20 @@ CREATE INDEX IF NOT EXISTS idx_daily_source_ips_date
 
 CREATE INDEX IF NOT EXISTS idx_daily_source_ips_account_date
     ON daily_source_ips (account_id, usage_date);
+
+CREATE TABLE IF NOT EXISTS account_clients (
+    account_id INTEGER NOT NULL,
+    client_key TEXT NOT NULL,
+    client_version TEXT,
+    core_version TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_subscription_at TEXT,
+    PRIMARY KEY (account_id, client_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_account_clients_last_seen
+    ON account_clients (last_seen_at);
 "#;
 
 /// Derive the canonical sibling telemetry database path from the credentials `database_path`.
