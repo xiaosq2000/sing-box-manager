@@ -206,6 +206,15 @@ pub struct SourcesReport {
     pub sources: Option<Vec<SourceIpAggregate>>,
 }
 
+impl SourceIpAggregate {
+    pub fn apply_redaction(&mut self) {
+        self.source_ip = parse_canonical_ip(&self.source_ip)
+            .map(redact_ip)
+            .unwrap_or_else(|| "[redacted]".to_string());
+        self.prefix = redact_prefix_str(&self.prefix);
+    }
+}
+
 impl SourcesReport {
     /// Apply pre-serialization typed redaction to all IP addresses and `/24`·`/48` prefixes
     /// while preserving exact distinct IP and prefix cardinality metrics.
@@ -218,10 +227,7 @@ impl SourcesReport {
         }
         if let Some(ref mut entries) = self.sources {
             for entry in entries {
-                entry.source_ip = parse_canonical_ip(&entry.source_ip)
-                    .map(redact_ip)
-                    .unwrap_or_else(|| "[redacted]".to_string());
-                entry.prefix = redact_prefix_str(&entry.prefix);
+                entry.apply_redaction();
             }
         }
     }

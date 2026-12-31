@@ -122,8 +122,7 @@ fn render(ui: &Ui, r: &ClientsReport) {
     } else {
         render_clients(ui, r);
     }
-    if let Some(report) = &r.sources {
-        let entries = report.sources.as_deref().unwrap_or_default();
+    if let Some(entries) = &r.sources {
         if entries.is_empty() {
             println!("{}", ui.warn(&format!("7d source IPs: {sources}")));
             return;

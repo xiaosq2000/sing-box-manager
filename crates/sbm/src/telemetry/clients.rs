@@ -6,14 +6,17 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Serialize;
 
-use super::{SourcesReport, SourcesStatus, TelemetryStore};
+use super::{SourceIpAggregate, SourcesStatus, TelemetryStore};
 use crate::config::TrafficStatsSettings;
 use crate::store::AccountMeta;
 use crate::time::{format_utc_rfc3339, local_date};
 
-pub const CLIENTS_SCHEMA_VERSION: u32 = 1;
-pub const CLIENT_RETENTION_DAYS: usize = 30;
-pub const MAX_PENDING_CLIENT_KEYS: usize = 10_000;
+const CLIENTS_SCHEMA_VERSION: u32 = 1;
+const CLIENT_RETENTION_DAYS: usize = 30;
+#[cfg(test)]
+pub(super) const MAX_PENDING_CLIENT_KEYS: usize = 10_000;
+#[cfg(not(test))]
+const MAX_PENDING_CLIENT_KEYS: usize = 10_000;
 const MAX_VERSION_LEN: usize = 32;
 
 pub fn client_retention_cutoff(now_utc: DateTime<Utc>) -> DateTime<Utc> {
@@ -370,29 +373,16 @@ pub struct ClientsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distribution: Option<ClientsDistribution>,
     pub accounts: Vec<AccountClientsSummary>,
-    // Keep one owner of IP/prefix redaction; only the per-IP array goes on the wire.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_sources"
-    )]
-    pub sources: Option<SourcesReport>,
-}
-
-fn serialize_sources<S: serde::Serializer>(
-    report: &Option<SourcesReport>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    report
-        .as_ref()
-        .and_then(|r| r.sources.as_deref())
-        .unwrap_or_default()
-        .serialize(serializer)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<SourceIpAggregate>>,
 }
 
 impl ClientsReport {
     pub fn apply_redaction(&mut self) {
-        if let Some(sources) = &mut self.sources {
-            sources.apply_redaction();
+        if let Some(entries) = &mut self.sources {
+            for entry in entries {
+                entry.apply_redaction();
+            }
         }
         self.redacted = true;
     }
@@ -568,7 +558,7 @@ impl TelemetryStore {
             coverage: target.is_none().then_some(coverage),
             distribution: target.is_none().then_some(distribution),
             accounts,
-            sources: target.map(|_| sources),
+            sources: target.map(|_| sources.sources.unwrap_or_default()),
         })
     }
 }

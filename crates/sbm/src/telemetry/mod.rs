@@ -27,11 +27,12 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use crate::store::{Store, assert_safe_sqlite_version};
 
+#[cfg(test)]
+use clients::MAX_PENDING_CLIENT_KEYS;
 pub use clients::{
-    AccountClientsSummary, CLIENT_RETENTION_DAYS, CLIENTS_SCHEMA_VERSION, ClassifiedClient,
-    ClientEndpointRecord, ClientKey, ClientObservation, ClientObserver, ClientRouteKind,
-    ClientsCoverage, ClientsDistribution, ClientsReport, ClientsStatus, MAX_PENDING_CLIENT_KEYS,
-    classify_client_request, client_retention_cutoff,
+    AccountClientsSummary, ClassifiedClient, ClientEndpointRecord, ClientKey, ClientObservation,
+    ClientObserver, ClientRouteKind, ClientsCoverage, ClientsDistribution, ClientsReport,
+    ClientsStatus, classify_client_request, client_retention_cutoff,
 };
 pub use queries::{
     NodeCycleUsage, PortalCycleSummary, PortalUserCycleTotals, UserCycleTotals,

@@ -731,9 +731,9 @@ pub(super) fn spawn_worker(
 
             let (mailbox, ready) = &*worker_mailbox.inner;
             loop {
-                let (batch, dataplane_flush, clients_due, heartbeat, prune_today, shutting_down) = {
+                let (batch, dataplane_flush, heartbeat, prune_today, shutting_down) = {
                     let mut mb = mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                    let (dp_flush, c_due) = loop {
+                    let dp_flush = loop {
                         let has_flush = mb.flush_requested
                             || !mb.pending_usage.is_empty()
                             || !mb.pending_domains.is_empty()
@@ -741,11 +741,15 @@ pub(super) fn spawn_worker(
                         let has_prune = mb.prune_requested.is_some()
                             || domains_backlog.is_some()
                             || sources_backlog.is_some();
-                        let c_due = client_observer.is_some()
+                        let clients_due = client_observer.is_some()
                             && state.has_lock()
                             && Instant::now() >= next_client_flush;
-                        if mb.shutdown || has_flush || c_due || (has_prune && state.has_lock()) {
-                            break (has_flush, c_due);
+                        if mb.shutdown
+                            || has_flush
+                            || clients_due
+                            || (has_prune && state.has_lock())
+                        {
+                            break has_flush;
                         }
                         let timeout = if !state.has_lock() {
                             lock_retry_interval
@@ -760,7 +764,7 @@ pub(super) fn spawn_worker(
                             .unwrap_or_else(|e| e.into_inner());
                         mb = guard;
                         if result.timed_out() && !state.has_lock() {
-                            break (false, false);
+                            break false;
                         }
                     };
                     let batch = mb.take_rollup();
@@ -771,7 +775,7 @@ pub(super) fn spawn_worker(
                     } else {
                         None
                     };
-                    (batch, dp_flush, c_due, heartbeat, prune_today, mb.shutdown)
+                    (batch, dp_flush, heartbeat, prune_today, mb.shutdown)
                 };
                 let (rollup, recorded_at) = batch;
 
@@ -783,22 +787,19 @@ pub(super) fn spawn_worker(
                 if !state.has_lock() {
                     state.ensure_lock();
                 }
+
+                if dataplane_flush || !rollup.is_empty() || !state.retained_usage.is_empty() {
+                    state.flush_and_heartbeat(rollup, &recorded_at, heartbeat);
+                }
+
                 if !lock_notified && state.has_lock() {
                     let _ = lock_owned_tx.send(true);
                     lock_notified = true;
                 }
 
-                if dataplane_flush || !rollup.is_empty() || !state.retained_usage.is_empty() {
-                    state.flush_and_heartbeat(rollup, &recorded_at, heartbeat);
-                    if !lock_notified && state.has_lock() {
-                        let _ = lock_owned_tx.send(true);
-                        lock_notified = true;
-                    }
-                }
-
                 if let Some(observer) = client_observer.as_ref()
                     && state.has_lock()
-                    && (clients_due || shutting_down || Instant::now() >= next_client_flush)
+                    && (shutting_down || Instant::now() >= next_client_flush)
                 {
                     next_client_flush = Instant::now() + flush_interval;
                     let (clients, dropped) = observer.take_all();
