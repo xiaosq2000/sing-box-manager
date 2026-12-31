@@ -4,7 +4,7 @@
 //! - Single-axis `CaptureMode` (`Off <-> Proxy <-> Tun`) transactional state machine
 //! - Thin single-unit `sbc run` supervisor (`PR_SET_PDEATHSIG` / Win32 Job Object + rotating logs)
 //! - Loopback Clash API REST + RFC 6455 WebSocket client
-//! - Pure-Rust `tokio` + `hyper` + `tokio-rustls` diagnostic engine
+//! - Pure-Rust `reqwest` + `rustls` diagnostic engine
 //! - Portal client & immutable core and rule store
 //! - Private reminder receipts and ports for notifications, services, shell, desktop proxy and TUN
 

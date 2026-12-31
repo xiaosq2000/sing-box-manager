@@ -4,26 +4,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{ClientConfig, RootCertStore};
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
-use tokio_rustls::TlsConnector;
 
-/// Aborting on drop also covers cancellation before response headers arrive.
-#[allow(dead_code)]
-pub(crate) struct ConnDriver(pub(crate) tokio::task::JoinHandle<()>);
-
-impl Drop for ConnDriver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-#[allow(dead_code)]
-pub fn tls_connector_with_roots(roots: Option<Arc<RootCertStore>>) -> Result<TlsConnector, String> {
-    let config = tls_client_config(roots)?;
-    Ok(TlsConnector::from(Arc::new(config)))
-}
-
-pub(crate) fn tls_client_config(roots: Option<Arc<RootCertStore>>) -> Result<ClientConfig, String> {
+fn tls_client_config(roots: Option<Arc<RootCertStore>>) -> Result<ClientConfig, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -84,7 +66,7 @@ fn default_root_cert_store() -> Arc<RootCertStore> {
 
 /// Parse PEM-encoded X.509 certificates into `store` using standard Base64 decoding.
 #[cfg(feature = "e2e-test-hooks")]
-pub fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
+fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
     let mut in_block = false;
     let mut b64 = String::new();
     for line in pem.lines() {
@@ -100,44 +82,6 @@ pub fn add_pem_certs_to_store(store: &mut RootCertStore, pem: &str) {
             b64.clear();
         } else if in_block {
             b64.push_str(trimmed);
-        }
-    }
-}
-
-const MAX_LINE: usize = 8 * 1024;
-const MAX_HEADERS: usize = 64 * 1024;
-
-#[allow(dead_code)]
-#[derive(Debug)]
-pub(crate) enum HeaderError {
-    Io,
-    UnexpectedEof,
-    LimitExceeded,
-}
-
-#[allow(dead_code)]
-pub(crate) async fn read_header_line_bounded(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    total_bytes: &mut usize,
-) -> Result<String, HeaderError> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.map_err(|_| HeaderError::Io)?;
-        if available.is_empty() {
-            return Err(HeaderError::UnexpectedEof);
-        }
-        let nl_pos = available.iter().position(|&b| b == b'\n');
-        let take = nl_pos.map(|p| p + 1).unwrap_or(available.len());
-        if buf.len().saturating_add(take) > MAX_LINE
-            || total_bytes.saturating_add(take) > MAX_HEADERS
-        {
-            return Err(HeaderError::LimitExceeded);
-        }
-        buf.extend_from_slice(&available[..take]);
-        *total_bytes += take;
-        reader.consume(take);
-        if nl_pos.is_some() {
-            return Ok(String::from_utf8_lossy(&buf).to_string());
         }
     }
 }
