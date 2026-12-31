@@ -19,7 +19,7 @@ use crate::proto::{
     ConnectionEvents, DEFAULT_STREAM_INTERVAL_NS, SUBSCRIBE_CONNECTIONS_PATH,
     SubscribeConnectionsRequest, encode_grpc_frame,
 };
-use crate::time::local_date;
+use crate::time::{format_utc_rfc3339, local_date};
 
 mod live;
 mod tracker;
@@ -336,7 +336,7 @@ pub async fn run_telemetry_service(
     // Bounded asynchronous shutdown: submit non-blockingly and await worker completion
     // notification without spawning a blocking join task that could hang Tokio runtime drop.
     let final_rollup = tracker.map(|mut t| t.drain_rollups()).unwrap_or_default();
-    let recorded_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let recorded_at = format_utc_rfc3339(Utc::now());
     let done_fut = done_notify.notified();
     tokio::pin!(done_fut);
     done_fut.as_mut().enable();

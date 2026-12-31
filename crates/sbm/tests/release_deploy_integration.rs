@@ -217,6 +217,7 @@ async fn serve_release(
     store.ensure_all_nodes_secrets(&settings).unwrap();
     let acct = store.create_account("alice", &SUPPORTED_PROTOCOLS).unwrap();
     let app = build_router(AppState {
+        client_observer: None,
         readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         telemetry: sbm::server::ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2)
             .unwrap(),

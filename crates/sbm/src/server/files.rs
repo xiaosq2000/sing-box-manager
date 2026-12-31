@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use super::AppState;
 use super::routes::private_headers;
 use crate::config::ServerSettings;
+use crate::telemetry::ClientRouteKind;
 
 const EMBEDDED_INSTALL_SH: &str = include_str!("../../../../scripts/client/install.sh");
 const EMBEDDED_INSTALL_PS1: &str = include_str!("../../../../scripts/client/install.ps1");
@@ -303,10 +304,16 @@ impl HttpBody for AsyncFileBody {
 pub(super) async fn subscription_file(
     State(state): State<AppState>,
     AxumPath((token, rel_path)): AxumPath<(String, String)>,
+    method: Method,
+    req_headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = state.authenticated(token, |_, _, _| Ok(())).await {
-        return status.into_response();
-    }
+    let account_id = match state
+        .authenticated(token, |_, _, row| Ok(row.account.id))
+        .await
+    {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
     if !is_safe_relative_path(&rel_path) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -334,6 +341,9 @@ pub(super) async fn subscription_file(
         && let Ok(val) = HeaderValue::from_str(&len.to_string())
     {
         headers.insert(header::CONTENT_LENGTH, val);
+    }
+    if method == Method::GET && rel_path == "manifest.json" {
+        state.observe_client(account_id, ClientRouteKind::SbcMetadata, &req_headers);
     }
     (StatusCode::OK, headers, Body::new(AsyncFileBody::new(file))).into_response()
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::telemetry::{DomainRowDelta, TelemetryStore, UsageRowDelta, telemetry_db_path};
+use axum::http::Method;
 use std::time::Duration;
 
 fn fixture() -> (AppState, Store, PathBuf) {
@@ -35,6 +36,7 @@ nodes:
     let mut writer = Store::open(&settings.database_path).unwrap();
     writer.ensure_all_nodes_secrets(&settings).unwrap();
     let state = AppState {
+        client_observer: None,
         readers: ReadOnlyStorePool::open(&settings.database_path, 1).unwrap(),
         telemetry: ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 1).unwrap(),
         settings: Arc::new(settings),
@@ -70,13 +72,20 @@ async fn cancelling_a_request_does_not_return_a_busy_reader_early() {
     let request = tokio::spawn(subscription_usage(
         State(state.clone()),
         AxumPath(token.clone()),
+        Method::GET,
+        HeaderMap::new(),
     ));
     ready.await.unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     let (health_response, usage) = tokio::join!(
         health(State(state.clone())),
-        subscription_usage(State(state.clone()), AxumPath(token.clone()))
+        subscription_usage(
+            State(state.clone()),
+            AxumPath(token.clone()),
+            Method::GET,
+            HeaderMap::new()
+        )
     );
     assert_eq!(health_response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(usage.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -88,9 +97,14 @@ async fn cancelling_a_request_does_not_return_a_busy_reader_early() {
     assert_eq!(state.readers.idle.lock().unwrap().len(), 1);
     drop(permit);
     assert_eq!(
-        subscription_usage(State(state.clone()), AxumPath(token))
-            .await
-            .status(),
+        subscription_usage(
+            State(state.clone()),
+            AxumPath(token),
+            Method::GET,
+            HeaderMap::new()
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     assert_eq!(state.readers.permits.available_permits(), 1);
@@ -207,6 +221,7 @@ async fn get(state: &AppState, token: String, kind: &str) -> Response {
                 state,
                 AxumPath(token),
                 Query(HashMap::new()),
+                Method::GET,
                 HeaderMap::new(),
             )
             .await
@@ -216,12 +231,13 @@ async fn get(state: &AppState, token: String, kind: &str) -> Response {
                 state,
                 AxumPath(token),
                 Query(HashMap::from([("format".into(), "sbc".into())])),
+                Method::GET,
                 HeaderMap::new(),
             )
             .await
         }
         "page" => subscription_page(state, AxumPath(token), HeaderMap::new()).await,
-        "usage" => subscription_usage(state, AxumPath(token)).await,
+        "usage" => subscription_usage(state, AxumPath(token), Method::GET, HeaderMap::new()).await,
         _ => unreachable!(),
     }
 }
@@ -365,6 +381,7 @@ async fn subscriber_usage_follows_selectable_nodes_consistently() {
                 State(state.clone()),
                 AxumPath(token.clone()),
                 Query(HashMap::from([("format".into(), "mobile".into())])),
+                Method::GET,
                 HeaderMap::new(),
             )
             .await;
@@ -382,6 +399,7 @@ async fn subscriber_usage_follows_selectable_nodes_consistently() {
             State(state.clone()),
             AxumPath(token.clone()),
             Query(HashMap::new()),
+            Method::GET,
             headers,
         )
         .await;
@@ -738,6 +756,7 @@ async fn portal_and_subscriptions_degrade_gracefully_across_missing_available_an
         State(state.clone()),
         AxumPath(token.clone()),
         Query(HashMap::new()),
+        Method::GET,
         inm_headers,
     )
     .await;
@@ -781,6 +800,7 @@ async fn profile_secret(state: &AppState, token: &str) -> Secret<String> {
         State(state.clone()),
         AxumPath(token.to_owned()),
         Query(HashMap::from([("format".into(), "sbc".into())])),
+        Method::GET,
         HeaderMap::new(),
     )
     .await;

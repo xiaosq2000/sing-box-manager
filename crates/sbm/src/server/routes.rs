@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,7 +20,7 @@ use super::files::{install_ps1, install_sh, static_or_silent_404, subscription_f
 use super::quota_view::{PortalTraffic, portal_account, portal_traffic, usage_account};
 use crate::config::{HttpsMode, ServerSettings};
 use crate::store::Store;
-use crate::telemetry::TelemetryStore;
+use crate::telemetry::{ClientRouteKind, TelemetryStore};
 use crate::tls::TlsRuntime;
 
 /// Build the public-facing strictly `GET`-only `axum` router (NO `/health/` route).
@@ -212,6 +212,7 @@ pub(super) async fn subscription(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
+    method: Method,
     req_headers: HeaderMap,
 ) -> Response {
     let snapshot = match state
@@ -228,13 +229,13 @@ pub(super) async fn subscription(
     };
 
     let format = query.get("format").map(String::as_str);
-    let (body_bytes, mobile_nodes) = match format {
+    let (body_bytes, mobile_nodes, route_kind) = match format {
         Some("sbc") => {
             let bytes = match serde_json::to_vec(&envelope) {
                 Ok(b) => b,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
-            (bytes, None)
+            (bytes, None, ClientRouteKind::SbcSubscription)
         }
         None | Some("mobile") => {
             if query.contains_key("protocol") {
@@ -275,7 +276,11 @@ pub(super) async fn subscription(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
             let includes_portal = effective_ids.contains(state.settings.portal_node_id());
-            (bytes, includes_portal.then_some(effective_ids))
+            (
+                bytes,
+                includes_portal.then_some(effective_ids),
+                ClientRouteKind::MobileSubscription,
+            )
         }
         _ => {
             return (
@@ -317,6 +322,9 @@ pub(super) async fn subscription(
         }
     }
 
+    if method == Method::GET {
+        state.observe_client(snapshot.account.id, route_kind, &req_headers);
+    }
     if matches_etag(&req_headers, &etag) {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
@@ -330,6 +338,8 @@ pub(super) async fn subscription(
 async fn subscription_quota(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
+    method: Method,
+    req_headers: HeaderMap,
 ) -> Response {
     let mut account = match state.authenticated(token, portal_account).await {
         Ok(data) if data.row.account.enabled => data,
@@ -340,7 +350,8 @@ async fn subscription_quota(
     let Some(defaults) = account.defaults.take() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match portal_traffic(&state, &account, defaults.effective_node_ids, false, None).await {
+    let ids = defaults.effective_node_ids;
+    let response = match portal_traffic(&state, &account, ids, false, None).await {
         Ok(traffic) => (
             private_headers(None),
             axum::Json(QuotaStatus {
@@ -356,12 +367,22 @@ async fn subscription_quota(
             eprintln!("sbm subscription quota unavailable: {err}");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
+    };
+    if method == Method::GET && response.status() == StatusCode::OK {
+        state.observe_client(
+            account.row.account.id,
+            ClientRouteKind::SbcMetadata,
+            &req_headers,
+        );
     }
+    response
 }
 
 pub(super) async fn subscription_usage(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
+    method: Method,
+    req_headers: HeaderMap,
 ) -> Response {
     if !state.settings.traffic_stats.enabled {
         return StatusCode::NOT_FOUND.into_response();
@@ -377,7 +398,7 @@ pub(super) async fn subscription_usage(
     if !account.portal_nodes(&state.settings, &ids) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match portal_traffic(&state, &account, ids, true, None).await {
+    let response = match portal_traffic(&state, &account, ids, true, None).await {
         Ok(PortalTraffic {
             usage: Some(mut usage),
             banners,
@@ -391,7 +412,15 @@ pub(super) async fn subscription_usage(
             eprintln!("sbm usage quota unavailable: {err}");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
+    };
+    if method == Method::GET && response.status() == StatusCode::OK {
+        state.observe_client(
+            account.row.account.id,
+            ClientRouteKind::SbcMetadata,
+            &req_headers,
+        );
     }
+    response
 }
 
 pub(super) async fn subscription_page(

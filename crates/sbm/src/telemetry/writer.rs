@@ -4,8 +4,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::params;
 
 use super::{
-    TelemetryStore, domain_retention_start, parse_canonical_ip, source_ip_retention_start,
+    ClientObservation, TelemetryStore, domain_retention_start, parse_canonical_ip,
+    source_ip_retention_start,
 };
+use crate::time::format_utc_rfc3339;
 
 fn clamp_i64(value: u64) -> i64 {
     value.min(i64::MAX as u64) as i64
@@ -357,6 +359,74 @@ impl TelemetryStore {
             }
         }
         Ok((total, true))
+    }
+
+    /// Compare against the pre-update row: an expired key starts a new history
+    /// even if hourly pruning has not run yet. Versions always move together.
+    pub fn apply_client_deltas(
+        &mut self,
+        deltas: &[ClientObservation],
+        cutoff_utc: DateTime<Utc>,
+    ) -> Result<(), String> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let cutoff = format_utc_rfc3339(cutoff_utc);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin account_clients tx: {err}"))?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO account_clients (account_id, client_key, client_version, core_version,
+                    first_seen_at, last_seen_at, last_subscription_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(account_id, client_key) DO UPDATE SET
+                    client_version = CASE WHEN last_seen_at < ?8 OR excluded.last_seen_at >= last_seen_at
+                        THEN excluded.client_version ELSE client_version END,
+                    core_version = CASE WHEN last_seen_at < ?8 OR excluded.last_seen_at >= last_seen_at
+                        THEN excluded.core_version ELSE core_version END,
+                    first_seen_at = CASE WHEN last_seen_at < ?8 THEN excluded.first_seen_at
+                        ELSE MIN(first_seen_at, excluded.first_seen_at) END,
+                    last_seen_at = CASE WHEN last_seen_at < ?8 THEN excluded.last_seen_at
+                        ELSE MAX(last_seen_at, excluded.last_seen_at) END,
+                    last_subscription_at = CASE
+                        WHEN last_seen_at < ?8 OR last_subscription_at IS NULL
+                            OR last_subscription_at < ?8 OR excluded.last_subscription_at > last_subscription_at
+                        THEN excluded.last_subscription_at ELSE last_subscription_at END"
+            ).map_err(|err| format!("prepare account_clients upsert: {err}"))?;
+            for d in deltas {
+                stmt.execute(params![
+                    d.account_id,
+                    d.client_key.as_str(),
+                    d.client_version,
+                    d.core_version,
+                    format_utc_rfc3339(d.first_seen_at),
+                    format_utc_rfc3339(d.last_seen_at),
+                    d.last_subscription_at.map(format_utc_rfc3339),
+                    cutoff,
+                ])
+                .map_err(|err| format!("upsert account_clients: {err}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|err| format!("commit account_clients: {err}"))
+    }
+
+    pub fn prune_expired_clients(&mut self, cutoff_utc: DateTime<Utc>) -> Result<usize, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin prune account_clients tx: {err}"))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM account_clients WHERE last_seen_at < ?1",
+                [format_utc_rfc3339(cutoff_utc)],
+            )
+            .map_err(|err| format!("prune account_clients: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit prune account_clients: {err}"))?;
+        Ok(deleted)
     }
 
     pub fn record_collector_health(

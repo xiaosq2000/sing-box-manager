@@ -838,6 +838,7 @@ async fn end_to_end_acme_alpn_and_http01_h2_serving_static_dir_and_hot_reload() 
 
     let tls_runtime = TlsRuntime::new(HttpsMode::Acme);
     let state = AppState {
+        client_observer: None,
         settings: Arc::clone(&settings),
         readers: sbm::server::ReadOnlyStorePool::open(&settings.database_path, 2).unwrap(),
         telemetry: sbm::server::ReadOnlyTelemetryPool::open_telemetry(&settings.database_path, 2)

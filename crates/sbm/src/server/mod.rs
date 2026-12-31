@@ -11,11 +11,15 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
+use chrono::Utc;
 
 use crate::config::ServerSettings;
 use crate::store::{AccountWithCredentials, Store};
-use crate::telemetry::{TelemetryStore, telemetry_db_path};
+use crate::telemetry::{
+    ClientObservation, ClientObserver, ClientRouteKind, TelemetryStore, classify_client_request,
+    telemetry_db_path,
+};
 use crate::tls::TlsRuntime;
 
 mod envelope;
@@ -31,9 +35,7 @@ use routes::{health, subscription, subscription_page, subscription_usage};
 use {
     crate::time::local_date,
     axum::extract::{Path as AxumPath, Query, State},
-    axum::http::{HeaderMap, header},
     axum::response::Response,
-    chrono::Utc,
     sbm_model::{Envelope, Protocol, Secret},
     serde_json::json,
     std::{collections::HashMap, fs, path::PathBuf},
@@ -156,10 +158,41 @@ pub struct AppState {
     pub settings: Arc<ServerSettings>,
     pub readers: ReadOnlyStorePool,
     pub telemetry: ReadOnlyTelemetryPool,
+    pub client_observer: Option<ClientObserver>,
     pub tls: Option<TlsRuntime>,
 }
 
 impl AppState {
+    pub(super) fn observe_client(
+        &self,
+        account_id: i64,
+        route: ClientRouteKind,
+        headers: &HeaderMap,
+    ) {
+        let Some(observer) = &self.client_observer else {
+            return;
+        };
+        let client = classify_client_request(
+            route,
+            headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            headers
+                .get("x-sbc-core-version")
+                .and_then(|v| v.to_str().ok()),
+        );
+        let now = Utc::now();
+        observer.record(ClientObservation {
+            account_id,
+            client_key: client.client_key,
+            client_version: client.client_version,
+            core_version: client.core_version,
+            first_seen_at: now,
+            last_seen_at: now,
+            last_subscription_at: route.is_subscription().then_some(now),
+        });
+    }
+
     async fn authenticated<T: Send + 'static>(
         &self,
         token: String,
