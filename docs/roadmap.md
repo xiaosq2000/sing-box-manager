@@ -1,17 +1,16 @@
 # sing-box-manager 未来路线图
 
-> 2026-12-31 · 基线 `v0.19.0`（已完成 `quota_timer` / `quota_alert` / `quota_sync` 减法重构与带超时子进程封装收敛：新增 `crates/sbm/src/process.rs` 统一 `ssh` 与 `quota_timer` 的有界并发管道排空与超时清理、移出 `quota_alert` 的 `SyncRunOrder` 并发水位编码与 `AlertPlan`、将 `quota_timer` 瘦身并拆分为 `{mod,units,systemd,tests}.rs` 移除单管理员信任边界外防御与 `quota-timer.lock`、支持软链 `systemd/user` 目录、净删 1,372 生产代码行并保持外部 CLI/JSON/YAML/systemd 契约 100% 兼容，同时修复 `sbm-model` 在 Rust 1.101 下的 Clippy 告警；更早基线含 `v0.18.0` 24×7 工作站 `sbm quota timer` 无人值守自动同步与纯 Rust `lettre` 邮件失败告警、`v0.17.0` 多节点共享用量/个人用量跨端展示、`v0.16.0` 多节点 KiwiVM 权威防爆保护闭环、`nodes.<id>` 下沉、`sbm.db` `v4→v5` 迁移、防 Edge 撤权复活门禁与 `sbm quota sync`、`v0.15.0` 订阅者 Web 门户 OKLCH 极简重构、`portal.contact` 与用量授权收敛、`v0.14.0` 手机版两层手动多节点切换、`v0.13.x` 纯 Unicode 与透明 ANSI 16 色语义、`nodes.<id>.note`、`sbc` 极简节点卡片与 `M` 键隐私遮罩、`v0.12.0` `sbm billing` 与 HTTP 收敛、`v0.11.x` 多节点无状态边缘、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个单一主题，按依赖顺序推进。
+> 2026-12-31 · 基线 `v0.20.0`（已完成 `sbm` HTTP 客户端与 RFC 8555 ACMEv2 纯 Rust 第三方库替换：在严守 `rustls + ring + webpki-roots` 护栏且全仓禁用 `rustls-platform-verifier` / `rustls-native-certs` / `system-configuration` / `core-foundation-sys` 的前提下，以 `reqwest 0.12`（`http2` + `rustls-tls-no-provider`）与 `instant-acme 0.8`（仅 `ring` 复用 `reqwest` 适配层）替换自研 `http_client.rs` 与 `acme.rs`，移出最后一个直接 `ring` 依赖并将 `ConnDriver` 归位 `collector.rs`、共用 `tls::atomic_write_file_synced`、切换原生 `acme-account.json` 与损坏/旧文件自动重建、默认致命错误分类与远端 panic/3xx 防护，净删 830 生产代码行并新增离线 HTTPS `custom_ca_roots`/bad-TLS/HTTP CONNECT 测试；更早基线含 `v0.19.0` `quota_timer`/`quota_alert`/`quota_sync` 减法重构与 `process.rs` 有界子进程封装、`v0.18.0` 24×7 工作站 `sbm quota timer` 无人值守自动同步与纯 Rust `lettre` 邮件失败告警、`v0.17.0` 多节点共享用量/个人用量跨端展示、`v0.16.0` 多节点 KiwiVM 权威防爆保护闭环、`nodes.<id>` 下沉、`sbm.db` `v4→v5` 迁移、防 Edge 撤权复活门禁与 `sbm quota sync`、`v0.15.0` 订阅者 Web 门户 OKLCH 极简重构、`portal.contact` 与用量授权收敛、`v0.14.0` 手机版两层手动多节点切换、`v0.13.x` 纯 Unicode 与透明 ANSI 16 色语义、`nodes.<id>.note`、`sbc` 极简节点卡片与 `M` 键隐私遮罩、`v0.12.0` `sbm billing` 与 HTTP 收敛、`v0.11.x` 多节点无状态边缘、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个单一主题，按依赖顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                                                 | TL;DR                                                                                                                                                                                                                  | 排期依据                                                                                        |
-| ------ | --------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| P0     | `v0.20.0` | `sbm` HTTP 客户端与 ACMEv2 纯 Rust 第三方库替换                          | 在严守纯 `rustls + ring + webpki-roots` 护栏下，用 `reqwest` 与 `instant-acme` 替换自研 [http_client.rs](../crates/sbm/src/http_client.rs) 与 [acme.rs](../crates/sbm/src/acme.rs)，消除 2,600+ 行自研传输与协议代码。 | 先在服务端/运维侧拿下最大减法收益，控制单版变更与回归半径。                                     |
-| P1     | `v0.21.0` | `sbc-core` 传输层全栈纯 Rust 第三方库瘦身                                | 在严守 `rustls + ring` 且不引入 `core-foundation-sys` 的前提下，将 `sbc-core` 的门户传输、Clash REST/WebSocket 及诊断代理层迁至 `reqwest` 与纯 Rust WebSocket 库，移除手写 HTTP/1、RFC 6455 帧解析与 SHA-1。           | 紧接 `v0.20.0` 完成全仓传输栈收敛，让 `sbm` 与 `sbc` 同步进入最精简可靠的代码状态。             |
-| P2     | `v0.22.0` | `crates/sbm` 巨型文件模块化拆分与工作站/服务端边界解耦                   | 按“公共领域 / 工作站运维 / VPS 服务端”拆解 `crates/sbm` 内 7 个巨型单文件，同时保持 VPS 单二进制名与历史 `dep-<seq>` 回滚 100% 零破坏，为后续独立 crate 拆分铺平跑道。                                                 | 先完成零破坏的代码分层，再在观测期后一次切换 `sbmd`，避免双名兼容壳与重复搬家。                 |
-| P3     | `v0.23.0` | 轻量全端客户端版本与端型观测（`sbm clients`）                            | 管理员可通过 `sbm clients`（总览/`--all`/`<user>`）只读查看各账户近期 `sbc` 版本、内核版本、移动端客户端类型并关联门户近 7 天来源 IP/网段，零客户端持久化追踪种子、零 `sbm.db` 迁移、维持 `0.7.0` 下限。               | 零依赖 Edge 采集，在完成全套内部重构后上线现网开启观测窗口，为 `v0.24.0` 硬切提供真实数据依据。 |
-| P4     | `v0.24.0` | 基线重置维护窗口：`sbm`/`sbmd` 独立 Crate 拆分、强制升级与历史兼容大清仓 | 借唯一一次计划维护窗口完成 `sbm`（纯工作站 CLI）与 `sbmd`（VPS 受管服务端）独立 crate 切换、保留现网数据的原地全员凭据轮换、抬高 `minimum_sbc_version` 强制升级，并按清单清仓 `0.7.0–v0.16.x` 历史兼容层与旧迁移链。   | 将所有破坏性架构收口与兼容清仓集中在同一次维护窗口，新基线起恢复严格 `dep-<seq>` 回滚。         |
-| P5     | `v0.25.0` | Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测               | 为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。                                               | 在干净的 `sbm` / `sbmd` 模块化新基线上交付多节点计量与精细配额主线功能。                        |
+| 优先级 | 版本      | 单一主题                                                                 | TL;DR                                                                                                                                                                                                                | 排期依据                                                                                        |
+| ------ | --------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| P0     | `v0.21.0` | `sbc-core` 传输层全栈纯 Rust 第三方库瘦身                                | 在严守 `rustls + ring` 且不引入 `core-foundation-sys` 的前提下，将 `sbc-core` 的门户传输、Clash REST/WebSocket 及诊断代理层迁至 `reqwest` 与纯 Rust WebSocket 库，移除手写 HTTP/1、RFC 6455 帧解析与 SHA-1。         | 紧接 `v0.20.0` 完成全仓传输栈收敛，让 `sbm` 与 `sbc` 同步进入最精简可靠的代码状态。             |
+| P1     | `v0.22.0` | `crates/sbm` 巨型文件模块化拆分与工作站/服务端边界解耦                   | 按“公共领域 / 工作站运维 / VPS 服务端”拆解 `crates/sbm` 内 7 个巨型单文件，同时保持 VPS 单二进制名与历史 `dep-<seq>` 回滚 100% 零破坏，为后续独立 crate 拆分铺平跑道。                                               | 先完成零破坏的代码分层，再在观测期后一次切换 `sbmd`，避免双名兼容壳与重复搬家。                 |
+| P2     | `v0.23.0` | 轻量全端客户端版本与端型观测（`sbm clients`）                            | 管理员可通过 `sbm clients`（总览/`--all`/`<user>`）只读查看各账户近期 `sbc` 版本、内核版本、移动端客户端类型并关联门户近 7 天来源 IP/网段，零客户端持久化追踪种子、零 `sbm.db` 迁移、维持 `0.7.0` 下限。             | 零依赖 Edge 采集，在完成全套内部重构后上线现网开启观测窗口，为 `v0.24.0` 硬切提供真实数据依据。 |
+| P3     | `v0.24.0` | 基线重置维护窗口：`sbm`/`sbmd` 独立 Crate 拆分、强制升级与历史兼容大清仓 | 借唯一一次计划维护窗口完成 `sbm`（纯工作站 CLI）与 `sbmd`（VPS 受管服务端）独立 crate 切换、保留现网数据的原地全员凭据轮换、抬高 `minimum_sbc_version` 强制升级，并按清单清仓 `0.7.0–v0.16.x` 历史兼容层与旧迁移链。 | 将所有破坏性架构收口与兼容清仓集中在同一次维护窗口，新基线起恢复严格 `dep-<seq>` 回滚。         |
+| P4     | `v0.25.0` | Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测               | 为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。                                             | 在干净的 `sbm` / `sbmd` 模块化新基线上交付多节点计量与精细配额主线功能。                        |
 
 ## 2. 架构护栏与敏感资产分层
 
@@ -21,7 +20,7 @@
 2. **严守 Portal 单一权威 + 无状态可信机 SSH 编排 + 零跨 VPS 控制面**：门户 `sbm.db` 独占账户、凭据、策略意图与观测状态；当前边缘节点保持完全无状态数据面执行器，`v0.25.0` 仅扩展为纯被动本地 `telemetry.db`（只存 `account_id`、零 `sbm.db`、零本地决策循环、零跨 VPS SSH/HTTPS）。
 3. **单写入路径**：每个节点的数据面配置只有一个受锁写入与应用路径，观测失败绝不隐式触发全网授权变更。
 4. **历史恢复是产品契约**：常规版本中已部署远端 `runtime.yaml` 与历史 `dep-*` 代次的只读解析与回滚能力不得被新配置 Schema 破坏；数据库 schema 升级走显式 `sbm deploy --migrate`（自动 WAL 热备、明确单向维护边界）；`v0.24.0` 为显式规划的一次性基线重置窗口，重置后继续严守该契约。
-5. **纯 Rust 单加密后端供应链护栏**：[workspace_policy.rs](../xtask/tests/workspace_policy.rs) 全工作区禁用 `openssl-sys`、`aws-lc-rs`、`aws-lc-sys`、`native-tls`、`security-framework-sys`（`sbc*` 同时禁用 `core-foundation-sys`），统一 `rustls + ring + webpki-roots`，保障 `cargo-zigbuild` 静态 `musl` 交叉编译与字节级可复现构建。
+5. **纯 Rust 单加密后端供应链护栏**：[workspace_policy.rs](../xtask/tests/workspace_policy.rs) 全工作区禁用 `openssl-sys`、`aws-lc-rs`、`aws-lc-sys`、`native-tls`、`security-framework-sys`、`core-foundation-sys`、`system-configuration`、`rustls-platform-verifier` 与 `rustls-native-certs`，统一 `rustls + ring + webpki-roots`，保障 `cargo-zigbuild` 静态 `musl` 交叉编译与字节级可复现构建。
 
 ### 敏感配置与凭据分层边界
 
@@ -37,20 +36,7 @@
 
 ---
 
-## 3. v0.20.0 · `sbm` HTTP 客户端与 ACMEv2 纯 Rust 第三方库替换（草案）
-
-**TL;DR：** 在零行为回归且严格守住 `rustls + ring + webpki-roots`（零 OpenSSL / 零 `aws-lc-rs`）护栏的前提下，用 `reqwest` 与 `instant-acme` 替换 `sbm` 中 2,600+ 行自研 HTTP/1 与 RFC 8555 ACMEv2 客户端代码，大幅压减服务端与发布链路的传输维护面。
-
-- **用 `reqwest` 替换 [http_client.rs](../crates/sbm/src/http_client.rs)（1,639 行 → 薄策略封装）**：
-  - 严格使用 `default-features = false` + `rustls` `ring` + `webpki-roots` + `stream` + `json`（不启用 `system-proxy` 等拉入 OS TLS/Framework 的特性），通过 `xtask/tests/workspace_policy.rs` 与 `pixi run check-cross-rust` 验证。
-  - 完整保留既有安全与运行不变量：非回环拒绝明文 `http://`、`Authorization: Bearer` 严格白名单（仅 `api.github.com` / `github.com`）且跨重定向自动剥离、不向 `raw.githubusercontent.com` 泄露令牌、显式 `HTTPS_PROXY`/`ALL_PROXY` 与 `NO_PROXY`（回环永不走代理）、`max_redirects = 0`（KiwiVM）、仅对 `502..=504` 与瞬时传输错误做有界退避重试（绝不重试 `rustls::Error` 或 4xx/500）、错误消息 URL 脱敏以及 `O_NOFOLLOW` + `0600` 流式 SHA-256 落盘；保留 `collector.rs` 所需的最小 `ConnDriver` 辅助。
-- **用 `instant-acme` 替换 [acme.rs](../crates/sbm/src/acme.rs)（981 行 → 薄适配层）**：
-  - 选用 `instant-acme` 的 `ring` 后端（零 `aws-lc-rs` / 零 OpenSSL），移除手写 ES256 JWS 签名、JWK thumbprint、nonce 跟踪与订单状态轮询代码。
-  - 保留全部既有行为：`ChallengeResponder` 双挑战接口（`TLS-ALPN-01` 优先，失败且 80 端口可用时自动以新订单回退 `HTTP-01`）、`ActiveChallengeGuard` RAII 清理、面向 Boulder 兼容的空 `DistinguishedName` ECDSA P-256 CSR、按目录 URL 隔离的 `0600` 原子持久化 `acme-account.json`（处理旧账户文件格式平滑迁移或自动重建）以及注入 `custom_ca_roots` 的离线模拟 CA 集成测试。
-
----
-
-## 4. v0.21.0 · `sbc-core` 传输层全栈纯 Rust 第三方库瘦身（草案）
+## 3. v0.21.0 · `sbc-core` 传输层全栈纯 Rust 第三方库瘦身（草案）
 
 **TL;DR：** 将 `sbc-core` 的门户下载、Clash 本地控制与诊断探针统一迁往成熟纯 Rust 第三方库（`reqwest` 与纯 Rust WebSocket 库），消除客户端手写 HTTP/1、RFC 6455 WebSocket 帧解析、RFC 3174 SHA-1 与代理隧道代码，在可接受客户端体积小幅增长的前提下换取最精简可靠的客户端代码基。
 
@@ -65,7 +51,7 @@
 
 ---
 
-## 5. v0.22.0 · `crates/sbm` 巨型文件模块化拆分与工作站/服务端边界解耦（草案）
+## 4. v0.22.0 · `crates/sbm` 巨型文件模块化拆分与工作站/服务端边界解耦（草案）
 
 **TL;DR：** 在完全不改变 VPS 二进制路径名、systemd 单元与历史 `dep-<seq>` 回滚契约的前提下，按“公共领域 / 工作站运维 / VPS 服务端”拆解 `crates/sbm` 内的 7 个巨型单文件，消除内部职责混杂并为 `v0.24.0` 的独立 `sbm` / `sbmd` crate 拆分铺平跑道。
 
@@ -81,7 +67,7 @@
 
 ---
 
-## 6. v0.23.0 · 轻量全端客户端版本与端型观测（草案）
+## 5. v0.23.0 · 轻量全端客户端版本与端型观测（草案）
 
 **TL;DR：** 管理员可通过 `sbm clients`（总览 / `--all` / `<user>`）只读查看各账户近期 `sbc` 版本、内核版本与移动端客户端类型，并同步关联门户节点近 7 天来源 IP/网段；零客户端持久化追踪种子、零 `sbm.db` 迁移，维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"` 零破坏上线，开启 `v0.24.0` 大清仓前的现网观测窗口。
 
@@ -101,7 +87,7 @@
 
 ---
 
-## 7. v0.24.0 · 基线重置维护窗口：`sbm` / `sbmd` 独立 Crate 拆分、强制升级与历史兼容大清仓（草案）
+## 6. v0.24.0 · 基线重置维护窗口：`sbm` / `sbmd` 独立 Crate 拆分、强制升级与历史兼容大清仓（草案）
 
 **TL;DR：** 待 `v0.23.0`（`sbm clients`）摸清全端版本分布后，通过**唯一一次有计划的基线重置维护窗口**，同步完成 `sbm`（工作站 CLI）与 `sbmd`（VPS 受管服务端）独立 crate 切换、保留现网数据的原地全员凭据轮换、抬高 `minimum_sbc_version` 强制升级，并系统性清仓早期版本的历史兼容架构与冗余代码路径。
 
@@ -120,7 +106,7 @@
 
 ---
 
-## 8. v0.25.0 · Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测（草案）
+## 7. v0.25.0 · Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测（草案）
 
 **TL;DR：** 在 `v0.24.0` 干净的 `sbm` / `sbmd` 新基线上，为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。
 
@@ -136,7 +122,7 @@
 
 ---
 
-## 9. 延后与后续议题
+## 8. 延后与后续议题
 
 - **工作站 `sbm` CLI 原位自升级（`sbm upgrade`）**：`v0.24.0` 拆分 `sbm` 与 `sbmd` 后，工作站 CLI 生命周期已与 VPS `dep-<seq>` 解耦；待拆分稳态运行后，可按需单独立项支持经 GitHub Release + `SHA256SUMS` 校验的原位更新。
 - **`sbm` 共享运维层与交互式运维 TUI**：原型归档于 [tui-preview.md](tui-preview.md) 与 [operator.rs](../crates/sbm-ui/examples/tui-preview/operator.rs)。现有 CLI 已充分覆盖日常运维；待多节点与账户规模确实超出 CLI 舒适区时再评估重启（届时可直接复用 `sbm-ui`）。
