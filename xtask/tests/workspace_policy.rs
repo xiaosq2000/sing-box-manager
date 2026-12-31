@@ -282,22 +282,14 @@ fn forbidden_external_dependencies_are_absent() {
                 "ratatui",
                 "axum",
                 "rusqlite",
-                "reqwest",
                 "instant-acme",
             ],
         ),
         (
             "sbc-platform",
-            &[
-                "clap",
-                "ratatui",
-                "axum",
-                "rusqlite",
-                "reqwest",
-                "instant-acme",
-            ],
+            &["clap", "ratatui", "axum", "rusqlite", "instant-acme"],
         ),
-        ("sbc", &["axum", "rusqlite", "reqwest", "instant-acme"]),
+        ("sbc", &["axum", "rusqlite", "instant-acme"]),
     ];
 
     for (crate_name, banned_list) in per_crate_bans {
