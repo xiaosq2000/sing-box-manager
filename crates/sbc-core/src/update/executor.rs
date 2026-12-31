@@ -217,6 +217,7 @@ impl<'a> UpdateExecutor<'a> {
         let link_id = link.link_id();
         let same_link = original.link_id.as_ref() == Some(&link_id);
         let portal = PortalClient {
+            core_version: original.installed_sing_box_version.clone(),
             progress,
             ..Default::default()
         };

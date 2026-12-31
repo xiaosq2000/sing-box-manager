@@ -274,7 +274,12 @@ pub(crate) async fn refresh_usage(storage: &ClientStorage, live: bool) -> LiveFe
 async fn fetch_and_merge(storage: &ClientStorage) -> Option<LiveFetch> {
     let creds = storage.load_credentials().ok()??;
     let link = SubscriptionLink::parse(creds.subscription_link.expose_secret()).ok()?;
+    let core_version = storage
+        .load_state()
+        .ok()
+        .and_then(|s| s.installed_sing_box_version);
     let portal = PortalClient {
+        core_version,
         timeout: Duration::from_secs(3),
         ..PortalClient::default()
     };

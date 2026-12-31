@@ -8,7 +8,7 @@ use rustls::RootCertStore;
 use sbm_model::{ArtifactKind, ENVELOPE_VERSION, Envelope, QuotaStatus, Usage};
 
 mod transport;
-use transport::{Failure, RawHttpResponse};
+use transport::{Failure, RawHttpResponse, RequestKind};
 
 pub use crate::model::check_minimum_sbc_version;
 use crate::model::{ArtifactCatalog, SubscriptionSnapshot};
@@ -86,6 +86,7 @@ pub type ProgressObserver = Arc<dyn Fn(TransferEvent) + Send + Sync>;
 #[derive(Clone)]
 pub struct PortalClient {
     pub roots: Option<Arc<RootCertStore>>,
+    pub core_version: Option<String>,
     /// Entire metadata request, or through response headers for artifacts.
     pub timeout: Duration,
     pub stall_timeout: Duration,
@@ -98,6 +99,7 @@ impl Default for PortalClient {
     fn default() -> Self {
         Self {
             roots: None,
+            core_version: None,
             timeout: Duration::from_secs(30),
             stall_timeout: Duration::from_secs(30),
             artifact_timeout: Duration::from_secs(600),
@@ -121,8 +123,9 @@ impl PortalClient {
         url: &str,
         etag: Option<&str>,
         limit: usize,
+        kind: RequestKind,
     ) -> Result<RawHttpResponse, String> {
-        self.get_raw(url, etag, limit, None)
+        self.get_raw(url, etag, limit, kind)
             .await
             .map_err(|err| link.redact(&format!("{resource}: {}", err.message())))
     }
@@ -161,6 +164,7 @@ impl PortalClient {
                 &link.envelope_url(),
                 cached.as_ref().map(|c| c.0),
                 MAX_ENVELOPE_BYTES,
+                RequestKind::Metadata,
             )
             .await?;
         if resp.status == 304 {
@@ -206,7 +210,14 @@ impl PortalClient {
     async fn request_usage(&self, link: &SubscriptionLink) -> Result<UsageFetchResult, String> {
         self.emit(TransferEvent::FetchingUsage);
         let resp = self
-            .metadata(link, "usage", &link.usage_url(), None, MAX_ENVELOPE_BYTES)
+            .metadata(
+                link,
+                "usage",
+                &link.usage_url(),
+                None,
+                MAX_ENVELOPE_BYTES,
+                RequestKind::Metadata,
+            )
             .await?;
         if resp.status == 404 {
             return Ok(UsageFetchResult::Disabled);
@@ -238,7 +249,14 @@ impl PortalClient {
 
     async fn request_quota(&self, link: &SubscriptionLink) -> Result<QuotaFetchResult, String> {
         let resp = self
-            .metadata(link, "quota", &link.quota_url(), None, MAX_ENVELOPE_BYTES)
+            .metadata(
+                link,
+                "quota",
+                &link.quota_url(),
+                None,
+                MAX_ENVELOPE_BYTES,
+                RequestKind::Metadata,
+            )
             .await?;
         if resp.status == 404 {
             return Ok(QuotaFetchResult::Unsupported);
@@ -275,6 +293,7 @@ impl PortalClient {
                 &manifest_url,
                 None,
                 MAX_ENVELOPE_BYTES,
+                RequestKind::Metadata,
             )
             .await?;
         if !(200..300).contains(&manifest_resp.status) {
@@ -284,7 +303,14 @@ impl PortalClient {
             ));
         }
         let sig_resp = self
-            .metadata(link, "manifest.json.sig", &sig_url, None, 16 * 1024)
+            .metadata(
+                link,
+                "manifest.json.sig",
+                &sig_url,
+                None,
+                16 * 1024,
+                RequestKind::Signature,
+            )
             .await?;
         if !(200..300).contains(&sig_resp.status) {
             return Err(format!(
@@ -340,7 +366,7 @@ impl PortalClient {
             });
             let result = tokio::time::timeout(
                 self.artifact_timeout,
-                self.get_raw(&url, None, limit, total_bytes),
+                self.get_raw(&url, None, limit, RequestKind::Artifact(artifact.size)),
             )
             .await
             .unwrap_or_else(|_| Err(Failure::Transport("download exceeded time limit".into())));
@@ -377,8 +403,22 @@ mod transfer_tests;
 mod tests {
     use super::*;
 
+    fn assert_identity(req: &str, suffix: &str, agent: Option<&str>, core: Option<&str>) {
+        let path = req.split_whitespace().nth(1).unwrap();
+        assert!(path.ends_with(suffix), "{path} should end with {suffix}");
+        for (name, expected) in [("user-agent", agent), ("x-sbc-core-version", core)] {
+            let values: Vec<_> = req
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+                .collect();
+            assert_eq!(values, expected.as_slice(), "{name} on {suffix}");
+        }
+    }
+
     #[tokio::test]
-    async fn portal_client_handles_304_version_floor_usage_and_signed_downloads() {
+    async fn portal_identity_headers_304_version_floor_and_signed_downloads() {
         use sbm_config::{default_rule_sets, direct_exceptions_from_host};
         use sbm_crypto::{encode_key_b64, public_key_from_seed, sha256_hex, sign_manifest_b64};
         use sbm_model::{
@@ -386,7 +426,7 @@ mod tests {
             NodeSpec, NodeTlsSpec, Protocol, ReleasePointer, RouteStrategy, RoutingSpec, Secret,
             TrojanEndpoint,
         };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
         let seed = [0x55u8; 32];
@@ -474,6 +514,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (tx, requests) = std::sync::mpsc::channel();
         let srv = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -484,10 +525,13 @@ mod tests {
                 let mb = manifest_bytes.clone();
                 let ms = manifest_sig.clone();
                 let rb = rule_bytes.clone();
+                let tx = tx.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req = String::new();
+                    while !req.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut req).await.unwrap(), 0);
+                    }
                     let path = req
                         .lines()
                         .next()
@@ -514,6 +558,7 @@ mod tests {
                         } else {
                             ("404 Not Found", "", Vec::new())
                         };
+                    tx.send(req).unwrap();
                     let head = format!(
                         "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -528,7 +573,24 @@ mod tests {
             "http://127.0.0.1:{port}/sub/Gs7Ne0JyRFlItsrdAAky8w"
         ))
         .unwrap();
-        let client = PortalClient::default();
+        let agent = format!(
+            "sbc/{} ({})",
+            crate::model::build_version(),
+            crate::paths::current_platform_tag()
+        );
+        let mut client = PortalClient::default();
+        let oversized = format!("1.14.10+{}", "a".repeat(32));
+        for core in [
+            None,
+            Some("not-a-semver"),
+            Some("1.14.10\r\nInjected: yes"),
+            Some(oversized.as_str()),
+        ] {
+            client.core_version = core.map(str::to_owned);
+            client.fetch_usage(&link).await.result.unwrap();
+            assert_identity(&requests.try_recv().unwrap(), "/usage", Some(&agent), None);
+        }
+        client.core_version = Some("1.14.10".into());
 
         // 1. Version floor rejects older sbc, prerelease < final, and unparsable floor.
         assert!(
@@ -626,6 +688,10 @@ mod tests {
                 .is_err()
         );
 
+        for req in requests.try_iter() {
+            assert_identity(&req, "?format=sbc", Some(&agent), Some("1.14.10"));
+        }
+
         // 3. Usage and Ed25519-verified manifest + artifact download.
         let UsageFetchResult::Available(usage, _) = client.fetch_usage(&link).await.result.unwrap()
         else {
@@ -653,6 +719,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(downloaded, b"verified-srs-payload");
+        for suffix in ["/usage", "/quota", "/files/manifest.json"] {
+            let req = requests.try_recv().unwrap();
+            assert_identity(&req, suffix, Some(&agent), Some("1.14.10"));
+        }
+        for suffix in ["/files/manifest.json.sig", "/files/rules/cn.srs"] {
+            let req = requests.try_recv().unwrap();
+            assert_identity(&req, suffix, None, None);
+        }
         srv.abort();
     }
 }

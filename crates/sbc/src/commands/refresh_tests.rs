@@ -431,6 +431,7 @@ struct Requests {
     envelopes: AtomicUsize,
     not_modified: AtomicUsize,
     usage: AtomicUsize,
+    usage_core_versions: std::sync::Mutex<Vec<String>>,
     sbc: AtomicUsize,
     core: AtomicUsize,
     rules: AtomicUsize,
@@ -557,6 +558,19 @@ async fn serve_with_archive(
             }
             let req = String::from_utf8_lossy(&buf[..n]);
             let path = req.split_whitespace().nth(1).unwrap();
+            for (key, value) in req.lines().filter_map(|line| line.split_once(':')) {
+                if path.ends_with("/usage") && key.eq_ignore_ascii_case("x-sbc-core-version") {
+                    counts
+                        .usage_core_versions
+                        .lock()
+                        .unwrap()
+                        .push(value.trim().into());
+                }
+                if path.ends_with(&host_suffix) || path.ends_with("/fixture.tar.gz") {
+                    assert!(!key.eq_ignore_ascii_case("user-agent"));
+                    assert!(!key.eq_ignore_ascii_case("x-sbc-core-version"));
+                }
+            }
             for (suffix, counter) in [
                 ("?format=sbc", &counts.envelopes),
                 ("/usage", &counts.usage),
@@ -1136,6 +1150,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
         for case in ["usage", "disabled", "unavailable", "malformed"] {
             let f = Fixture::new(case, true).await;
             let mut old = f.storage.load_state().unwrap();
+            old.installed_sing_box_version = Some("1.14.10".into());
             old.usage_fetched_at = Some("2026-01-01T00:00:00Z".into());
             old.usage = Some(serde_json::from_value(json!({
                 "version": 1, "cycle_start": "start", "cycle_end": "end", "timezone": "UTC",
@@ -1149,6 +1164,7 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
             let status = sbc::commands::collect_status(&f.storage, true)
                 .await
                 .unwrap();
+            assert_eq!(*f.requests.usage_core_versions.lock().unwrap(), ["1.14.10"]);
             assert_eq!(status.usage_fresh, case == "usage");
             assert!(
                 status
@@ -1182,6 +1198,10 @@ test "$#" = 1 && grep -qx 'new rules' "$1"
                 .scheduled(UpdateIntent::ScheduledRefresh)
                 .await
                 .unwrap();
+            assert_eq!(
+                *f.requests.usage_core_versions.lock().unwrap(),
+                ["1.14.10", "1.14.10"]
+            );
             check(f.storage.load_state().unwrap());
         }
     }
