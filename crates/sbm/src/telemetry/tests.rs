@@ -1,0 +1,893 @@
+use std::collections::{BTreeMap, HashMap};
+
+use super::*;
+use crate::config::ServerSettings;
+use crate::quota::CycleIdentity;
+use crate::time::billing_cycle_for_date;
+
+#[test]
+fn usage_upsert_recovers_negative_cells_without_resetting_valid_counters() {
+    let mut store = TelemetryStore::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO daily_usage VALUES ('main', '2026-01-01', 1, 'trojan', -5, 10, 't')",
+        )
+        .unwrap();
+    let delta = UsageRowDelta {
+        node_id: "main".into(),
+        usage_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        account_id: 1,
+        protocol: "trojan".into(),
+        upload_bytes: 3,
+        download_bytes: 4,
+    };
+    store.apply_usage_deltas(&[delta], "now").unwrap();
+    let counters: (i64, i64) = store
+        .conn()
+        .query_row(
+            "SELECT upload_bytes, download_bytes FROM daily_usage",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counters, (3, 14));
+}
+
+fn portal_settings() -> ServerSettings {
+    serde_yaml_ng::from_str(
+        "portal: {node: main}\nnodes: {main: {host: example.test, ip: 192.0.2.1}}",
+    )
+    .unwrap()
+}
+
+#[test]
+fn portal_billing_rounds_each_scope_once_and_saturates() {
+    let mut settings = portal_settings();
+    settings.nodes.get_mut("main").unwrap().billing_multiplier = 0.5;
+    let store = TelemetryStore::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO daily_usage VALUES
+          ('main','2026-01-01',1,'trojan',1,0,'t'),
+          ('main','2026-01-31',1,'naive',0,1,'t'),
+          ('main','2026-01-10',2,'naive',1,0,'t'),
+          ('main','2026-01-10',99,'snell',0,1,'t'),
+          ('main','2026-02-01',1,'naive',100,0,'t'),
+          ('other','2026-01-01',1,'naive',100,0,'t');",
+        )
+        .unwrap();
+    let cycle = billing_cycle_for_date("2026-01-01".parse().unwrap(), 1);
+    let billed = store.portal_cycle_billed_usage(&settings, &cycle).unwrap();
+    assert_eq!(
+        billed.cycle,
+        CycleIdentity::new(
+            "main",
+            &settings.traffic_stats.timezone,
+            settings.portal_node().effective_billing_day(),
+            &cycle
+        )
+    );
+    assert_eq!(billed.node_billed_bytes, 2);
+    assert_eq!(
+        billed.account_billed_bytes,
+        BTreeMap::from([(1, 1), (2, 1), (99, 1)])
+    );
+    settings.nodes.get_mut("main").unwrap().billing_multiplier = 1.0;
+    store
+        .conn()
+        .execute(
+            "UPDATE daily_usage SET upload_bytes=?1,download_bytes=?1",
+            [i64::MAX],
+        )
+        .unwrap();
+    let billed = store.portal_cycle_billed_usage(&settings, &cycle).unwrap();
+    assert_eq!(billed.node_billed_bytes, u64::MAX);
+    assert_eq!(billed.account_billed_bytes[&1], u64::MAX);
+}
+
+#[test]
+fn legacy_read_only_telemetry_has_no_heartbeat_until_writer_upgrade() {
+    let path = std::env::temp_dir().join(format!("sbm-legacy-health-{}.db", std::process::id()));
+    let store = TelemetryStore::open(&path).unwrap();
+    store
+        .conn()
+        .execute_batch("DROP TABLE collector_health")
+        .unwrap();
+    drop(store);
+    let reader = TelemetryStore::open_read_only(&path).unwrap().unwrap();
+    assert_eq!(reader.collector_health().unwrap(), None);
+    let mut writer = TelemetryStore::open(&path).unwrap();
+    let now = Utc::now();
+    writer.record_collector_health("main", now, true).unwrap();
+    writer.record_collector_health("other", now, false).unwrap();
+    assert_eq!(
+        reader.collector_health().unwrap(),
+        Some(CollectorHealth {
+            node_id: "other".into(),
+            updated_at: now,
+            connected: false
+        })
+    );
+    drop(reader);
+    drop(writer);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn portal_shares_do_not_exceed_one_hundred_even_before_rounding() {
+    let store = TelemetryStore::open_in_memory().unwrap();
+    let mut names = HashMap::new();
+    for id in 1..=12 {
+        names.insert(id, id.to_string());
+        store
+            .conn()
+            .execute(
+                "INSERT INTO daily_usage VALUES ('main', '2026-01-01', ?1, 'trojan', 1, 0, 't')",
+                [id],
+            )
+            .unwrap();
+    }
+    let cycle = billing_cycle_for_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), 1);
+    let summary =
+        TelemetryStore::portal_cycle_summary(Some(&store), &names, &portal_settings(), &cycle)
+            .unwrap();
+    assert_eq!(summary.users.len(), 12);
+    // Subtract the integer parts first so all twelve fractional parts sum exactly.
+    let fraction = summary
+        .users
+        .iter()
+        .map(|user| user.share_percent - 8.0)
+        .sum::<f64>();
+    assert!(fraction <= 4.0 && fraction > 3.999999999999);
+}
+
+#[test]
+fn portal_summary_sanitizes_invalid_billing_settings() {
+    let mut settings = portal_settings();
+    settings.nodes.get_mut("main").unwrap().plan_total_bytes = Some(0);
+    let store = TelemetryStore::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO daily_usage VALUES ('main', '2026-01-01', 1, 'trojan', 3, 4, 't')",
+        )
+        .unwrap();
+    let cycle = billing_cycle_for_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), 1);
+    for multiplier in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        settings.nodes.get_mut("main").unwrap().billing_multiplier = multiplier;
+        let summary =
+            TelemetryStore::portal_cycle_summary(Some(&store), &HashMap::new(), &settings, &cycle)
+                .unwrap();
+        assert_eq!(summary.node.billing_multiplier, 1.0);
+        assert_eq!(summary.node.billed_bytes, 7);
+        assert_eq!(summary.plan_total_bytes, None);
+        assert_eq!(summary.quota_percent, None);
+        assert_eq!(summary.remaining_bytes, None);
+    }
+}
+
+#[test]
+fn telemetry_db_path_is_collision_free() {
+    assert_eq!(
+        telemetry_db_path(Path::new("/var/lib/sing-box-manager/sbm.db")),
+        PathBuf::from("/var/lib/sing-box-manager/telemetry.db")
+    );
+    assert_eq!(
+        telemetry_db_path(Path::new("/tmp/foo.db")),
+        PathBuf::from("/tmp/foo.db.telemetry.db")
+    );
+    assert_eq!(
+        telemetry_db_path(Path::new("/tmp/foo.sqlite")),
+        PathBuf::from("/tmp/foo.sqlite.telemetry.db")
+    );
+    assert_ne!(
+        telemetry_db_path(Path::new("/tmp/foo.db")),
+        telemetry_db_path(Path::new("/tmp/foo.sqlite"))
+    );
+}
+
+#[test]
+fn global_domains_filter_deleted_accounts_before_grouping_and_limit() {
+    let mut telemetry = TelemetryStore::open_in_memory().unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    telemetry
+        .apply_domain_deltas(
+            &[
+                DomainRowDelta {
+                    node_id: "main".into(),
+                    usage_date: day,
+                    account_id: 99, // deleted account
+                    domain: "gone.example".into(),
+                    upload_bytes: 500,
+                    download_bytes: 500,
+                    connections: 3,
+                },
+                DomainRowDelta {
+                    node_id: "main".into(),
+                    usage_date: day,
+                    account_id: 99, // deleted account on shared domain
+                    domain: "shared.example".into(),
+                    upload_bytes: 20,
+                    download_bytes: 3,
+                    connections: 2,
+                },
+                DomainRowDelta {
+                    node_id: "main".into(),
+                    usage_date: day,
+                    account_id: 1, // active account
+                    domain: "shared.example".into(),
+                    upload_bytes: 4,
+                    download_bytes: 6,
+                    connections: 1,
+                },
+            ],
+            "2026-12-20T00:00:00Z",
+        )
+        .unwrap();
+
+    let active = HashMap::from([(1_i64, "alice".to_string())]);
+    let rows = telemetry
+        .operator_top_domains(&active, day, day, 1)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].domain, "shared.example");
+    assert_eq!(rows[0].upload_bytes, 4);
+    assert_eq!(rows[0].download_bytes, 6);
+    assert_eq!(rows[0].connections, 1);
+}
+
+#[test]
+fn deleted_account_overflow_rows_never_break_active_summary_or_domains() {
+    let telemetry = TelemetryStore::open_in_memory().unwrap();
+    let day1 = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let day2 = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+    // Deleted account 99 has two i64::MAX rows whose SQL SUM() would overflow signed 64-bit int.
+    telemetry
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO daily_usage VALUES
+                    ('main', '{day1}', 99, 'trojan', {max}, {max}, 't'),
+                    ('main', '{day2}', 99, 'trojan', {max}, {max}, 't'),
+                    ('main', '{day1}', 1, 'trojan', 100, 200, 't');
+                 INSERT INTO daily_domains VALUES
+                    ('main', '{day1}', 99, 'overflow.example', {max}, {max}, {max}, 't'),
+                    ('main', '{day2}', 99, 'overflow.example', {max}, {max}, {max}, 't'),
+                    ('main', '{day1}', 1, 'live.example', 100, 200, 2, 't');",
+            max = i64::MAX,
+        ))
+        .unwrap();
+
+    let active = HashMap::from([(1_i64, "alice".to_string())]);
+    let summary = telemetry
+        .operator_traffic_summary(&active, day1, day2)
+        .unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(
+        (summary[0].username.as_str(), summary[0].total_bytes),
+        ("alice", 300)
+    );
+
+    let domains = telemetry
+        .operator_top_domains(&active, day1, day2, 10)
+        .unwrap();
+    assert_eq!(domains.len(), 1);
+    assert_eq!(
+        (domains[0].domain.as_str(), domains[0].total_bytes()),
+        ("live.example", 300)
+    );
+}
+
+#[test]
+fn batched_domain_pruning_clears_over_5000_expired_rows_and_preserves_cutoff() {
+    let mut telemetry = TelemetryStore::open_in_memory().unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    let cutoff = domain_retention_start(today); // inclusive: today - 89
+    let expired = cutoff - ChronoDuration::days(1);
+
+    let mut deltas = Vec::with_capacity(5_050);
+    for i in 0..5_010 {
+        deltas.push(DomainRowDelta {
+            node_id: "main".into(),
+            usage_date: expired,
+            account_id: 1,
+            domain: format!("old-{i}.example"),
+            upload_bytes: 1,
+            download_bytes: 1,
+            connections: 1,
+        });
+    }
+    deltas.push(DomainRowDelta {
+        node_id: "main".into(),
+        usage_date: cutoff,
+        account_id: 1,
+        domain: "edge-keep.example".into(),
+        upload_bytes: 10,
+        download_bytes: 20,
+        connections: 1,
+    });
+    deltas.push(DomainRowDelta {
+        node_id: "main".into(),
+        usage_date: today,
+        account_id: 1,
+        domain: "today.example".into(),
+        upload_bytes: 30,
+        download_bytes: 40,
+        connections: 2,
+    });
+    telemetry
+        .apply_domain_deltas(&deltas, "2026-12-23T00:00:00Z")
+        .unwrap();
+
+    let (deleted, backlog) = telemetry
+        .prune_expired_domains(today, PRUNE_BATCH_SIZE, 10)
+        .unwrap();
+    assert_eq!(deleted, 5_010);
+    assert!(!backlog);
+
+    let active = HashMap::from([(1_i64, "alice".to_string())]);
+    let kept = telemetry
+        .operator_top_domains(&active, expired, today, 10)
+        .unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].domain, "today.example");
+    assert_eq!(kept[1].domain, "edge-keep.example");
+}
+
+#[test]
+fn open_read_only_returns_none_for_missing_file_and_errors_for_directory() {
+    let dir = std::env::temp_dir().join(format!(
+        "sbm-telemetry-ro-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    assert!(
+        TelemetryStore::open_read_only(&dir.join("telemetry.db"))
+            .unwrap()
+            .is_none()
+    );
+    // A directory at the target path is a real error, not absence.
+    assert!(TelemetryStore::open_read_only(&dir).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn intersect_domain_window_reports_truncation_and_empty_expired_cycles() {
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    let cutoff = domain_retention_start(today);
+
+    // Fully inside 90d window
+    let (win, trunc) = intersect_domain_window(cutoff, today, today);
+    assert_eq!(win, Some((cutoff, today)));
+    assert!(!trunc);
+
+    // Partially older than cutoff
+    let old_start = cutoff - ChronoDuration::days(10);
+    let (win, trunc) = intersect_domain_window(old_start, today, today);
+    assert_eq!(win, Some((cutoff, today)));
+    assert!(trunc);
+
+    // Completely expired
+    let old_end = cutoff - ChronoDuration::days(1);
+    let (win, trunc) = intersect_domain_window(old_start, old_end, today);
+    assert_eq!(win, None);
+    assert!(trunc);
+}
+
+#[test]
+fn parse_canonical_ip_prefix_and_redaction_cover_v4_v6_and_mapped() {
+    // Strict SocketAddr / bare IpAddr parsing + IPv4-mapped IPv6 folding.
+    assert_eq!(
+        parse_canonical_ip("198.51.100.42:54321").map(|ip| ip.to_string()),
+        Some("198.51.100.42".into())
+    );
+    assert_eq!(
+        parse_canonical_ip("[::ffff:198.51.100.42]:54321").map(|ip| ip.to_string()),
+        Some("198.51.100.42".into())
+    );
+    assert_eq!(
+        parse_canonical_ip("::ffff:198.51.100.42").map(|ip| ip.to_string()),
+        Some("198.51.100.42".into())
+    );
+    assert_eq!(
+        parse_canonical_ip("[2001:0db8:abcd:1234::1]:443").map(|ip| ip.to_string()),
+        Some("2001:db8:abcd:1234::1".into())
+    );
+    assert_eq!(
+        parse_canonical_ip("2001:db8::1").map(|ip| ip.to_string()),
+        Some("2001:db8::1".into())
+    );
+    // Malformed / domain / non-SocketAddr strings must be rejected (never strip_port).
+    for bad in [
+        "",
+        "example.com:443",
+        "198.51.100.42:notaport",
+        "[2001:db8::1]",
+        "not-an-ip",
+        "fe80::1%eth0",
+    ] {
+        assert!(
+            parse_canonical_ip(bad).is_none(),
+            "expected None for {bad:?}"
+        );
+    }
+
+    let v4 = parse_canonical_ip("198.51.100.42").unwrap();
+    let v6 = parse_canonical_ip("2001:db8:abcd:1234::1").unwrap();
+    assert_eq!(source_ip_prefix(v4), "198.51.100.0/24");
+    assert_eq!(source_ip_prefix(v6), "2001:db8:abcd::/48");
+    assert_eq!(redact_ip(v4), "198.51.*.*");
+    assert_eq!(redact_ip(v6), "2001:db8:*::*");
+    assert_eq!(redact_prefix_str("198.51.100.0/24"), "198.51.*.0/24");
+    assert_eq!(redact_prefix_str("2001:db8:abcd::/48"), "2001:db8:*::/48");
+    assert_eq!(redact_destination("93.184.216.34:443"), "93.184.*.*:443");
+    assert_eq!(
+        redact_destination("[2001:db8:abcd::1]:443"),
+        "[2001:db8:*::*]:443"
+    );
+    assert_eq!(
+        redact_destination("api.example.com:443"),
+        "api.example.com:443"
+    );
+}
+
+#[test]
+fn sources_report_filters_scope_node_and_deleted_accounts_and_dedups_full_window() {
+    let mut telemetry = TelemetryStore::open_in_memory().unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    let day_in_win = source_ip_retention_start(today); // today - 6 (inclusive)
+    let day_expired = day_in_win - ChronoDuration::days(1); // today - 7 (excluded)
+
+    telemetry
+        .apply_source_ip_deltas(
+            &[
+                // Alice on main across two days in window, same IP + mapped IPv6 + same /24 + IPv6.
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: day_in_win,
+                    account_id: 1,
+                    source_ip: "198.51.100.10".into(),
+                    upload_bytes: 100,
+                    download_bytes: 200,
+                    connections: 1,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "::ffff:198.51.100.10".into(), // folds into 198.51.100.10
+                    upload_bytes: 50,
+                    download_bytes: 50,
+                    connections: 2,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "198.51.100.20".into(), // same /24 prefix as .10
+                    upload_bytes: 10,
+                    download_bytes: 20,
+                    connections: 1,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "2001:db8:abcd:1::1".into(),
+                    upload_bytes: 5,
+                    download_bytes: 5,
+                    connections: 1,
+                },
+                // Expired row (today - 7) must be excluded by query window.
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: day_expired,
+                    account_id: 1,
+                    source_ip: "203.0.113.99".into(),
+                    upload_bytes: 999,
+                    download_bytes: 999,
+                    connections: 9,
+                },
+                // Other node row must be excluded by scope_node = "main".
+                SourceIpRowDelta {
+                    node_id: "hk".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "203.0.113.5".into(),
+                    upload_bytes: 777,
+                    download_bytes: 777,
+                    connections: 7,
+                },
+            ],
+            "2026-12-23T00:00:00Z",
+        )
+        .unwrap();
+    // Deleted account 99 with overflow rows must never leak or crash aggregation.
+    telemetry
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO daily_source_ips VALUES
+                    ('main', '{today}', 99, '192.0.2.1', {max}, {max}, {max}, 't'),
+                    ('main', '{day_in_win}', 99, '192.0.2.1', {max}, {max}, {max}, 't');",
+            max = i64::MAX
+        ))
+        .unwrap();
+
+    let active = HashMap::from([(1_i64, "alice".to_string())]);
+    let mut report = TelemetryStore::build_sources_report(
+        Some(&telemetry),
+        &active,
+        Some((1, "alice".into())),
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.status, SourcesStatus::Ok);
+    assert_eq!(report.distinct_source_ips, 3);
+    assert_eq!(report.distinct_ipv4_24_prefixes, 1);
+    assert_eq!(report.distinct_ipv6_48_prefixes, 1);
+    assert_eq!(report.distinct_prefixes, 2);
+    assert_eq!(report.raw_total_bytes, 440);
+    assert_eq!(report.connections, 5);
+    let sources = report.sources.as_ref().unwrap();
+    assert_eq!(sources.len(), 3);
+    assert_eq!(sources[0].source_ip, "198.51.100.10");
+    assert_eq!(sources[0].raw_total_bytes, 400);
+    assert_eq!(sources[0].first_seen_date, day_in_win.to_string());
+    assert_eq!(sources[0].last_seen_date, today.to_string());
+
+    // Pre-serialization redaction masks IPs & prefixes while preserving cardinality metrics.
+    report.apply_redaction();
+    assert!(report.redacted);
+    assert_eq!(report.distinct_source_ips, 3);
+    assert_eq!(report.distinct_prefixes, 2);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("198.51.100.10"));
+    assert!(!json.contains("198.51.100.0/24"));
+    assert!(!json.contains("2001:db8:abcd"));
+    assert!(json.contains("198.51.*.*"));
+    assert!(json.contains("198.51.*.0/24"));
+    assert!(json.contains("2001:db8:*::/48"));
+
+    // 7-day TTL pruning removes day_expired while preserving day_in_win (today - 6).
+    let (deleted, backlog) = telemetry
+        .prune_expired_source_ips(today, PRUNE_BATCH_SIZE, 10)
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(!backlog);
+    let remaining: i64 = telemetry
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM daily_source_ips WHERE usage_date < ?1",
+            params![day_in_win.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn sources_report_handles_missing_table_and_disabled_stats_honestly() {
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    let active = HashMap::from([(1_i64, "alice".to_string())]);
+
+    // Missing telemetry.db -> NoTelemetry (never "ok" with 0 traffic).
+    let missing =
+        TelemetryStore::build_sources_report(None, &active, None, "main", "UTC", today, true)
+            .unwrap();
+    assert_eq!(missing.status, SourcesStatus::NoTelemetry);
+    assert!(!missing.telemetry_present);
+
+    // Stats disabled -> StatsDisabled.
+    let disabled =
+        TelemetryStore::build_sources_report(None, &active, None, "main", "UTC", today, false)
+            .unwrap();
+    assert_eq!(disabled.status, SourcesStatus::StatsDisabled);
+    assert!(!disabled.traffic_stats_enabled);
+
+    // Pre-PR2 telemetry.db lacking daily_source_ips table degrades cleanly on read-only open.
+    let pre_pr2 = TelemetryStore::open_in_memory().unwrap();
+    pre_pr2
+        .conn()
+        .execute_batch("DROP TABLE daily_source_ips;")
+        .unwrap();
+    let compat = TelemetryStore::build_sources_report(
+        Some(&pre_pr2),
+        &active,
+        None,
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(compat.status, SourcesStatus::NoTelemetry);
+    assert!(!compat.telemetry_present);
+
+    // Existing but empty daily_source_ips table reports NoRecords (never Ok with 0 traffic).
+    let mut empty_tbl = TelemetryStore::open_in_memory().unwrap();
+    let empty_rep = TelemetryStore::build_sources_report(
+        Some(&empty_tbl),
+        &active,
+        None,
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(empty_rep.status, SourcesStatus::NoRecords);
+    assert!(empty_rep.telemetry_present);
+
+    // Only out-of-window (expired & future), other-node, or deleted-account rows -> NoRecords.
+    let expired = source_ip_retention_start(today) - ChronoDuration::days(1);
+    let future = today + ChronoDuration::days(1);
+    empty_tbl
+        .apply_source_ip_deltas(
+            &[
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: expired,
+                    account_id: 1,
+                    source_ip: "198.51.100.1".into(),
+                    upload_bytes: 10,
+                    download_bytes: 10,
+                    connections: 1,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: future,
+                    account_id: 1,
+                    source_ip: "198.51.100.2".into(),
+                    upload_bytes: 10,
+                    download_bytes: 10,
+                    connections: 1,
+                },
+                SourceIpRowDelta {
+                    node_id: "aux".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "198.51.100.3".into(),
+                    upload_bytes: 10,
+                    download_bytes: 10,
+                    connections: 1,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 99,
+                    source_ip: "198.51.100.4".into(),
+                    upload_bytes: 10,
+                    download_bytes: 10,
+                    connections: 1,
+                },
+            ],
+            "2026-12-23T00:00:00Z",
+        )
+        .unwrap();
+    let no_match = TelemetryStore::build_sources_report(
+        Some(&empty_tbl),
+        &active,
+        None,
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(no_match.status, SourcesStatus::NoRecords);
+
+    // Valid zero-byte observation (connections == 1) IS a real observation -> Ok.
+    empty_tbl
+        .apply_source_ip_deltas(
+            &[SourceIpRowDelta {
+                node_id: "main".into(),
+                usage_date: today,
+                account_id: 1,
+                source_ip: "198.51.100.5".into(),
+                upload_bytes: 0,
+                download_bytes: 0,
+                connections: 1,
+            }],
+            "2026-12-23T00:00:00Z",
+        )
+        .unwrap();
+    let zero_byte_obs = TelemetryStore::build_sources_report(
+        Some(&empty_tbl),
+        &active,
+        Some((1, "alice".into())),
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(zero_byte_obs.status, SourcesStatus::Ok);
+    assert_eq!(zero_byte_obs.distinct_source_ips, 1);
+    assert_eq!(zero_byte_obs.connections, 1);
+    assert_eq!(zero_byte_obs.raw_total_bytes, 0);
+}
+
+#[test]
+fn targeted_sources_enforce_active_accounts_index_plan_and_saturating_counters() {
+    let mut telemetry = TelemetryStore::open_in_memory().unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+
+    // Seed alice (id=1), bob (id=2) sharing an IP, and deleted/stale id=7.
+    telemetry
+        .apply_source_ip_deltas(
+            &[
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "198.51.100.10".into(),
+                    upload_bytes: i64::MAX as u64,
+                    download_bytes: (i64::MAX as u64) + 1,
+                    connections: 1,
+                },
+                // Second increment overflowing i64::MAX must saturate at i64::MAX INTEGER (never REAL!).
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 1,
+                    source_ip: "198.51.100.10".into(),
+                    upload_bytes: 500,
+                    download_bytes: 500,
+                    connections: i64::MAX as u64,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 2,
+                    source_ip: "198.51.100.10".into(), // shared with alice
+                    upload_bytes: 10,
+                    download_bytes: 20,
+                    connections: 1,
+                },
+                SourceIpRowDelta {
+                    node_id: "main".into(),
+                    usage_date: today,
+                    account_id: 7,
+                    source_ip: "203.0.113.7".into(),
+                    upload_bytes: 99,
+                    download_bytes: 99,
+                    connections: 3,
+                },
+            ],
+            "2026-12-23T00:00:00Z",
+        )
+        .unwrap();
+
+    // Verify SQLite kept integer storage type (not REAL) after saturation.
+    let col_type: String = telemetry
+        .conn()
+        .query_row(
+            "SELECT typeof(upload_bytes) FROM daily_source_ips WHERE account_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(col_type, "integer");
+
+    // F03: Target absent from active_accounts OR mismatched username returns NoRecords (zero leak).
+    let active = HashMap::from([(1_i64, "alice".to_string()), (2_i64, "bob".to_string())]);
+    let missing_target = TelemetryStore::build_sources_report(
+        Some(&telemetry),
+        &active,
+        Some((7, "deleted_user".into())),
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(missing_target.status, SourcesStatus::NoRecords);
+    assert!(missing_target.sources.as_ref().unwrap().is_empty());
+
+    let renamed_mismatch = TelemetryStore::build_sources_report(
+        Some(&telemetry),
+        &active,
+        Some((1, "not_alice".into())),
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(renamed_mismatch.status, SourcesStatus::NoRecords);
+
+    let empty_active = TelemetryStore::build_sources_report(
+        Some(&telemetry),
+        &HashMap::new(),
+        Some((1, "alice".into())),
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(empty_active.status, SourcesStatus::NoRecords);
+
+    // Global multi-user shared IP deduplicates to 1 distinct IP across 2 users!
+    let global = TelemetryStore::build_sources_report(
+        Some(&telemetry),
+        &active,
+        None,
+        "main",
+        "UTC",
+        today,
+        true,
+    )
+    .unwrap();
+    assert_eq!(global.status, SourcesStatus::Ok);
+    assert_eq!(global.distinct_source_ips, 1);
+    assert_eq!(global.distinct_prefixes, 1);
+    assert_eq!(global.users.len(), 2);
+
+    // F05: Verify targeted SQL query plan restricts by account_id index.
+    let plan: String = telemetry
+        .conn()
+        .query_row(
+            "EXPLAIN QUERY PLAN
+                 SELECT usage_date, account_id, source_ip, upload_bytes, download_bytes, connections
+                 FROM daily_source_ips
+                 WHERE node_id = 'main' AND usage_date >= '2026-12-17' AND usage_date <= '2026-12-23' AND account_id = 1",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("idx_daily_source_ips_account_date") || plan.contains("account_id=?"),
+        "expected targeted query plan to use account_id index, got: {plan}"
+    );
+
+    // Verify limit clamping actually caps when > MAX_QUERY_LIMIT rows exist.
+    {
+        let tx = telemetry.conn_mut().transaction().unwrap();
+        let mut stmt = tx
+            .prepare("INSERT INTO daily_domains VALUES ('main', ?1, 1, ?2, 1, 1, 1, 't')")
+            .unwrap();
+        for i in 0..=(MAX_QUERY_LIMIT + 4) {
+            stmt.execute(params![today.to_string(), format!("d{i}.example")])
+                .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+    let capped_user = telemetry
+        .user_top_domains_by_id(1, today, today, usize::MAX)
+        .unwrap();
+    assert_eq!(capped_user.len(), MAX_QUERY_LIMIT);
+    let capped_global = telemetry
+        .operator_top_domains(&active, today, today, usize::MAX)
+        .unwrap();
+    assert_eq!(capped_global.len(), MAX_QUERY_LIMIT);
+}
+
+#[test]
+fn redact_destination_masks_scoped_ipv6_and_preserves_hostnames() {
+    assert_eq!(redact_destination("198.51.100.42:443"), "198.51.*.*:443");
+    assert_eq!(
+        redact_destination("[2001:db8:abcd::1]:443"),
+        "[2001:db8:*::*]:443"
+    );
+    assert_eq!(
+        redact_destination("[fe80::1234:5678%3]:443"),
+        "[fe80:0:*::*]:443"
+    );
+    assert_eq!(
+        redact_destination("[fe80::1234:5678%eth0]:443"),
+        "[fe80:0:*::*]:443"
+    );
+    assert_eq!(redact_destination("fe80::1234:5678%eth0"), "fe80:0:*::*");
+    assert_eq!(
+        redact_destination("api.example.com:443"),
+        "api.example.com:443"
+    );
+}
