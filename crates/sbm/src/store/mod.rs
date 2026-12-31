@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::config::ServerSettings;
 use crate::telemetry::{ensure_not_same_file, existing_telemetry_artifact, telemetry_db_path};
 
+pub use accounts::AccountMeta;
 use migrate::{migrate_v3_to_v4, migrate_v4_to_v5};
 pub(crate) use schema::AccountWithCredentials;
 pub use schema::{

@@ -332,6 +332,182 @@ fn clients_upsert_resets_expired_history_before_prune_and_prunes_strictly() {
     assert_eq!(row.last_subscription_at, None);
 }
 
+fn clients_report(
+    db: Option<&TelemetryStore>,
+    user: Option<&str>,
+    all: bool,
+) -> Result<ClientsReport, String> {
+    let accounts = ["zoe", "amy", "bob", "carol", "idle", "banned", "alex"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| crate::store::AccountMeta {
+            id: i as i64 + 1,
+            username: name.into(),
+            enabled: name != "banned",
+        })
+        .collect::<Vec<_>>();
+    let mut stats = portal_settings().traffic_stats;
+    stats.enabled = true;
+    stats.timezone = "Asia/Shanghai".into();
+    TelemetryStore::build_clients_report(
+        db,
+        &accounts,
+        user,
+        all,
+        "main",
+        &stats,
+        "2026-04-01T17:00:00Z".parse().unwrap(),
+    )
+}
+
+fn clients_fixture() -> TelemetryStore {
+    let db = TelemetryStore::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch(
+            "INSERT INTO account_clients VALUES
+        (1,'sbc:linux-arm64','0.23.0','1.14.10','t','2026-04-01T16:00:00Z','2026-03-02T16:59:59Z'),
+        (1,'sbc:linux-amd64','0.23.0','1.14.10','t','2026-04-01T16:00:00Z','2026-04-01T17:00:01Z'),
+        (1,'sfi','1.12.1',NULL,'t','2026-03-02T17:00:00Z','2026-03-02T17:00:00Z'),
+        (2,'sbc-legacy',NULL,NULL,'t','2026-04-01T15:00:00Z',NULL),
+        (2,'mobile-unknown',NULL,NULL,'t','2026-04-01T14:00:00Z',NULL),
+        (5,'sfa','expired',NULL,'t','2026-03-02T16:59:59Z',NULL),
+        (5,'sft','future-ts',NULL,'t','2026-04-01T17:00:01Z',NULL),
+        (5,'future-key','future',NULL,'t','2026-04-01T16:00:00Z',NULL),
+        (6,'sfm','disabled',NULL,'t','2026-04-01T16:00:00Z',NULL),
+        (7,'sing-box',NULL,'1.14.10','t','2026-04-01T16:00:00Z',NULL),
+        (99,'sfa','deleted',NULL,'t','2026-04-01T16:00:00Z',NULL);
+        INSERT INTO daily_source_ips VALUES
+        ('main','2026-04-02',1,'192.0.2.1',1,2,1,'t'),
+        ('main','2026-04-02',3,'192.0.2.2',1,2,1,'t'),
+        ('main','2026-04-01',4,'192.0.2.3',1,2,1,'t'),
+        ('main','2026-03-27',4,'192.0.2.4',1,2,1,'t'),
+        ('edge','2026-04-01',5,'192.0.2.5',1,2,1,'t'),
+        ('main','2026-03-26',5,'192.0.2.6',1,2,1,'t'),
+        ('main','2026-04-01',6,'198.51.100.7',1,2,1,'t'),
+        ('main','2026-04-01',6,'2001:db8:abcd::1',3,4,1,'t'),
+        ('main','2026-04-01',99,'203.0.113.9',1,2,1,'t');",
+        )
+        .unwrap();
+    db
+}
+
+#[test]
+fn clients_overview_coverage_distribution_and_order_respect_both_windows() {
+    let db = clients_fixture();
+    let report = clients_report(Some(&db), None, false).unwrap();
+    assert_eq!(report.status, ClientsStatus::Ok);
+    assert_eq!(report.client_window_start, "2026-03-02T17:00:00Z");
+    assert_eq!(report.client_window_end, "2026-04-01T17:00:00Z");
+    assert_eq!(report.source_window_start, "2026-03-27");
+    assert_eq!(report.source_window_end, "2026-04-02");
+    assert_eq!(
+        report.coverage,
+        Some(ClientsCoverage {
+            enabled_accounts: 6,
+            observed_accounts: 3,
+            dataplane_only_accounts: 2,
+            idle_accounts: 1,
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&report.distribution).unwrap(),
+        serde_json::json!({
+            "sbc_versions": {"0.23.0": 1, "legacy": 1},
+            "mobile_clients": {"sfi 1.12.1": 1, "mobile-unknown": 1, "sing-box": 1},
+            "core_versions": {"1.14.10": 2, "unknown": 2}
+        })
+    );
+    let names = |r: &ClientsReport| {
+        r.accounts
+            .iter()
+            .map(|a| a.username.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&report), ["alex", "zoe", "amy", "carol", "bob"]);
+    let clients = &report.accounts[1].clients;
+    assert_eq!(
+        clients
+            .iter()
+            .map(|c| c.client_key.as_str())
+            .collect::<Vec<_>>(),
+        ["sbc:linux-amd64", "sbc:linux-arm64", "sfi"]
+    );
+    assert_eq!(clients[0].last_subscription_at, None);
+    assert_eq!(clients[1].last_subscription_at, None);
+    assert_eq!(
+        clients[2].last_subscription_at.as_deref(),
+        Some(report.client_window_start.as_str())
+    );
+    assert_eq!(report.accounts[3].distinct_source_ips, 2);
+    assert_eq!(report.accounts[3].distinct_prefixes, 1);
+    let all = clients_report(Some(&db), None, true).unwrap();
+    assert_eq!(names(&all), ["alex", "zoe", "amy", "carol", "bob", "idle"]);
+    assert_eq!(all.coverage, report.coverage);
+    assert_eq!(all.distribution, report.distribution);
+    assert!(all.sources.is_none());
+}
+
+#[test]
+fn clients_target_preserves_disabled_history_and_redacts_before_serialization() {
+    let db = clients_fixture();
+    let mut report = clients_report(Some(&db), Some("banned"), false).unwrap();
+    assert_eq!(report.user_enabled, Some(false));
+    assert_eq!(report.status, ClientsStatus::Ok);
+    assert_eq!(report.accounts.len(), 1);
+    assert_eq!(report.accounts[0].clients[0].client_key, "sfm");
+    assert_eq!(report.accounts[0].distinct_source_ips, 2);
+    assert!(report.coverage.is_none() && report.distribution.is_none());
+    report.apply_redaction();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["redacted"], true);
+    assert_eq!(json["sources"][0]["source_ip"], "2001:db8:*::*");
+    assert_eq!(json["sources"][0]["prefix"], "2001:db8:*::/48");
+    assert_eq!(json["sources"][1]["source_ip"], "198.51.*.*");
+    assert_eq!(json["sources"][1]["prefix"], "198.51.*.0/24");
+    assert_eq!(json["accounts"][0]["distinct_prefixes"], 2);
+    for raw in ["198.51.100", "2001:db8:abcd", "203.0.113"] {
+        assert!(!json.to_string().contains(raw));
+    }
+    let idle = clients_report(Some(&db), Some("idle"), false).unwrap();
+    assert_eq!(idle.status, ClientsStatus::NoRecords);
+    assert_eq!(idle.accounts.len(), 1);
+    assert_eq!(
+        serde_json::to_value(idle).unwrap()["sources"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        clients_report(Some(&db), Some("gone"), false).unwrap_err(),
+        "account not found: gone"
+    );
+}
+
+#[test]
+fn clients_missing_or_legacy_telemetry_preserves_independent_source_status() {
+    let missing = clients_report(None, None, false).unwrap();
+    assert_eq!(missing.status, ClientsStatus::NoTelemetry);
+    assert_eq!(missing.sources_status, SourcesStatus::NoTelemetry);
+    assert!(!missing.telemetry_present);
+    let db = clients_fixture();
+    db.conn()
+        .execute(
+            "DELETE FROM account_clients WHERE account_id NOT IN (6, 99)",
+            [],
+        )
+        .unwrap();
+    let empty = clients_report(Some(&db), None, false).unwrap();
+    assert_eq!(empty.status, ClientsStatus::NoRecords);
+    assert!(empty.telemetry_present);
+    db.conn()
+        .execute_batch("DROP TABLE account_clients")
+        .unwrap();
+    let legacy = clients_report(Some(&db), None, false).unwrap();
+    assert_eq!(legacy.status, ClientsStatus::NoTelemetry);
+    assert_eq!(legacy.sources_status, SourcesStatus::Ok);
+    assert_eq!(legacy.coverage.unwrap().dataplane_only_accounts, 3);
+    assert_eq!(legacy.accounts.len(), 3);
+    assert!(!db.has_table("account_clients").unwrap());
+}
+
 #[test]
 fn usage_upsert_recovers_negative_cells_without_resetting_valid_counters() {
     let mut store = TelemetryStore::open_in_memory().unwrap();

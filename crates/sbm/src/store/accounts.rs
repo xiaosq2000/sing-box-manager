@@ -19,6 +19,14 @@ use super::{
     random_subscription_token,
 };
 
+/// Identity and state for operator reports, without subscription or protocol secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountMeta {
+    pub id: i64,
+    pub username: String,
+    pub enabled: bool,
+}
+
 fn parse_node_policy(raw: &str) -> Result<AccountNodePolicy, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -287,6 +295,22 @@ impl Store {
         .map_err(|e| format!("update quota: {e}"))?;
         self.get_account(username)?
             .ok_or_else(|| format!("account not found: {username}"))
+    }
+
+    pub fn account_metadata(&self) -> Result<Vec<AccountMeta>, String> {
+        self.conn
+            .prepare("SELECT id, username, enabled FROM accounts ORDER BY id")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok(AccountMeta {
+                        id: row.get(0)?,
+                        username: row.get(1)?,
+                        enabled: row.get(2)?,
+                    })
+                })?
+                .collect()
+            })
+            .map_err(|err| format!("read account metadata: {err}"))
     }
 
     pub fn account_names(&self) -> Result<HashMap<i64, String>, String> {
@@ -726,4 +750,30 @@ impl Store {
         }
         out
     }
+}
+
+#[test]
+fn clients_account_metadata_requires_no_secret_columns_or_credential_table() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE accounts (id INTEGER, username TEXT, enabled INTEGER);
+         INSERT INTO accounts VALUES (8, 'alice', 0), (3, 'bob', 1);",
+    )
+    .unwrap();
+    let accounts = Store::from_connection(conn).account_metadata().unwrap();
+    assert_eq!(
+        accounts,
+        [
+            AccountMeta {
+                id: 3,
+                username: "bob".into(),
+                enabled: true
+            },
+            AccountMeta {
+                id: 8,
+                username: "alice".into(),
+                enabled: false
+            },
+        ]
+    );
 }

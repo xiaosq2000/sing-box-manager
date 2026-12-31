@@ -3,7 +3,8 @@ use clap::Subcommand;
 use sbm::config::ServerSettings;
 use sbm::store::Store;
 use sbm::telemetry::{
-    SourcesStatus, TelemetryStore, clamp_query_limit, intersect_domain_window, telemetry_db_path,
+    SourceIpAggregate, SourcesStatus, TelemetryStore, clamp_query_limit, intersect_domain_window,
+    telemetry_db_path,
 };
 use sbm::time::{billing_cycle_for_date, billing_cycle_for_month, local_date};
 use sbm_ui::{Ui, format_bytes, safe_text};
@@ -452,37 +453,7 @@ pub(super) fn run_traffic_command(
                 );
 
                 if let Some(ref entries) = report.sources {
-                    let rows: Vec<Vec<String>> = entries
-                        .iter()
-                        .map(|e| {
-                            vec![
-                                e.source_ip.clone(),
-                                e.prefix.clone(),
-                                e.first_seen_date.clone(),
-                                e.last_seen_date.clone(),
-                                format_bytes(e.raw_upload_bytes),
-                                format_bytes(e.raw_download_bytes),
-                                format_bytes(e.raw_total_bytes),
-                                e.connections.to_string(),
-                            ]
-                        })
-                        .collect();
-                    println!(
-                        "{}",
-                        ui.table(
-                            &[
-                                "Source IP",
-                                "Prefix",
-                                "First Seen",
-                                "Last Seen",
-                                "Raw Up",
-                                "Raw Down",
-                                "Raw Total",
-                                "Conns"
-                            ],
-                            &rows
-                        )
-                    );
+                    println!("{}", render_source_ip_table(ui, entries));
                 } else {
                     let rows: Vec<Vec<String>> = report
                         .users
@@ -519,4 +490,35 @@ pub(super) fn run_traffic_command(
             Ok(())
         }
     }
+}
+
+pub(super) fn render_source_ip_table(ui: &Ui, entries: &[SourceIpAggregate]) -> String {
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| {
+            vec![
+                e.source_ip.clone(),
+                e.prefix.clone(),
+                e.first_seen_date.clone(),
+                e.last_seen_date.clone(),
+                format_bytes(e.raw_upload_bytes),
+                format_bytes(e.raw_download_bytes),
+                format_bytes(e.raw_total_bytes),
+                e.connections.to_string(),
+            ]
+        })
+        .collect();
+    ui.table(
+        &[
+            "Source IP",
+            "Prefix",
+            "First Seen",
+            "Last Seen",
+            "Raw Up",
+            "Raw Down",
+            "Raw Total",
+            "Conns",
+        ],
+        &rows,
+    )
 }
