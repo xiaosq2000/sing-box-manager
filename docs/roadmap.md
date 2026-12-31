@@ -57,7 +57,7 @@
 
 - **聚焦 `sbm` 侧高内聚拆解（暂不动 `sbc` 侧大文件，控制单版战线）**：
   - [config.rs](../crates/sbm/src/config.rs)（4,139 行）→ 拆分为 `schema`、`sops`、校验与远端 `runtime.yaml` 投影子模块，将工作站专属字段加载与 VPS 运行时配置边界分离。
-  - [collector.rs](../crates/sbm/src/collector.rs)（3,688 行）→ 拆分为 `live`、`tracker`、`grpc` 与 `writer`（同时方便 `v0.23.0` 接入 `WriterMailbox` 控制面缓冲）。
+  - [collector/mod.rs](../crates/sbm/src/collector/mod.rs)（3,688 行）→ 拆分为 `live`、`tracker`、`grpc` 与 `writer`（同时方便 `v0.23.0` 接入 `WriterMailbox` 控制面缓冲）。
   - [store.rs](../crates/sbm/src/store.rs)（3,606 行）→ 拆分为 `schema`、`migrate`、`accounts`、`quota`、`backup`。
   - [telemetry.rs](../crates/sbm/src/telemetry.rs)（2,983 行）→ 拆分为 `files`、`ip`、`writer`、`queries`、`sources`。
   - [deploy.rs](../crates/sbm/src/deploy.rs)（2,584 行）与 [rollback.rs](../crates/sbm/src/rollback.rs)（1,645 行）→ 拆清发布校验、迁移、切换与兼容探针子模块，共享代次解析逻辑。
