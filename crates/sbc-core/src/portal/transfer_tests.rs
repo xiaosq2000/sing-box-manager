@@ -49,8 +49,21 @@ async fn serve(responses: Vec<(String, Option<&'static [u8]>)>) -> SubscriptionL
     tokio::spawn(async move {
         for (prefix, tail) in responses {
             let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
             let mut buf = [0; 4096];
-            let _ = socket.read(&mut buf).await.unwrap();
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if prefix.is_empty()
+                    || req.windows(4).any(|w| w == b"\r\n\r\n")
+                    || req.len() >= 4096
+                {
+                    break;
+                }
+            }
             socket.write_all(prefix.as_bytes()).await.unwrap();
             if let Some(tail) = tail {
                 for byte in tail {
@@ -59,6 +72,7 @@ async fn serve(responses: Vec<(String, Option<&'static [u8]>)>) -> SubscriptionL
                         break;
                     }
                 }
+                let _ = socket.shutdown().await;
             } else {
                 let _ = socket.read_to_end(&mut Vec::new()).await;
             }
