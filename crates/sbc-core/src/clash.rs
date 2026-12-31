@@ -4,18 +4,16 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use crate::http_io::{ConnDriver, HeaderError, read_header_line_bounded};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
-use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use crate::http_io;
+use futures_util::StreamExt;
+use http::{Method, header};
 use sbm_model::{RouteStrategy, Secret, percent_encode_component};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::{
+    Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
+};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 /// Selector tag holding the proxy protocol outbounds.
 pub const PROXY_SELECTOR: &str = "proxy";
@@ -153,76 +151,49 @@ impl ClashClient {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> Result<Vec<u8>, ClashError> {
-        let fut = async {
-            let stream = TcpStream::connect(("127.0.0.1", self.port))
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = http1::handshake(io)
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
-            let _driver = ConnDriver(tokio::spawn(async move {
-                let _ = conn.await;
-            }));
-
-            let mut builder = Request::builder()
-                .method(method)
-                .uri(path_and_query)
-                .header(header::HOST, format!("127.0.0.1:{}", self.port))
-                .header(header::CONNECTION, "close");
-            if !self.secret.expose_secret().is_empty() {
-                builder = builder.header(
-                    header::AUTHORIZATION,
-                    format!("Bearer {}", self.secret.expose_secret()),
-                );
-            }
-            let body_bytes = if let Some(payload) = body {
-                builder = builder.header(header::CONTENT_TYPE, "application/json");
-                Bytes::from(payload)
+        let client = http_io::client_builder(None)
+            .map_err(ClashError::Protocol)?
+            .build()
+            .map_err(|err| ClashError::Protocol(format!("build HTTP client: {err}")))?;
+        let url = format!("http://127.0.0.1:{}{path_and_query}", self.port);
+        let mut request = client.request(method, url).timeout(timeout);
+        let secret = self.secret.expose_secret();
+        if !secret.is_empty() {
+            request = request.bearer_auth(secret);
+        }
+        if let Some(payload) = body {
+            request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(payload);
+        }
+        let mut response = request.send().await.map_err(|err| {
+            if err.is_builder() {
+                ClashError::Protocol(format!("build request: {}", err.without_url()))
             } else {
-                Bytes::new()
+                ClashError::NotRunning
+            }
+        })?;
+        let status = response.status().as_u16();
+        let mut buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| ClashError::NotRunning)? {
+            if buf.len().saturating_add(chunk.len()) > MAX_REST_BODY_BYTES {
+                return Err(ClashError::Protocol(
+                    "Clash API response exceeded size limit".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        if status >= 300 {
+            let body = if path_and_query.starts_with("/connections") {
+                // Never surface private engine connection error details in diagnostic errors.
+                String::new()
+            } else {
+                sanitize_error_body(&buf)
             };
-            let req = builder
-                .body(Full::new(body_bytes))
-                .map_err(|err| ClashError::Protocol(format!("build request: {err}")))?;
-
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
-            let status = resp.status();
-            let mut body_stream = resp.into_body();
-            let mut buf = Vec::new();
-            while let Some(frame) = body_stream.frame().await {
-                let frame = frame.map_err(|_| ClashError::NotRunning)?;
-                if let Ok(chunk) = frame.into_data() {
-                    if buf.len().saturating_add(chunk.len()) > MAX_REST_BODY_BYTES {
-                        return Err(ClashError::Protocol(
-                            "Clash API response exceeded size limit".to_string(),
-                        ));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-            }
-
-            if status.as_u16() >= 300 {
-                let body_preview = if path_and_query.starts_with("/connections") {
-                    // Never surface private engine connection error details in diagnostic errors.
-                    String::new()
-                } else {
-                    sanitize_error_body(&buf)
-                };
-                return Err(ClashError::HttpStatus {
-                    status: status.as_u16(),
-                    body: body_preview,
-                });
-            }
-            Ok(buf)
-        };
-
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ClashError::NotRunning)?
+            return Err(ClashError::HttpStatus { status, body });
+        }
+        Ok(buf)
     }
 
     /// Perform one bounded readiness probe (`GET /version`).
@@ -392,302 +363,76 @@ impl ClashClient {
 
     /// Open a streaming WebSocket connection to `/connections`.
     pub async fn subscribe_connections(&self) -> Result<ClashWebSocket, ClashError> {
-        ClashWebSocket::connect(
-            self.port,
-            &self.secret,
-            "/connections",
-            self.default_timeout,
-        )
-        .await
+        self.subscribe("/connections").await
     }
 
     /// Open a streaming WebSocket connection to `/logs?level=<level>`.
     pub async fn subscribe_logs(&self, level: &str) -> Result<ClashWebSocket, ClashError> {
         let path = format!("/logs?level={}", percent_encode_component(level));
-        ClashWebSocket::connect(self.port, &self.secret, &path, self.default_timeout).await
+        self.subscribe(&path).await
     }
-}
 
-/// Pure-Rust RFC 6455 loopback WebSocket stream for Clash `/connections` and `/logs`.
-///
-/// Stores incremental byte-buffer and fragment-assembly state on the struct so
-/// [`Self::next_text`] is cancel-safe when driven inside `tokio::select!` (e.g. TUI loops).
-pub struct ClashWebSocket {
-    reader: tokio::net::tcp::OwnedReadHalf,
-    writer: tokio::net::tcp::OwnedWriteHalf,
-    read_buf: Vec<u8>,
-    assembled: Vec<u8>,
-    collecting: bool,
-}
-
-impl From<HeaderError> for ClashError {
-    fn from(error: HeaderError) -> Self {
-        match error {
-            HeaderError::Io => Self::NotRunning,
-            HeaderError::UnexpectedEof => {
-                Self::Protocol("unexpected EOF during WebSocket handshake".into())
-            }
-            HeaderError::LimitExceeded => {
-                Self::Protocol("WebSocket handshake headers exceeded size limit".into())
-            }
+    async fn subscribe(&self, path: &str) -> Result<ClashWebSocket, ClashError> {
+        let mut request = format!("ws://127.0.0.1:{}{path}", self.port)
+            .into_client_request()
+            .map_err(|err| ClashError::Protocol(format!("build WebSocket request: {err}")))?;
+        let secret = self.secret.expose_secret();
+        if !secret.is_empty() {
+            let value = format!("Bearer {secret}").parse().map_err(|_| {
+                ClashError::Protocol("invalid WebSocket authorization header".into())
+            })?;
+            request.headers_mut().insert(header::AUTHORIZATION, value);
         }
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+            .max_message_size(Some(MAX_WS_FRAME_BYTES));
+
+        tokio::time::timeout(self.default_timeout, async {
+            let tcp = TcpStream::connect(("127.0.0.1", self.port))
+                .await
+                .map_err(|_| ClashError::NotRunning)?;
+            let (stream, _) = client_async_with_config(request, tcp, Some(config))
+                .await
+                .map_err(|err| match err {
+                    WsError::Io(_) => ClashError::NotRunning,
+                    WsError::Http(response) => ClashError::HttpStatus {
+                        status: response.status().as_u16(),
+                        body: String::new(),
+                    },
+                    _ => ClashError::Protocol(format!("WebSocket handshake: {err}")),
+                })?;
+            Ok(ClashWebSocket { stream })
+        })
+        .await
+        .map_err(|_| ClashError::NotRunning)?
     }
+}
+
+/// Loopback WebSocket stream for Clash `/connections` and `/logs`.
+pub struct ClashWebSocket {
+    stream: WebSocketStream<TcpStream>,
 }
 
 impl ClashWebSocket {
-    async fn connect(
-        port: u16,
-        secret: &Secret<String>,
-        path_and_query: &str,
-        timeout: Duration,
-    ) -> Result<Self, ClashError> {
-        let fut = async {
-            let stream = TcpStream::connect(("127.0.0.1", port))
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-
-            let mut nonce = [0u8; 16];
-            getrandom::getrandom(&mut nonce)
-                .map_err(|err| ClashError::Protocol(format!("ws nonce: {err}")))?;
-            let ws_key = STANDARD.encode(nonce);
-
-            let mut req = format!(
-                "GET {path_and_query} HTTP/1.1\r\n\
-                 Host: 127.0.0.1:{port}\r\n\
-                 Upgrade: websocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Key: {ws_key}\r\n\
-                 Sec-WebSocket-Version: 13\r\n"
-            );
-            if !secret.expose_secret().is_empty() {
-                req.push_str(&format!(
-                    "Authorization: Bearer {}\r\n",
-                    secret.expose_secret()
-                ));
-            }
-            req.push_str("\r\n");
-
-            write_half
-                .write_all(req.as_bytes())
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
-            write_half
-                .flush()
-                .await
-                .map_err(|_| ClashError::NotRunning)?;
-
-            let mut total_hdr_bytes = 0usize;
-            let status_line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
-            let status_code = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(|| ClashError::Protocol("invalid WebSocket status line".to_string()))?;
-
-            let mut accept_header: Option<String> = None;
-            loop {
-                let line = read_header_line_bounded(&mut reader, &mut total_hdr_bytes).await?;
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if let Some((name, val)) = line.split_once(':')
-                    && name.trim().eq_ignore_ascii_case("sec-websocket-accept")
-                {
-                    accept_header = Some(val.trim().to_string());
-                }
-            }
-
-            if status_code != StatusCode::SWITCHING_PROTOCOLS.as_u16() {
-                return Err(ClashError::HttpStatus {
-                    status: status_code,
-                    body: String::new(),
-                });
-            }
-
-            let expected_accept = websocket_accept_key(&ws_key);
-            if accept_header.as_deref() != Some(expected_accept.as_str()) {
-                return Err(ClashError::Protocol(
-                    "invalid Sec-WebSocket-Accept header".to_string(),
-                ));
-            }
-
-            // Preserve any unread WebSocket frame bytes already buffered by `BufReader`.
-            let leftover = reader.buffer().to_vec();
-            let raw_read = reader.into_inner();
-            Ok(Self {
-                reader: raw_read,
-                writer: write_half,
-                read_buf: leftover,
-                assembled: Vec::new(),
-                collecting: false,
-            })
-        };
-
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ClashError::NotRunning)?
-    }
-
-    fn try_decode_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, ClashError> {
-        if self.read_buf.len() < 2 {
-            return Ok(None);
-        }
-        let fin = (self.read_buf[0] & 0x80) != 0;
-        let opcode = self.read_buf[0] & 0x0f;
-        let masked = (self.read_buf[1] & 0x80) != 0;
-        let len_code = self.read_buf[1] & 0x7f;
-
-        let (payload_len, mut offset): (usize, usize) = match len_code {
-            0..=125 => (len_code as usize, 2),
-            126 => {
-                if self.read_buf.len() < 4 {
-                    return Ok(None);
-                }
-                (
-                    u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize,
-                    4,
-                )
-            }
-            127 => {
-                if self.read_buf.len() < 10 {
-                    return Ok(None);
-                }
-                let n = u64::from_be_bytes([
-                    self.read_buf[2],
-                    self.read_buf[3],
-                    self.read_buf[4],
-                    self.read_buf[5],
-                    self.read_buf[6],
-                    self.read_buf[7],
-                    self.read_buf[8],
-                    self.read_buf[9],
-                ]);
-                let len = usize::try_from(n)
-                    .map_err(|_| ClashError::Protocol("ws frame too large".to_string()))?;
-                (len, 10)
-            }
-            _ => unreachable!(),
-        };
-
-        if payload_len > MAX_WS_FRAME_BYTES
-            || self.assembled.len().saturating_add(payload_len) > MAX_WS_FRAME_BYTES
-        {
-            return Err(ClashError::Protocol(
-                "WebSocket frame exceeded size limit".to_string(),
-            ));
-        }
-
-        let mask_key = if masked {
-            if self.read_buf.len() < offset + 4 {
-                return Ok(None);
-            }
-            let key = [
-                self.read_buf[offset],
-                self.read_buf[offset + 1],
-                self.read_buf[offset + 2],
-                self.read_buf[offset + 3],
-            ];
-            offset += 4;
-            Some(key)
-        } else {
-            None
-        };
-
-        if self.read_buf.len() < offset + payload_len {
-            return Ok(None);
-        }
-
-        let mut payload = self.read_buf[offset..offset + payload_len].to_vec();
-        self.read_buf.drain(0..offset + payload_len);
-        if let Some(mask) = mask_key {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
-        }
-        Ok(Some((fin, opcode, payload)))
-    }
-
-    /// Cancel-safe read of the next text message frame (assembling continuation fragments
-    /// and replying to pings). Returns `Ok(None)` on clean server close / EOF.
+    /// Cancel-safe in `tokio::select!`: tungstenite owns partial messages and
+    /// flushes automatic control replies as we poll the stream.
     pub async fn next_text(&mut self) -> Result<Option<String>, ClashError> {
         loop {
-            if let Some((fin, opcode, payload)) = self.try_decode_frame()? {
-                match opcode {
-                    0x8 => {
-                        let _ = self.send_control_frame(0x8, &[]).await;
-                        return Ok(None);
-                    }
-                    0x9 => {
-                        self.send_control_frame(0xA, &payload).await?;
-                    }
-                    0xA => {}
-                    0x1 => {
-                        self.assembled.clear();
-                        self.assembled.extend_from_slice(&payload);
-                        if fin {
-                            let bytes = std::mem::take(&mut self.assembled);
-                            self.collecting = false;
-                            let text = String::from_utf8(bytes)
-                                .map_err(|err| ClashError::Protocol(format!("ws utf8: {err}")))?;
-                            return Ok(Some(text));
-                        }
-                        self.collecting = true;
-                    }
-                    0x0 if self.collecting => {
-                        self.assembled.extend_from_slice(&payload);
-                        if fin {
-                            let bytes = std::mem::take(&mut self.assembled);
-                            self.collecting = false;
-                            let text = String::from_utf8(bytes)
-                                .map_err(|err| ClashError::Protocol(format!("ws utf8: {err}")))?;
-                            return Ok(Some(text));
-                        }
-                    }
-                    _ => {}
+            match self.stream.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(Some(text.to_string())),
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+                Some(Ok(Message::Binary(_))) => {
+                    return Err(ClashError::Protocol(
+                        "unexpected binary WebSocket message".into(),
+                    ));
                 }
-                continue;
+                Some(Err(tokio_tungstenite::tungstenite::Error::Protocol(
+                    tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ))) => return Ok(None),
+                Some(Err(err)) => return Err(ClashError::Protocol(format!("ws read: {err}"))),
             }
-
-            let mut chunk = [0u8; 4096];
-            let n = self
-                .reader
-                .read(&mut chunk)
-                .await
-                .map_err(|err| ClashError::Protocol(format!("ws read: {err}")))?;
-            if n == 0 {
-                return Ok(None);
-            }
-            if self.read_buf.len().saturating_add(n) > MAX_WS_FRAME_BYTES + 16 {
-                return Err(ClashError::Protocol(
-                    "WebSocket buffer exceeded size limit".to_string(),
-                ));
-            }
-            self.read_buf.extend_from_slice(&chunk[..n]);
         }
-    }
-
-    async fn send_control_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), ClashError> {
-        let len = payload.len().min(125);
-        let mut mask = [0u8; 4];
-        getrandom::getrandom(&mut mask)
-            .map_err(|err| ClashError::Protocol(format!("ws mask: {err}")))?;
-        let mut frame = Vec::with_capacity(6 + len);
-        frame.push(0x80 | (opcode & 0x0f));
-        frame.push(0x80 | (len as u8));
-        frame.extend_from_slice(&mask);
-        for (i, &b) in payload[..len].iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        self.writer
-            .write_all(&frame)
-            .await
-            .map_err(|err| ClashError::Protocol(format!("ws write control: {err}")))?;
-        self.writer
-            .flush()
-            .await
-            .map_err(|err| ClashError::Protocol(format!("ws flush control: {err}")))
     }
 
     /// Read and deserialize the next `/connections` snapshot frame (bounded to `MAX_CONNECTIONS_SNAPSHOT`).
@@ -718,91 +463,24 @@ impl ClashWebSocket {
     }
 }
 
-/// Compute RFC 6455 `Sec-WebSocket-Accept` = `base64(SHA1(key + GUID))`.
-pub fn websocket_accept_key(sec_websocket_key: &str) -> String {
-    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    let mut input = Vec::with_capacity(sec_websocket_key.len() + GUID.len());
-    input.extend_from_slice(sec_websocket_key.as_bytes());
-    input.extend_from_slice(GUID.as_bytes());
-    STANDARD.encode(sha1_rfc3174(&input))
-}
-
-/// Pure-Rust RFC 3174 SHA-1 used exclusively for the RFC 6455 WebSocket handshake.
-fn sha1_rfc3174(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64) * 8;
-
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::Request;
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
 
     use super::*;
 
-    #[test]
-    fn websocket_accept_key_matches_rfc6455_vector() {
-        assert_eq!(
-            websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
-    }
-
     #[tokio::test]
-    async fn clash_client_rest_and_websocket_round_trip() {
+    async fn clash_client_rest_round_trip() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mode = Arc::new(Mutex::new("china-direct".to_string()));
@@ -836,43 +514,13 @@ mod tests {
                         "missing bearer auth in {req}"
                     );
 
-                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
-                        let key = req
-                            .lines()
-                            .find_map(|l| {
-                                l.split_once(':')
-                                    .filter(|(k, _)| {
-                                        k.trim().eq_ignore_ascii_case("sec-websocket-key")
-                                    })
-                                    .map(|(_, v)| v.trim().to_string())
-                            })
-                            .unwrap();
-                        let accept = websocket_accept_key(&key);
-                        let resp = format!(
-                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                        );
-                        sock.write_all(resp.as_bytes()).await.unwrap();
-                        let msg = if path.starts_with("/logs") {
-                            r#"{"type":"info","payload":"inbound mixed started"}"#
-                        } else {
-                            r#"{"uploadTotal":10,"downloadTotal":20,"connections":[{"id":"c1","upload":10,"download":20,"chains":["snell"],"metadata":{"host":"example.com","network":"tcp"}}]}"#
-                        };
-                        let bytes = msg.as_bytes();
-                        let mut frame = vec![0x81u8];
-                        if bytes.len() <= 125 {
-                            frame.push(bytes.len() as u8);
-                        } else {
-                            frame.push(126);
-                            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-                        }
-                        frame.extend_from_slice(bytes);
-                        sock.write_all(&frame).await.unwrap();
-                        // Send close frame
-                        sock.write_all(&[0x88, 0x00]).await.unwrap();
-                        return;
-                    }
-
                     let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    if !body_str.is_empty() {
+                        assert!(
+                            req.to_ascii_lowercase()
+                                .contains("content-type: application/json")
+                        );
+                    }
                     let (status, resp_body) = match (method, path) {
                         ("GET", "/version") => ("200 OK", r#"{"version":"1.14.3"}"#.to_string()),
                         ("GET", "/configs") => (
@@ -906,7 +554,8 @@ mod tests {
                                 .push(p.trim_start_matches("/connections/").to_string());
                             ("204 No Content", String::new())
                         }
-                        _ => ("404 Not Found", "not found".to_string()),
+                        ("GET", "/connections") => ("403 Forbidden", "private details".into()),
+                        _ => ("404 Not Found", "not\nfound".into()),
                     };
 
                     let resp = format!(
@@ -936,16 +585,120 @@ mod tests {
         client.close_connection("conn-42").await.unwrap();
         assert_eq!(*closed_ids.lock().unwrap(), vec!["conn-42".to_string()]);
 
-        let mut ws_conns = client.subscribe_connections().await.unwrap();
+        assert_eq!(
+            client.connections().await.unwrap_err(),
+            ClashError::HttpStatus {
+                status: 403,
+                body: String::new()
+            }
+        );
+        assert_eq!(
+            client.selected("missing").await.unwrap_err(),
+            ClashError::HttpStatus {
+                status: 404,
+                body: "notfound".into()
+            }
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rest_rejects_oversized_body_without_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ClashClient::new(listener.local_addr().unwrap().port(), Secret::from(""));
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(
+                !String::from_utf8_lossy(&buf[..n])
+                    .to_ascii_lowercase()
+                    .contains("authorization:")
+            );
+            sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            sock.write_all(&vec![b'x'; MAX_REST_BODY_BYTES + 1])
+                .await
+                .unwrap();
+        };
+        let ((), result) = tokio::join!(server, client.ready(Duration::from_secs(5)));
+        assert!(matches!(result, Err(ClashError::Protocol(_))));
+    }
+
+    async fn websocket_pair(path: &str) -> (ClashWebSocket, WebSocketStream<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ClashClient::new(
+            listener.local_addr().unwrap().port(),
+            Secret::from("clash-secret"),
+        );
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_hdr_async(tcp, |req: &Request, response| {
+                assert_eq!(req.uri(), path);
+                assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer clash-secret");
+                Ok(response)
+            })
+            .await
+            .unwrap()
+        };
+        let subscribe = async {
+            match path {
+                "/connections" => client.subscribe_connections().await,
+                "/logs?level=info" => client.subscribe_logs("info").await,
+                _ => unreachable!(),
+            }
+            .unwrap()
+        };
+        tokio::join!(subscribe, server)
+    }
+
+    #[tokio::test]
+    async fn clash_client_websocket_round_trip() {
+        let (mut ws_conns, mut server) = websocket_pair("/connections").await;
+        server.send(Message::text(
+            r#"{"uploadTotal":10,"downloadTotal":20,"connections":[{"id":"c1","upload":10,"download":20,"chains":["snell"],"metadata":{"host":"example.com","network":"tcp"}}]}"#
+        )).await.unwrap();
+        server.close(None).await.unwrap();
         let snap = ws_conns.next_connections_snapshot().await.unwrap().unwrap();
         assert_eq!(snap.connections.len(), 1);
         assert_eq!(snap.connections[0].metadata.host, "example.com");
+        assert_eq!(ws_conns.next_text().await.unwrap(), None);
 
-        let mut ws_logs = client.subscribe_logs("info").await.unwrap();
+        let (mut ws_logs, mut server) = websocket_pair("/logs?level=info").await;
+        server
+            .send(Message::Ping(b"probe".as_slice().into()))
+            .await
+            .unwrap();
+        tokio::select! {
+            msg = ws_logs.next_text() => panic!("unexpected message: {msg:?}"),
+            pong = server.next() => assert_eq!(pong.unwrap().unwrap(), Message::Pong(b"probe".as_slice().into())),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing automatic pong"),
+        }
+        server
+            .send(Message::text(
+                r#"{"type":"info","payload":"inbound mixed started"}"#,
+            ))
+            .await
+            .unwrap();
         let log = ws_logs.next_log_entry().await.unwrap().unwrap();
         assert_eq!(log.level, "info");
         assert!(log.payload.contains("mixed"));
+    }
 
-        srv.abort();
+    #[tokio::test]
+    async fn websocket_rejects_oversized_fragmented_message() {
+        let (mut ws, mut server) = websocket_pair("/connections").await;
+        let send = async {
+            for (opcode, len, fin) in [
+                (Data::Text, MAX_WS_FRAME_BYTES / 2, false),
+                (Data::Continue, MAX_WS_FRAME_BYTES / 2 + 1, true),
+            ] {
+                let frame = Frame::message(vec![b'x'; len], OpCode::Data(opcode), fin);
+                server.send(Message::Frame(frame)).await.unwrap();
+            }
+        };
+        let ((), result) = tokio::join!(send, ws.next_text());
+        assert!(matches!(result, Err(ClashError::Protocol(_))));
     }
 }
