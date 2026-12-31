@@ -29,6 +29,164 @@ fn settings_fixture(stats: bool) -> (PathBuf, ServerSettings, TelemetryWriterCon
     (dir, settings, writer)
 }
 
+#[test]
+fn clients_cli_read_only_views_json_and_redaction() {
+    let (dir, mut settings, _) = settings_fixture(true);
+    settings.traffic_stats.timezone = "UTC".into();
+    let config = dir.join("runtime.yaml");
+    fs::write(&config, serde_yaml_ng::to_string(&settings).unwrap()).unwrap();
+    let credentials = &settings.database_path;
+    let telemetry = telemetry_db_path(credentials);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sbm"))
+            .args(["--local", "--config"])
+            .arg(&config)
+            .arg("clients")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&output(args)).unwrap();
+    assert!(!run(&["--json"]).status.success());
+    assert!(!credentials.exists() && !telemetry.exists());
+    drop(Store::open(credentials).unwrap());
+    rusqlite::Connection::open(credentials).unwrap().execute_batch(
+        "INSERT INTO accounts (id, username, enabled, subscription_token, created_at, updated_at) VALUES
+        (1,'alice',1,'fixture-only-1','t','t'), (2,'bob',1,'fixture-only-2','t','t'),
+        (3,'carol',1,'fixture-only-3','t','t'), (4,'disabled-user',0,'fixture-only-4','t','t');"
+    ).unwrap();
+    let snapshot = |p: &Path| {
+        (
+            fs::metadata(p).unwrap().modified().unwrap(),
+            fs::read(p).unwrap(),
+        )
+    };
+    let original = snapshot(credentials);
+    let missing = json(&["--json"]);
+    assert_eq!(missing["status"], "no_telemetry");
+    assert_eq!(missing["telemetry_present"], false);
+    assert!(!telemetry.exists());
+
+    drop(TelemetryStore::open(&telemetry).unwrap());
+    let now = Utc::now();
+    {
+        let db = rusqlite::Connection::open(&telemetry).unwrap();
+        db.execute(
+            "INSERT INTO account_clients VALUES
+             (1,'sbc:linux-arm64','0.23.0','1.14.10',?1,?1,?1),
+             (1,'sfi','1.12.1',NULL,?1,?1,NULL),
+             (4,'sbc-legacy',NULL,NULL,?1,?1,NULL)",
+            [sbm::time::format_utc_rfc3339(now)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO daily_source_ips VALUES
+             ('main',?1,1,'198.51.100.42',100,200,1,'t'),
+             ('main',?1,1,'2001:db8:abcd::1',300,400,2,'t'),
+             ('main',?1,2,'192.0.2.10',1,2,1,'t'),
+             ('main',?1,4,'203.0.113.22',1,2,1,'t')",
+            [now.date_naive().to_string()],
+        )
+        .unwrap();
+    }
+    let recorded = snapshot(&telemetry);
+    let overview = output(&[]);
+    for expected in [
+        "portal-wide 30d",
+        "main 7d dataplane",
+        "3 enabled · 1 observed (30d) · 1 dataplane-only (7d) · 1 idle",
+        "sbc:linux-arm64 0.23.0",
+        "sfi 1.12.1",
+        "2 IPs / 2 pfx",
+        "bob",
+        "unobserved",
+    ] {
+        assert!(overview.contains(expected), "{overview}");
+    }
+    assert!(!overview.contains("carol") && !overview.contains("disabled-user"));
+    let all = output(&["--all"]);
+    assert_eq!(all.matches("alice").count(), 2);
+    assert!(all.contains("Last Sub") && all.contains("(unobserved · 7d traffic)"));
+    assert!(all.contains("carol") && all.contains("(none)") && !all.contains("disabled-user"));
+    let target = output(&["alice"]);
+    for expected in [
+        "Clients · alice",
+        "alice (enabled)",
+        "First Seen",
+        "Raw Total",
+        "198.51.100.42",
+        "2001:db8:abcd::/48",
+    ] {
+        assert!(target.contains(expected), "{target}");
+    }
+    let disabled = output(&["disabled-user"]);
+    assert!(disabled.contains("disabled-user (disabled)") && disabled.contains("sbc-legacy"));
+    assert!(disabled.contains("203.0.113.22"));
+
+    let global = json(&["--json"]);
+    assert_eq!(global["schema_version"], 1);
+    assert_eq!(global["status"], "ok");
+    assert_eq!(global["sources_status"], "ok");
+    assert_eq!(global["client_scope"], "portal_wide_control_plane");
+    assert_eq!(global["source_scope"], "portal_node_dataplane");
+    assert_eq!(global["coverage"]["idle_accounts"], 1);
+    assert_eq!(global["accounts"].as_array().unwrap().len(), 2);
+    assert!(global.get("sources").is_none() && global.get("user").is_none());
+    assert!(!global.to_string().contains("fixture-only"));
+    let expanded = json(&["--all", "--json"]);
+    assert_eq!(expanded["all"], true);
+    assert_eq!(expanded["accounts"].as_array().unwrap().len(), 3);
+    let masked = json(&["alice", "--redact", "--json"]);
+    assert_eq!(masked["user_enabled"], true);
+    assert_eq!(masked["redacted"], true);
+    assert!(masked.get("coverage").is_none() && masked.get("distribution").is_none());
+    assert_eq!(masked["sources"].as_array().unwrap().len(), 2);
+    for text in [masked.to_string(), output(&["--redact", "alice"])] {
+        for raw in ["198.51.100", "2001:db8:abcd", "fixture-only"] {
+            assert!(!text.contains(raw));
+        }
+        for redacted in [
+            "198.51.*.*",
+            "198.51.*.0/24",
+            "2001:db8:*::*",
+            "2001:db8:*::/48",
+        ] {
+            assert!(text.contains(redacted), "{text}");
+        }
+    }
+    let conflict = run(&["--all", "alice"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"));
+    let missing = run(&["nobody"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("account not found: nobody"));
+    assert!(snapshot(&telemetry) == recorded);
+
+    // A pre-upgrade database must retain its sources without acquiring the new table.
+    rusqlite::Connection::open(&telemetry)
+        .unwrap()
+        .execute_batch("DROP TABLE account_clients")
+        .unwrap();
+    let legacy = snapshot(&telemetry);
+    let retained = json(&["disabled-user", "--json"]);
+    assert_eq!(retained["status"], "no_telemetry");
+    assert_eq!(retained["sources_status"], "ok");
+    assert_eq!(retained["user_enabled"], false);
+    assert_eq!(retained["sources"][0]["source_ip"], "203.0.113.22");
+    assert!(snapshot(&telemetry) == legacy);
+    assert!(snapshot(credentials) == original);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn idle_and_excluded_requests_never_create_telemetry_db() {
     let (dir, settings, mut writer) = settings_fixture(false);
