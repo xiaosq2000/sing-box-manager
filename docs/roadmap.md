@@ -40,12 +40,12 @@
 **TL;DR：** 在完全不改变 VPS 二进制路径名、systemd 单元与历史 `dep-<seq>` 回滚契约的前提下，按“公共领域 / 工作站运维 / VPS 服务端”拆解 `crates/sbm` 内的 7 个巨型单文件，消除内部职责混杂并为 `v0.24.0` 的独立 `sbm` / `sbmd` crate 拆分铺平跑道。
 
 - **聚焦 `sbm` 侧高内聚拆解（暂不动 `sbc` 侧大文件，控制单版战线）**：
-  - [config.rs](../crates/sbm/src/config.rs)（4,139 行）→ 拆分为 `schema`、`sops`、校验与远端 `runtime.yaml` 投影子模块，将工作站专属字段加载与 VPS 运行时配置边界分离。
-  - [collector.rs](../crates/sbm/src/collector.rs)（3,688 行）→ 拆分为 `live`、`tracker`、`grpc` 与 `writer`（同时方便 `v0.23.0` 接入 `WriterMailbox` 控制面缓冲）。
-  - [store.rs](../crates/sbm/src/store.rs)（3,606 行）→ 拆分为 `schema`、`migrate`、`accounts`、`quota`、`backup`。
-  - [telemetry.rs](../crates/sbm/src/telemetry.rs)（2,983 行）→ 拆分为 `files`、`ip`、`writer`、`queries`、`sources`。
-  - [deploy.rs](../crates/sbm/src/deploy.rs)（2,584 行）与 [rollback.rs](../crates/sbm/src/rollback.rs)（1,645 行）→ 拆清发布校验、迁移、切换与兼容探针子模块，共享代次解析逻辑。
-  - [server.rs](../crates/sbm/src/server.rs)（1,668 行）→ 拆分为 `pool`、`envelope`、`quota_view`、`routes`、`files`。
+  - [config/mod.rs](../crates/sbm/src/config/mod.rs)（4,139 行）→ 拆分为 `schema`、`sops`、校验与远端 `runtime.yaml` 投影子模块，将工作站专属字段加载与 VPS 运行时配置边界分离。
+  - [collector/mod.rs](../crates/sbm/src/collector/mod.rs)（3,688 行）→ 拆分为 `live`、`tracker`、`grpc` 与 `writer`（同时方便 `v0.23.0` 接入 `WriterMailbox` 控制面缓冲）。
+  - [store/mod.rs](../crates/sbm/src/store/mod.rs)（3,606 行）→ 拆分为 `schema`、`migrate`、`accounts`、`quota`、`backup`。
+  - [telemetry/mod.rs](../crates/sbm/src/telemetry/mod.rs)（2,983 行）→ 拆分为 `files`、`ip`、`writer`、`queries`、`sources`。
+  - [deploy/mod.rs](../crates/sbm/src/deploy/mod.rs)（2,584 行）与 [rollback/mod.rs](../crates/sbm/src/rollback/mod.rs)（1,645 行）→ 拆清发布校验、迁移、切换与兼容探针子模块，共享代次解析逻辑。
+  - [server/mod.rs](../crates/sbm/src/server/mod.rs)（1,668 行）→ 拆分为 `pool`、`envelope`、`quota_view`、`routes`、`files`。
 - **零破坏准备期与小步 PR**：
   - 不改 `/usr/local/bin/sbm` 部署名、不改发布物清单、不破坏任何历史 `dep-<seq>` 回滚；严格遵守单 PR ≤ 500 生产代码行（纯代码搬迁按子模块分批合入并保持全量测试绿灯）。
 
