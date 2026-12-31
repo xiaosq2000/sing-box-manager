@@ -33,6 +33,15 @@ impl Failure {
     }
 }
 
+const MAX_CORE_VERSION_HEADER_BYTES: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(super) enum RequestKind {
+    Metadata,
+    Signature,
+    Artifact(u64),
+}
+
 pub(super) struct RawHttpResponse {
     pub status: u16,
     pub etag: Option<String>,
@@ -45,8 +54,12 @@ impl PortalClient {
         url: &str,
         if_none_match: Option<&str>,
         max_bytes: usize,
-        artifact_size: Option<u64>,
+        kind: RequestKind,
     ) -> Result<RawHttpResponse, Failure> {
+        let artifact_size = match kind {
+            RequestKind::Artifact(size) => Some(size),
+            RequestKind::Metadata | RequestKind::Signature => None,
+        };
         let deadline = Instant::now() + self.timeout;
         let url = Url::parse(url).map_err(|_| Failure::Rejected("invalid portal URL".into()))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -58,6 +71,23 @@ impl PortalClient {
             .build()
             .map_err(|err| Failure::Rejected(format!("build HTTP client: {err}")))?;
         let mut request = client.get(url).header(header::ACCEPT_ENCODING, "identity");
+        if matches!(kind, RequestKind::Metadata) {
+            let user_agent = format!(
+                "sbc/{} ({})",
+                crate::model::build_version(),
+                crate::paths::current_platform_tag()
+            );
+            request = request.header(header::USER_AGENT, user_agent);
+            if let Some(core) = self
+                .core_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| v.len() <= MAX_CORE_VERSION_HEADER_BYTES)
+                .and_then(|v| crate::storage::valid_installed_version(Some(v)))
+            {
+                request = request.header("x-sbc-core-version", core);
+            }
+        }
         if let Some(etag) = if_none_match {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
