@@ -201,13 +201,11 @@ fn query_billing_with_options(
     require_provider_on_filter: bool,
     inline_only: bool,
 ) -> Result<BillingReport, String> {
-    let http = ReleaseHttpClient {
-        timeout: Duration::from_secs(10),
-        overall_timeout: Some(Duration::from_secs(15)),
-        max_retries: 1,
-        max_redirects: 0,
-        ..ReleaseHttpClient::default()
-    };
+    let http = ReleaseHttpClient::default()
+        .with_timeout(Duration::from_secs(10))
+        .with_overall_timeout(Duration::from_secs(15))
+        .with_max_retries(1)
+        .with_max_redirects(0);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -795,13 +793,11 @@ nodes:
       enabled: false
 "#;
         let settings = test_sops_settings(yaml);
-        let http = ReleaseHttpClient {
-            timeout: Duration::from_secs(2),
-            overall_timeout: Some(Duration::from_secs(3)),
-            max_retries: 0,
-            max_redirects: 0,
-            ..ReleaseHttpClient::default()
-        };
+        let http = ReleaseHttpClient::default()
+            .with_timeout(Duration::from_secs(2))
+            .with_overall_timeout(Duration::from_secs(3))
+            .with_max_retries(0)
+            .with_max_redirects(0);
         let now = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1084,13 +1080,11 @@ nodes:
             let _ = axum::serve(listener, app).await;
         });
 
-        let timeout_http = ReleaseHttpClient {
-            timeout: Duration::from_millis(60),
-            overall_timeout: Some(Duration::from_millis(90)),
-            max_retries: 0,
-            max_redirects: 0,
-            ..ReleaseHttpClient::default()
-        };
+        let timeout_http = ReleaseHttpClient::default()
+            .with_timeout(Duration::from_millis(60))
+            .with_overall_timeout(Duration::from_millis(90))
+            .with_max_retries(0)
+            .with_max_redirects(0);
         let secret = "timeout-secret-xyz";
         let outcome = kiwivm::execute_query(
             &timeout_http,

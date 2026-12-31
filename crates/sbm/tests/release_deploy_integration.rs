@@ -722,10 +722,7 @@ nodes:
     let opts = ReleaseBuilderOptions {
         project_root: work.clone(),
         dotenv: dotenv.clone(),
-        http: ReleaseHttpClient {
-            allow_bearer_on_loopback: true,
-            ..ReleaseHttpClient::default()
-        },
+        http: ReleaseHttpClient::default().with_allow_bearer_on_loopback(true),
         github_api_base: format!("http://127.0.0.1:{mock_port}/api"),
         raw_github_base: format!("http://127.0.0.1:{mock_port}/raw"),
         platforms: platforms.clone(),
