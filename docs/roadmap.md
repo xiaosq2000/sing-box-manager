@@ -1,13 +1,12 @@
 # sing-box-manager 未来路线图
 
-> 2027-01-02 · 基线 `v0.23.0`（已完成轻量全端客户端版本与端型只读观测 `sbm clients`：`sbc` 在白名单元数据 `GET`（`?format=sbc`、`/usage`、`/quota`、`/files/manifest.json`）发送无追踪性的 `User-Agent: sbc/<version> (<platform>)` 与有界 `X-SBC-Core-Version`，签名与制品下载严格无头；`sbm` 在 `telemetry.db` 增量建表 `account_clients`（零 `sbm.db` 迁移、零原始 UA/PeerIP 落盘、闭集 14 键 `ClientKey`、非阻塞 `ClientObserver` 60 秒刷盘、UTC 30 天滑窗防复活与单条索引 `DELETE` 清理），并交付双口径 `sbm clients` / `--all` / `<user>` / `--redact` / `--json`（`schema_version: 1`），维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"` 零破坏上线；更早基线含 `v0.22.0` `crates/sbm` 7 个巨型单文件高内聚模块化拆分与 `sbm-linux-amd64` 静态 musl 可复现构建零变更、`v0.21.0` `sbc-core` 传输层全栈纯 Rust 第三方库瘦身（`reqwest 0.12` + 零 TLS `tokio-tungstenite` + `tower 0.5` `BeforeDial`）、`v0.20.0` `sbm` HTTP 客户端与 RFC 8555 ACMEv2 纯 Rust 第三方库替换（`reqwest 0.12` + `instant-acme 0.8`）、`v0.19.0` `quota_timer`/`quota_alert`/`quota_sync` 减法重构与 `process.rs` 有界子进程封装、`v0.18.0` 24×7 工作站 `sbm quota timer` 无人值守自动同步与纯 Rust `lettre` 邮件失败告警、`v0.17.0` 多节点共享用量/个人用量跨端展示、`v0.16.0` 多节点 KiwiVM 权威防爆保护闭环、`nodes.<id>` 下沉、`sbm.db` `v4→v5` 迁移、防 Edge 撤权复活门禁与 `sbm quota sync`、`v0.15.0` 订阅者 Web 门户 OKLCH 极简重构、`portal.contact` 与用量授权收敛、`v0.14.0` 手机版两层手动多节点切换、`v0.13.x` 纯 Unicode 与透明 ANSI 16 色语义、`nodes.<id>.note`、`sbc` 极简节点卡片与 `M` 键隐私遮罩、`v0.12.0` `sbm billing` 与 HTTP 收敛、`v0.11.x` 多节点无状态边缘、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个单一主题，按依赖顺序推进。
+> 2027-01-02 · 基线 `v0.24.0`（已完成发布与 Portal 部署 fail-closed 护栏及 pre-`v0.23` 服务端/工作站历史兼容纯减法清仓：`sbm release` 无条件要求命中 `TRUSTED_MANIFEST_PUBLIC_KEYS` 的离线 Ed25519 签名私钥并自愈受损本地发布复用目录，Portal `deploy_remote` 在发起 SSH 前强制校验 `client/manifest.json` + `client/manifest.json.sig` 规范路径、Ed25519 签名与全部 artifact 元数据一致性；固化 `sbm.db` `SCHEMA_V5_SQL` 基线并移除 `v1→v4` 串联迁移与旧夹具，移除 `RemoteRuntime` 旧顶层 `traffic_stats.*` 映射与 pre-`0.8.0` 豁免、全部 `--help` 探测壳、`LEGACY_PORTAL`、Edge pre-fence / 无代次分支及 `PortalInfo.freshness_secs` 缺省回退，完整保留 `v0.23.0` 双向 `dep-<seq>` 回滚与零现网用户打扰；更早基线含 `v0.23.0` `sbm clients` 轻量全端客户端版本与端型只读观测、`v0.22.0` `crates/sbm` 7 个巨型单文件高内聚模块化拆分与 `sbm-linux-amd64` 静态 musl 可复现构建零变更、`v0.21.0` `sbc-core` 传输层全栈纯 Rust 第三方库瘦身（`reqwest 0.12` + 零 TLS `tokio-tungstenite` + `tower 0.5` `BeforeDial`）、`v0.20.0` `sbm` HTTP 客户端与 RFC 8555 ACMEv2 纯 Rust 第三方库替换（`reqwest 0.12` + `instant-acme 0.8`）、`v0.19.0` `quota_timer`/`quota_alert`/`quota_sync` 减法重构与 `process.rs` 有界子进程封装、`v0.18.0` 24×7 工作站 `sbm quota timer` 无人值守自动同步与纯 Rust `lettre` 邮件失败告警、`v0.17.0` 多节点共享用量/个人用量跨端展示、`v0.16.0` 多节点 KiwiVM 权威防爆保护闭环、`nodes.<id>` 下沉、`sbm.db` `v4→v5` 迁移、防 Edge 撤权复活门禁与 `sbm quota sync`、`v0.15.0` 订阅者 Web 门户 OKLCH 极简重构、`portal.contact` 与用量授权收敛、`v0.14.0` 手机版两层手动多节点切换、`v0.13.x` 纯 Unicode 与透明 ANSI 16 色语义、`nodes.<id>.note`、`sbc` 极简节点卡片与 `M` 键隐私遮罩、`v0.12.0` `sbm billing` 与 HTTP 收敛、`v0.11.x` 多节点无状态边缘、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个单一主题，按依赖顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                                       | TL;DR                                                                                                                                                                                                                            | 排期依据                                                                                   |
-| ------ | --------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| P0     | `v0.24.0` | 发布与 Portal 部署 fail-closed 护栏与服务端/工作站历史兼容清仓 | 在不打扰现网用户且完整保留 `v0.23.0` 双向回滚能力的前提下，为 `sbm release` 与 Portal `sbm deploy` 补齐离线签名私钥与 `ClientManifest` Ed25519 验签 fail-closed 护栏，并彻底清仓 pre-`v0.23` 服务端/工作站历史兼容层与旧迁移链。 | 先用最小改动封死静默无客户端包线上风险并净减历史兼容债务，零破坏快速收口后直奔 `v0.25.0`。 |
-| P1     | `v0.25.0` | Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测     | 为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。                                                         | 在清理干净的现代化基线上交付多节点计量与精细配额主线功能。                                 |
+| 优先级 | 版本      | 单一主题                                                   | TL;DR                                                                                                                                                                    | 排期依据                                                   |
+| ------ | --------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| P0     | `v0.25.0` | Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测 | 为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。 | 在清理干净的现代化基线上交付多节点计量与精细配额主线功能。 |
 
 ## 2. 架构护栏与敏感资产分层
 
@@ -33,21 +32,7 @@
 
 ---
 
-## 3. v0.24.0 · 发布与 Portal 部署 fail-closed 护栏与服务端/工作站历史兼容清仓
-
-**TL;DR：** 在不打扰现网用户（不轮换凭据、维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"`、完整保留 `v0.23.0 ↔ v0.24.0` 双向 `dep-<seq>` 回滚）的前提下，为 `sbm release` 与 Portal `sbm deploy` 补齐离线签名私钥与 `ClientManifest` Ed25519 验签 fail-closed 护栏，并彻底清仓 pre-`v0.23` 服务端与工作站历史兼容层。
-
-- **发布与 Portal 部署 fail-closed 护栏**：
-  - `sbm release` 无条件要求有效且命中 `TRUSTED_MANIFEST_PUBLIC_KEYS` 的离线 Ed25519 签名私钥，移除无私钥仅打印 warning 并静默产出无 `client/` release 的降级路径以及 pre-`0.6.0` 裸二进制 `sbc` 回退逻辑。
-  - Portal `deploy_remote` 在发起任何 SSH 命令前，强制校验本地 release 的 `client_members` 包含规范路径 `client/manifest.json` 与 `client/manifest.json.sig`、用 `TRUSTED_MANIFEST_PUBLIC_KEYS` 完成 Ed25519 验签，并校验 `ClientManifest` 声明的所有 artifact 在 `client_members` 中大小与 SHA-256 一致；Edge 仍复用 Portal release 并同步 `server/`。
-- **服务端与工作站历史兼容纯减法（100% 兼容 `v0.23.0` 双向回滚）**：
-  - **数据库基线固化**：以 `sbm.db` v5 为单一初始化 Schema（`SCHEMA_V5_SQL`），移除历史 `v1→v4` 串联迁移（含 `SCHEMA_V2_SQL`、v2→v3 拆库校验、`sbm-v1.sql`/`sbm-v2.sql` 夹具及迁移专用 staging 辅助函数），保留 `Store::migrate_file`、`sbm db migrate` 与 `sbm deploy --migrate` 引擎以承接 `v0.25.0+` 显式迁移（遇到 `< v5` fail-closed 报错）。
-  - **配置与部署清仓**：移除 `TrafficStatsSettings` 旧顶层字段与 `migrate_legacy_quota`，移除 `InventorySource::RemoteRuntime` 对 pre-`0.8.0` `minimum_sbc_version`、`localhost:19090` 与端口冲突的历史豁免（仅保留拒绝工作站专属字段的安全边界）；移除 `rollback` / `provision` 中全部 `--help` 文本探测壳（`supports_reconcile`、`supports_node_notes`、`supports_edge_access`、`_apply-edge --help`）、`_runtime-capabilities` exit-2 降级与 `LEGACY_PORTAL` 兜底；保留 `_runtime-capabilities` JSON 探测。
-  - **Edge / QuotaSync 协议清仓**：移除 pre-`v0.16` `supports_generation_fence == false` / 空 stdout 回执回退及 `PortalInfo.freshness_secs` 缺省回退；保留 `edge-fence.json` 独立文件与 `TelemetryStore::has_table`，保障与 `v0.23.0` 的双向回滚及未来增量建表兼容。
-
----
-
-## 4. v0.25.0 · Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测（草案）
+## 3. v0.25.0 · Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测（草案）
 
 **TL;DR：** 在清理干净的现代 `sbm` 基线上，为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。
 
@@ -63,7 +48,7 @@
 
 ---
 
-## 5. 延后与后续议题
+## 4. 延后与后续议题
 
 - **`sbm` / `sbmd` 独立 Crate 拆分与双二进制切分**：当前单运维与统一发布节奏下单二进制 `sbm` 维护成本更低且完整保留 `dep-<seq>` 回滚连续性；待出现明确的跨平台工作站 CLI（macOS/Windows）或工作站/服务端独立发版需求时，再按 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 编译期依赖硬隔离拆分 `sbm`（工作站 CLI）与 `sbmd`（VPS 受管服务端）。
 - **全员凭据轮换、强制客户端升级与客户端旧兼容层清仓**：按需择机安排（或在 `sbm clients` 观测确认老客户端自然出清后单独处理），包含保留现网数据的原地自动化全员协议凭据与订阅令牌轮换、抬高 `DEFAULT_MINIMUM_SBC_VERSION` 强制旧端升级，以及清理 `0.7.0–v0.16.x` 客户端兼容层（`ENVELOPE_CACHE_REVISION` 绕过 ETag、单节点空 `NodeSpec.id` 特判、旧 `/usage` 降级兼容壳、Windows pre-`v0.8` 计划任务 XML 清理）。
