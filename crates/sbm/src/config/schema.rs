@@ -15,8 +15,7 @@ use super::{
     DEFAULT_QUOTA_ALERT_COOLDOWN_SECS, DEFAULT_QUOTA_ALERT_FAILURE_THRESHOLD,
     DEFAULT_QUOTA_SYNC_INTERVAL_MINUTES, DEFAULT_RECONCILE_STATUS_PATH, DEFAULT_SERVER_CONFIG_PATH,
     DEFAULT_SING_BOX_BINARY, DEFAULT_SING_BOX_SERVICE, DEFAULT_SYNC_TRIGGER_PATH, DEFAULT_TLS_DIR,
-    InventorySource, MAX_QUOTA_ALERT_COOLDOWN_SECS, MIN_QUOTA_ALERT_COOLDOWN_SECS, ProviderConfig,
-    split_host_port,
+    MAX_QUOTA_ALERT_COOLDOWN_SECS, MIN_QUOTA_ALERT_COOLDOWN_SECS, ProviderConfig, split_host_port,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,19 +572,6 @@ pub struct TrafficStatsSettings {
     pub enabled: bool,
     #[serde(default = "default_timezone")]
     pub timezone: String,
-    // Read only for historical remote snapshots; new runtimes serialize node fields.
-    #[serde(rename = "billing_day", default, skip_serializing)]
-    legacy_billing_day: Option<u32>,
-    #[serde(
-        rename = "plan_total_bytes",
-        alias = "plan_total",
-        default,
-        skip_serializing,
-        deserialize_with = "deserialize_optional_byte_size"
-    )]
-    legacy_plan_total_bytes: Option<u64>,
-    #[serde(rename = "privileged_reserve", default, skip_serializing)]
-    legacy_privileged_reserve: Option<PrivilegeReserve>,
     #[serde(default)]
     pub record_domains: bool,
     #[serde(default)]
@@ -599,9 +585,6 @@ impl Default for TrafficStatsSettings {
         Self {
             enabled: false,
             timezone: default_timezone(),
-            legacy_billing_day: None,
-            legacy_plan_total_bytes: None,
-            legacy_privileged_reserve: None,
             record_domains: false,
             show_user_domains: false,
             domain_top_n: default_domain_top_n(),
@@ -904,48 +887,6 @@ impl ServerSettings {
         ResolvedPlanReserve::new(total, reserve)
             .map(Some)
             .map_err(|e| format!("{field}: {e}"))
-    }
-
-    pub(super) fn migrate_legacy_quota(&mut self, source: InventorySource) -> Result<(), String> {
-        let has_legacy = self.traffic_stats.legacy_billing_day.is_some()
-            || self.traffic_stats.legacy_plan_total_bytes.is_some()
-            || self.traffic_stats.legacy_privileged_reserve.is_some();
-        if has_legacy {
-            if source != InventorySource::RemoteRuntime {
-                let (field, dest) = if self.traffic_stats.legacy_billing_day.is_some() {
-                    ("billing_day", "billing_day")
-                } else if self.traffic_stats.legacy_plan_total_bytes.is_some() {
-                    ("plan_total_bytes", "plan_total")
-                } else {
-                    ("privileged_reserve", "privileged_reserve")
-                };
-                return Err(format!(
-                    "traffic_stats.{field} moved to nodes.<id>.{dest}; move node-level quota settings under nodes.<id>"
-                ));
-            }
-            if self.has_node_quota_fields() {
-                return Err(
-                    "ambiguous quota: cannot mix legacy traffic_stats quota fields with nodes.<id> quota fields"
-                        .into(),
-                );
-            }
-        }
-        let id = &self.portal.node;
-        let portal = self
-            .nodes
-            .get_mut(id)
-            .ok_or_else(|| format!("unknown portal node {id}"))?;
-        let stats = &mut self.traffic_stats;
-        portal.billing_day = stats.legacy_billing_day.take().or(portal.billing_day);
-        portal.plan_total_bytes = stats
-            .legacy_plan_total_bytes
-            .take()
-            .or(portal.plan_total_bytes);
-        portal.privileged_reserve = stats
-            .legacy_privileged_reserve
-            .take()
-            .or(portal.privileged_reserve);
-        Ok(())
     }
 
     /// Canonical public HTTPS origin (`https://<portal.host>` or `https://<portal.host>:<port>`).

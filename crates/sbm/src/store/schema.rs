@@ -13,13 +13,14 @@ use crate::config::{NodeAccessMode, ServerSettings};
 use crate::quota::{CycleIdentity, OverrideMode};
 
 pub const SCHEMA_VERSION: i64 = 5;
+pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 5;
 
 /// Minimum bundled SQLite version avoiding the upstream WAL-reset corruption bug
 /// (3.51.3+ mainline excludes all vulnerable 3.50.x and 3.51.0–3.51.2 releases).
 pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 
-/// Pure 3-table credentials schema (`v3`).
-pub(super) const SCHEMA_V3_SQL: &str = r#"
+/// Canonical `v5` credentials & quota state schema (`sbm.db`).
+pub(super) const SCHEMA_V5_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
@@ -27,7 +28,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     subscription_token TEXT NOT NULL UNIQUE,
     node_policy TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    privileged INTEGER NOT NULL DEFAULT 0,
+    monthly_quota_bytes INTEGER CHECK (monthly_quota_bytes IS NULL OR monthly_quota_bytes > 0)
 );
 
 CREATE TABLE IF NOT EXISTS credentials (
@@ -49,6 +52,46 @@ CREATE TABLE IF NOT EXISTS node_secrets (
     secret TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (node_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS node_quota_overrides (
+    node_id TEXT PRIMARY KEY,
+    timezone TEXT NOT NULL,
+    billing_day INTEGER NOT NULL,
+    cycle_start TEXT NOT NULL,
+    cycle_end TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('protect', 'allow')),
+    updated_at TEXT NOT NULL,
+    expires_at_unix INTEGER CHECK (expires_at_unix IS NULL OR expires_at_unix > 0)
+);
+
+CREATE TABLE IF NOT EXISTS database_identity (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    identity TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS authorization_generation (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_provider_observations (
+    node_id TEXT PRIMARY KEY,
+    used_bytes INTEGER NOT NULL CHECK (used_bytes >= 0),
+    plan_total_bytes INTEGER NOT NULL CHECK (plan_total_bytes > 0),
+    next_reset_unix INTEGER NOT NULL CHECK (next_reset_unix > 0),
+    provider_suspended INTEGER CHECK (provider_suspended IS NULL OR provider_suspended IN (0, 1)),
+    observed_at_unix INTEGER NOT NULL CHECK (observed_at_unix > 0),
+    observation_generation INTEGER NOT NULL CHECK (observation_generation >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS node_enforcement_receipts (
+    node_id TEXT PRIMARY KEY,
+    applied_generation INTEGER NOT NULL CHECK (applied_generation >= 0),
+    roster_digest TEXT NOT NULL,
+    verification_level TEXT NOT NULL,
+    verified_at_unix INTEGER NOT NULL CHECK (verified_at_unix > 0)
 );
 "#;
 
@@ -254,16 +297,6 @@ pub struct DbStatus {
 #[derive(Debug, Default, Serialize)]
 pub struct MigrationReport {
     pub backup: Option<std::path::PathBuf>,
-    pub telemetry_db: Option<std::path::PathBuf>,
-    /// Final telemetry rows migrated into `telemetry.db` (`daily_usage` + coalesced `daily_domains`).
-    pub migrated_rows: i64,
-    /// Ephemeral `connection_checkpoints` rows intentionally dropped during `v2 -> v3`.
-    pub discarded_checkpoints: i64,
-    /// Unmatched rows omitted during `v1 -> v2` (preserved in the pre-migration backup).
-    pub orphan_rows: i64,
-    /// Only `daily_usage` is billable; domains and checkpoints duplicate those bytes.
-    pub migrated_bytes: i64,
-    pub orphan_bytes: i64,
 }
 
 pub(super) fn user_version(conn: &Connection) -> Result<i64, String> {
@@ -274,7 +307,7 @@ pub(super) fn user_version(conn: &Connection) -> Result<i64, String> {
 pub(super) fn require_current(version: i64) -> Result<(), String> {
     if version < SCHEMA_VERSION {
         return Err(format!(
-            "old sbm.db schema version {version}: stop writers, back up and run sbm db migrate or sbm deploy --migrate"
+            "unsupported legacy sbm.db schema version {version}: minimum supported schema is v{SCHEMA_VERSION}"
         ));
     }
     if version > SCHEMA_VERSION {

@@ -104,13 +104,12 @@ fn test_settings(dir: &Path) -> ServerSettings {
         },
         notifications: Default::default(),
         quota_sync: Default::default(),
-        traffic_stats: {
-            let mut stats = TrafficStatsSettings::default();
-            stats.enabled = true;
-            stats.record_domains = true;
-            stats.show_user_domains = true;
-            stats.domain_top_n = 20;
-            stats
+        traffic_stats: TrafficStatsSettings {
+            enabled: true,
+            record_domains: true,
+            show_user_domains: true,
+            domain_top_n: 20,
+            ..Default::default()
         },
         nodes,
         database_path: dir.join("sbm.db"),
@@ -2145,10 +2144,7 @@ fn cli_db_status_and_explicit_migration() {
     ));
     fs::create_dir(&dir).unwrap();
     let db = dir.join("sbm.db");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(include_str!("fixtures/sbm-v1.sql"))
-        .unwrap();
+    drop(Store::open(&db).unwrap());
     let invoke = |action: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_sbm"))
             .args(["db", action, "--json", "--database-path"])
@@ -2164,17 +2160,23 @@ fn cli_db_status_and_explicit_migration() {
     };
     assert_eq!(
         invoke("status"),
-        serde_json::json!({"schema_version":5,"user_version":1})
+        serde_json::json!({"schema_version":5,"user_version":5})
     );
     let report = invoke("migrate");
-    assert_eq!(
-        Store::status(Path::new(report["backup"].as_str().unwrap()))
-            .unwrap()
-            .user_version,
-        1
-    );
-    assert!(Path::new(report["telemetry_db"].as_str().unwrap()).is_file());
+    assert!(report["backup"].is_null());
     assert_eq!(invoke("status")["user_version"], 5);
+
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=4")
+        .unwrap();
+    assert_eq!(invoke("status")["user_version"], 4);
+    assert!(
+        Store::migrate_file(&db)
+            .unwrap_err()
+            .contains("minimum supported schema")
+    );
+
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch("PRAGMA user_version=6")

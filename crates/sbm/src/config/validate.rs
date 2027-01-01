@@ -45,7 +45,6 @@ impl ServerSettings {
             self.portal.contact = sbm_model::validate_portal_contact(contact)
                 .map_err(|e| format!("portal.contact: {e}"))?;
         }
-        let enforce_sbc_floor = source != InventorySource::RemoteRuntime;
         let allow_inline_provider_secret = source == InventorySource::SopsDecrypted;
         if source == InventorySource::RemoteRuntime {
             if !self.notifications.is_empty() {
@@ -260,14 +259,13 @@ impl ServerSettings {
         let minimum = semver::Version::parse(&self.minimum_sbc_version)
             .map_err(|e| format!("invalid minimum_sbc_version SemVer: {e}"))?;
         let floor = semver::Version::parse(DEFAULT_MINIMUM_SBC_VERSION).expect("valid sbc floor");
-        if enforce_sbc_floor && minimum < floor {
+        if minimum < floor {
             return Err(format!(
                 "minimum_sbc_version must be >= {DEFAULT_MINIMUM_SBC_VERSION}"
             ));
         }
 
         // Validate traffic_stats.
-        self.migrate_legacy_quota(source)?;
         if source == InventorySource::SopsDecrypted {
             self.validate_operator()?;
         }
@@ -317,7 +315,6 @@ impl ServerSettings {
         }
         let portal_https = self.portal.https.clone();
         let portal_health_port = self.portal.health_port;
-        let traffic_enabled = self.traffic_stats.enabled;
         let sing_box_version = self.sing_box_version.clone();
         let default_protocol = self.default_protocol;
         let portal_host_raw = self.portal.host.trim().to_string();
@@ -363,43 +360,32 @@ impl ServerSettings {
                 ));
             }
 
-            let api_port = if source == InventorySource::RemoteRuntime {
-                let (_api_host, api_port) = split_host_port(&node.connection_api_listen)?;
-                if api_port == 0 {
-                    return Err(format!(
-                        "nodes.{node_id}.connection_api_listen port must be 1..=65535"
-                    ));
-                }
-                api_port
-            } else {
-                let addr: std::net::SocketAddr =
-                    node.connection_api_listen.trim().parse().map_err(|_| {
-                        format!(
-                            "nodes.{node_id}.connection_api_listen requires a literal loopback socket address (e.g. 127.0.0.1:19090 or [::1]:19090)"
-                        )
-                    })?;
-                if addr.port() == 0 {
-                    return Err(format!(
-                        "nodes.{node_id}.connection_api_listen port must be 1..=65535"
-                    ));
-                }
-                if !addr.ip().is_loopback() {
-                    return Err(format!(
-                        "nodes.{node_id}.connection_api_listen requires a literal loopback IP"
-                    ));
-                }
-                node.connection_api_listen = addr.to_string();
-                let api_port = addr.port();
-                if api_port == node.trojan_port
-                    || api_port == node.naive_port
-                    || Some(api_port) == node.snell_port
-                {
-                    return Err(format!(
-                        "nodes.{node_id}.connection_api_listen port {api_port} conflicts with a TCP proxy port"
-                    ));
-                }
-                api_port
-            };
+            let addr: std::net::SocketAddr =
+                node.connection_api_listen.trim().parse().map_err(|_| {
+                    format!(
+                        "nodes.{node_id}.connection_api_listen requires a literal loopback socket address (e.g. 127.0.0.1:19090 or [::1]:19090)"
+                    )
+                })?;
+            if addr.port() == 0 {
+                return Err(format!(
+                    "nodes.{node_id}.connection_api_listen port must be 1..=65535"
+                ));
+            }
+            if !addr.ip().is_loopback() {
+                return Err(format!(
+                    "nodes.{node_id}.connection_api_listen requires a literal loopback IP"
+                ));
+            }
+            node.connection_api_listen = addr.to_string();
+            let api_port = addr.port();
+            if api_port == node.trojan_port
+                || api_port == node.naive_port
+                || Some(api_port) == node.snell_port
+            {
+                return Err(format!(
+                    "nodes.{node_id}.connection_api_listen port {api_port} conflicts with a TCP proxy port"
+                ));
+            }
 
             // Resolve TLS paths when enabled (auto-deriving managed ACME/manual cert paths when omitted).
             if node.tls.enabled {
@@ -484,9 +470,7 @@ impl ServerSettings {
                             "portal.health_port ({portal_health_port}) conflicts with nodes.{node_id} trojan_port or naive_port"
                         ));
                     }
-                    if (source != InventorySource::RemoteRuntime || traffic_enabled)
-                        && portal_health_port == api_port
-                    {
+                    if portal_health_port == api_port {
                         return Err(format!(
                             "portal.health_port ({portal_health_port}) conflicts with nodes.{node_id}.connection_api_listen port"
                         ));
@@ -503,7 +487,7 @@ impl ServerSettings {
                                 "nodes.{node_id} TCP protocol port ({p}) conflicts with portal.https port"
                             ));
                         }
-                        if source != InventorySource::RemoteRuntime && api_port == p {
+                        if api_port == p {
                             return Err(format!(
                                 "nodes.{node_id}.connection_api_listen port ({p}) conflicts with portal.https port"
                             ));

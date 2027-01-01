@@ -1,13 +1,13 @@
 # sing-box-manager 未来路线图
 
-> 2026-12-31 · 基线 `v0.23.0`（已完成轻量全端客户端版本与端型只读观测 `sbm clients`：`sbc` 在白名单元数据 `GET`（`?format=sbc`、`/usage`、`/quota`、`/files/manifest.json`）发送无追踪性的 `User-Agent: sbc/<version> (<platform>)` 与有界 `X-SBC-Core-Version`，签名与制品下载严格无头；`sbm` 在 `telemetry.db` 增量建表 `account_clients`（零 `sbm.db` 迁移、零原始 UA/PeerIP 落盘、闭集 14 键 `ClientKey`、非阻塞 `ClientObserver` 60 秒刷盘、UTC 30 天滑窗防复活与单条索引 `DELETE` 清理），并交付双口径 `sbm clients` / `--all` / `<user>` / `--redact` / `--json`（`schema_version: 1`），维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"` 零破坏上线；更早基线含 `v0.22.0` `crates/sbm` 7 个巨型单文件高内聚模块化拆分与 `sbm-linux-amd64` 静态 musl 可复现构建零变更、`v0.21.0` `sbc-core` 传输层全栈纯 Rust 第三方库瘦身（`reqwest 0.12` + 零 TLS `tokio-tungstenite` + `tower 0.5` `BeforeDial`）、`v0.20.0` `sbm` HTTP 客户端与 RFC 8555 ACMEv2 纯 Rust 第三方库替换（`reqwest 0.12` + `instant-acme 0.8`）、`v0.19.0` `quota_timer`/`quota_alert`/`quota_sync` 减法重构与 `process.rs` 有界子进程封装、`v0.18.0` 24×7 工作站 `sbm quota timer` 无人值守自动同步与纯 Rust `lettre` 邮件失败告警、`v0.17.0` 多节点共享用量/个人用量跨端展示、`v0.16.0` 多节点 KiwiVM 权威防爆保护闭环、`nodes.<id>` 下沉、`sbm.db` `v4→v5` 迁移、防 Edge 撤权复活门禁与 `sbm quota sync`、`v0.15.0` 订阅者 Web 门户 OKLCH 极简重构、`portal.contact` 与用量授权收敛、`v0.14.0` 手机版两层手动多节点切换、`v0.13.x` 纯 Unicode 与透明 ANSI 16 色语义、`nodes.<id>.note`、`sbc` 极简节点卡片与 `M` 键隐私遮罩、`v0.12.0` `sbm billing` 与 HTTP 收敛、`v0.11.x` 多节点无状态边缘、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个单一主题，按依赖顺序推进。
+> 2027-01-02 · 基线 `v0.23.0`（已完成轻量全端客户端版本与端型只读观测 `sbm clients`：`sbc` 在白名单元数据 `GET`（`?format=sbc`、`/usage`、`/quota`、`/files/manifest.json`）发送无追踪性的 `User-Agent: sbc/<version> (<platform>)` 与有界 `X-SBC-Core-Version`，签名与制品下载严格无头；`sbm` 在 `telemetry.db` 增量建表 `account_clients`（零 `sbm.db` 迁移、零原始 UA/PeerIP 落盘、闭集 14 键 `ClientKey`、非阻塞 `ClientObserver` 60 秒刷盘、UTC 30 天滑窗防复活与单条索引 `DELETE` 清理），并交付双口径 `sbm clients` / `--all` / `<user>` / `--redact` / `--json`（`schema_version: 1`），维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"` 零破坏上线；更早基线含 `v0.22.0` `crates/sbm` 7 个巨型单文件高内聚模块化拆分与 `sbm-linux-amd64` 静态 musl 可复现构建零变更、`v0.21.0` `sbc-core` 传输层全栈纯 Rust 第三方库瘦身（`reqwest 0.12` + 零 TLS `tokio-tungstenite` + `tower 0.5` `BeforeDial`）、`v0.20.0` `sbm` HTTP 客户端与 RFC 8555 ACMEv2 纯 Rust 第三方库替换（`reqwest 0.12` + `instant-acme 0.8`）、`v0.19.0` `quota_timer`/`quota_alert`/`quota_sync` 减法重构与 `process.rs` 有界子进程封装、`v0.18.0` 24×7 工作站 `sbm quota timer` 无人值守自动同步与纯 Rust `lettre` 邮件失败告警、`v0.17.0` 多节点共享用量/个人用量跨端展示、`v0.16.0` 多节点 KiwiVM 权威防爆保护闭环、`nodes.<id>` 下沉、`sbm.db` `v4→v5` 迁移、防 Edge 撤权复活门禁与 `sbm quota sync`、`v0.15.0` 订阅者 Web 门户 OKLCH 极简重构、`portal.contact` 与用量授权收敛、`v0.14.0` 手机版两层手动多节点切换、`v0.13.x` 纯 Unicode 与透明 ANSI 16 色语义、`nodes.<id>.note`、`sbc` 极简节点卡片与 `M` 键隐私遮罩、`v0.12.0` `sbm billing` 与 HTTP 收敛、`v0.11.x` 多节点无状态边缘、`v0.10.0` 共享流量保护与个人配额、`v0.9.0` 来源 IP/域名/实时连接与默认 `sing-box 1.14.10`、`v0.8.x` 桌面代理与 `ai-only` 路由）。本文是未来版本的统一规划文档，不是已发布功能清单。每个小版本只聚焦一个单一主题，按依赖顺序推进。
 
 ## 1. 版本总览与依赖顺序
 
-| 优先级 | 版本      | 单一主题                                                                 | TL;DR                                                                                                                                                                                                                | 排期依据                                                                                |
-| ------ | --------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| P0     | `v0.24.0` | 基线重置维护窗口：`sbm`/`sbmd` 独立 Crate 拆分、强制升级与历史兼容大清仓 | 借唯一一次计划维护窗口完成 `sbm`（纯工作站 CLI）与 `sbmd`（VPS 受管服务端）独立 crate 切换、保留现网数据的原地全员凭据轮换、抬高 `minimum_sbc_version` 强制升级，并按清单清仓 `0.7.0–v0.16.x` 历史兼容层与旧迁移链。 | 将所有破坏性架构收口与兼容清仓集中在同一次维护窗口，新基线起恢复严格 `dep-<seq>` 回滚。 |
-| P1     | `v0.25.0` | Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测               | 为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。                                             | 在干净的 `sbm` / `sbmd` 模块化新基线上交付多节点计量与精细配额主线功能。                |
+| 优先级 | 版本      | 单一主题                                                       | TL;DR                                                                                                                                                                                                                            | 排期依据                                                                                   |
+| ------ | --------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| P0     | `v0.24.0` | 发布与 Portal 部署 fail-closed 护栏与服务端/工作站历史兼容清仓 | 在不打扰现网用户且完整保留 `v0.23.0` 双向回滚能力的前提下，为 `sbm release` 与 Portal `sbm deploy` 补齐离线签名私钥与 `ClientManifest` Ed25519 验签 fail-closed 护栏，并彻底清仓 pre-`v0.23` 服务端/工作站历史兼容层与旧迁移链。 | 先用最小改动封死静默无客户端包线上风险并净减历史兼容债务，零破坏快速收口后直奔 `v0.25.0`。 |
+| P1     | `v0.25.0` | Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测     | 为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。                                                         | 在清理干净的现代化基线上交付多节点计量与精细配额主线功能。                                 |
 
 ## 2. 架构护栏与敏感资产分层
 
@@ -16,7 +16,7 @@
 1. **`node_id` 是不可变机器身份，不是人类展示名**：`node_id` 参与协议凭据派生与历史代次校验，一旦建站保持不变；人类展示名、节点简介与代理域名通过 `nodes.<id>.name`、`nodes.<id>.note`、`nodes.<id>.host` 及独立的 `portal.host` 解耦。
 2. **严守 Portal 单一权威 + 无状态可信机 SSH 编排 + 零跨 VPS 控制面**：门户 `sbm.db` 独占账户、凭据、策略意图与观测状态；当前边缘节点保持完全无状态数据面执行器，`v0.25.0` 仅扩展为纯被动本地 `telemetry.db`（只存 `account_id`、零 `sbm.db`、零本地决策循环、零跨 VPS SSH/HTTPS）。
 3. **单写入路径**：每个节点的数据面配置只有一个受锁写入与应用路径，观测失败绝不隐式触发全网授权变更。
-4. **历史恢复是产品契约**：常规版本中已部署远端 `runtime.yaml` 与历史 `dep-*` 代次的只读解析与回滚能力不得被新配置 Schema 破坏；数据库 schema 升级走显式 `sbm deploy --migrate`（自动 WAL 热备、明确单向维护边界）；`v0.24.0` 为显式规划的一次性基线重置窗口，重置后继续严守该契约。
+4. **历史恢复是产品契约**：常规版本中已部署远端 `runtime.yaml` 与历史 `dep-*` 代次的只读解析与回滚能力不得被新配置 Schema 破坏；数据库 schema 升级走显式 `sbm deploy --migrate`（自动 WAL 热备、明确单向维护边界）。
 5. **纯 Rust 单加密后端供应链护栏**：[workspace_policy.rs](../xtask/tests/workspace_policy.rs) 全工作区禁用 `openssl-sys`、`aws-lc-rs`、`aws-lc-sys`、`native-tls`、`security-framework-sys`、`core-foundation-sys`、`system-configuration`、`rustls-platform-verifier` 与 `rustls-native-certs`，统一 `rustls + ring + webpki-roots`，保障 `cargo-zigbuild` 静态 `musl` 交叉编译与字节级可复现构建。
 
 ### 敏感配置与凭据分层边界
@@ -33,34 +33,29 @@
 
 ---
 
-## 3. v0.24.0 · 基线重置维护窗口：`sbm` / `sbmd` 独立 Crate 拆分、强制升级与历史兼容大清仓（草案）
+## 3. v0.24.0 · 发布与 Portal 部署 fail-closed 护栏与服务端/工作站历史兼容清仓
 
-**TL;DR：** 待 `v0.23.0`（`sbm clients`）摸清全端版本分布后，通过**唯一一次有计划的基线重置维护窗口**，同步完成 `sbm`（工作站 CLI）与 `sbmd`（VPS 受管服务端）独立 crate 切换、保留现网数据的原地全员凭据轮换、抬高 `minimum_sbc_version` 强制升级，并系统性清仓早期版本的历史兼容架构与冗余代码路径。
+**TL;DR：** 在不打扰现网用户（不轮换凭据、维持 `DEFAULT_MINIMUM_SBC_VERSION = "0.7.0"`、完整保留 `v0.23.0 ↔ v0.24.0` 双向 `dep-<seq>` 回滚）的前提下，为 `sbm release` 与 Portal `sbm deploy` 补齐离线签名私钥与 `ClientManifest` Ed25519 验签 fail-closed 护栏，并彻底清仓 pre-`v0.23` 服务端与工作站历史兼容层。
 
-- **`sbm` / `sbmd` 独立工作区 Crate 拆分与编译期硬隔离**：
-  - **`sbm`（纯工作站运维 CLI）**：承载 `config`、`key`、`version`、`check`、`billing`、`notify`、`release`、`deploy`、`rollback`、`gc`、`provision`、`quota sync|timer|status` 及经 SSH 转发至 VPS `sbmd` 的远程命令；移除工作站 `--local` 服务端模式，暂不纳入工作站原位自升级（继续 `sbm version --check` + SHA256SUMS 安装）。
-  - **`sbmd`（VPS 受管服务端与本机排障二进制）**：承载 `serve`、`reconcile`、内部 `_*` RPC，并**保留 `account` / `secret` / `db` / `traffic` / `live` / `clients` / `quota` / `tls` / `gc` / `check` 本机运维命令**，既承接工作站 SSH 转发，也方便应急直连 VPS 排障。
-  - **编译期依赖硬隔离**：共享领域库（`sbm-model`、`sbm-crypto`、`sbm-config`、`sbm-ui` 及必要的精简公共协议/配置库），由 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 强制校验——`sbmd` 严禁依赖 SMTP（`lettre`）、云厂商 `provider`、`quota_timer`、`quota_alert`；`sbm` 严禁依赖 `axum`、`rusqlite`、`sbm-web`、`instant-acme`、`prost`。
-  - **一次性 VPS 切换**：借本轮基线重置窗口同步更新发布资产（`sbm` + `sbmd`）、systemd 单元、部署路径（`/usr/local/bin/sbmd`）与 SSH 转发目标，不长期背负双二进制名兼容壳；完成硬切后从 `v0.24.0` 新基线起恢复严格 `dep-<seq>` 回滚契约。
-- **保留现网数据的全员凭据轮换与强制客户端升级**：
-  - 维护窗口前强制执行 `sbm.db` WAL 热备；**完整保留现网 `sbm.db` 账户记录与 `telemetry.db` 历史数据**，提供自动化原地全员协议凭据与订阅令牌轮换流程。
-  - 将代码默认 `DEFAULT_MINIMUM_SBC_VERSION` 从 `0.7.0` 抬升至现代基线（如 `v0.23.0+`），确保所有旧端在刷新或重导入时明确触发升级。
-- **系统性历史兼容债务清理（开工前先列清 Clean-Slate Cut List 并逐项确认）**：
-  - **数据库与迁移层**：固化现代 `sbm.db` 基线 Schema，移除历史 `v1→v4` 串联迁移代码（含 `SCHEMA_V2_SQL`、v2→v3 拆库校验与 `sbm-v1.sql`/`sbm-v2.sql` 历史夹具），同时保留 `Store::migrate_file` 与 `deploy --migrate` 引擎以承接 `v0.25.0` 等未来显式迁移；清理早期 `telemetry.db` 缺表探测兜底。
-  - **服务端与部署兼容层**：移除 `InventorySource::RemoteRuntime` 对旧顶层 `traffic_stats.{billing_day, plan_total, plan_total_bytes, privileged_reserve}` 的只读映射及 pre-`0.8.0` 校验豁免；移除 `rollback` / `provision` 中的 `--help` 文本探测壳、`LEGACY_PORTAL` 兜底、Edge pre-fence 兼容分支（`edge-fence.json` 拆分与 `authorization_generation` 剥离）及 `PortalInfo.freshness_secs` 默认回退。
-  - **客户端与线协议层**：移除 `0.7.0–v0.16.x` 的历史缓存自动迁移（`ENVELOPE_CACHE_REVISION` 绕过 ETag）、单节点空 `NodeSpec.id` 特判、旧 `/usage` 降级兼容壳与 Windows pre-`v0.8` 计划任务 XML 清理等历史负担。
+- **发布与 Portal 部署 fail-closed 护栏**：
+  - `sbm release` 无条件要求有效且命中 `TRUSTED_MANIFEST_PUBLIC_KEYS` 的离线 Ed25519 签名私钥，移除无私钥仅打印 warning 并静默产出无 `client/` release 的降级路径以及 pre-`0.6.0` 裸二进制 `sbc` 回退逻辑。
+  - Portal `deploy_remote` 在发起任何 SSH 命令前，强制校验本地 release 的 `client_members` 包含规范路径 `client/manifest.json` 与 `client/manifest.json.sig`、用 `TRUSTED_MANIFEST_PUBLIC_KEYS` 完成 Ed25519 验签，并校验 `ClientManifest` 声明的所有 artifact 在 `client_members` 中大小与 SHA-256 一致；Edge 仍复用 Portal release 并同步 `server/`。
+- **服务端与工作站历史兼容纯减法（100% 兼容 `v0.23.0` 双向回滚）**：
+  - **数据库基线固化**：以 `sbm.db` v5 为单一初始化 Schema（`SCHEMA_V5_SQL`），移除历史 `v1→v4` 串联迁移（含 `SCHEMA_V2_SQL`、v2→v3 拆库校验、`sbm-v1.sql`/`sbm-v2.sql` 夹具及迁移专用 staging 辅助函数），保留 `Store::migrate_file`、`sbm db migrate` 与 `sbm deploy --migrate` 引擎以承接 `v0.25.0+` 显式迁移（遇到 `< v5` fail-closed 报错）。
+  - **配置与部署清仓**：移除 `TrafficStatsSettings` 旧顶层字段与 `migrate_legacy_quota`，移除 `InventorySource::RemoteRuntime` 对 pre-`0.8.0` `minimum_sbc_version`、`localhost:19090` 与端口冲突的历史豁免（仅保留拒绝工作站专属字段的安全边界）；移除 `rollback` / `provision` 中全部 `--help` 文本探测壳（`supports_reconcile`、`supports_node_notes`、`supports_edge_access`、`_apply-edge --help`）、`_runtime-capabilities` exit-2 降级与 `LEGACY_PORTAL` 兜底；保留 `_runtime-capabilities` JSON 探测。
+  - **Edge / QuotaSync 协议清仓**：移除 pre-`v0.16` `supports_generation_fence == false` / 空 stdout 回执回退及 `PortalInfo.freshness_secs` 缺省回退；保留 `edge-fence.json` 独立文件与 `TelemetryStore::has_table`，保障与 `v0.23.0` 的双向回滚及未来增量建表兼容。
 
 ---
 
 ## 4. v0.25.0 · Edge 被动本地采集、按节点个人月配额与多节点 CLI / 用量观测（草案）
 
-**TL;DR：** 在 `v0.24.0` 干净的 `sbm` / `sbmd` 新基线上，为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。
+**TL;DR：** 在清理干净的现代 `sbm` 基线上，为边缘节点引入零跨 VPS 通信的被动本地流量采集与按节点独立个人月配额，并统一 `sbm` 多节点流量/实时连接查询、CLI 默认脱敏与显式 per-node `/usage` 和客户端多节点用量视图。
 
 - **Edge 被动本地采集（零 `sbm.db`、零跨 VPS 通信、保持 `WireNodeRoster` v1 不变）**：
-  - 边缘启用回环 `sing-box` gRPC API（沿用既有 `u.<account_id>` principal）与轻量 `sbm-collect.service`（由 `sbmd` 复用 `run_telemetry_service`，禁用统计时保留 TTL 清理以防 7 天来源 IP / 90 天域名滞留），写入本机 `/var/lib/sing-box-manager/telemetry.db`（只存 `account_id`，绝不落盘用户名）。
+  - 边缘启用回环 `sing-box` gRPC API（沿用既有 `u.<account_id>` principal）与轻量 `sbm-collect.service`（复用 `run_telemetry_service`，禁用统计时保留 TTL 清理以防 7 天来源 IP / 90 天域名滞留），写入本机 `/var/lib/sing-box-manager/telemetry.db`（只存 `account_id`，绝不落盘用户名）。
   - Edge 本地生成并维护 `0640 root:sbm` 的 `/var/lib/sbm-reconcile/connection-api.secret`，避免扩展订阅名单线协议；`telemetry.db` 绑定 `EdgeStatus.database_identity`（门户重初始化时自动挪开旧库防止 `account_id` 串号）；`EdgeCutover` 备份/恢复与回滚旧代次时安全停用/移除 `sbm-collect.service` 并保持 `node_spec_digest` 兼容。
 - **按节点独立个人月配额与可信机汇总**：
-  - 门户 `sbm.db` 显式迁移新增 `account_node_quotas(account_id, node_id, monthly_quota_bytes)`（`sbmd db migrate` 显式传入 `--portal-node` 将历史 `accounts.monthly_quota_bytes` 迁入门户节点，不跨节点求和），新增 `sbm account quota <user> --node <id> <size|none>`。
+  - 门户 `sbm.db` 显式迁移新增 `account_node_quotas(account_id, node_id, monthly_quota_bytes)`（`sbm db migrate` 显式传入 `--portal-node` 将历史 `accounts.monthly_quota_bytes` 迁入门户节点，不跨节点求和），新增 `sbm account quota <user> --node <id> <size|none>`。
   - `sbm quota sync` 经 `sudo -n -u sbm` 只读拉取 Edge 当期按账户原始字节（raw bytes），在门户统一应用 `billing_multiplier` 并由同一准入引擎评估 Edge 个人配额封停与名单推送。
 - **多节点运维 CLI 正交化与客户端 per-node 用量视图**：
   - 补齐 `sbm traffic summary|user|domains|sources --node <id|all>`、`sbm live --node <id>`（运维机侧从门户拉取最小 `account_id → username` 映射并与 Edge 只读遥测关联）与 `sbm gc --node`；统一配置命令默认脱敏/`--reveal`、观测命令 `--redact` 及 [README.md](../README.md) SOPS 优先指引。
@@ -70,7 +65,9 @@
 
 ## 5. 延后与后续议题
 
-- **工作站 `sbm` CLI 原位自升级（`sbm upgrade`）**：`v0.24.0` 拆分 `sbm` 与 `sbmd` 后，工作站 CLI 生命周期已与 VPS `dep-<seq>` 解耦；待拆分稳态运行后，可按需单独立项支持经 GitHub Release + `SHA256SUMS` 校验的原位更新。
+- **`sbm` / `sbmd` 独立 Crate 拆分与双二进制切分**：当前单运维与统一发布节奏下单二进制 `sbm` 维护成本更低且完整保留 `dep-<seq>` 回滚连续性；待出现明确的跨平台工作站 CLI（macOS/Windows）或工作站/服务端独立发版需求时，再按 [workspace_policy.rs](../xtask/tests/workspace_policy.rs) 编译期依赖硬隔离拆分 `sbm`（工作站 CLI）与 `sbmd`（VPS 受管服务端）。
+- **全员凭据轮换、强制客户端升级与客户端旧兼容层清仓**：按需择机安排（或在 `sbm clients` 观测确认老客户端自然出清后单独处理），包含保留现网数据的原地自动化全员协议凭据与订阅令牌轮换、抬高 `DEFAULT_MINIMUM_SBC_VERSION` 强制旧端升级，以及清理 `0.7.0–v0.16.x` 客户端兼容层（`ENVELOPE_CACHE_REVISION` 绕过 ETag、单节点空 `NodeSpec.id` 特判、旧 `/usage` 降级兼容壳、Windows pre-`v0.8` 计划任务 XML 清理）。
+- **工作站 `sbm` CLI 原位自升级（`sbm upgrade`）**：按需单独立项支持经 GitHub Release + `SHA256SUMS` 校验的原位更新。
 - **`sbm` 共享运维层与交互式运维 TUI**：原型归档于 [tui-preview.md](tui-preview.md) 与 [operator.rs](../crates/sbm-ui/examples/tui-preview/operator.rs)。现有 CLI 已充分覆盖日常运维；待多节点与账户规模确实超出 CLI 舒适区时再评估重启（届时可直接复用 `sbm-ui`）。
 - **macOS `.app` bundle、原生通知中心、轻量系统托盘与商业签名扩展**：在需要 macOS 原生桌面通知（`UNUserNotificationCenter`）、菜单栏/系统托盘或具备 Apple Developer ID / Notarization 与 Windows Authenticode 证书时再另立专题，并按需扩展 `windows-arm64` 原生构建。
 - **客户端不可变对象安全 GC**：为 `store/<sha256>/sing-box` 与 `rules/<sha256>.srs` 设计不误删已提交状态、运行实例或 Linux TUN 特权快照引用对象的安全回收策略。

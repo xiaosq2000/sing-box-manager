@@ -274,7 +274,7 @@ impl EdgeRuntimeConfig {
         push: Push,
         rollback: bool,
         install: Option<&sync::ApplyNodeOptions<'_>>,
-    ) -> Result<Option<i64>, String> {
+    ) -> Result<i64, String> {
         let fence = self.read_fence()?;
         let revision = prior.as_ref().map_or(0, |s| s.revision);
         if revision != push.expected_revision {
@@ -286,21 +286,18 @@ impl EdgeRuntimeConfig {
         {
             return Err("authorization generation mismatch".into());
         }
-        let incoming_gen = push.authorization_generation.or(d.authorization_generation);
+        let generation = push
+            .authorization_generation
+            .or(d.authorization_generation)
+            .ok_or(STALE_GENERATION)?;
+        if generation < 1 {
+            return Err("invalid authorization generation".into());
+        }
         let applied = fence
             .filter(|f| f.database_identity == d.database_identity)
             .map(|f| f.applied_generation);
-        match (applied, incoming_gen) {
-            (Some(_), None) => return Err(STALE_GENERATION.into()),
-            (_, Some(generation)) => {
-                if generation < 1 {
-                    return Err("invalid authorization generation".into());
-                }
-                if applied.is_some_and(|prior| generation < prior) {
-                    return Err(STALE_GENERATION.into());
-                }
-            }
-            (None, None) => {}
+        if applied.is_some_and(|prior| generation < prior) {
+            return Err(STALE_GENERATION.into());
         }
         let rendered = push.roster.render_for(self, rollback)?;
         let config_sha256 = sha(&rendered);
@@ -323,13 +320,11 @@ impl EdgeRuntimeConfig {
         {
             s.verification_level = VerificationLevel::VerifiedUnchanged;
             // A no-op preserves the revision, but must still fence older rosters.
-            if let Some(generation) = incoming_gen
-                && applied != Some(generation)
-            {
+            if applied != Some(generation) {
                 self.write_fence(&d.database_identity, generation)?;
             }
             s.publish(self)?;
-            return Ok(incoming_gen);
+            return Ok(generation);
         }
         let status = EdgeStatus {
             format_version: 1,
@@ -380,10 +375,8 @@ impl EdgeRuntimeConfig {
             )?;
         }
         // Once status is committed, a fence I/O error must not roll back the dataplane.
-        if let Some(generation) = incoming_gen {
-            self.write_fence(&d.database_identity, generation)?;
-        }
-        Ok(incoming_gen)
+        self.write_fence(&d.database_identity, generation)?;
+        Ok(generation)
     }
 }
 fn publish_generation(root: &Path, meta: &DeploymentGenerationMeta) -> Result<(), String> {
@@ -604,15 +597,6 @@ nodes:
             assert!(cfg.read_fence().is_err(), "expected invalid fence: {bad}");
         }
 
-        // Valid fence at generation 5 rejects None, Some(0), and Some(4).
-        fs::write(
-            &fence_path,
-            r#"{"format_version":1,"node_id":"edge","database_identity":"db1","applied_generation":5,"updated_at":"2026-01-01T00:00:00Z"}"#,
-        )
-        .unwrap();
-        let valid = cfg.read_fence().unwrap().unwrap();
-        assert_eq!(valid.applied_generation, 5);
-
         let dummy_roster = |generation: Option<i64>| {
             let mut r: super::super::WireNodeRoster = serde_json::from_value(serde_json::json!({
                 "format_version": 1,
@@ -627,6 +611,38 @@ nodes:
             r.authorization_generation = generation;
             r
         };
+
+        // Fresh Edge with no edge-fence.json still rejects missing or non-positive generation.
+        let _ = fs::remove_file(&fence_path);
+        for (push_gen, expected_err) in [
+            (None, STALE_GENERATION),
+            (Some(0), "invalid authorization generation"),
+        ] {
+            let err = cfg
+                .push(
+                    None,
+                    Push {
+                        expected_revision: 0,
+                        authorization_generation: push_gen,
+                        force: true,
+                        roster: dummy_roster(None),
+                    },
+                    false,
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.contains(expected_err), "fresh {push_gen:?} -> {err}");
+        }
+        assert!(!fence_path.exists());
+
+        // Valid fence at generation 5 rejects None, Some(0), and Some(4).
+        fs::write(
+            &fence_path,
+            r#"{"format_version":1,"node_id":"edge","database_identity":"db1","applied_generation":5,"updated_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let valid = cfg.read_fence().unwrap().unwrap();
+        assert_eq!(valid.applied_generation, 5);
         for (push_gen, expected_err) in [
             (None, STALE_GENERATION),
             (Some(0), "invalid authorization generation"),

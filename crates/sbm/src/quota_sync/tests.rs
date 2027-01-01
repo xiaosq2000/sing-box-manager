@@ -604,37 +604,39 @@ fn non_provider_filter_repairs_drift_without_changing_billing() {
 }
 
 #[test]
-fn missing_fence_or_legacy_receipt_requires_initial_push() {
-    for fence in [false, true] {
-        let f = Fixture::new();
-        let mut mock = MockSsh::new(&f.s);
-        mock.state["supports_generation_fence"] = json!(fence);
-        mock.state["applied_generation"] = Value::Null;
-        let mock = Arc::new(mock);
-        let dry = execute(&f, &mock, true, None, billing).unwrap();
-        assert_eq!(
-            dry.nodes[0].drift_reasons,
-            [if fence {
-                "missing_fence"
-            } else {
-                "missing_portal_receipt"
-            }]
-        );
-        assert_eq!(dry.nodes[0].sync_action, "would_push");
-        assert_eq!(dry.nodes[1].sync_action, "would_trigger_sync");
-        assert_eq!(
-            mock.count(INGEST) + mock.count("_sync-edge") + mock.count("_record-edge-receipt"),
-            0
-        );
-        assert!(!f.dir.join("lock").exists());
-        let report = execute(&f, &mock, false, None, billing).unwrap();
-        assert_eq!(report.nodes[0].sync_action, "pushed_unchanged");
-        if !fence {
-            let report = execute(&f, &mock, false, None, billing).unwrap();
-            assert_eq!(report.nodes[0].sync_action, "in_sync");
-            assert_eq!(mock.count("_sync-edge"), 1);
-        }
-    }
+fn missing_fence_requires_initial_push_and_legacy_edge_fails_closed() {
+    let f = Fixture::new();
+    let mut mock = MockSsh::new(&f.s);
+    mock.state["supports_generation_fence"] = json!(true);
+    mock.state["applied_generation"] = Value::Null;
+    let mock = Arc::new(mock);
+    let dry = execute(&f, &mock, true, None, billing).unwrap();
+    assert_eq!(dry.nodes[0].drift_reasons, ["missing_fence"]);
+    assert_eq!(dry.nodes[0].sync_action, "would_push");
+    assert_eq!(dry.nodes[1].sync_action, "would_trigger_sync");
+    assert_eq!(
+        mock.count(INGEST) + mock.count("_sync-edge") + mock.count("_record-edge-receipt"),
+        0
+    );
+    assert!(!f.dir.join("lock").exists());
+    let report = execute(&f, &mock, false, None, billing).unwrap();
+    assert_eq!(report.nodes[0].sync_action, "pushed_unchanged");
+
+    // Edge without authorization generation fencing support fails closed without pushing.
+    let mut legacy_mock = MockSsh::new(&f.s);
+    legacy_mock.state["supports_generation_fence"] = json!(false);
+    legacy_mock.state["applied_generation"] = Value::Null;
+    let legacy_mock = Arc::new(legacy_mock);
+    let legacy_report = execute(&f, &legacy_mock, false, Some(EDGE), billing).unwrap();
+    assert_eq!(legacy_report.nodes[0].sync_action, "error");
+    assert!(
+        legacy_report.nodes[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("authorization generation fencing")
+    );
+    assert_eq!(legacy_mock.count("_sync-edge"), 0);
 }
 
 #[test]
@@ -696,7 +698,7 @@ fn invalid_edge_generations_fail_closed() {
         (
             false,
             current,
-            "unexpected applied_generation from legacy Edge",
+            "Edge binary does not support authorization generation fencing; redeploy Edge",
         ),
     ] {
         let mut mock = MockSsh::new(&f.s);
@@ -821,11 +823,11 @@ fn lock_excludes_writers_but_not_dry_run() {
 fn portal_info_and_edge_receipt_follow_configured_freshness_budget() {
     let mut f = Fixture::new();
     let default_info = portal_info(&f.s).unwrap();
-    assert_eq!(default_info.freshness_secs, Some(2700));
+    assert_eq!(default_info.freshness_secs, 2700);
     assert_eq!(default_info.effective_freshness_secs().unwrap(), 2700);
 
-    // Legacy PortalInfo JSON without freshness_secs deserializes cleanly and falls back to 2700s.
-    let legacy_json = json!({
+    // PortalInfo JSON missing freshness_secs fails closed.
+    let missing_freshness_json = json!({
         "format_version": 1,
         "database_identity": default_info.database_identity,
         "portal_node_id": default_info.portal_node_id,
@@ -835,13 +837,12 @@ fn portal_info_and_edge_receipt_follow_configured_freshness_budget() {
         "receipts": {},
     })
     .to_string();
-    let mut legacy: PortalInfo = serde_json::from_str(&legacy_json).unwrap();
-    assert_eq!(legacy.freshness_secs, None);
-    assert_eq!(legacy.effective_freshness_secs().unwrap(), 2700);
-    legacy.freshness_secs = Some(0);
-    assert!(legacy.effective_freshness_secs().is_err());
-    legacy.freshness_secs = Some(-10);
-    assert!(legacy.effective_freshness_secs().is_err());
+    assert!(serde_json::from_str::<PortalInfo>(&missing_freshness_json).is_err());
+    let mut invalid = default_info;
+    invalid.freshness_secs = 0;
+    assert!(invalid.effective_freshness_secs().is_err());
+    invalid.freshness_secs = -10;
+    assert!(invalid.effective_freshness_secs().is_err());
 
     // Switching quota_sync.interval to 30m extends PortalInfo and Edge receipt freshness to 90m
     // without mutating roster_digest or authorization_generation.
@@ -854,7 +855,7 @@ fn portal_info_and_edge_receipt_follow_configured_freshness_budget() {
         wire_after.authorization_generation
     );
     let info_30m = portal_info(&f.s).unwrap();
-    assert_eq!(info_30m.freshness_secs, Some(5400));
+    assert_eq!(info_30m.freshness_secs, 5400);
     assert_eq!(info_30m.effective_freshness_secs().unwrap(), 5400);
 
     let now = Utc::now();
@@ -1099,14 +1100,15 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
         other => panic!("expected sanitized remote_root failure, got {other:?}"),
     }
 
-    // 9. Portal freshness rollback (workstation 60m => 180m required vs legacy 45m Portal)
-    //    completes non-blockingly and flags freshness_drift.
+    // 9. Portal freshness drift (workstation 60m => 180m required vs 45m Portal)
+    //    completes non-blockingly and flags freshness_drift, while missing freshness_secs fails closed.
     let mut drift_fixture = Fixture::new();
     drift_fixture.s.quota_sync.interval = crate::config::QuotaSyncInterval::parse("60m").unwrap();
-    struct LegacyPortalFreshnessRunner {
+    struct OverridePortalFreshnessRunner {
         inner: Arc<MockSsh>,
+        override_freshness: Option<i64>,
     }
-    impl CmdRunner for LegacyPortalFreshnessRunner {
+    impl CmdRunner for OverridePortalFreshnessRunner {
         fn run(
             &self,
             program: &str,
@@ -1116,14 +1118,24 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
             let mut out = self.inner.run(program, args, input)?;
             if args.last().is_some_and(|cmd| cmd == INFO) && out.success() {
                 let mut val: Value = serde_json::from_str(&out.stdout).unwrap();
-                val.as_object_mut().unwrap().remove("freshness_secs");
+                match self.override_freshness {
+                    Some(secs) => {
+                        val.as_object_mut()
+                            .unwrap()
+                            .insert("freshness_secs".into(), json!(secs));
+                    }
+                    None => {
+                        val.as_object_mut().unwrap().remove("freshness_secs");
+                    }
+                }
                 out.stdout = val.to_string();
             }
             Ok(out)
         }
     }
-    let legacy_runner = Arc::new(LegacyPortalFreshnessRunner {
+    let drift_runner = Arc::new(OverridePortalFreshnessRunner {
         inner: Arc::new(MockSsh::new(&drift_fixture.s)),
+        override_freshness: Some(2700),
     });
     let drift_out = run_outcome_with(
         &drift_fixture.s,
@@ -1132,7 +1144,7 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
             ..opts
         },
         billing,
-        |host, _| SshSession::with_unattended_runner(host, legacy_runner.clone()),
+        |host, _| SshSession::with_unattended_runner(host, drift_runner.clone()),
     );
     match drift_out {
         SyncOutcome::Completed {
@@ -1147,5 +1159,23 @@ fn run_outcome_classifies_busy_portal_transport_and_node_failures_and_releases_l
             assert!(report.freshness_drift);
         }
         other => panic!("expected non-blocking Completed with freshness_drift, got {other:?}"),
+    }
+    let missing_runner = Arc::new(OverridePortalFreshnessRunner {
+        inner: Arc::new(MockSsh::new(&drift_fixture.s)),
+        override_freshness: None,
+    });
+    match run_outcome_with(
+        &drift_fixture.s,
+        QuotaSyncOptions {
+            lock_path: Some(&drift_fixture.dir.join("missing.lock")),
+            ..opts
+        },
+        billing,
+        |host, _| SshSession::with_unattended_runner(host, missing_runner.clone()),
+    ) {
+        SyncOutcome::Failed { failure, .. } => {
+            assert_eq!(failure.kind, SyncFailureKind::PortalIncompatible);
+        }
+        other => panic!("expected PortalIncompatible when freshness_secs omitted, got {other:?}"),
     }
 }

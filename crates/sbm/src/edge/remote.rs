@@ -34,6 +34,9 @@ pub fn digest(portal: &SshSession, id: &str) -> Result<NodeRosterDigest, String>
     if d.node_id != id || d.format_version != 1 {
         return Err("Portal wire version or node mismatch".into());
     }
+    if d.authorization_generation.is_none_or(|g| g < 1) {
+        return Err("Portal digest missing valid authorization_generation".into());
+    }
     Ok(d)
 }
 pub(crate) fn state(edge: &SshSession, id: &str, root: &str) -> Result<EdgeState, String> {
@@ -124,7 +127,6 @@ pub(crate) fn push_inner(
 }
 
 pub(crate) enum ReceiptWriteback {
-    NotApplicable,
     Recorded,
     StaleRejected,
     Failed(String),
@@ -142,8 +144,8 @@ pub(crate) fn push_with_receipt(
     #[derive(serde::Deserialize)]
     struct Receipt {
         outcome: EdgeSyncOutcome,
-        applied_generation: Option<i64>,
-        roster_digest: Option<String>,
+        applied_generation: i64,
+        roster_digest: String,
     }
 
     let runtime = shell_quote(&format!("{root}/config/inventory/runtime.yaml"));
@@ -160,14 +162,22 @@ pub(crate) fn push_with_receipt(
     let mut conflict = CONFLICT.to_owned();
     for _ in 0..3 {
         let current = state(edge, id, root)?;
+        if !current.supports_generation_fence {
+            return Err(
+                "Edge binary does not support authorization generation fencing; redeploy Edge"
+                    .into(),
+            );
+        }
         if package.is_none()
             && (!current.generation_matches_runtime || current.current_generation.is_none())
         {
             return Err("edge generation drift; redeploy edge".into());
         }
         let mut roster = live_roster(portal, id)?;
-        // Both Push and its nested roster are strict v1 types on legacy Edges.
-        let exported_gen = roster.authorization_generation.take();
+        let exported_gen = roster
+            .authorization_generation
+            .take()
+            .ok_or("Portal roster missing authorization_generation")?;
         let db_identity = roster.database_identity.clone();
         let roster_digest = roster.roster_digest.clone();
         if let Some(cfg) = rollback {
@@ -182,21 +192,12 @@ pub(crate) fn push_with_receipt(
         }
         let input = serde_json::to_vec(&Push {
             expected_revision: current.revision(),
-            authorization_generation: if current.supports_generation_fence {
-                exported_gen
-            } else {
-                None
-            },
+            authorization_generation: Some(exported_gen),
             force,
             roster,
         })
         .map_err(|_| "serialize edge push")?;
         let reply = match edge.run_remote_secret(&command, Some(&input)) {
-            Ok(raw) if raw.expose_secret().trim().is_empty() => Receipt {
-                outcome: EdgeSyncOutcome::Restarted,
-                applied_generation: None,
-                roster_digest: None,
-            },
             Ok(raw) => serde_json::from_str::<Receipt>(raw.expose_secret())
                 .map_err(|_| "invalid edge receipt")?,
             Err(e) if e == CONFLICT || e == STALE_GENERATION => {
@@ -205,41 +206,27 @@ pub(crate) fn push_with_receipt(
             }
             Err(e) => return Err(e),
         };
-        if let Some(applied) = reply.applied_generation
-            && Some(applied) != exported_gen
-        {
+        if reply.applied_generation != exported_gen {
             return Err("edge receipt applied_generation mismatch".into());
         }
-        if current.supports_generation_fence
-            && exported_gen.is_some()
-            && reply.applied_generation != exported_gen
-        {
-            return Err("edge receipt missing applied_generation".into());
-        }
-        if let Some(ref digest) = reply.roster_digest
-            && digest != &roster_digest
-        {
+        if reply.roster_digest != roster_digest {
             return Err("edge receipt roster_digest mismatch".into());
         }
-        let writeback = if let Some(applied_generation) = exported_gen {
-            let receipt = NodeEnforcementReceipt {
-                node_id: id.into(),
-                applied_generation,
-                roster_digest,
-                verification_level: match reply.outcome {
-                    EdgeSyncOutcome::Restarted => "verified_restarted",
-                    EdgeSyncOutcome::Unchanged => "verified_unchanged",
-                }
-                .into(),
-                verified_at_unix: Utc::now().timestamp(),
-            };
-            match record_edge_receipt(portal, &db_identity, &receipt) {
-                Ok(true) => ReceiptWriteback::Recorded,
-                Ok(false) => ReceiptWriteback::StaleRejected,
-                Err(err) => ReceiptWriteback::Failed(err),
+        let receipt = NodeEnforcementReceipt {
+            node_id: id.into(),
+            applied_generation: exported_gen,
+            roster_digest,
+            verification_level: match reply.outcome {
+                EdgeSyncOutcome::Restarted => "verified_restarted",
+                EdgeSyncOutcome::Unchanged => "verified_unchanged",
             }
-        } else {
-            ReceiptWriteback::NotApplicable
+            .into(),
+            verified_at_unix: Utc::now().timestamp(),
+        };
+        let writeback = match record_edge_receipt(portal, &db_identity, &receipt) {
+            Ok(true) => ReceiptWriteback::Recorded,
+            Ok(false) => ReceiptWriteback::StaleRejected,
+            Err(err) => ReceiptWriteback::Failed(err),
         };
         return Ok((reply.outcome, writeback));
     }

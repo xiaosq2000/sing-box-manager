@@ -50,7 +50,7 @@ impl HostIdentity {
     }
     pub fn verify_classified(&self, ssh: &SshSession) -> Result<bool, IdentityVerifyError> {
         let script = format!(
-            "if test -e {FILE} || test -L {FILE}; then test ! -L {FILE}; test -f {FILE}; test -s {FILE}; test \"$(stat -c %U:%G:%a {FILE})\" = root:sbm:640; cat {FILE}; elif test -e /etc/systemd/system/sbm.service || test -e /var/lib/sing-box-manager/sbm.db; then echo LEGACY_PORTAL; fi"
+            "if test -e {FILE} || test -L {FILE}; then test ! -L {FILE}; test -f {FILE}; test -s {FILE}; test \"$(stat -c %U:%G:%a {FILE})\" = root:sbm:640; cat {FILE}; fi"
         );
         let out = ssh
             .run_remote_raw(&format!("sudo -n sh -eu -c {}", shell_quote(&script)), None)
@@ -67,10 +67,6 @@ impl HostIdentity {
         }
         match out.stdout.trim() {
             "" => Ok(false),
-            "LEGACY_PORTAL" if self.role == DeploymentRole::Portal => Ok(false),
-            "LEGACY_PORTAL" => Err(IdentityVerifyError::Mismatch(
-                "refusing edge operation on legacy Portal".into(),
-            )),
             raw => {
                 self.check(raw).map_err(IdentityVerifyError::Mismatch)?;
                 Ok(true)

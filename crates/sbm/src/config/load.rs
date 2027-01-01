@@ -509,8 +509,7 @@ impl ServerSettings {
         )
     }
 
-    /// Parse an already-deployed remote `runtime.yaml` (e.g. written by `v0.7.0` before the
-    /// `0.7.0` `minimum_sbc_version` floor existed) without weakening validation for new configs.
+    /// Parse an already-deployed remote `runtime.yaml`, strictly rejecting workstation-only keys.
     pub fn load_existing_remote_yaml_str(raw: &str, source_name: &str) -> Result<Self, String> {
         Self::load_from_yaml_str_with_source(raw, source_name, None, InventorySource::RemoteRuntime)
     }
@@ -550,59 +549,6 @@ impl ServerSettings {
                 "Invalid YAML in {source_name}: top-level document must be a mapping"
             ));
         };
-
-        const LEGACY_TRAFFIC_QUOTA_KEYS: [&str; 4] = [
-            "billing_day",
-            "plan_total",
-            "plan_total_bytes",
-            "privileged_reserve",
-        ];
-        const NODE_QUOTA_KEYS: [&str; 5] = [
-            "billing_day",
-            "plan_total",
-            "plan_total_bytes",
-            "privileged_reserve",
-            "protection_source",
-        ];
-        if let Some(ts_map) = root_map
-            .get(Value::String("traffic_stats".into()))
-            .and_then(Value::as_mapping)
-            && let Some(key) = LEGACY_TRAFFIC_QUOTA_KEYS
-                .iter()
-                .copied()
-                .find(|k| ts_map.contains_key(Value::String((*k).into())))
-        {
-            if source != InventorySource::RemoteRuntime {
-                let dest = if key == "plan_total_bytes" {
-                    "plan_total"
-                } else {
-                    key
-                };
-                return Err(format!(
-                    "traffic_stats.{key} moved to nodes.<id>.{dest}; move node-level quota settings under nodes.<id>"
-                ));
-            }
-            if let Some(nodes_map) = root_map
-                .get(Value::String("nodes".into()))
-                .and_then(Value::as_mapping)
-            {
-                for (node_key, node_val) in nodes_map {
-                    let Some(node_map) = node_val.as_mapping() else {
-                        continue;
-                    };
-                    if let Some(conflict) = NODE_QUOTA_KEYS
-                        .iter()
-                        .copied()
-                        .find(|k| node_map.contains_key(Value::String((*k).into())))
-                    {
-                        let node_id = node_key.as_str().unwrap_or("<node>");
-                        return Err(format!(
-                            "ambiguous quota: cannot mix legacy traffic_stats.{key} with nodes.{node_id}.{conflict}"
-                        ));
-                    }
-                }
-            }
-        }
 
         if reject_workstation_only {
             if root_map.contains_key(Value::String("notifications".into())) {

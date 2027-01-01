@@ -36,21 +36,18 @@ pub struct PortalInfo {
     pub portal_node_id: String,
     pub authorization_generation: i64,
     pub portal_enforcement: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub freshness_secs: Option<i64>,
+    pub freshness_secs: i64,
     pub observations: BTreeMap<String, ProviderObservation>,
     pub receipts: BTreeMap<String, NodeEnforcementReceipt>,
 }
 
 impl PortalInfo {
     /// Effective Portal freshness budget in seconds.
-    ///
-    /// Legacy v0.16–v0.17 Portals omit `freshness_secs` and enforce the historical 45m budget.
     pub fn effective_freshness_secs(&self) -> Result<i64, String> {
-        match self.freshness_secs {
-            None => Ok(crate::quota::PROVIDER_FRESHNESS_SECS),
-            Some(secs) if secs > 0 => Ok(secs),
-            Some(_) => Err("Portal returned invalid freshness_secs".into()),
+        if self.freshness_secs > 0 {
+            Ok(self.freshness_secs)
+        } else {
+            Err("Portal returned invalid freshness_secs".into())
         }
     }
 }
@@ -64,7 +61,7 @@ pub fn portal_info(s: &ServerSettings) -> Result<PortalInfo, String> {
             database_identity: view.identity.database_identity,
             portal_node_id: s.portal_node_id().into(),
             authorization_generation: db.authorization_generation()?,
-            freshness_secs: Some(s.provider_freshness_secs()),
+            freshness_secs: s.provider_freshness_secs(),
             observations: db.list_provider_observations()?,
             receipts: db.list_node_enforcement_receipts()?,
         })
@@ -667,7 +664,7 @@ fn run_outcome_with(
     for billing_row in billing.nodes {
         let mut row = process_observation(&portal, &info, billing_row, opts.dry_run);
         if row.role == "edge" {
-            match reconcile_edge(s, &portal, &info, &mut row, &root, opts.dry_run, &session) {
+            match reconcile_edge(s, &portal, &mut row, &root, opts.dry_run, &session) {
                 Ok(action) => row.sync_action = action,
                 Err(err) => row.fail(&err),
             }
@@ -830,7 +827,6 @@ fn send_observation(
 fn reconcile_edge(
     s: &ServerSettings,
     portal: &SshSession,
-    info: &PortalInfo,
     row: &mut QuotaSyncNodeReport,
     root: &str,
     dry: bool,
@@ -845,6 +841,11 @@ fn reconcile_edge(
     let edge = session(id).map_err(|msg| msg.to_string())?;
     let state = remote::state(&edge, id, root)
         .map_err(|_| "cannot inspect Edge; check SSH, identity and deployment")?;
+    if !state.supports_generation_fence {
+        return Err(
+            "Edge binary does not support authorization generation fencing; redeploy Edge".into(),
+        );
+    }
     let reasons = &mut row.drift_reasons;
     *reasons = remote::compare(&digest, &state);
     if reasons.contains(&"generation") || reasons.contains(&"node_spec_digest") {
@@ -857,39 +858,27 @@ fn reconcile_edge(
     }
     if reasons.is_empty() {
         row.sync_action = "error";
-        let current = digest.authorization_generation;
-        let applied = if state.supports_generation_fence {
-            match state.applied_generation {
-                Some(g) if g < 1 => return Err("invalid Edge applied_generation".into()),
-                Some(g) if current.is_some_and(|cur| g > cur) => {
-                    return Err(
-                        "Edge applied_generation exceeds Portal authorization_generation".into(),
-                    );
-                }
-                Some(g) if current.is_some_and(|cur| g < cur) => {
-                    // Matching bytes cannot rule out an intervening A→B→A revocation.
-                    reasons.push("stale_fence");
-                    None
-                }
-                None => {
-                    reasons.push("missing_fence");
-                    None
-                }
-                generation => generation,
+        let current = digest
+            .authorization_generation
+            .filter(|&g| g >= 1)
+            .ok_or("Portal digest missing valid authorization_generation")?;
+        let applied = match state.applied_generation {
+            Some(g) if g < 1 => return Err("invalid Edge applied_generation".into()),
+            Some(g) if g > current => {
+                return Err(
+                    "Edge applied_generation exceeds Portal authorization_generation".into(),
+                );
             }
-        } else {
-            if state.applied_generation.is_some() {
-                return Err("unexpected applied_generation from legacy Edge".into());
+            Some(g) if g < current => {
+                // Matching bytes cannot rule out an intervening A→B→A revocation.
+                reasons.push("stale_fence");
+                None
             }
-            let receipt = info.receipts.get(id).filter(|r| {
-                r.roster_digest == digest.roster_digest
-                    && r.applied_generation >= 1
-                    && current.is_none_or(|cur| r.applied_generation <= cur)
-            });
-            if receipt.is_none() {
-                reasons.push("missing_portal_receipt");
+            None => {
+                reasons.push("missing_fence");
+                None
             }
-            receipt.map(|r| r.applied_generation)
+            generation => generation,
         };
         if let Some(applied_generation) = applied {
             if !dry {
@@ -924,7 +913,7 @@ fn reconcile_edge(
         ReceiptWriteback::Failed(_) => {
             row.fail("Edge synced but Portal receipt writeback failed; retry quota sync")
         }
-        ReceiptWriteback::NotApplicable | ReceiptWriteback::Recorded => {}
+        ReceiptWriteback::Recorded => {}
     }
     Ok(match outcome {
         EdgeSyncOutcome::Restarted => "pushed_restarted",

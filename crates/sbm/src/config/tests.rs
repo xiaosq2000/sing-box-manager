@@ -28,12 +28,12 @@ nodes:
 }
 
 #[test]
-fn legacy_quota_is_remote_only_and_unambiguous() {
-    for (field, value, current) in [
-        ("billing_day", "7", "billing_day"),
-        ("plan_total", "1KiB", "plan_total_bytes"),
-        ("plan_total_bytes", "1024", "plan_total"),
-        ("privileged_reserve", "10%", "privileged_reserve"),
+fn legacy_traffic_stats_quota_keys_are_rejected_everywhere() {
+    for (field, value) in [
+        ("billing_day", "7"),
+        ("plan_total", "1KiB"),
+        ("plan_total_bytes", "1024"),
+        ("privileged_reserve", "10%"),
     ] {
         for raw_val in [value, "null"] {
             let legacy = format!("{field}: {raw_val}");
@@ -41,58 +41,14 @@ fn legacy_quota_is_remote_only_and_unambiguous() {
             for result in [
                 ServerSettings::load_from_yaml_str(&raw, "fixture", None),
                 ServerSettings::load_decrypted_sops_yaml_str(&raw, "fixture", None),
+                ServerSettings::load_existing_remote_yaml_str(&raw, "fixture"),
             ] {
-                let err = result.unwrap_err();
                 assert!(
-                    err.contains(&format!("traffic_stats.{field} moved to"))
-                        && err.contains("nodes.<id>"),
-                    "{err}"
+                    result.is_err(),
+                    "legacy traffic_stats.{field}: {raw_val} must be rejected"
                 );
             }
         }
-        let legacy = format!("{field}: {value}");
-        for (main_extra, edge_extra) in [
-            (format!("{current}: {value}"), String::new()),
-            ("plan_total_bytes: 2048".into(), String::new()),
-            ("protection_source: provider".into(), String::new()),
-            ("billing_day: null".into(), String::new()),
-            (String::new(), "billing_day: 3".into()),
-        ] {
-            let mixed = quota_fixture(&legacy, &main_extra, &edge_extra);
-            let err = ServerSettings::load_existing_remote_yaml_str(&mixed, "fixture").unwrap_err();
-            assert!(err.contains("ambiguous"), "{err}");
-        }
-    }
-    assert!(
-        ServerSettings::load_from_yaml_str(
-            &quota_fixture("plan_total: ''", "", ""),
-            "fixture",
-            None,
-        )
-        .unwrap_err()
-        .contains("traffic_stats.plan_total moved to")
-    );
-
-    for key in ["plan_total", "plan_total_bytes"] {
-        let raw = quota_fixture(
-            &format!("enabled: true, billing_day: 7, {key}: 1KiB, privileged_reserve: 25%"),
-            "",
-            "",
-        );
-        let mut s = ServerSettings::load_existing_remote_yaml_str(&raw, "fixture").unwrap();
-        assert_eq!(s.portal_node().billing_day, Some(7));
-        assert_eq!(s.portal_node().plan_total_bytes, Some(1024));
-        assert_eq!(
-            s.resolved_plan_reserve().unwrap().unwrap().reserve_bytes(),
-            256
-        );
-        let edge = &s.nodes["edge"];
-        assert_eq!(edge.billing_day, None);
-        assert_eq!(edge.plan_total_bytes, None);
-        assert_eq!(edge.privileged_reserve, None);
-        s.validate().unwrap();
-        let runtime = s.to_remote_runtime_yaml().unwrap();
-        ServerSettings::load_from_yaml_str(&runtime, "runtime.yaml", None).unwrap();
     }
 }
 
@@ -299,13 +255,17 @@ nodes:
             "{port}: {err}"
         );
     }
-    // Historical RemoteRuntime still tolerates legacy localhost:19090 for upgrade/rollback.
+    // RemoteRuntime also enforces literal loopback IPs (no legacy localhost:19090 exemption).
     let legacy_remote = quota_fixture(
         "enabled: false",
         "connection_api_listen: localhost:19090",
         "",
     );
-    ServerSettings::load_existing_remote_yaml_str(&legacy_remote, "legacy-runtime.yaml").unwrap();
+    assert!(
+        ServerSettings::load_existing_remote_yaml_str(&legacy_remote, "legacy-runtime.yaml")
+            .unwrap_err()
+            .contains("literal loopback socket address")
+    );
 }
 
 #[test]
@@ -807,7 +767,7 @@ nodes:
 }
 
 #[test]
-fn existing_remote_runtime_yaml_tolerates_pre_0_8_0_sbc_floor_only() {
+fn remote_runtime_enforces_minimum_sbc_version_floor() {
     let legacy_remote = r#"
 minimum_sbc_version: 0.2.0
 portal:
@@ -819,15 +779,16 @@ nodes:
     tls:
       enabled: false
 "#;
-    assert!(
-        ServerSettings::load_from_yaml_str(legacy_remote, "new.yaml", None)
-            .unwrap_err()
-            .contains("minimum_sbc_version must be >=")
-    );
-    let loaded =
-        ServerSettings::load_existing_remote_yaml_str(legacy_remote, "remote:runtime.yaml")
-            .expect("existing v0.7.0 remote runtime.yaml must parse during upgrade");
-    assert_eq!(loaded.minimum_sbc_version, "0.2.0");
+    for result in [
+        ServerSettings::load_from_yaml_str(legacy_remote, "new.yaml", None),
+        ServerSettings::load_existing_remote_yaml_str(legacy_remote, "remote:runtime.yaml"),
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .contains("minimum_sbc_version must be >=")
+        );
+    }
 
     let invalid_semver = legacy_remote.replace("0.2.0", "not-semver");
     assert!(

@@ -1,11 +1,8 @@
-use super::migrate::verify_grouped_migration_conservation;
 use super::*;
-use crate::config::NodeAccessMode;
 use crate::quota::{
     CycleIdentity, MonthlyQuota, NodeEnforcementReceipt, OverrideMode, ProviderObservation,
 };
-use crate::telemetry::{DomainRowDelta, TelemetryStore, UsageRowDelta};
-use chrono::NaiveDate;
+use crate::telemetry::TelemetryStore;
 use sbm_model::Protocol;
 
 fn fixture_db(label: &str) -> std::path::PathBuf {
@@ -67,179 +64,30 @@ fn cold_read_only_wal_needs_sidecars_and_uses_memory_for_temp() {
 }
 
 #[test]
-fn v3_upgrade_preserves_live_telemetry_wal_or_absence_and_resumes_after_commit() {
-    for live in [true, false] {
-        let path = fixture_db("upgrade-v3");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(SCHEMA_V3_SQL).unwrap();
-        conn.execute_batch(
-            "PRAGMA user_version=3;
-              INSERT INTO accounts VALUES(1,'alice',1,'tok','{}','t','t');
-              INSERT INTO credentials VALUES(8,1,'naive','seed',1);
-              INSERT INTO node_secrets VALUES('main','connection_api','fixture','t');
-              UPDATE sqlite_sequence SET seq=50 WHERE name IN ('accounts','credentials');
-              CREATE INDEX preserved ON credentials(account_id);",
-        )
-        .unwrap();
-        drop(conn);
-        let tpath = telemetry_db_path(&path);
-        let wal = tpath.with_file_name("telemetry.db-wal");
-        let telemetry = live.then(|| {
-            let t = TelemetryStore::open(&tpath).unwrap();
-            t.conn()
-                .execute_batch(
-                    "PRAGMA wal_autocheckpoint=0;
-                    INSERT INTO daily_usage VALUES ('main','2026-01-01',1,'naive',1,2,'t');
-                    PRAGMA wal_checkpoint(TRUNCATE);
-                    UPDATE daily_usage SET upload_bytes=42;",
-                )
-                .unwrap();
-            assert!(fs::metadata(&wal).unwrap().len() > 32);
-            t
-        });
-        let snapshot = || (fs::read(&tpath).ok(), fs::read(&wal).ok());
-        let before = snapshot();
-        let report = Store::migrate_file(&path).unwrap();
-        assert!(report.telemetry_db.is_none());
-        assert_eq!(
-            Store::status(&report.backup.unwrap()).unwrap().user_version,
-            3
-        );
-        let mut store = Store::open(&path).unwrap();
-        let identity = store.database_identity().unwrap();
-        assert_eq!(identity.len(), 32);
-        assert!(identity.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(Store::status(&path).unwrap().user_version, SCHEMA_VERSION);
-        assert_eq!(store.list_node_secrets().unwrap()[0].node_id, "main");
-        assert!(Store::migrate_file(&path).unwrap().backup.is_none());
-        assert_eq!(
-            Store::open_read_only(&path)
-                .unwrap()
-                .database_identity()
-                .unwrap(),
-            identity
-        );
-        assert_eq!(snapshot(), before);
-        if let Some(t) = telemetry {
-            assert_eq!(
-                t.conn()
-                    .query_row("SELECT upload_bytes FROM daily_usage", [], |r| r
-                        .get::<_, i64>(0))
-                    .unwrap(),
-                42
-            );
-        }
-        let alice = store.get_account("alice").unwrap().unwrap();
-        assert!(!alice.privileged && alice.monthly_quota_bytes.is_none());
-        assert_eq!(alice.protocols, [Protocol::Naive]);
-        assert_eq!(
-            store.create_account("bob", &[Protocol::Naive]).unwrap().id,
-            51
-        );
-        assert_eq!(
-            store
-                .conn
-                .query_row(
-                    "SELECT max(id) FROM credentials INDEXED BY preserved",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-            51
-        );
-        drop(store);
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-}
+fn legacy_and_future_schema_versions_fail_closed_and_existing_rw_never_bootstraps() {
+    let missing = fixture_db("missing-rw");
+    assert!(Store::open_existing_rw(&missing).is_err());
+    assert!(!missing.exists());
+    fs::remove_dir_all(missing.parent().unwrap()).unwrap();
 
-#[test]
-fn v2_split_failures_before_and_after_publication_roll_back_with_recovery_guidance() {
-    for published in [false, true] {
-        let path = fixture_db("split-fault");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
+    for ver in [1_i64, 2, 3, 4, 6] {
+        let path = fixture_db(&format!("schema-v{ver}"));
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!("PRAGMA user_version={ver};"))
             .unwrap();
-        // Fail export before publication, or force v4 DDL to fail after publication.
-        conn.execute_batch(if published {
-            "CREATE TABLE database_identity (dummy TEXT)"
+        drop(c);
+        assert_eq!(Store::status(&path).unwrap().user_version, ver);
+        assert!(Store::open(&path).is_err());
+        assert!(Store::open_read_only(&path).is_err());
+        assert!(Store::open_existing_rw(&path).is_err());
+        let err = Store::migrate_file(&path).unwrap_err();
+        if ver < SCHEMA_VERSION {
+            assert!(err.contains("minimum supported schema"), "v{ver}: {err}");
         } else {
-            "DROP TABLE daily_domains"
-        })
-        .unwrap();
-        drop(conn);
-        let error = Store::migrate_file(&path).unwrap_err();
-        assert!(
-            error.contains("keep services stopped") && error.contains("move aside"),
-            "{error}"
-        );
-        assert_eq!(Store::status(&path).unwrap().user_version, 2);
-        assert_eq!(telemetry_db_path(&path).exists(), published);
-        if published {
-            assert!(
-                Store::migrate_file(&path)
-                    .unwrap_err()
-                    .contains("refusing to overwrite")
-            );
+            assert!(err.contains("future"), "v{ver}: {err}");
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
-}
-
-#[test]
-fn v4_upgrade_preserves_authorization_and_existing_rw_never_bootstraps() {
-    let path = fixture_db("upgrade-v4");
-    assert!(Store::open_existing_rw(&path).is_err());
-    assert!(!path.exists());
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch(SCHEMA_V3_SQL).unwrap();
-    migrate_v3_to_v4(&c).unwrap();
-    c.execute_batch("PRAGMA user_version=4;
-            INSERT INTO accounts VALUES(7,'alice',1,'tok','{}','t','t',1,123);
-            INSERT INTO credentials VALUES(8,7,'trojan','seed',1);
-            INSERT INTO node_secrets VALUES('main','connection_api','fixture','t');
-            INSERT INTO node_quota_overrides VALUES('main','UTC',1,'2028-01-01','2028-01-31','allow','t');").unwrap();
-    drop(c);
-    assert!(Store::open_existing_rw(&path).is_err());
-    let report = Store::migrate_file(&path).unwrap();
-    assert_eq!(
-        Store::status(&report.backup.unwrap()).unwrap().user_version,
-        4
-    );
-    let mut db = Store::open_existing_rw(&path).unwrap();
-    assert_eq!(db.authorization_generation().unwrap(), 1);
-    let a = db.get_account("alice").unwrap().unwrap();
-    assert!(a.privileged);
-    assert_eq!(a.monthly_quota_bytes, Some(123));
-    assert_eq!(
-        db.account_credentials(a.id).unwrap()[0]
-            .secret
-            .expose_secret(),
-        "seed"
-    );
-    assert_eq!(db.list_node_secrets().unwrap()[0].node_id, "main");
-    let old = db.get_node_quota_override("main").unwrap().unwrap();
-    assert_eq!(old.mode, OverrideMode::Allow);
-    assert_eq!(old.expires_at_unix, None);
-    let new = db
-        .set_node_quota_override_with_expiry(&old.cycle, OverrideMode::Protect, Some(100))
-        .unwrap();
-    assert_eq!(db.get_node_quota_override("main").unwrap(), Some(new));
-    assert_eq!(db.authorization_generation().unwrap(), 2);
-    db.set_node_quota_override(&old.cycle, OverrideMode::Allow)
-        .unwrap();
-    assert_eq!(
-        db.get_node_quota_override("main")
-            .unwrap()
-            .unwrap()
-            .expires_at_unix,
-        None
-    );
-    assert_eq!(db.authorization_generation().unwrap(), 3);
-    assert!(db.clear_node_quota_override("main", None).unwrap());
-    assert!(!db.clear_node_quota_override("main", None).unwrap());
-    assert_eq!(db.authorization_generation().unwrap(), 4);
-    drop(db);
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -432,219 +280,6 @@ fn account_options_are_atomic_and_overrides_match_full_cycle() {
 }
 
 #[test]
-fn chained_v1_to_v5_migration_splits_telemetry_and_isolates_reused_names() {
-    let path = fixture_db("migration-v1-v5");
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch(include_str!("../../tests/fixtures/sbm-v1.sql"))
-        .unwrap();
-    c.execute_batch("PRAGMA journal_mode=WAL;
-INSERT INTO accounts VALUES(42,'u_123',1,'token','{}','t','t');
-INSERT INTO credentials(account_id,protocol,secret) VALUES(42,'naive','secret');
-INSERT INTO node_secrets VALUES('main','connection_api','fixture','t');
-INSERT INTO deleted_accounts VALUES('gone','t');
-INSERT INTO daily_usage VALUES('main','2026-01-01','u_123','naive',20,30,'t'),('main','2026-01-01','gone','naive',3,4,'t');
-INSERT INTO daily_domains VALUES
-  ('main','2026-01-01','u_123','naive','example.org',10,15,1,'2026-01-01T01:00:00Z'),
-  ('main','2026-01-01','u_123','trojan','example.org',10,15,2,'2026-01-01T02:00:00Z'),
-  ('main','2026-01-01','gone','naive','test.org',3,4,1,'t');
-INSERT INTO connection_checkpoints VALUES('main','active','u_123','naive','example.org',17,25,0,'t'),('main','deleted','gone','naive','test.org',3,4,0,'t');").unwrap();
-
-    assert!(Store::open(&path).err().unwrap().contains("sbm db migrate"));
-    assert!(Store::open_read_only(&path).is_err());
-    assert_eq!(Store::status(&path).unwrap().user_version, 1);
-
-    let report = Store::migrate_file(&path).unwrap();
-    let backup = report.backup.unwrap();
-    assert_eq!(Store::status(&backup).unwrap().user_version, 1);
-    let tpath = report.telemetry_db.unwrap();
-    assert_eq!(tpath, telemetry_db_path(&path));
-    assert!(tpath.is_file());
-
-    // 1 daily_usage row + 1 coalesced daily_domains row = 2 migrated rows;
-    // 1 live checkpoint discarded; 3 orphan v1 rows (usage+domain+checkpoint for 'gone').
-    assert_eq!(report.migrated_rows, 2);
-    assert_eq!(report.discarded_checkpoints, 1);
-    assert_eq!(report.orphan_rows, 3);
-    assert_eq!((report.migrated_bytes, report.orphan_bytes), (50, 7));
-
-    let fresh = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    assert_eq!(user_version(&fresh).unwrap(), SCHEMA_VERSION);
-    let migrated = Store::open_existing_rw(&path).unwrap();
-    assert_eq!(migrated.list_node_secrets().unwrap()[0].node_id, "main");
-    assert_eq!(
-        migrated.account_credentials(42).unwrap()[0]
-            .secret
-            .expose_secret(),
-        "secret"
-    );
-    drop(migrated);
-    for dropped in [
-        "daily_usage",
-        "daily_domains",
-        "connection_checkpoints",
-        "deleted_accounts",
-    ] {
-        assert!(
-            fresh.prepare(&format!("SELECT 1 FROM {dropped}")).is_err(),
-            "{dropped} must be dropped from sbm.db v3"
-        );
-    }
-    drop(fresh);
-    // Repeated migration on v5 is a pure no-op and never touches telemetry.db.
-    let noop = Store::migrate_file(&path).unwrap();
-    assert!(noop.backup.is_none());
-    assert!(noop.telemetry_db.is_none());
-
-    // Verify coalesced daily_domains & daily_usage in telemetry.db.
-    let telemetry = TelemetryStore::open_read_only(&tpath).unwrap().unwrap();
-    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-    let series = telemetry.user_daily_series_by_id(42, day, 1).unwrap();
-    assert_eq!((series[0].upload_bytes, series[0].download_bytes), (20, 30));
-    let domains = telemetry.user_top_domains_by_id(42, day, day, 10).unwrap();
-    assert_eq!(domains.len(), 1);
-    assert_eq!(domains[0].domain, "example.org");
-    assert_eq!(
-        (
-            domains[0].upload_bytes,
-            domains[0].download_bytes,
-            domains[0].connections
-        ),
-        (20, 30, 3)
-    );
-    drop(telemetry);
-
-    // Delete & recreate username -> new AUTOINCREMENT id > 42, old account telemetry invisible.
-    let mut store = Store::open(&path).unwrap();
-    let roster = store
-        .build_server_roster("main", NodeAccessMode::Default, false)
-        .unwrap();
-    assert_eq!(roster.naive[0].principal, "u.42");
-    assert!(store.delete_account("u_123").unwrap());
-    let replacement = store.create_account("u_123", &[Protocol::Naive]).unwrap();
-    assert!(replacement.id > 42);
-
-    let mut tw = TelemetryStore::open(&tpath).unwrap();
-    tw.apply_usage_deltas(
-        &[UsageRowDelta {
-            node_id: "main".into(),
-            usage_date: day,
-            account_id: replacement.id,
-            protocol: "naive".into(),
-            upload_bytes: 5,
-            download_bytes: 0,
-        }],
-        "2026-01-01T03:00:00Z",
-    )
-    .unwrap();
-    tw.apply_domain_deltas(
-        &[DomainRowDelta {
-            node_id: "main".into(),
-            usage_date: day,
-            account_id: replacement.id,
-            domain: "new.example".into(),
-            upload_bytes: 5,
-            download_bytes: 0,
-            connections: 1,
-        }],
-        "2026-01-01T03:00:00Z",
-    )
-    .unwrap();
-
-    let names = store.account_names().unwrap();
-    let summary = tw.operator_traffic_summary(&names, day, day).unwrap();
-    assert_eq!(summary.len(), 1);
-    assert_eq!(
-        (summary[0].username.as_str(), summary[0].upload_bytes),
-        ("u_123", 5)
-    );
-    let top_domains = tw.operator_top_domains(&names, day, day, 10).unwrap();
-    assert_eq!(top_domains.len(), 1);
-    assert_eq!(top_domains[0].domain, "new.example");
-
-    drop((tw, store, c));
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn v2_to_v5_migration_coalesces_protocols_and_validates_fk_before_drop() {
-    let path = fixture_db("migration-v2-v5");
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-        .unwrap();
-    c.execute_batch(
-        "INSERT INTO accounts VALUES(7,'alice',1,'tok','{}','t','t');
-INSERT INTO credentials(account_id,protocol,secret) VALUES(7,'trojan','sec');
-INSERT INTO daily_usage VALUES('main','2026-02-01',7,'trojan',100,200,'t');
-INSERT INTO daily_domains VALUES
-  ('main','2026-02-01',7,'trojan','api.example',1,3,1,'2026-02-01T01:00:00Z'),
-  ('main','2026-02-01',7,'naive','api.example',2,4,1,'2026-02-01T02:00:00Z');
-INSERT INTO connection_checkpoints VALUES('main','cp1',7,'trojan','api.example',3,7,0,'t');",
-    )
-    .unwrap();
-    drop(c);
-
-    let report = Store::migrate_file(&path).unwrap();
-    assert_eq!(report.migrated_rows, 2);
-    assert_eq!(report.discarded_checkpoints, 1);
-    assert_eq!(report.migrated_bytes, 300);
-    let tpath = report.telemetry_db.unwrap();
-    let t = TelemetryStore::open_read_only(&tpath).unwrap().unwrap();
-    let day = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
-    let domains = t.user_top_domains_by_id(7, day, day, 5).unwrap();
-    assert_eq!(domains.len(), 1);
-    assert_eq!(
-        (
-            domains[0].upload_bytes,
-            domains[0].download_bytes,
-            domains[0].connections
-        ),
-        (3, 7, 2)
-    );
-    drop(t);
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn v2_migration_fails_closed_on_invalid_fk_or_existing_telemetry_collision() {
-    // Case 1: invalid FK in v2 daily_usage must fail BEFORE drop and leave no telemetry.db.
-    let path = fixture_db("v2-invalid-fk");
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-        .unwrap();
-    c.execute_batch(
-        "PRAGMA foreign_keys=OFF;
-INSERT INTO daily_usage VALUES('main','2026-02-01',999,'trojan',10,20,'t');",
-    )
-    .unwrap();
-    drop(c);
-    assert!(
-        Store::migrate_file(&path)
-            .unwrap_err()
-            .contains("foreign_key_check")
-    );
-    assert_eq!(Store::status(&path).unwrap().user_version, 2);
-    assert!(!telemetry_db_path(&path).exists());
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
-
-    // Case 2: existing telemetry.db or stray sidecar must refuse no-clobber migration.
-    let path2 = fixture_db("v2-collision");
-    let c2 = Connection::open(&path2).unwrap();
-    c2.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-        .unwrap();
-    drop(c2);
-    let tpath2 = telemetry_db_path(&path2);
-    fs::write(&tpath2, b"unrelated-data").unwrap();
-    assert!(
-        Store::migrate_file(&path2)
-            .unwrap_err()
-            .contains("refusing to overwrite existing telemetry")
-    );
-    assert_eq!(fs::read(&tpath2).unwrap(), b"unrelated-data");
-    assert_eq!(Store::status(&path2).unwrap().user_version, 2);
-    fs::remove_dir_all(path2.parent().unwrap()).unwrap();
-}
-
-#[test]
 fn fresh_credentials_db_refuses_to_auto_pair_with_orphaned_telemetry() {
     let path = fixture_db("orphan-telemetry");
     let tpath = telemetry_db_path(&path);
@@ -705,25 +340,6 @@ nodes:
 }
 
 #[test]
-fn failed_foreign_key_check_rolls_back_the_whole_migration() {
-    let path = fixture_db("invalid-fk");
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch(include_str!("../../tests/fixtures/sbm-v1.sql"))
-        .unwrap();
-    c.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO credentials(account_id,protocol,secret) VALUES(999,'naive','secret');").unwrap();
-    assert!(
-        Store::migrate_file(&path)
-            .unwrap_err()
-            .contains("foreign_key_check")
-    );
-    assert_eq!(user_version(&c).unwrap(), 1);
-    assert!(c.prepare("SELECT username FROM daily_usage").is_ok());
-    assert!(!telemetry_db_path(&path).exists());
-    drop(c);
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
-
-#[test]
 fn rotate_reserves_writer_before_reading_accounts_or_credentials() {
     let path = fixture_db("rotate");
     let mut store = Store::open(&path).unwrap();
@@ -764,26 +380,18 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'naive','old');",
 #[test]
 fn ordinary_rotation_never_prunes_the_migration_archive() {
     let path = fixture_db("retention");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch(include_str!("../../tests/fixtures/sbm-v1.sql"))
-        .unwrap();
-    let archive = Store::migrate_file(&path).unwrap().backup.unwrap();
-    assert!(
-        archive
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("sbm-migration-v1-to-v5-")
-    );
+    drop(Store::open(&path).unwrap());
+    let dir = path.with_file_name("backups");
+    fs::create_dir_all(&dir).unwrap();
+    let archive = dir.join("sbm-migration-v5-to-v6-20260101T000000Z.db");
+    fs::write(&archive, b"migration-archive-bytes").unwrap();
     let original = fs::read(&archive).unwrap();
-    let dir = archive.parent().unwrap();
     for i in 0..6 {
         Store::backup_database_file(&path, &dir.join(format!("sbm-pre-{i}.db")), Some(5)).unwrap();
     }
     assert_eq!(fs::read(&archive).unwrap(), original);
     assert_eq!(
-        fs::read_dir(dir)
+        fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
             .filter(|f| f.file_name().to_string_lossy().starts_with("sbm-pre-"))
@@ -840,25 +448,18 @@ fn symlinked_credentials_db_works_consistently_and_rejects_telemetry_aliases() {
     fs::create_dir_all(dir.join("real")).unwrap();
     let real_db = dir.join("real/real-sbm.db");
     let link_db = dir.join("sbm.db");
-    let c = Connection::open(&real_db).unwrap();
-    c.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-        .unwrap();
-    c.execute_batch(
-        "INSERT INTO accounts VALUES(1,'alice',1,'tok','{}','t','t');
-INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'trojan','sec');",
-    )
-    .unwrap();
-    drop(c);
+    let mut store = Store::open(&real_db).unwrap();
+    store.create_account("alice", &[Protocol::Trojan]).unwrap();
+    drop(store);
     std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
 
     // 1. Symlinked sbm.db pointing to a regular file works consistently across status/migrate/open/ro.
-    assert_eq!(Store::status(&link_db).unwrap().user_version, 2);
-    let report = Store::migrate_file(&link_db).unwrap();
-    assert!(report.telemetry_db.unwrap().is_file());
     assert_eq!(
         Store::status(&link_db).unwrap().user_version,
         SCHEMA_VERSION
     );
+    let report = Store::migrate_file(&link_db).unwrap();
+    assert!(report.backup.is_none());
     let ro = Store::open_read_only(&link_db).unwrap();
     assert_eq!(ro.list_accounts().unwrap().len(), 1);
     drop(ro);
@@ -868,10 +469,7 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'trojan','sec');",
     let dir2 = dir.join("alias");
     fs::create_dir(&dir2).unwrap();
     let db2 = dir2.join("sbm.db");
-    let c2 = Connection::open(&db2).unwrap();
-    c2.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-        .unwrap();
-    drop(c2);
+    drop(Store::open(&db2).unwrap());
     let t2 = telemetry_db_path(&db2);
     std::os::unix::fs::symlink(&db2, &t2).unwrap();
     assert!(Store::migrate_file(&db2).is_err());
@@ -884,89 +482,6 @@ INSERT INTO credentials(account_id,protocol,secret) VALUES(1,'trojan','sec');",
     assert!(TelemetryStore::open_read_only(&t2).is_err());
 
     fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn grouped_conservation_check_rejects_swapped_account_totals() {
-    let src = Connection::open_in_memory().unwrap();
-    src.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-        .unwrap();
-    src.execute_batch(
-        "INSERT INTO accounts VALUES(1,'a',1,'t1','{}','t','t'),(2,'b',1,'t2','{}','t','t');
-INSERT INTO daily_usage VALUES
-  ('main','2026-02-01',1,'trojan',100,10,'t'),
-  ('main','2026-02-01',2,'trojan',300,20,'t');
-INSERT INTO daily_domains VALUES
-  ('main','2026-02-01',1,'trojan','a.example',100,10,1,'t'),
-  ('main','2026-02-01',2,'trojan','a.example',300,20,2,'t');",
-    )
-    .unwrap();
-
-    // Swapped daily_usage rows (same global count=2 and total=400/30) must fail!
-    let dst_bad_usage = TelemetryStore::open_in_memory().unwrap();
-    dst_bad_usage
-        .conn()
-        .execute_batch(
-            "INSERT INTO daily_usage VALUES
-  ('main','2026-02-01',1,'trojan',300,10,'t'),
-  ('main','2026-02-01',2,'trojan',100,20,'t');
-INSERT INTO daily_domains VALUES
-  ('main','2026-02-01',1,'a.example',100,10,1,'t'),
-  ('main','2026-02-01',2,'a.example',300,20,2,'t');",
-        )
-        .unwrap();
-    let err_u =
-        verify_grouped_migration_conservation(&src, dst_bad_usage.conn(), 2, 2).unwrap_err();
-    assert!(
-        err_u.contains("daily_usage per-key migration mismatch"),
-        "{err_u}"
-    );
-
-    // Swapped daily_domains rows (same global totals) must also fail!
-    let dst_bad_domains = TelemetryStore::open_in_memory().unwrap();
-    dst_bad_domains
-        .conn()
-        .execute_batch(
-            "INSERT INTO daily_usage VALUES
-  ('main','2026-02-01',1,'trojan',100,10,'t'),
-  ('main','2026-02-01',2,'trojan',300,20,'t');
-INSERT INTO daily_domains VALUES
-  ('main','2026-02-01',1,'a.example',300,10,1,'t'),
-  ('main','2026-02-01',2,'a.example',100,20,2,'t');",
-        )
-        .unwrap();
-    let err_d =
-        verify_grouped_migration_conservation(&src, dst_bad_domains.conn(), 2, 2).unwrap_err();
-    assert!(
-        err_d.contains("daily_domains per-key migration mismatch"),
-        "{err_d}"
-    );
-}
-
-#[test]
-fn v2_migration_fails_closed_on_each_stray_destination_sidecar() {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let path = fixture_db(&format!("v2-sidecar{}", suffix));
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(include_str!("../../tests/fixtures/sbm-v2.sql"))
-            .unwrap();
-        drop(c);
-        let tpath = telemetry_db_path(&path);
-        let mut sidecar_os = tpath.as_os_str().to_os_string();
-        sidecar_os.push(suffix);
-        let sidecar = std::path::PathBuf::from(sidecar_os);
-        fs::write(&sidecar, b"preexisting-sidecar").unwrap();
-
-        let err = Store::migrate_file(&path).unwrap_err();
-        assert!(
-            err.contains("refusing to overwrite existing telemetry artifact"),
-            "{suffix}: {err}"
-        );
-        assert_eq!(Store::status(&path).unwrap().user_version, 2);
-        assert!(!tpath.exists());
-        assert_eq!(fs::read(&sidecar).unwrap(), b"preexisting-sidecar");
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
 }
 
 #[test]
@@ -987,7 +502,6 @@ fn migrate_file_on_v5_is_pure_read_only_noop_under_active_writer() {
         "v5 migrate_file must return immediately without contending on WAL writer"
     );
     assert!(report.backup.is_none());
-    assert!(report.telemetry_db.is_none());
 
     tx.commit().unwrap();
     drop(blocker);

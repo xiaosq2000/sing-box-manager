@@ -298,7 +298,7 @@ pub(super) fn run_check_command(
             "Signing Key",
             &match signing_key {
                 Some(k) => format!("trusted (pubkey {}, via {})", k.public_key_b64, k.source),
-                None => "not found (`sbm key init`; server-only releases)".to_string(),
+                None => "not found (`sbm key init`; required for `sbm release`)".to_string(),
             },
             16
         )
