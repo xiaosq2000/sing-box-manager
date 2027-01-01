@@ -214,7 +214,7 @@ pub(super) fn run_live_cutover(
     rsync_path: Option<&str>,
     mutated: &mut CutoverMutations,
     migrating: bool,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     if !dry_run && !migrating {
         crate::provision::drain_sync(session)?;
     }
@@ -242,7 +242,7 @@ pub(super) fn run_live_cutover(
     // Start & verify `sbm.service` (including TLS readiness) BEFORE `sing-box` so cold-boot ACME
     // issues `/var/lib/sing-box-manager/tls/<host>/{fullchain,privkey}.pem` before `sing-box check`.
     mutated.units = true;
-    let capable = install_managed_units(session, settings, remote_root, dry_run)?;
+    install_managed_units(session, settings, remote_root, dry_run)?;
 
     restart_and_verify_sbm(session, settings, dry_run)?;
 
@@ -270,7 +270,7 @@ pub(super) fn run_live_cutover(
         )?;
     }
 
-    Ok(capable)
+    Ok(())
 }
 
 pub(crate) fn restart_and_verify_sbm(
@@ -364,16 +364,12 @@ pub(crate) fn auto_rollback_live_cutover(
         notes.push("restored runtime.yaml");
     }
 
-    let mut restored_capability = None;
+    let mut restored_units = false;
     if (mutated.units || mutated.sbm_backup.is_some() || mutated.runtime_yaml)
         && live_before.has_sbm
     {
-        restored_capability = Some(install_managed_units(
-            session,
-            restore_settings,
-            remote_root,
-            false,
-        )?);
+        install_managed_units(session, restore_settings, remote_root, false)?;
+        restored_units = true;
         restart_and_verify_sbm(session, restore_settings, false)?;
         notes.push("restarted healthy sbm.service");
     }
@@ -403,8 +399,8 @@ pub(crate) fn auto_rollback_live_cutover(
         notes.push("restored generation symlinks");
     }
 
-    if let Some(capable) = restored_capability {
-        start_sync_activators(session, capable, false)?;
+    if restored_units {
+        start_sync_activators(session, false)?;
     }
     mutated.discard_backup(session);
     if let Some(ref prev_gen) = live_before.current_generation {

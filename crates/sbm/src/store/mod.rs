@@ -16,18 +16,18 @@ use std::path::Path;
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, params};
 
-use crate::config::ServerSettings;
+use crate::config::{ServerSettings, generate_hex_secret};
 use crate::telemetry::{ensure_not_same_file, existing_telemetry_artifact, telemetry_db_path};
 
 pub use accounts::AccountMeta;
-use migrate::{migrate_v3_to_v4, migrate_v4_to_v5};
 pub(crate) use schema::AccountWithCredentials;
 pub use schema::{
-    AccountNodePolicy, AccountRecord, CredentialRecord, DbStatus, MINIMUM_SQLITE_VERSION,
-    MigrationReport, NodeQuotaOverride, NodeSecretKind, NodeSecretMeta, NodeSecretSet,
-    SCHEMA_VERSION, assert_safe_sqlite_version, random_secret, random_subscription_token,
+    AccountNodePolicy, AccountRecord, CredentialRecord, DbStatus, MIN_SUPPORTED_SCHEMA_VERSION,
+    MINIMUM_SQLITE_VERSION, MigrationReport, NodeQuotaOverride, NodeSecretKind, NodeSecretMeta,
+    NodeSecretSet, SCHEMA_VERSION, assert_safe_sqlite_version, random_secret,
+    random_subscription_token,
 };
-use schema::{SCHEMA_V3_SQL, now_rfc3339, require_current, user_version};
+use schema::{SCHEMA_V5_SQL, now_rfc3339, require_current, user_version};
 
 fn sync_file(path: &Path) -> Result<(), String> {
     File::open(path)
@@ -331,10 +331,18 @@ impl Store {
                         ));
                     }
                 }
-                tx.execute_batch(SCHEMA_V3_SQL)
+                tx.execute_batch(SCHEMA_V5_SQL)
                     .map_err(|e| format!("initialize sbm.db schema: {e}"))?;
-                migrate_v3_to_v4(&tx)?;
-                migrate_v4_to_v5(&tx)?;
+                tx.execute(
+                    "INSERT INTO database_identity VALUES (1, ?1)",
+                    [generate_hex_secret(16)?],
+                )
+                .map_err(|e| format!("initialize database identity: {e}"))?;
+                tx.execute(
+                    "INSERT INTO authorization_generation VALUES (1, 1, ?1)",
+                    [now_rfc3339()],
+                )
+                .map_err(|e| format!("initialize authorization generation: {e}"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(|e| e.to_string())?;
             } else {

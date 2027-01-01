@@ -245,24 +245,6 @@ pub fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 3] {
     [append("-wal"), append("-shm"), append("-journal")]
 }
 
-/// Check strictly whether any SQLite sidecar (`-wal`, `-shm`, `-journal`) exists for `db_path`,
-/// propagating metadata/permission errors instead of conflating them with absence.
-pub(crate) fn existing_sqlite_sidecar(db_path: &Path) -> Result<Option<PathBuf>, String> {
-    for candidate in sqlite_sidecar_paths(db_path) {
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => return Ok(Some(candidate)),
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(format!(
-                    "inspect sqlite sidecar {}: {err}",
-                    candidate.display()
-                ));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// Return the first existing artifact among `telemetry_path` and its SQLite sidecars,
 /// propagating genuine metadata/permission errors instead of conflating them with absence.
 pub fn existing_telemetry_artifact(telemetry_path: &Path) -> Result<Option<PathBuf>, String> {
@@ -429,41 +411,6 @@ impl TelemetryStore {
         Ok(Self { conn })
     }
 
-    /// Create a brand-new private `0600` rollback-journal SQLite database for crash-consistent
-    /// migration staging. Closing this connection yields a standalone single-file SQLite image
-    /// with zero `-wal` dependency.
-    pub(crate) fn create_staging_rollback_journal(path: &Path) -> Result<Self, String> {
-        Store::check_service_user(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("create staging dir {}: {err}", parent.display()))?;
-        }
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(path)
-            .map_err(|err| format!("create staging telemetry file {}: {err}", path.display()))?;
-        drop(file);
-
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|err| format!("open staging telemetry {}: {err}", path.display()))?;
-        assert_safe_sqlite_version(&conn)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(|err| format!("configure staging telemetry pragmas: {err}"))?;
-        conn.execute_batch(TELEMETRY_SCHEMA_SQL)
-            .map_err(|err| format!("initialize staging telemetry schema: {err}"))?;
-        Ok(Self { conn })
-    }
-
     /// Open `telemetry.db` strictly read-only, returning `Ok(None)` when the file is confirmed
     /// absent (`NotFound`) and `Err(_)` on real permission/I/O/corruption errors.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>, String> {
@@ -514,10 +461,12 @@ impl TelemetryStore {
         Ok(Self { conn })
     }
 
+    #[cfg(test)]
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
 
+    #[cfg(test)]
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }

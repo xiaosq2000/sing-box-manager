@@ -739,44 +739,21 @@ pub(super) fn resolve_sbm_release_assets(
     };
     let core = validate_release_semver_strict(&version)?;
     // The lowest possible prerelease of this core is 0.6.0-0.
-    if opts.signing_key.is_some() && core < [0, 6, 0] {
+    if core < [0, 6, 0] {
         return Err(format!(
             "signed archive releases require >= 0.6.0-0, got {version}; roll back using an existing deployed generation"
         ));
     }
 
-    // Decide the entire family before fetching anything. Never retry failed
-    // archives as bare executables.
     let mut clients = BTreeMap::new();
-    let mut archives = None;
-    for platform in if opts.signing_key.is_some() {
-        PLATFORMS
-    } else {
-        &opts.platforms
-    } {
-        let bare = platform.sbc_release_asset_name();
+    for platform in PLATFORMS {
         let os = sbm_model::ClientOs::from_platform_tag(platform.name)
             .ok_or("unknown client platform")?;
         let archive = format!("sbc-{}{}", platform.name, os.host_archive_ext());
-        let (name, packed) = match (sums.contains_key(&bare), sums.contains_key(&archive)) {
-            (true, false) => (bare, false),
-            (false, true) => (archive, true),
-            (true, true) => {
-                return Err(format!(
-                    "mixed bare and archive assets for {}",
-                    platform.name
-                ));
-            }
-            _ => return Err(format!("SHA256SUMS missing {bare} or {archive}")),
-        };
-        if archives.replace(packed).is_some_and(|prev| prev != packed) {
-            return Err("mixed bare and archive assets in SHA256SUMS".into());
+        if !sums.contains_key(&archive) {
+            return Err(format!("SHA256SUMS missing {archive}"));
         }
-        clients.insert(platform.name, (name, platform.is_zip));
-    }
-    let archives = archives.ok_or("no requested client platforms")?;
-    if opts.signing_key.is_some() && !archives {
-        return Err("bare sbc assets are not supported for signed releases; supply the complete native archive family".into());
+        clients.insert(platform.name, (archive, platform.is_zip));
     }
     // Check every local reference, including assets outside the requested
     // subset. Recheck staged bytes below to detect changes during copying.
@@ -845,9 +822,7 @@ pub(super) fn resolve_sbm_release_assets(
     let mut sbc_archives = BTreeMap::new();
     for (platform, (name, is_zip)) in clients {
         let asset = fetch(&name, REGULAR_ARCHIVE_MODE)?;
-        if archives {
-            validate_host_archive(&asset, is_zip).map_err(|err| format!("{name}: {err}"))?;
-        }
+        validate_host_archive(&asset, is_zip).map_err(|err| format!("{name}: {err}"))?;
         sbc_archives.insert(platform.to_string(), asset);
     }
     Ok(PrebuiltSbmRelease {

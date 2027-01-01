@@ -40,11 +40,11 @@ use migrate::{
     Candidate, MigrationPlan, marker_path, migrate_remote, probe_remote_live_state, probe_schema,
 };
 pub(crate) use stage::resolve_remote_db_path;
-pub use stage::verify_local_release_artifacts;
 use stage::{
     lock_down_remote_root, remote_preflight, stage_deployment_generation,
     sync_referenced_payloads_and_release_dir,
 };
+pub use stage::{verify_local_portal_client_release, verify_local_release_artifacts};
 
 use crate::config::{SERVICE_USER, ServerSettings};
 use crate::provision::{
@@ -73,6 +73,8 @@ pub struct DeployOptions {
     pub dry_run: bool,
     pub project_root: PathBuf,
     pub dotenv: BTreeMap<String, String>,
+    /// Public keys trusted to verify `client/manifest.json.sig` before Portal deployment.
+    pub trusted_public_keys: Vec<String>,
 }
 
 impl DeployOptions {
@@ -86,6 +88,10 @@ impl DeployOptions {
             dry_run: false,
             project_root,
             dotenv,
+            trusted_public_keys: sbm_crypto::TRUSTED_MANIFEST_PUBLIC_KEYS
+                .iter()
+                .map(|k| (*k).to_string())
+                .collect(),
         }
     }
 }
@@ -130,6 +136,12 @@ pub fn deploy_remote(
     let local_store_dir = releases_root.join(STORE_DIR_NAME);
     let manifest =
         verify_local_release_artifacts(&release_dir_name, &local_release_dir, &local_store_dir)?;
+    verify_local_portal_client_release(
+        &release_dir_name,
+        &local_release_dir,
+        &manifest,
+        &opts.trusted_public_keys,
+    )?;
 
     for id in settings.nodes.keys() {
         settings.require_explicit_edge_access(id)?;
@@ -183,6 +195,12 @@ pub fn deploy_remote(
         .map_err(|e| format!("read target sbm: {e}"))?;
         let status = probe_schema(session, &db_path, Candidate::Upload(&binary))?;
         match (status.user_version, status.schema_version) {
+            (db, _) if db > 0 && db < crate::store::MIN_SUPPORTED_SCHEMA_VERSION => {
+                return Err(format!(
+                    "unsupported legacy sbm.db schema version {db}: minimum supported schema is v{}",
+                    crate::store::MIN_SUPPORTED_SCHEMA_VERSION
+                ));
+            }
             (db, target) if db > 0 && db < target && !live_before.has_sbm => {
                 return Err(format!(
                     "restore the missing v{db} sbm for hot backup before retrying --migrate"
@@ -357,46 +375,43 @@ pub fn deploy_remote(
         &mut mutated,
         migrating,
     );
-    let capable = match cutover_res {
-        Ok(capable) => capable,
-        Err(deploy_err) => {
-            if migrating {
-                return Err(format!(
-                    "{deploy_err}; migration committed, retained {generation_id}; {RESUME}; {RECOVERY}"
-                ));
-            }
-            if !opts.dry_run {
-                let staged_gen_dir = format!("{remote_deployments_root}/{generation_id}");
-                let _ = session.run_remote(
-                    &format!("sudo rm -rf {}", shell_quote(&staged_gen_dir)),
-                    None,
-                );
-            }
-            if !opts.dry_run && live_before.has_previous_live_state() && mutated.any() {
-                match auto_rollback_live_cutover(
-                    session,
-                    settings,
-                    &remote_root,
-                    &remote_releases_root,
-                    &remote_deployments_root,
-                    &live_before,
-                    &mutated,
-                ) {
-                    Ok(target_note) => {
-                        return Err(format!(
-                            "{deploy_err}; automatically rolled back live services ({target_note})"
-                        ));
-                    }
-                    Err(rb_err) => {
-                        return Err(format!(
-                            "{deploy_err}; automatic rollback ALSO failed: {rb_err}"
-                        ));
-                    }
+    if let Err(deploy_err) = cutover_res {
+        if migrating {
+            return Err(format!(
+                "{deploy_err}; migration committed, retained {generation_id}; {RESUME}; {RECOVERY}"
+            ));
+        }
+        if !opts.dry_run {
+            let staged_gen_dir = format!("{remote_deployments_root}/{generation_id}");
+            let _ = session.run_remote(
+                &format!("sudo rm -rf {}", shell_quote(&staged_gen_dir)),
+                None,
+            );
+        }
+        if !opts.dry_run && live_before.has_previous_live_state() && mutated.any() {
+            match auto_rollback_live_cutover(
+                session,
+                settings,
+                &remote_root,
+                &remote_releases_root,
+                &remote_deployments_root,
+                &live_before,
+                &mutated,
+            ) {
+                Ok(target_note) => {
+                    return Err(format!(
+                        "{deploy_err}; automatically rolled back live services ({target_note})"
+                    ));
+                }
+                Err(rb_err) => {
+                    return Err(format!(
+                        "{deploy_err}; automatic rollback ALSO failed: {rb_err}"
+                    ));
                 }
             }
-            return Err(deploy_err);
         }
-    };
+        return Err(deploy_err);
+    }
 
     if migrating {
         session
@@ -410,7 +425,7 @@ pub fn deploy_remote(
                 )
             })?;
     }
-    start_sync_activators(session, capable, opts.dry_run)?;
+    start_sync_activators(session, opts.dry_run)?;
     mutated.discard_backup(session);
     Ok(DeployResult {
         hostname: session.hostname().to_string(),

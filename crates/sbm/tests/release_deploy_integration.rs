@@ -339,10 +339,15 @@ fn check_local_archives(settings: &ServerSettings, mut opts: ReleaseBuilderOptio
     assert_archive_served(settings, &opts);
     let mut bare = HashMap::from([("sbm-linux-amd64".into(), b"server".to_vec())]);
     for p in sbm::release::PLATFORMS {
-        bare.insert(p.sbc_release_asset_name(), b"bare".to_vec());
+        let name = if p.name.starts_with("windows-") {
+            format!("sbc-{}.exe", p.name)
+        } else {
+            format!("sbc-{}", p.name)
+        };
+        bare.insert(name, b"bare".to_vec());
     }
     write_assets(&dir, &with_checksums(bare));
-    assert_rejected(settings, &opts, "bare sbc");
+    assert_rejected(settings, &opts, "SHA256SUMS missing");
     write_assets(&dir, &good);
     fs::write(dir.join(WINDOWS_ARCHIVE), b"tampered").unwrap();
     assert_rejected(settings, &opts, "failed sha256 verification");
@@ -365,7 +370,7 @@ fn check_local_archives(settings: &ServerSettings, mut opts: ReleaseBuilderOptio
     mixed.remove(LINUX_ARCHIVE);
     mixed.insert("sbc-linux-amd64".into(), b"bare".to_vec());
     write_assets(&dir, &with_checksums(mixed));
-    assert_rejected(settings, &opts, "mixed");
+    assert_rejected(settings, &opts, "SHA256SUMS missing");
     // ZipWriter forbids duplicates. Rename an equal-length member in both
     // headers so the central index appears to contain just two names.
     let mut duplicate = cli_zip(&["sbc.exe", "sbc-host.exe", "dup.exe"]);
@@ -757,7 +762,18 @@ nodes:
         trusted_public_keys: vec![pub_b64.clone()],
     };
 
-    // 0. Mismatched trusted_public_keys MUST fail immediately before building or signing.
+    // 0. Missing or mismatched signing key MUST fail immediately before any network calls.
+    let missing_key_opts = ReleaseBuilderOptions {
+        signing_key: None,
+        ..opts.clone()
+    };
+    assert_rejected(
+        &settings,
+        &missing_key_opts,
+        "offline Ed25519 manifest signing key is required",
+    );
+    assert_eq!(stats.lock().unwrap().requests, 0);
+
     let mut production = ReleaseBuilderOptions::production(work.clone(), dotenv.clone());
     production.github_api_base.clone_from(&opts.github_api_base);
     production.signing_key = Some(loaded_key.clone());
@@ -828,6 +844,18 @@ nodes:
                 .is_symlink()
         );
     }
+
+    // Deleting client/manifest.json.sig inside an existing release dir must NOT be silently reused;
+    // re-running `build_release` detects the damage and republishes the complete signed release.
+    let sig_file = first
+        .release_dir
+        .join(CLIENT_DIR_NAME)
+        .join(CLIENT_SIGNATURE_NAME);
+    fs::remove_file(&sig_file).unwrap();
+    let healed = build_release(&settings, &opts).expect("self-heal damaged release");
+    assert_eq!(healed.release_id, first.release_id);
+    assert!(!healed.reused_existing_release);
+    assert!(sig_file.is_file());
 
     // Verify top-level self-describing release manifest + Ed25519 ClientManifest.
     let rel_manifest =
@@ -942,6 +970,15 @@ nodes:
     let session = SshSession::with_runner("vps.example.com", dry_runner.clone()).unwrap();
     let mut deploy_opts = DeployOptions::production(work.clone(), load_local_env(&work));
     deploy_opts.dry_run = true;
+    // Production trusted keys reject a release signed with a test fixture key BEFORE touching SSH.
+    let untrusted_err = deploy_remote(&session, &settings, &deploy_opts).unwrap_err();
+    assert!(
+        untrusted_err.contains("Ed25519 signature verification"),
+        "expected Ed25519 verification error, got: {untrusted_err}"
+    );
+    assert!(dry_runner.0.lock().unwrap().is_empty());
+
+    deploy_opts.trusted_public_keys = vec![pub_b64.clone()];
     let dep = deploy_remote(&session, &settings, &deploy_opts).unwrap();
     assert!(dep.dry_run);
     let dry_cmds = dry_runner.0.lock().unwrap();

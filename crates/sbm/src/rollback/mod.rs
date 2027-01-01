@@ -84,21 +84,6 @@ pub(crate) fn verify_portal_runtime_compatibility(
     let contact_error = "target sbm lacks confirmed support for portal.contact; upgrade sbm or remove portal.contact";
     let out = session.run_remote_raw(&command, None)?;
     if !out.success() {
-        if out.exit_code == 2 {
-            if quota_sync_interval {
-                return Err(quota_sync_error.into());
-            }
-            if quota {
-                return Err(quota_error.into());
-            }
-            if contact {
-                return Err(contact_error.into());
-            }
-            // v0.13.x and v0.14 support notes but predate the machine-readable probe.
-            return supports_node_notes(session, binary)?
-                .then_some(())
-                .ok_or_else(|| note_error.into());
-        }
         let detail = out.stderr.trim();
         return Err(if detail.is_empty() {
             format!(
@@ -156,24 +141,6 @@ pub(crate) fn verify_portal_runtime_compatibility(
     Ok(())
 }
 
-fn supports_node_notes(session: &SshSession, binary: &str) -> Result<bool, String> {
-    let out = session.run_remote(
-        &format!("sudo -n -u sbm {} check --help", shell_quote(binary)),
-        None,
-    )?;
-    Ok(out
-        .stdout
-        .split(|c: char| !c.is_alphabetic())
-        .any(|word| word == "notes"))
-}
-
-fn supports_edge_access(session: &SshSession, binary: &str) -> Result<bool, String> {
-    let out = session.run_remote(
-        &format!("sudo -n -u sbm {} sync --help", shell_quote(binary)),
-        None,
-    )?;
-    Ok(out.stdout.split_whitespace().any(|s| s == "--node"))
-}
 fn check_rollback_schema(session: &SshSession, dir: &str, db: &str) -> Result<i64, String> {
     let binary = format!("{dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
     require_matching_schema(session, db, &binary)
@@ -245,16 +212,6 @@ pub fn rollback_edge_remote(
     cfg.validate_installed_paths()?;
     if cfg.node_id != id {
         return Err("edge rollback runtime node_id mismatch".into());
-    }
-    let help = edge.run_remote(
-        &format!(
-            "sudo -n -u sbm {} _apply-edge --help",
-            shell_quote(&format!("{release}/server/sbm"))
-        ),
-        None,
-    )?;
-    if !help.stdout.contains("--allow-spec-drift") {
-        return Err("target sbm lacks rollback capability --allow-spec-drift".into());
     }
     let live = remote::digest(portal, id).map_err(|e| {
         format!("edge node '{id}' is absent from portal inventory or its node_secrets cannot be verified; refusing to roll back or start with stale authorization: {e}")
@@ -339,13 +296,16 @@ pub fn rollback_remote(
     if migration_pending(session, &db_path)? {
         return Err(RESUME.into());
     }
-    let schema = check_rollback_schema(session, &target_release_dir, &db_path)?;
+    let _schema = check_rollback_schema(session, &target_release_dir, &db_path)?;
     let snap_yaml = read_remote_required_file(session, &format!("{target_gen_dir}/runtime.yaml"))?;
     let merged_runtime_yaml = patch_database_path(&snap_yaml, &db_path)?;
     let target_settings = ServerSettings::load_existing_remote_yaml_str(
         &merged_runtime_yaml,
         "remote:merged-rollback-runtime.yaml",
     )?;
+    for id in target_settings.nodes.keys() {
+        target_settings.require_explicit_edge_access(id)?;
+    }
     let target_binary = format!("{target_release_dir}/{SERVER_DIR_NAME}/{SERVER_SBM_FILENAME}");
     if live_settings.portal_node_id() != target_settings.portal_node_id()
         || target
@@ -361,37 +321,6 @@ pub fn rollback_remote(
         Some(&merged_runtime_yaml),
         &target_settings,
     )?;
-    if (live_settings.nodes.len() > 1
-        || target_settings.nodes.len() > 1
-        || target_settings.portal_node().access.is_some())
-        && !supports_edge_access(session, &target_binary)?
-    {
-        return Err("unsafe downgrade: database v4 compatibility does not imply runtime or authorization compatibility. Stop and verify all Edge dataplanes, remove edges and access fields from inventory, deploy the single-node Portal, then roll back to a compatible single-node generation.".into());
-    }
-    if !crate::provision::supports_reconcile(session, &target_binary)? {
-        // Only pre-v4 databases are guaranteed not to contain quota intent.
-        let configured = if schema >= 4 {
-            let cmd = format!(
-                "sudo -u {SERVICE_USER} env SBM_LOCAL=1 /usr/local/bin/sbm --config {} quota status --json",
-                shell_quote(&live_runtime_path)
-            );
-            let out = session.run_remote(&cmd, None)?;
-            serde_json::from_str::<serde_json::Value>(&out.stdout)
-                .map_err(|_| "invalid quota status")?["quota_configured"]
-                .as_bool()
-                .ok_or("cannot verify quota configuration")?
-        } else {
-            false
-        };
-        if configured
-            || live_settings.any_node_has_privileged_reserve()
-            || target_settings.any_node_has_privileged_reserve()
-        {
-            return Err(
-                "rollback target lacks sync --reconcile; quota enforcement is configured".into(),
-            );
-        }
-    }
     if opts.dry_run {
         eprintln!(
             "[dry-run] rollback {} from {} ({}) to {} ({})",
@@ -440,7 +369,7 @@ pub fn rollback_remote(
         install_sbm_binary_for_cutover(session, &target_release_dir, false)?;
 
         mutated.units = true;
-        let capable = install_managed_units(session, &target_settings, &remote_root, false)?;
+        install_managed_units(session, &target_settings, &remote_root, false)?;
 
         restart_and_verify_sbm(session, &target_settings, false)?;
 
@@ -457,7 +386,7 @@ pub fn rollback_remote(
             inventory.current_generation.as_deref(),
         )?;
 
-        crate::provision::start_sync_activators(session, capable, false)
+        crate::provision::start_sync_activators(session, false)
     })();
 
     if let Err(rb_cutover_err) = cutover_res {

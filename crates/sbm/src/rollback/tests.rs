@@ -11,8 +11,7 @@ use crate::ssh::{CmdOutput, CmdRunner};
 struct ScriptedRollbackRunner {
     inventory_stdout: String,
     target_schema: i64,
-    db_quota: bool,
-    legacy: std::sync::atomic::AtomicBool,
+    capabilities_stdout: Option<&'static str>,
     fail_binary_backup: std::sync::atomic::AtomicBool,
     target_manifest_json: String,
     live_runtime_yaml: String,
@@ -29,24 +28,6 @@ impl CmdRunner for ScriptedRollbackRunner {
         stdin_data: Option<&[u8]>,
     ) -> Result<CmdOutput, String> {
         let line = format!("{program} {}", args.join(" "));
-        if line.contains("sync --help") {
-            return Ok(CmdOutput {
-                exit_code: 0,
-                stdout: if line.contains("case ") {
-                    if self.legacy.load(std::sync::atomic::Ordering::SeqCst) {
-                        "legacy"
-                    } else {
-                        "supported"
-                    }
-                } else if self.legacy.load(std::sync::atomic::Ordering::SeqCst) {
-                    "sync --dry-run"
-                } else {
-                    "sync --node --reconcile"
-                }
-                .into(),
-                stderr: String::new(),
-            });
-        }
         self.calls.lock().unwrap().push(line.clone());
         if let Some(bytes) = stdin_data {
             self.stdin_payloads
@@ -56,10 +37,17 @@ impl CmdRunner for ScriptedRollbackRunner {
         }
 
         if line.contains("_runtime-capabilities") {
-            return Ok(CmdOutput {
-                exit_code: 2,
-                ..Default::default()
-            });
+            return match self.capabilities_stdout {
+                Some(stdout) => Ok(CmdOutput {
+                    exit_code: 0,
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                }),
+                None => Ok(CmdOutput {
+                    exit_code: 2,
+                    ..Default::default()
+                }),
+            };
         }
         if line.contains("sudo ln -LT")
             && self
@@ -71,12 +59,6 @@ impl CmdRunner for ScriptedRollbackRunner {
         if line.contains("echo PENDING") {
             return Ok(CmdOutput {
                 stdout: "CLEAR".into(),
-                ..Default::default()
-            });
-        }
-        if line.contains("quota status --json") {
-            return Ok(CmdOutput {
-                stdout: serde_json::json!({"quota_configured": self.db_quota}).to_string(),
                 ..Default::default()
             });
         }
@@ -127,19 +109,9 @@ fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
     struct Probe(&'static str);
     impl CmdRunner for Probe {
         fn run(&self, _: &str, args: &[String], _: Option<&[u8]>) -> Result<CmdOutput, String> {
-            if args.join(" ").contains("check --help") && self.0 == "legacy-notes" {
-                return Ok(CmdOutput {
-                    stdout: "IPs, notes, TLS paths".into(),
-                    ..Default::default()
-                });
-            }
             assert!(args.join(" ").contains("_runtime-capabilities"));
             Ok(CmdOutput {
-                exit_code: if matches!(self.0, "" | "legacy-notes") {
-                    2
-                } else {
-                    0
-                },
+                exit_code: if self.0.is_empty() { 2 } else { 0 },
                 stdout: self.0.into(),
                 ..Default::default()
             })
@@ -156,7 +128,11 @@ fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
     let both = r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact"]}"#;
     let contact = r#"{"schema_version":1,"runtime_fields":["portal.contact"]}"#;
     for raw in ["portal: {contact: null}", "portal: {contact: '   '}"] {
-        assert!(verify("", raw).unwrap_err().contains("portal.contact"));
+        assert!(
+            verify("", raw)
+                .unwrap_err()
+                .contains("_runtime-capabilities probe failed")
+        );
         verify(contact, raw).unwrap();
         for bad in [
             "not json",
@@ -173,8 +149,12 @@ fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
     assert!(verify(contact, raw).unwrap_err().contains("note"));
     verify(both, raw).unwrap();
     assert!(verify("invalid", "nodes: {main: {note: '  '}}").is_err());
+    assert!(
+        verify("", "nodes: {main: {note: null}}")
+            .unwrap_err()
+            .contains("_runtime-capabilities probe failed")
+    );
 
-    verify("legacy-notes", "nodes: {main: {note: null}}").unwrap();
     let quota = r#"{"schema_version":1,"runtime_fields":["nodes.quota"]}"#;
     let quota_sync = r#"{"schema_version":1,"runtime_fields":["quota_sync.interval"]}"#;
     for key in [
@@ -185,9 +165,12 @@ fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
         "protection_source",
     ] {
         let raw = format!("nodes: {{edge: {{{key}: null}}}}");
-        for reply in ["", both] {
-            assert!(verify(reply, &raw).unwrap_err().contains("nodes.quota"));
-        }
+        assert!(
+            verify("", &raw)
+                .unwrap_err()
+                .contains("_runtime-capabilities probe failed")
+        );
+        assert!(verify(both, &raw).unwrap_err().contains("nodes.quota"));
         verify(quota, &raw).unwrap();
     }
     // Any raw snapshot containing top-level `quota_sync` (even with default 15m or null)
@@ -197,7 +180,12 @@ fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
         "quota_sync: {interval: 15m}",
         "quota_sync: {}",
     ] {
-        for reply in ["", both, quota] {
+        assert!(
+            verify("", raw)
+                .unwrap_err()
+                .contains("_runtime-capabilities probe failed")
+        );
+        for reply in [both, quota] {
             assert!(
                 verify(reply, raw)
                     .unwrap_err()
@@ -248,23 +236,6 @@ fn capabilities_check_raw_keys_and_reject_invalid_success_responses() {
             SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
         let result = verify_portal_runtime_compatibility(&session, "/bin/sbm", None, &normalized);
         assert_eq!(result.is_ok(), reply == quota);
-    }
-
-    // Historical v0.7..v0.15 snapshot with legacy traffic_stats.{billing_day, plan_total_bytes}
-    // projects onto target_settings in memory, yet writes zero `nodes.<id>` quota keys on
-    // rollback and must succeed against both v0.15 (`both`) and pre-v0.15 (exit 2) binaries.
-    let v15_raw = format!(
-        "{}traffic_stats:\n  enabled: true\n  timezone: Asia/Shanghai\n  billing_day: 1\n  plan_total_bytes: 1024\n",
-        sample_runtime_yaml(47071)
-    );
-    let v15_settings =
-        ServerSettings::load_existing_remote_yaml_str(&v15_raw, "v15-snapshot").unwrap();
-    assert!(v15_settings.has_node_quota_fields());
-    for reply in ["", both] {
-        let session =
-            SshSession::with_runner("fixture.example.com", Arc::new(Probe(reply))).unwrap();
-        verify_portal_runtime_compatibility(&session, "/bin/sbm", Some(&v15_raw), &v15_settings)
-            .unwrap();
     }
 
     struct TransportFail;
@@ -377,8 +348,7 @@ fn rollback_handles_config_only_same_release_generations_and_strict_order() {
     let old_runner = Arc::new(ScriptedRollbackRunner {
         // A v4 binary cannot roll back a migrated v5 database.
         target_schema: 4,
-        db_quota: false,
-        legacy: Default::default(),
+        capabilities_stdout: None,
         fail_binary_backup: Default::default(),
         inventory_stdout: inv_stdout.clone(),
         target_manifest_json: manifest_json.clone(),
@@ -407,34 +377,17 @@ fn rollback_handles_config_only_same_release_generations_and_strict_order() {
             .iter()
             .any(|c| c.contains("_backup-db") || c.contains("systemctl") || c.contains("sudo mv"))
     );
-    // No database quota and a quota-free target: live node intent alone blocks downgrade.
-    let runner = Arc::new(ScriptedRollbackRunner {
-        target_schema: crate::store::SCHEMA_VERSION,
-        db_quota: false,
-        legacy: true.into(),
-        fail_binary_backup: false.into(),
-        inventory_stdout: inv_stdout.clone(),
-        target_manifest_json: manifest_json.clone(),
-        live_runtime_yaml: sample_runtime_yaml(47072).replace(
-            "  main:\n",
-            "  main:\n    protection_source: provider\n    privileged_reserve: 10%\n",
-        ),
-        snap_runtime_yaml: sample_runtime_yaml(47071),
-        calls: Default::default(),
-        stdin_payloads: Default::default(),
-    });
-    let ssh = SshSession::with_runner("rollback", runner).unwrap();
-    let err = rollback_remote(&ssh, &RollbackOptions::default()).unwrap_err();
-    assert!(err.contains("quota enforcement is configured"), "{err}");
 
-    // A pre-note binary with reconcile support can still restore its own note-less snapshot.
+    // Target binary lacking `nodes.note` capability rejects a noted snapshot before any mutations,
+    // while restoring a note-less snapshot succeeds without probing capabilities.
     for target_has_notes in [false, true] {
         let noted =
             |port| sample_runtime_yaml(port).replace("  main:\n", "  main:\n    note: private\n");
         let runner = Arc::new(ScriptedRollbackRunner {
             target_schema: crate::store::SCHEMA_VERSION,
-            db_quota: false,
-            legacy: false.into(),
+            capabilities_stdout: Some(
+                r#"{"schema_version":1,"runtime_fields":["portal.contact"]}"#,
+            ),
             fail_binary_backup: false.into(),
             inventory_stdout: inv_stdout.clone(),
             target_manifest_json: manifest_json.clone(),
@@ -451,7 +404,7 @@ fn rollback_handles_config_only_same_release_generations_and_strict_order() {
         let result = rollback_remote(&ssh, &RollbackOptions::default());
         let calls = runner.calls.lock().unwrap();
         assert_eq!(
-            calls.iter().any(|c| c.contains("check --help")),
+            calls.iter().any(|c| c.contains("_runtime-capabilities")),
             target_has_notes
         );
         if target_has_notes {
@@ -465,56 +418,42 @@ fn rollback_handles_config_only_same_release_generations_and_strict_order() {
             result.unwrap();
         }
     }
-    for (live, snapshot, access_only, modern) in [
-        (true, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (true, true, false, true),
-    ] {
-        let runtime = |port, include| {
-            let mut yaml = sample_runtime_yaml(port);
-            if include {
-                yaml = yaml.replace("portal:\n", "portal:\n  node: main\n");
-                yaml.push_str("  edge:\n    access: explicit\n    host: edge.example.org\n    ip: 192.0.2.3\n    tls: {enabled: false}\n");
-            }
-            yaml
-        };
-        let legacy = Arc::new(ScriptedRollbackRunner {
-            target_schema: crate::store::SCHEMA_VERSION,
-            db_quota: false,
-            legacy: (!modern).into(),
-            fail_binary_backup: false.into(),
-            inventory_stdout: inv_stdout.clone(),
-            target_manifest_json: manifest_json.clone(),
-            live_runtime_yaml: runtime(47072, live),
-            snap_runtime_yaml: if access_only {
-                sample_runtime_yaml(47071).replace("  main:\n", "  main:\n    access: default\n")
-            } else {
-                runtime(47071, snapshot)
-            },
-            calls: Default::default(),
-            stdin_payloads: Default::default(),
-        });
-        let ssh = SshSession::with_runner("rollback", legacy.clone()).unwrap();
-        if modern {
-            rollback_remote(&ssh, &RollbackOptions::default()).unwrap();
-            continue;
-        }
-        let err = rollback_remote(&ssh, &RollbackOptions::default()).unwrap_err();
-        assert!(err.contains("unsafe downgrade"), "{err}");
-        assert!(
-            legacy
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|c| !c.contains("systemctl") && !c.contains("_backup-db"))
-        );
-    }
+
+    // A multi-node snapshot omitting an Edge's explicit `access:` field fails closed before mutations.
+    let implicit_edge_snap = format!(
+        "{}  edge:\n    host: edge.example.org\n    ip: 192.0.2.3\n    tls: {{enabled: false}}\n",
+        sample_runtime_yaml(47071).replace("portal:\n", "portal:\n  node: main\n")
+    );
+    let implicit_runner = Arc::new(ScriptedRollbackRunner {
+        target_schema: crate::store::SCHEMA_VERSION,
+        capabilities_stdout: Some(
+            r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota","quota_sync.interval"]}"#,
+        ),
+        fail_binary_backup: false.into(),
+        inventory_stdout: inv_stdout.clone(),
+        target_manifest_json: manifest_json.clone(),
+        live_runtime_yaml: sample_runtime_yaml(47072),
+        snap_runtime_yaml: implicit_edge_snap,
+        calls: Default::default(),
+        stdin_payloads: Default::default(),
+    });
+    let implicit_ssh = SshSession::with_runner("rollback", implicit_runner.clone()).unwrap();
+    let err = rollback_remote(&implicit_ssh, &RollbackOptions::default()).unwrap_err();
+    assert!(err.contains("nodes.edge.access"), "{err}");
+    assert!(
+        implicit_runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.contains("_backup-db") && !c.contains("systemctl"))
+    );
+
     let runner = Arc::new(ScriptedRollbackRunner {
         target_schema: crate::store::SCHEMA_VERSION,
-        db_quota: true,
-        legacy: std::sync::atomic::AtomicBool::new(true),
+        capabilities_stdout: Some(
+            r#"{"schema_version":1,"runtime_fields":["nodes.note","portal.contact","nodes.quota","quota_sync.interval"]}"#,
+        ),
         fail_binary_backup: std::sync::atomic::AtomicBool::new(true),
         inventory_stdout: inv_stdout,
         target_manifest_json: manifest_json,
@@ -532,28 +471,6 @@ fn rollback_handles_config_only_same_release_generations_and_strict_order() {
     assert!(inv.generations[0].active);
     assert!(inv.generations[1].is_previous);
 
-    for dry_run in [true, false] {
-        let refused = rollback_remote(
-            &session,
-            &RollbackOptions {
-                dry_run,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(refused.contains("quota enforcement is configured"));
-    }
-    assert!(
-        !runner
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.contains("_backup-db") || c.contains("systemctl"))
-    );
-    runner
-        .legacy
-        .store(false, std::sync::atomic::Ordering::SeqCst);
     let err = rollback_remote(&session, &RollbackOptions::default()).unwrap_err();
     assert!(err.contains("SSH failed before binary backup"));
     {

@@ -63,11 +63,6 @@ impl CmdRunner for HostPair {
                 cfg.node.snell_port = Some(18449);
             }
             out.stdout = serde_yaml_ng::to_string(&cfg).unwrap();
-        } else if line.contains("_apply-edge --help") {
-            assert!(line.contains("sudo -n -u sbm "));
-            if fault != "legacy" {
-                out.stdout = "--allow-spec-drift".into()
-            }
         } else if line.contains("cp -aT --remove-destination") {
             assert!(line.contains(r#"test "$(readlink deployments/current || true)" != "$2""#));
             assert!(line.contains(r#"rm -rf -- "deployments/$2""#));
@@ -77,7 +72,7 @@ impl CmdRunner for HostPair {
             } else {
                 self.generations.lock().unwrap().pop().unwrap();
             }
-        } else if line.contains("LEGACY_PORTAL") {
+        } else if line.contains("stat -c %U:%G:%a /var/lib/sbm-reconcile/identity.json") {
             out.stdout = if portal {
                 serde_json::to_string(&HostIdentity::new(DeploymentRole::Portal, "main")).unwrap()
             } else {
@@ -264,7 +259,6 @@ fn isolated_bootstrap_release_cas_retry_status_and_wrong_host() {
     let mut opts = DeployOptions::production(dir.clone(), Default::default());
     opts.bootstrap = true;
     for wrong in [
-        "LEGACY_PORTAL",
         r#"{"format_version":1,"role":"portal","node_id":"main"}"#,
         r#"{"format_version":1,"role":"edge","node_id":"other"}"#,
     ] {
@@ -276,7 +270,7 @@ fn isolated_bootstrap_release_cas_retry_status_and_wrong_host() {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|c| c.contains("LEGACY_PORTAL"))
+                .all(|c| c.contains("/var/lib/sbm-reconcile/identity.json"))
         );
     }
     hosts.identity.lock().unwrap().clear();
@@ -374,7 +368,6 @@ fn isolated_bootstrap_release_cas_retry_status_and_wrong_host() {
     };
     for (fault, expected) in [
         ("wire", "wire version"),
-        ("legacy", "capability"),
         ("removed", "stale authorization"),
         ("snell", "snell_psk"),
     ] {

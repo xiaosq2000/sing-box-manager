@@ -92,14 +92,6 @@ impl PlatformSpec {
     pub fn extracted_dir_name(&self, version: &str) -> String {
         format!("sing-box-{version}-{}", self.name)
     }
-
-    pub fn sbc_release_asset_name(&self) -> String {
-        if self.name.starts_with("windows-") {
-            format!("sbc-{}.exe", self.name)
-        } else {
-            format!("sbc-{}", self.name)
-        }
-    }
 }
 
 /// Canonical 5 supported platforms (order matches Python `PLATFORMS`).
@@ -210,17 +202,26 @@ pub fn build_release(
     settings: &ServerSettings,
     opts: &ReleaseBuilderOptions,
 ) -> Result<ReleaseResult, String> {
-    if let Some(ref key) = opts.signing_key
-        && !opts.trusted_public_keys.is_empty()
-        && !opts
-            .trusted_public_keys
-            .iter()
-            .any(|trusted| trusted == &key.public_key_b64)
+    let signing_key = opts.signing_key.as_ref().ok_or_else(|| {
+        "offline Ed25519 manifest signing key is required for `sbm release` (`sbm key init`, `SBM_CLIENT_SIGNING_KEY`, or `--signing-key <path>`)"
+            .to_string()
+    })?;
+    let signing_seed_b64 = signing_key.seed_b64.expose_secret().trim();
+    if signing_seed_b64.is_empty() {
+        return Err(format!(
+            "offline signing key ({}) is empty",
+            signing_key.source
+        ));
+    }
+    if !opts
+        .trusted_public_keys
+        .iter()
+        .any(|trusted| trusted == &signing_key.public_key_b64)
     {
         return Err(format!(
             "signing key ({}) derives public key {}, which is not in TRUSTED_MANIFEST_PUBLIC_KEYS ({}); update crates/sbm-crypto/src/lib.rs before building signed releases",
-            key.source,
-            key.public_key_b64,
+            signing_key.source,
+            signing_key.public_key_b64,
             opts.trusted_public_keys.join(", ")
         ));
     }
@@ -234,7 +235,6 @@ pub fn build_release(
     }
     let prebuilt = opts.from_release.is_some() || opts.prebuilt_dir.is_some();
     if !prebuilt
-        && opts.signing_key.is_some()
         && Arc::ptr_eq(&opts.sbc_builder, &DEFAULT_SBC_BUILDER)
         && opts.platforms.iter().any(|p| !p.can_build_locally())
     {
@@ -363,25 +363,16 @@ pub fn build_release(
         ));
     }
 
-    let has_signing_key = opts
-        .signing_key
-        .as_ref()
-        .is_some_and(|k| !k.seed_b64.expose_secret().trim().is_empty());
-
-    // 3. Prepare initial binary rule-set snapshots (when signing_key is available).
-    let rule_snapshot_paths = if has_signing_key {
-        let rules_dir = staging_dir.join("rules");
-        rt.block_on(prepare_rule_sets(
-            &opts.http,
-            &opts.github_api_base,
-            &opts.raw_github_base,
-            github_token.as_deref(),
-            &linux_sing_box,
-            &rules_dir,
-        ))?
-    } else {
-        Vec::new()
-    };
+    // 3. Prepare initial binary rule-set snapshots.
+    let rules_dir = staging_dir.join("rules");
+    let rule_snapshot_paths = rt.block_on(prepare_rule_sets(
+        &opts.http,
+        &opts.github_api_base,
+        &opts.raw_github_base,
+        github_token.as_deref(),
+        &linux_sing_box,
+        &rules_dir,
+    ))?;
 
     let mut payload_digests: BTreeSet<String> = BTreeSet::new();
 
@@ -407,27 +398,20 @@ pub fn build_release(
         &mut payload_digests,
     )?;
 
-    // 5. Build and Ed25519-sign client downloads (`client/`) when offline signing key is present.
-    let (client_members, client_build_id) = if let Some(ref key) = opts.signing_key {
-        let (members, build_id) = build_client_downloads(
-            settings,
-            opts,
-            &staging_dir,
-            &store_root,
-            &download_paths,
-            &rule_snapshot_paths,
-            key.seed_b64.expose_secret().trim(),
-            &release_ver,
-            prebuilt_sbc.as_ref(),
-            &mut payload_digests,
-        )?;
-        (members, Some(build_id))
-    } else {
-        eprintln!(
-            "warning: no offline signing key found (`sbm key init`), so the release carries no sbc downloads."
-        );
-        (Vec::new(), None)
-    };
+    // 5. Build and Ed25519-sign client downloads (`client/`).
+    let (client_members, client_build_id) = build_client_downloads(
+        settings,
+        opts,
+        &staging_dir,
+        &store_root,
+        &download_paths,
+        &rule_snapshot_paths,
+        signing_seed_b64,
+        &release_ver,
+        prebuilt_sbc.as_ref(),
+        &mut payload_digests,
+    )?;
+    let client_build_id = Some(client_build_id);
 
     fs::remove_dir_all(inputs).map_err(|err| format!("clean release inputs: {err}"))?;
 
@@ -445,9 +429,22 @@ pub fn build_release(
         &manifest.release_id[..RELEASE_ID_SHORT_LEN]
     );
     let release_dir = releases_root.join(&release_dir_name);
-    let reused_existing_release = if release_dir.join(MANIFEST_FILENAME).is_file() {
-        // Verify existing manifest integrity before reusing!
-        ReleaseManifest::load_and_verify(&release_dir.join(MANIFEST_FILENAME))?;
+    let reusable = release_dir.join(MANIFEST_FILENAME).is_file()
+        && crate::deploy::verify_local_release_artifacts(
+            &release_dir_name,
+            &release_dir,
+            &store_root,
+        )
+        .and_then(|existing| {
+            crate::deploy::verify_local_portal_client_release(
+                &release_dir_name,
+                &release_dir,
+                &existing,
+                &opts.trusted_public_keys,
+            )
+        })
+        .is_ok();
+    let reused_existing_release = if reusable {
         true
     } else {
         if release_dir.exists() {
@@ -479,7 +476,7 @@ pub fn build_release(
         server_package_dir: release_dir.join(SERVER_DIR_NAME),
         release_dir,
         reused_existing_release,
-        has_client_downloads: has_signing_key,
+        has_client_downloads: true,
         sbm_version: release_ver,
         upstream_version: settings.sing_box_version.clone(),
         elapsed_secs: started.elapsed().as_secs_f64(),

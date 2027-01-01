@@ -6,7 +6,8 @@ use chrono::Utc;
 use super::DeploymentGenerationMeta;
 use crate::config::{SERVICE_USER, ServerSettings};
 use crate::release::{
-    MANIFEST_FILENAME, ManifestMember, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, RELEASE_ID_SHORT_LEN,
+    CLIENT_DIR_NAME, CLIENT_MANIFEST_NAME, CLIENT_SIGNATURE_NAME, MANIFEST_FILENAME,
+    ManifestMember, PAYLOAD_DIR_NAME, RELEASE_DIR_PREFIX, RELEASE_ID_SHORT_LEN,
     RENDERED_CONFIG_MODE, ReleaseManifest, SERVER_DIR_NAME, SERVER_SBM_FILENAME, sha256_file,
     validate_release_dir_name, write_file_with_mode,
 };
@@ -157,10 +158,113 @@ pub fn verify_local_release_artifacts(
         verify_member(m, SERVER_DIR_NAME)?;
     }
     for m in &manifest.client_members {
-        verify_member(m, "client")?;
+        verify_member(m, CLIENT_DIR_NAME)?;
     }
 
     Ok(manifest)
+}
+
+/// Verify that a local release carries complete, Ed25519-signed Portal client downloads
+/// (`client/manifest.json` + `client/manifest.json.sig`) trusted by `trusted_public_keys`,
+/// and that every declared `ClientManifest` artifact exists in `manifest.client_members`
+/// with matching size and SHA-256.
+pub fn verify_local_portal_client_release(
+    release_dir_name: &str,
+    local_release_dir: &Path,
+    manifest: &ReleaseManifest,
+    trusted_public_keys: &[String],
+) -> Result<(), String> {
+    let client_members_by_arcname: std::collections::BTreeMap<&str, &ManifestMember> = manifest
+        .client_members
+        .iter()
+        .map(|m| (m.arcname.as_str(), m))
+        .collect();
+
+    for required in [CLIENT_MANIFEST_NAME, CLIENT_SIGNATURE_NAME] {
+        let Some(member) = client_members_by_arcname.get(required) else {
+            return Err(format!(
+                "local release {release_dir_name} is missing signed client member {CLIENT_DIR_NAME}/{required}; rebuild with an offline signing key via `sbm release`"
+            ));
+        };
+        let expected_src = format!("{CLIENT_DIR_NAME}/{required}");
+        if member.src != expected_src {
+            return Err(format!(
+                "client member {required:?} must reside at canonical path {expected_src:?} (got {:?})",
+                member.src
+            ));
+        }
+    }
+
+    let manifest_path = local_release_dir
+        .join(CLIENT_DIR_NAME)
+        .join(CLIENT_MANIFEST_NAME);
+    let sig_path = local_release_dir
+        .join(CLIENT_DIR_NAME)
+        .join(CLIENT_SIGNATURE_NAME);
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|err| format!("read {}: {err}", manifest_path.display()))?;
+    let sig_text = fs::read_to_string(&sig_path)
+        .map_err(|err| format!("read {}: {err}", sig_path.display()))?;
+
+    let trusted_refs: Vec<&str> = trusted_public_keys.iter().map(String::as_str).collect();
+    if !sbm_crypto::verify_manifest_b64(&trusted_refs, &manifest_bytes, &sig_text) {
+        return Err(format!(
+            "local release {release_dir_name} {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME} failed Ed25519 signature verification against TRUSTED_MANIFEST_PUBLIC_KEYS"
+        ));
+    }
+
+    let client_manifest: sbm_model::ClientManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|err| {
+            format!(
+                "parse local release {release_dir_name} {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME}: {err}"
+            )
+        })?;
+    if client_manifest.version != sbm_model::MANIFEST_VERSION {
+        return Err(format!(
+            "local release {release_dir_name} {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME} has unsupported version {} (expected {})",
+            client_manifest.version,
+            sbm_model::MANIFEST_VERSION
+        ));
+    }
+    if let Some(expected_build_id) = manifest.client_build_id.as_deref()
+        && expected_build_id != client_manifest.build_id
+    {
+        return Err(format!(
+            "local release {release_dir_name} client_build_id ({expected_build_id}) does not match {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME} build_id ({})",
+            client_manifest.build_id
+        ));
+    }
+    if client_manifest.artifacts.is_empty() {
+        return Err(format!(
+            "local release {release_dir_name} {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME} declares no client artifacts"
+        ));
+    }
+    for art in &client_manifest.artifacts {
+        let Some(member) = client_members_by_arcname.get(art.path.as_str()) else {
+            return Err(format!(
+                "local release {release_dir_name} {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME} references artifact {:?} absent from release client_members",
+                art.path
+            ));
+        };
+        let expected_src = if art.path.starts_with("rules/") {
+            art.path.clone()
+        } else {
+            format!("{CLIENT_DIR_NAME}/{}", art.path)
+        };
+        if member.src != expected_src {
+            return Err(format!(
+                "local release {release_dir_name} client artifact {:?} must reside at canonical path {expected_src:?} (got {:?})",
+                art.path, member.src
+            ));
+        }
+        if member.size != art.size || member.sha256 != art.sha256 {
+            return Err(format!(
+                "local release {release_dir_name} artifact {:?} metadata mismatch between {CLIENT_DIR_NAME}/{CLIENT_MANIFEST_NAME} and release manifest",
+                art.path
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn remote_preflight(

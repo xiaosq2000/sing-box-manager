@@ -7,7 +7,7 @@ set -eu
 case "$*" in *' -O exit '*) exit 0;; *--no-edge-sync*) exit 71;; esac
 case "$*" in *' edge-alias '*) id=edge;; *' second-alias '*) id=second;; *) id=main;; esac
 case "$*" in
- *LEGACY_PORTAL*)
+ */var/lib/sbm-reconcile/identity.json*)
  role=edge; if test "$id" = main; then role=portal; fi
  echo identity-$id >> calls
  printf '{"format_version":1,"node_id":"%s","role":"%s"}' "$id" "$role";;
@@ -41,13 +41,18 @@ case "$*" in
    echo '{"outcome":"unchanged","applied_generation":1,"roster_digest":"forged"}'
    exit 0
  fi
+ if test "$FAULT-$id" = missing-digest-second; then
+   /bin/cat > second.push
+   echo '{"outcome":"unchanged","applied_generation":1}'
+   exit 0
+ fi
  if test "$FAULT-$id" = bad-gen-second; then
    /bin/cat > second.push
    echo '{"outcome":"unchanged","applied_generation":999999,"roster_digest":"forged"}'
    exit 0
  fi
  /bin/cat > "$id.push"
- if test "$id" = edge; then echo '{"outcome":"restarted"}'; else /bin/cat second.reply; fi;;
+ /bin/cat "$id.reply";;
  *)
  case "$*" in *'-o ForwardAgent=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 '*) ;; *) exit 72;; esac
  echo mutation >>calls
@@ -82,29 +87,28 @@ fn workstation_commit_states_and_sequential_fanout() {
         .unwrap();
     for id in ["edge", "second"] {
         let cfg = s.to_edge_runtime_config(id).unwrap();
-        let mut state = serde_json::json!({"role":"edge","node_id":id,"wire_version":1,"current_generation":"dep-000001","generation_matches_runtime":true,"runtime_node_spec_digest":cfg.node_spec_digest(),"sing_box_active":true,"tls_status":"valid"});
-        if id == "second" {
-            state["supports_generation_fence"] = serde_json::json!(true);
-        }
+        let state = serde_json::json!({"role":"edge","node_id":id,"wire_version":1,"supports_generation_fence":true,"current_generation":"dep-000001","generation_matches_runtime":true,"runtime_node_spec_digest":cfg.node_spec_digest(),"sing_box_active":true,"tls_status":"valid"});
         fs::write(dir.join(format!("{id}.state")), state.to_string()).unwrap();
     }
     fs::write(dir.join("ssh"), SSH).unwrap();
     fs::set_permissions(dir.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
-    let update_second_reply = |s: &ServerSettings| {
-        let live = WireNodeRoster::export(s, "second").unwrap();
-        fs::write(
-            dir.join("second.reply"),
-            serde_json::json!({
-                "outcome": "unchanged",
-                "applied_generation": live.authorization_generation.unwrap(),
-                "roster_digest": live.roster_digest,
-                "verified_at_unix": 123,
-            })
-            .to_string(),
-        )
-        .unwrap();
+    let update_edge_replies = |s: &ServerSettings| {
+        for (id, outcome) in [("edge", "restarted"), ("second", "unchanged")] {
+            let live = WireNodeRoster::export(s, id).unwrap();
+            fs::write(
+                dir.join(format!("{id}.reply")),
+                serde_json::json!({
+                    "outcome": outcome,
+                    "applied_generation": live.authorization_generation.unwrap(),
+                    "roster_digest": live.roster_digest,
+                    "verified_at_unix": 123,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
     };
-    update_second_reply(&s);
+    update_edge_replies(&s);
     let run = |args: &[&str], fault: &str, ok: bool| {
         fs::write(dir.join("calls"), "").unwrap();
         let exe = env!("CARGO_BIN_EXE_sbm");
@@ -359,17 +363,13 @@ fn workstation_commit_states_and_sequential_fanout() {
         .unwrap();
     let generation = db.authorization_generation().unwrap();
     assert!(generation > stale.authorization_generation.unwrap());
-    update_second_reply(&s);
+    update_edge_replies(&s);
     let (calls, err, _) = run(&["sync", "--all-edges"], "stale", true);
     assert!(!err.contains("writeback failed"));
     assert_eq!(calls.matches("identity-second").count(), 2);
     assert_eq!(calls.matches("push-second").count(), 2);
-    assert!(
-        !fs::read_to_string(dir.join("edge.push"))
-            .unwrap()
-            .contains("authorization_generation")
-    );
     for (file, expected) in [
+        ("edge.push", generation),
         ("delayed.push", stale.authorization_generation.unwrap()),
         ("second.push", generation),
     ] {
@@ -378,11 +378,11 @@ fn workstation_commit_states_and_sequential_fanout() {
         assert_eq!(push["authorization_generation"], expected);
         assert!(push["roster"].get("authorization_generation").is_none());
     }
-    let legacy = db.get_node_enforcement_receipt("edge").unwrap().unwrap();
-    assert_eq!(legacy.applied_generation, generation);
-    assert_eq!(legacy.verification_level, "verified_restarted");
+    let edge_receipt = db.get_node_enforcement_receipt("edge").unwrap().unwrap();
+    assert_eq!(edge_receipt.applied_generation, generation);
+    assert_eq!(edge_receipt.verification_level, "verified_restarted");
     assert_eq!(
-        legacy.roster_digest,
+        edge_receipt.roster_digest,
         WireNodeRoster::export(&s, "edge").unwrap().roster_digest
     );
     let modern = db.get_node_enforcement_receipt("second").unwrap().unwrap();
@@ -394,9 +394,14 @@ fn workstation_commit_states_and_sequential_fanout() {
     );
     // Trusted workstation clock is written (not untrusted Edge's hardcoded 123).
     assert!(modern.verified_at_unix > 1_700_000_000);
-    // Mismatched Edge reply digest or forged applied_generation fails closed.
+    // Mismatched Edge reply digest, missing digest, or forged applied_generation fails closed.
     let (_, bad_digest_err, _) = run(&["sync", "--node", "second"], "bad-digest", false);
     assert!(bad_digest_err.contains("mismatch"), "{bad_digest_err}");
+    let (_, missing_digest_err, _) = run(&["sync", "--node", "second"], "missing-digest", false);
+    assert!(
+        missing_digest_err.contains("invalid edge receipt"),
+        "{missing_digest_err}"
+    );
     let (_, bad_gen_err, _) = run(&["sync", "--node", "second"], "bad-gen", false);
     assert!(
         bad_gen_err.contains("applied_generation mismatch"),
